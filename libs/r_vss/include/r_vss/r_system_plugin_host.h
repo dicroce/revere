@@ -288,6 +288,9 @@ public:
     // own screens; more are refused (429). The two are counted apart, and a change the check refuses counts too.
     static constexpr size_t SETUP_CHANGES_PER_WINDOW = 5;
     static constexpr int64_t SETUP_CHANGE_WINDOW_MS = 1000;
+    // Where get_pressure() (host API version 7) reads revere's pressure JSON from. Without one it returns -1. Call it
+    // after set_frame_source(): a plugin's table is made once, by whichever of the two comes first.
+    R_API void set_pressure_source(std::function<std::string()> pressure);
 
 private:
     struct plugin_info;
@@ -391,6 +394,7 @@ private:
     r_talk_manager* _talk {nullptr};
     std::function<bool(const std::string&)> _camera_recording;
     r_plugin_states _states;
+    std::function<std::string()> _pressure;
 };
 
 }
