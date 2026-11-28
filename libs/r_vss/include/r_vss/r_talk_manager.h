@@ -4,6 +4,7 @@
 #include "r_disco/r_camera.h"
 #include "r_utils/r_macro.h"
 #include "r_utils/r_nullable.h"
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -17,6 +18,8 @@
 namespace r_vss
 {
 
+class r_backchannel;
+
 // Talking to doorbells (r_system_plugin.h's talk_* host functions): which cameras can, and each talk's backchannel.
 //
 //   - Which can: a doorbell (r_disco::camera_kind) is asked once, with one DESCRIBE for the backchannel
@@ -26,7 +29,10 @@ namespace r_vss
 //   - A talk: one per camera; a second open is refused (busy). Its backchannel (r_backchannel) opens on its first
 //     audio and closes idle_close_ms after its last, so a doorbell isn't held in talk mode (Reolink's keep their chime
 //     quiet while one is open) between a person's words; the next audio opens it again. A talk ends at max_talk_ms
-//     (the cap), when the camera can't be reached, or when it's closed.
+//     (the cap), when the camera can't be reached, or when it's closed. Each backchannel open looks the camera up
+//     again: one that's been removed, or moved or given another login, ends the talk instead of being sent audio at
+//     its old address. Closing a talk, or stopping, cuts a backchannel that's still opening short at once, and lets
+//     an open one tear down (about a second) before interrupting it, so neither waits out the camera's timeouts. A talk that ended and was replaced by the next open is closed then.
 class r_talk_manager final
 {
 public:
@@ -82,6 +88,8 @@ public:
 private:
     void _probe_entry();
     void _probe_once();
+    static void _ask_to_finish(talk& t) noexcept;
+    static void _wait_finished(talk& t, std::chrono::steady_clock::time_point deadline) noexcept;
 
     camera_lookup _lookup;
     camera_list _list;
@@ -105,6 +113,7 @@ private:
     bool _running {false};
     bool _stopping {false};
     std::thread _probe_thread;
+    r_backchannel* _probing {nullptr};   // the probe's DESCRIBE under way, for stop() to interrupt; under _lock
 };
 
 }

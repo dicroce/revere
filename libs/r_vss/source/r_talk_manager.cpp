@@ -19,6 +19,10 @@ uint64_t now_ms()
     return (uint64_t)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// How long close() and stop() let a talk tear its backchannel down before interrupting it: a little over
+// r_backchannel::stop()'s 1 s wait for the TEARDOWN's answer.
+const uint64_t FINISH_GRACE_MS = 1500;
+
 string secret_hash(const string& s)
 {
     r_md5 h;
@@ -49,6 +53,8 @@ struct r_talk_manager::talk
     uint64_t id {0};
     string camera_id;
     string url, user, password;
+    string key;                 // capability_key() of the camera at open(): a backchannel opens only while it's the same
+    r_talk_manager::camera_lookup lookup;
     r_talk_manager::options opts;
 
     mutable mutex lock;
@@ -58,6 +64,10 @@ struct r_talk_manager::talk
     int ended {0};              // 0, or the R_TALK_ENDED_* reason
     bool open {false};          // backchannel open now
     int sessions {0};
+    r_backchannel* active {nullptr};    // the backchannel now, for close() to interrupt
+    bool opening {false};               // active is still in DESCRIBE, SETUP or PLAY
+    bool finished {false};              // run() is done
+    condition_variable done;
     thread worker;
 
     // Set when the camera answered without a backchannel: the manager marks it unable.
@@ -79,15 +89,25 @@ void r_talk_manager::talk::run()
     unique_ptr<r_backchannel> bc;
     unique_ptr<r_talk_encoder> enc;
     uint32_t rate = 8000;
+    // close() interrupts the backchannel: what that throws isn't the camera's doing.
+    auto is_closing = [&]() {
+        lock_guard<mutex> g(lock);
+        return closing;
+    };
 
     auto close_backchannel = [&]() {
         if(bc)
         {
+            // Still interruptible while it tears down, then out of close()'s reach before it's freed.
             bc->stop();
+            {
+                lock_guard<mutex> g(lock);
+                active = nullptr;
+                opening = false;
+                open = false;
+            }
             bc.reset();
             enc.reset();
-            lock_guard<mutex> g(lock);
-            open = false;
         }
     };
 
@@ -116,31 +136,56 @@ void r_talk_manager::talk::run()
             last_audio = now;
             if(!bc)
             {
-                // The first audio since the backchannel closed (or ever): open it.
+                // The first audio since the backchannel closed (or ever): open it, to the camera as it is now. One
+                // that's gone, or moved or given another login since the talk opened, ends the talk: what's at the old
+                // address may be another device.
+                r_nullable<r_disco::r_camera> current;
+                try { current = lookup(camera_id); } catch(...) {}
+                if(current.is_null() || capability_key(current.value()) != key)
+                {
+                    R_LOG_INFO("talk[%s]: the camera was removed or changed, so the talk ended", camera_id.c_str());
+                    end(R_TALK_ENDED_CAMERA_UNREACHABLE);
+                    break;
+                }
                 try
                 {
-                    auto b = make_unique<r_backchannel>(url, user, password, opts.io_timeout_ms);
-                    auto track = b->describe();
+                    bc = make_unique<r_backchannel>(url, user, password, opts.io_timeout_ms);
+                    bool closed = false;
+                    {
+                        lock_guard<mutex> g(lock);
+                        active = bc.get();
+                        opening = true;
+                        closed = closing;   // close() came before there was anything to interrupt
+                    }
+                    if(closed)
+                        break;
+                    auto track = bc->describe();
                     if(track.is_null())
                     {
                         R_LOG_ERROR("talk[%s]: the camera offers no backchannel we can send", camera_id.c_str());
-                        no_backchannel = true;
-                        end(R_TALK_ENDED_ERROR);
+                        {
+                            lock_guard<mutex> g(lock);
+                            no_backchannel = true;
+                            if(!ended)
+                                ended = R_TALK_ENDED_ERROR;
+                        }
                         break;
                     }
-                    b->start(track.value());
+                    bc->start(track.value());
                     enc = make_unique<r_talk_encoder>(track.value().codec, track.value().rate);
                     rate = (uint32_t)track.value().rate;
-                    bc = std::move(b);
                     last_keep_alive = now_ms();
                     last_sent = 0;
                     lock_guard<mutex> g(lock);
+                    opening = false;
                     open = true;
                     ++sessions;
                 }
                 catch(const std::exception& e)
                 {
-                    R_LOG_ERROR("talk[%s]: couldn't open the backchannel: %s", camera_id.c_str(), e.what());
+                    if(!is_closing())
+                        R_LOG_ERROR("talk[%s]: couldn't open the backchannel: %s", camera_id.c_str(), e.what());
+                    close_backchannel();
                     end(R_TALK_ENDED_CAMERA_UNREACHABLE);
                     break;
                 }
@@ -170,7 +215,8 @@ void r_talk_manager::talk::run()
             }
             catch(const std::exception& e)
             {
-                R_LOG_ERROR("talk[%s]: lost the backchannel: %s", camera_id.c_str(), e.what());
+                if(!is_closing())
+                    R_LOG_ERROR("talk[%s]: lost the backchannel: %s", camera_id.c_str(), e.what());
                 close_backchannel();
                 end(R_TALK_ENDED_CAMERA_UNREACHABLE);
                 break;
@@ -192,7 +238,8 @@ void r_talk_manager::talk::run()
             }
             catch(const std::exception& e)
             {
-                R_LOG_ERROR("talk[%s]: lost the backchannel: %s", camera_id.c_str(), e.what());
+                if(!is_closing())
+                    R_LOG_ERROR("talk[%s]: lost the backchannel: %s", camera_id.c_str(), e.what());
                 close_backchannel();
                 end(R_TALK_ENDED_CAMERA_UNREACHABLE);
                 break;
@@ -200,6 +247,11 @@ void r_talk_manager::talk::run()
         }
     }
     close_backchannel();
+    {
+        lock_guard<mutex> g(lock);
+        finished = true;
+    }
+    done.notify_all();
 }
 
 r_talk_manager::r_talk_manager(camera_lookup lookup, camera_list list) :
@@ -230,19 +282,33 @@ void r_talk_manager::start()
 
 void r_talk_manager::stop() noexcept
 {
-    vector<uint64_t> ids;
     {
         lock_guard<mutex> g(_lock);
         _running = false;
         _stopping = true;
-        for(auto& t : _talks)
-            ids.push_back(t.first);
+        if(_probing)
+            _probing->interrupt();
     }
     _probe_cond.notify_all();
     if(_probe_thread.joinable())
         _probe_thread.join();
-    for(auto id : ids)
-        close(id);
+    // All asked at once, then waited for together: stopping takes about as long as the slowest talk, not their sum.
+    vector<shared_ptr<talk>> ending;
+    {
+        lock_guard<mutex> g(_lock);
+        for(auto& t : _talks)
+            ending.push_back(t.second);
+        _talks.clear();
+        _talk_by_camera.clear();
+    }
+    for(auto& t : ending)
+        _ask_to_finish(*t);
+    auto deadline = chrono::steady_clock::now() + chrono::milliseconds(FINISH_GRACE_MS);
+    for(auto& t : ending)
+    {
+        _wait_finished(*t, deadline);
+        R_LOG_INFO("talk[%s]: talk %llu closed", t->camera_id.c_str(), (unsigned long long)t->id);
+    }
 }
 
 void r_talk_manager::_probe_entry()
@@ -303,8 +369,21 @@ void r_talk_manager::_probe_once()
         capability next {key, -1, 0};
         try
         {
-            auto track = probe_backchannel(c.rtsp_url.value(), c.rtsp_username.is_null() ? string() : c.rtsp_username.value(),
-                                           c.rtsp_password.is_null() ? string() : c.rtsp_password.value(), _opts.io_timeout_ms);
+            // probe_backchannel(), with the DESCRIBE where stop() can interrupt it.
+            r_backchannel b(c.rtsp_url.value(), c.rtsp_username.is_null() ? string() : c.rtsp_username.value(),
+                            c.rtsp_password.is_null() ? string() : c.rtsp_password.value(), _opts.io_timeout_ms);
+            {
+                lock_guard<mutex> g(_lock);
+                if(_stopping)
+                    return;
+                _probing = &b;
+            }
+            struct unregister
+            {
+                r_talk_manager* m;
+                ~unregister() { lock_guard<mutex> g(m->_lock); m->_probing = nullptr; }
+            } done {this};
+            auto track = b.describe();
             next.can = track.is_null() ? 0 : 1;
             if(track.is_null())
                 R_LOG_INFO("talk[%s]: no backchannel, so it can't talk", c.id.c_str());
@@ -352,49 +431,90 @@ uint64_t r_talk_manager::open(const string& camera_id, int& error)
         return 0;
     }
 
-    lock_guard<mutex> g(_lock);
-    auto cap = _capable.find(camera_id);
-    if(cap != _capable.end() && cap->second.can == 0)
+    shared_ptr<talk> t, replaced;
     {
-        error = R_TALK_UNSUPPORTED;
-        return 0;
-    }
-    if(r_disco::camera_kind(camera.value()) != "doorbell")
-    {
-        error = R_TALK_UNSUPPORTED;
-        return 0;
-    }
-    // A talk that ended on its own (the cap, the camera gone) still holds its camera until it's closed: the next
-    // open replaces it.
-    auto busy = _talk_by_camera.find(camera_id);
-    if(busy != _talk_by_camera.end())
-    {
-        auto t = _talks.find(busy->second);
-        bool over = false;
-        if(t != _talks.end())
+        lock_guard<mutex> g(_lock);
+        auto cap = _capable.find(camera_id);
+        if(cap != _capable.end() && cap->second.can == 0)
         {
-            lock_guard<mutex> tg(t->second->lock);
-            over = t->second->ended != 0;
-        }
-        if(!over)
-        {
-            error = R_TALK_BUSY;
+            error = R_TALK_UNSUPPORTED;
             return 0;
         }
+        if(r_disco::camera_kind(camera.value()) != "doorbell")
+        {
+            error = R_TALK_UNSUPPORTED;
+            return 0;
+        }
+        // A talk that ended on its own (the cap, the camera gone) still holds its camera until it's closed: the next
+        // open replaces it.
+        auto busy = _talk_by_camera.find(camera_id);
+        if(busy != _talk_by_camera.end())
+        {
+            auto old = _talks.find(busy->second);
+            bool over = false;
+            if(old != _talks.end())
+            {
+                lock_guard<mutex> tg(old->second->lock);
+                over = old->second->ended != 0;
+            }
+            if(!over)
+            {
+                error = R_TALK_BUSY;
+                return 0;
+            }
+            // Replaced: closed below, so ended talks a plugin never closes don't pile up. Its id is unknown from now on.
+            if(old != _talks.end())
+            {
+                replaced = old->second;
+                _talks.erase(old);
+            }
+        }
+    
+        t = make_shared<talk>();
+        t->id = _next_id++;
+        t->camera_id = camera_id;
+        t->url = camera.value().rtsp_url.value();
+        t->user = camera.value().rtsp_username.is_null() ? string() : camera.value().rtsp_username.value();
+        t->password = camera.value().rtsp_password.is_null() ? string() : camera.value().rtsp_password.value();
+        t->key = capability_key(camera.value());
+        t->lookup = _lookup;
+        t->opts = _opts;
+        _talks[t->id] = t;
+        _talk_by_camera[camera_id] = t->id;
+        t->worker = thread([t]() { t->run(); });
     }
-
-    auto t = make_shared<talk>();
-    t->id = _next_id++;
-    t->camera_id = camera_id;
-    t->url = camera.value().rtsp_url.value();
-    t->user = camera.value().rtsp_username.is_null() ? string() : camera.value().rtsp_username.value();
-    t->password = camera.value().rtsp_password.is_null() ? string() : camera.value().rtsp_password.value();
-    t->opts = _opts;
-    _talks[t->id] = t;
-    _talk_by_camera[camera_id] = t->id;
-    t->worker = thread([t]() { t->run(); });
+    if(replaced)
+    {
+        _ask_to_finish(*replaced);
+        _wait_finished(*replaced, chrono::steady_clock::now() + chrono::milliseconds(FINISH_GRACE_MS));
+    }
     R_LOG_INFO("talk[%s]: talk %llu opened", camera_id.c_str(), (unsigned long long)t->id);
     return t->id;
+}
+
+void r_talk_manager::_ask_to_finish(talk& t) noexcept
+{
+    {
+        lock_guard<mutex> g(t.lock);
+        t.closing = true;
+        // Opening: nothing to tear down yet, so it's cut short at once.
+        if(t.active && t.opening)
+            t.active->interrupt();
+    }
+    t.cond.notify_all();
+}
+
+void r_talk_manager::_wait_finished(talk& t, chrono::steady_clock::time_point deadline) noexcept
+{
+    // An open backchannel is torn down (TEARDOWN, so the doorbell leaves talk mode), which takes at most about a
+    // second. One still stuck on the camera then (a send it isn't reading) is interrupted.
+    {
+        unique_lock<mutex> g(t.lock);
+        if(!t.done.wait_until(g, deadline, [&]() { return t.finished; }) && t.active)
+            t.active->interrupt();
+    }
+    if(t.worker.joinable())
+        t.worker.join();
 }
 
 int r_talk_manager::push(uint64_t id, const string& codec, int rate, const uint8_t* data, size_t size)
@@ -450,13 +570,8 @@ void r_talk_manager::close(uint64_t id) noexcept
         if(c != _talk_by_camera.end() && c->second == id)
             _talk_by_camera.erase(c);
     }
-    {
-        lock_guard<mutex> g(t->lock);
-        t->closing = true;
-    }
-    t->cond.notify_all();
-    if(t->worker.joinable())
-        t->worker.join();
+    _ask_to_finish(*t);
+    _wait_finished(*t, chrono::steady_clock::now() + chrono::milliseconds(FINISH_GRACE_MS));
     R_LOG_INFO("talk[%s]: talk %llu closed", t->camera_id.c_str(), (unsigned long long)id);
 }
 

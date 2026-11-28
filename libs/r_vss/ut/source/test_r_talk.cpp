@@ -348,6 +348,151 @@ struct fake_camera
     int teardown_count() { lock_guard<mutex> g(lock); return teardowns; }
 };
 
+// A camera that does what each test tells it: handle runs once per connection, on its own thread.
+struct scripted_camera
+{
+    function<void(scripted_camera&, r_socket&)> handle;
+    int port {0};
+    r_socket listener;
+    atomic<bool> stopping {false};
+    atomic<int> connections {0};
+    mutex lock;
+    vector<string> requests;        // each request's head, in order
+    thread accept_thread;
+    vector<thread> clients;
+
+    string base() const { return "rtsp://127.0.0.1:" + to_string(port) + "/Preview_01_main"; }
+
+    void start()
+    {
+        mt19937 gen(random_device{}());
+        for(int tries = 0; tries < 50 && port == 0; ++tries)
+        {
+            int p = 20000 + (int)(gen() % 40000);
+            try
+            {
+                r_socket s;
+                s.bind(p, "127.0.0.1");
+                s.listen();
+                listener = std::move(s);
+                port = p;
+            }
+            catch(...) {}
+        }
+        if(port == 0)
+            throw runtime_error("scripted_camera: no free port");
+        accept_thread = thread([this]() {
+            while(!stopping)
+            {
+                uint64_t wait = 50;
+                if(!listener.wait_till_recv_wont_block(wait))
+                    continue;
+                try
+                {
+                    auto c = make_shared<r_socket>(listener.accept());
+                    ++connections;
+                    lock_guard<mutex> g(lock);
+                    clients.emplace_back([this, c]() { try { handle(*this, *c); } catch(...) {} });
+                }
+                catch(...) {}
+            }
+        });
+    }
+
+    void stop()
+    {
+        stopping = true;
+        if(accept_thread.joinable())
+            accept_thread.join();
+        vector<thread> all;
+        {
+            lock_guard<mutex> g(lock);
+            all.swap(clients);
+        }
+        for(auto& t : all)
+            t.join();
+        listener.close();
+    }
+
+    ~scripted_camera() { stop(); }
+
+    // The next request's head (without its blank line), or "" when the client went away or the camera is stopping.
+    string next_request(r_socket& c, string& buf)
+    {
+        while(!stopping)
+        {
+            auto end = buf.find("\r\n\r\n");
+            if(end != string::npos)
+            {
+                auto head = buf.substr(0, end);
+                buf.erase(0, end + 4);
+                lock_guard<mutex> g(lock);
+                requests.push_back(head);
+                return head;
+            }
+            uint64_t wait = 50;
+            if(!c.wait_till_recv_wont_block(wait))
+                continue;
+            char chunk[8192];
+            int n = c.recv(chunk, sizeof(chunk));
+            if(n <= 0)
+                return string();
+            buf.append(chunk, (size_t)n);
+        }
+        return string();
+    }
+
+    static string cseq_of(const string& head)
+    {
+        return fake_camera::header(r_string_utils::split(head, "\r\n"), "CSeq");
+    }
+
+    // Sends until the client goes away or the camera stops: how a hostile camera floods.
+    void flood(r_socket& c, const string& chunk)
+    {
+        while(!stopping)
+            if(r_networking::r_send(c, chunk.data(), chunk.size(), 500) != (int)chunk.size())
+                return;
+    }
+
+    // Holds the connection without answering, until the client goes away.
+    void hold(r_socket& c)
+    {
+        while(!stopping)
+        {
+            uint64_t wait = 50;
+            if(!c.wait_till_recv_wont_block(wait))
+                continue;
+            char chunk[8192];
+            if(c.recv(chunk, sizeof(chunk)) <= 0)
+                return;
+        }
+    }
+
+    // DESCRIBE (with the backchannel), SETUP and PLAY answered without a login, as an open camera would.
+    void answer_through_play(r_socket& c, string& buf)
+    {
+        for(int i = 0; i < 3; ++i)
+        {
+            auto head = next_request(c, buf);
+            if(head.empty())
+                return;
+            string r = "RTSP/1.0 200 OK\r\nCSeq: " + cseq_of(head) + "\r\n";
+            if(r_string_utils::starts_with(head, "DESCRIBE"))
+                r += "Content-Base: " + base() + "/\r\nContent-Length: " + to_string(strlen(REOLINK_SDP)) + "\r\n\r\n" + REOLINK_SDP;
+            else if(r_string_utils::starts_with(head, "SETUP"))
+                r += "Session: 1;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
+            else r += "Session: 1\r\n\r\n";
+            r_networking::r_send(c, r.data(), r.size(), 2000);
+        }
+    }
+};
+
+uint64_t elapsed_ms(chrono::steady_clock::time_point since)
+{
+    return (uint64_t)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - since).count();
+}
+
 r_disco::r_camera doorbell(const fake_camera& cam, const string& id = "door")
 {
     r_disco::r_camera c;
@@ -616,6 +761,188 @@ void test_r_talk::test_backchannel_wrong_login()
     RTF_ASSERT(unreachable);
 }
 
+void test_r_talk::test_backchannel_bounds_what_a_camera_sends()
+{
+    // Each answers DESCRIBE with something no camera should send. The client gives up at once (well inside its 5 s
+    // timeout), having held only so much.
+    auto answer_describe_with = [](const string& head_tail, const string& then) {
+        return [head_tail, then](scripted_camera& cam, r_socket& c) {
+            string buf;
+            auto head = cam.next_request(c, buf);
+            if(head.empty())
+                return;
+            string r = "RTSP/1.0 200 OK\r\nCSeq: " + scripted_camera::cseq_of(head) + "\r\n" + head_tail;
+            r_networking::r_send(c, r.data(), r.size(), 2000);
+            if(!then.empty())
+                cam.flood(c, then);
+            else cam.hold(c);
+        };
+    };
+    auto describe_throws_soon = [](scripted_camera& cam) {
+        auto started = chrono::steady_clock::now();
+        bool threw = false;
+        try { probe_backchannel(cam.base(), "", "", 5000); } catch(const std::exception&) { threw = true; }
+        return threw && elapsed_ms(started) < 2000;
+    };
+
+    {
+        // A head that never ends.
+        scripted_camera cam;
+        cam.handle = answer_describe_with("Server: x\r\n", string(16384, 'A'));
+        cam.start();
+        RTF_ASSERT(describe_throws_soon(cam));
+    }
+    {
+        // A head just over the cap, then its blank line: too long, even though it ends.
+        scripted_camera cam;
+        cam.handle = answer_describe_with("X-Pad: " + string(r_backchannel::MAX_HEAD, 'a') + "\r\n\r\n", string());
+        cam.start();
+        RTF_ASSERT(describe_throws_soon(cam));
+    }
+    {
+        // A Content-Length near SIZE_MAX, which wrapped end + 4 + length before.
+        scripted_camera cam;
+        cam.handle = answer_describe_with("Content-Length: 18446744073709551615\r\n\r\nv=0\r\n", string());
+        cam.start();
+        RTF_ASSERT(describe_throws_soon(cam));
+    }
+    {
+        // A body over the cap, and one that isn't a number.
+        scripted_camera cam;
+        cam.handle = answer_describe_with("Content-Length: " + to_string(r_backchannel::MAX_BODY + 1) + "\r\n\r\n", string(8192, 'v'));
+        cam.start();
+        RTF_ASSERT(describe_throws_soon(cam));
+        scripted_camera nan;
+        nan.handle = answer_describe_with("Content-Length: -5\r\n\r\n", string());
+        nan.start();
+        RTF_ASSERT(describe_throws_soon(nan));
+        // Read as a number's start, "0x10" would be an empty body: it's refused instead.
+        scripted_camera hex;
+        hex.handle = answer_describe_with("Content-Length: 0x10\r\n\r\n0123456789abcdef", string());
+        hex.start();
+        RTF_ASSERT(describe_throws_soon(hex));
+    }
+    {
+        // At the caps exactly is still an answer: a head of MAX_HEAD with a body of MAX_BODY (with no backchannel in it).
+        string tail = "Content-Length: " + to_string(r_backchannel::MAX_BODY) + "\r\n";
+        string start = "RTSP/1.0 200 OK\r\nCSeq: 1\r\n";
+        size_t pad = r_backchannel::MAX_HEAD - start.size() - tail.size() - strlen("X-Pad: ");
+        scripted_camera cam;
+        cam.handle = [&](scripted_camera& self, r_socket& c) {
+            string buf;
+            auto head = self.next_request(c, buf);
+            if(head.empty())
+                return;
+            string r = "RTSP/1.0 200 OK\r\nCSeq: " + scripted_camera::cseq_of(head) + "\r\n" + tail + "X-Pad: " + string(pad, 'a') +
+                       "\r\n\r\n" + string(r_backchannel::MAX_BODY, 'v');
+            r_networking::r_send(c, r.data(), r.size(), 2000);
+            self.hold(c);
+        };
+        cam.start();
+        bool threw = false;
+        r_nullable<r_backchannel_track> track;
+        try { track = probe_backchannel(cam.base(), "", "", 2000); } catch(const std::exception&) { threw = true; }
+        RTF_ASSERT(!threw && track.is_null());
+    }
+    {
+        // After PLAY, a camera that sends without end. Interleaved frames: each send() still goes out promptly.
+        scripted_camera cam;
+        string frame = string("$\x01\xff\xff", 4) + string(65535, '\x80');
+        cam.handle = [&](scripted_camera& self, r_socket& c) {
+            string buf;
+            self.answer_through_play(c, buf);
+            self.flood(c, frame);
+        };
+        cam.start();
+        r_backchannel bc(cam.base(), "", "", 5000);
+        auto track = bc.describe();
+        RTF_ASSERT(!track.is_null());
+        bc.start(track.value());
+        vector<uint8_t> payload(160, 0xFF);
+        auto started = chrono::steady_clock::now();
+        for(int i = 0; i < 20; ++i)
+            bc.send(payload.data(), payload.size(), 160, i == 0);
+        RTF_ASSERT(elapsed_ms(started) < 2000);
+        bc.interrupt();
+    }
+    {
+        // Bytes that never make a head or a frame: send() throws instead of holding them.
+        scripted_camera cam;
+        cam.handle = [&](scripted_camera& self, r_socket& c) {
+            string buf;
+            self.answer_through_play(c, buf);
+            self.flood(c, string(16384, 'A'));
+        };
+        cam.start();
+        r_backchannel bc(cam.base(), "", "", 5000);
+        bc.start(bc.describe().value());
+        vector<uint8_t> payload(160, 0xFF);
+        bool threw = false;
+        auto started = chrono::steady_clock::now();
+        try
+        {
+            for(int i = 0; i < 500; ++i)
+            {
+                bc.send(payload.data(), payload.size(), 160, i == 0);
+                this_thread::sleep_for(chrono::milliseconds(5));
+            }
+        }
+        catch(const std::exception&) { threw = true; }
+        RTF_ASSERT(threw && elapsed_ms(started) < 2000);
+    }
+}
+
+void test_r_talk::test_backchannel_basic_only_when_asked()
+{
+    // A 401 with no challenge we know: no login is sent at all (Basic would send it in the clear).
+    auto challenge_with = [](const string& challenge) {
+        return [challenge](scripted_camera& cam, r_socket& c) {
+            string buf;
+            while(true)
+            {
+                auto head = cam.next_request(c, buf);
+                if(head.empty())
+                    return;
+                string r;
+                if(head.find("Authorization: Basic " + r_string_utils::to_base64("admin:secret", 12)) != string::npos)
+                    r = "RTSP/1.0 551 Option not supported\r\nCSeq: " + scripted_camera::cseq_of(head) + "\r\n\r\n";
+                else r = "RTSP/1.0 401 Unauthorized\r\nCSeq: " + scripted_camera::cseq_of(head) + "\r\n" + challenge + "\r\n";
+                r_networking::r_send(c, r.data(), r.size(), 2000);
+            }
+        };
+    };
+    {
+        scripted_camera cam;
+        cam.handle = challenge_with("");
+        cam.start();
+        bool threw = false;
+        try { probe_backchannel(cam.base(), "admin", "secret", 2000); } catch(const std::exception&) { threw = true; }
+        RTF_ASSERT(threw);
+        lock_guard<mutex> g(cam.lock);
+        RTF_ASSERT(cam.requests.size() == 1);
+        RTF_ASSERT(cam.requests[0].find("Authorization") == string::npos);
+    }
+    {
+        scripted_camera cam;
+        cam.handle = challenge_with("WWW-Authenticate: Bearer realm=\"x\"\r\n");
+        cam.start();
+        bool threw = false;
+        try { probe_backchannel(cam.base(), "admin", "secret", 2000); } catch(const std::exception&) { threw = true; }
+        RTF_ASSERT(threw);
+        lock_guard<mutex> g(cam.lock);
+        RTF_ASSERT(cam.requests.size() == 1);
+    }
+    {
+        // A camera that asks for Basic gets it (and here answers 551: no backchannel, not an error).
+        scripted_camera cam;
+        cam.handle = challenge_with("WWW-Authenticate: Basic realm=\"cam\"\r\n");
+        cam.start();
+        RTF_ASSERT(probe_backchannel(cam.base(), "admin", "secret", 2000).is_null());
+        lock_guard<mutex> g(cam.lock);
+        RTF_ASSERT(cam.requests.size() == 2);
+    }
+}
+
 void test_r_talk::test_capability_probe()
 {
     fake_camera cam, plain;
@@ -805,9 +1132,11 @@ void test_r_talk::test_talk_cap()
     RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, tone.data(), tone.size()) == R_TALK_ENDED_CAP; }, 2000));
     RTF_ASSERT(wait_for([&]() { return cam.teardown_count() == 1; }, 1000));
 
-    // An ended talk still holds the camera until it's closed, but a new open replaces it.
+    // An ended talk still holds the camera until it's closed, but a new open replaces it, and the old one is closed
+    // then: its id is unknown from there on.
     auto again = tm.open("door", error);
     RTF_ASSERT(again != 0 && error == 0);
+    RTF_ASSERT(tm.push(t, "s16le", 8000, nullptr, 0) == R_TALK_ENDED_CLOSED);
     tm.close(t);
     tm.close(again);
 }
@@ -829,4 +1158,124 @@ void test_r_talk::test_talk_camera_unreachable()
     RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
     RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, tone.data(), tone.size()) == R_TALK_ENDED_CAMERA_UNREACHABLE; }, 3000));
     tm.close(t);
+}
+
+void test_r_talk::test_talk_ends_when_the_camera_changes()
+{
+    fake_camera cam, other;
+    cam.start();
+    other.start();
+    mutex m;
+    auto now = doorbell(cam);
+    bool present = true;
+    r_talk_manager::options o;
+    o.idle_close_ms = 300;
+    o.io_timeout_ms = 2000;
+    r_talk_manager tm([&](const string&) { lock_guard<mutex> g(m); return present ? r_nullable<r_disco::r_camera>(now) : r_nullable<r_disco::r_camera>(); },
+                      [&]() { lock_guard<mutex> g(m); return present ? vector<r_disco::r_camera>{now} : vector<r_disco::r_camera>(); }, o);
+    auto tone = s16_tone(8000, 500, 20);
+
+    // Moved (another address) between two bursts: the second doesn't go to either address.
+    int error = 0;
+    auto t = tm.open("door", error);
+    RTF_ASSERT(t != 0);
+    RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+    RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 1; }, 2000));
+    RTF_ASSERT(wait_for([&]() { return !tm.backchannel_open(t) && cam.teardown_count() == 1; }, 2000));
+    {
+        lock_guard<mutex> g(m);
+        now.rtsp_url.set_value(other.base());
+    }
+    size_t before = 0;
+    {
+        lock_guard<mutex> g(cam.lock);
+        before = cam.requests.size();
+    }
+    RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+    RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, nullptr, 0) == R_TALK_ENDED_CAMERA_UNREACHABLE; }, 2000));
+    RTF_ASSERT(tm.backchannel_sessions(t) == 1);
+    {
+        lock_guard<mutex> g(cam.lock);
+        RTF_ASSERT(cam.requests.size() == before);
+    }
+    RTF_ASSERT(other.rtp_count() == 0);
+    {
+        lock_guard<mutex> g(other.lock);
+        RTF_ASSERT(other.requests.empty());
+    }
+    tm.close(t);
+
+    // A new login is a change too; removed is the camera gone.
+    t = tm.open("door", error);
+    RTF_ASSERT(t != 0);
+    {
+        lock_guard<mutex> g(m);
+        now.rtsp_password.set_value("changed");
+    }
+    RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+    RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, nullptr, 0) == R_TALK_ENDED_CAMERA_UNREACHABLE; }, 2000));
+    tm.close(t);
+    {
+        lock_guard<mutex> g(m);
+        now.rtsp_password.set_value(cam.password);
+        now.rtsp_url.set_value(cam.base());
+    }
+    t = tm.open("door", error);
+    RTF_ASSERT(t != 0);
+    {
+        lock_guard<mutex> g(m);
+        present = false;
+    }
+    RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+    RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, nullptr, 0) == R_TALK_ENDED_CAMERA_UNREACHABLE; }, 2000));
+    tm.close(t);
+    RTF_ASSERT(other.rtp_count() == 0);
+}
+
+void test_r_talk::test_close_and_stop_dont_wait_on_the_camera()
+{
+    // A doorbell that takes the connection and never answers: the 5 s timeout would be waited out without interrupts.
+    scripted_camera silent;
+    silent.handle = [](scripted_camera& cam, r_socket& c) { cam.hold(c); };
+    silent.start();
+    r_disco::r_camera c;
+    c.id = "door";
+    c.kind.set_value("doorbell");
+    c.rtsp_url.set_value(silent.base());
+    r_talk_manager::options o;
+    o.io_timeout_ms = 5000;
+    o.probe_every_ms = 60000;
+    {
+        r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                          [&]() { return vector<r_disco::r_camera>{c}; }, o);
+        int error = 0;
+        auto t = tm.open("door", error);
+        RTF_ASSERT(t != 0);
+        auto tone = s16_tone(8000, 500, 20);
+        RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+        RTF_ASSERT(wait_for([&]() { return silent.connections == 1; }, 2000));
+        this_thread::sleep_for(chrono::milliseconds(100));
+        auto started = chrono::steady_clock::now();
+        tm.close(t);
+        RTF_ASSERT(elapsed_ms(started) < 1000);
+    }
+    {
+        // The background probe's DESCRIBE, and a talk's, both waiting: stop() ends them at once.
+        r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                          [&]() { return vector<r_disco::r_camera>{c}; }, o);
+        tm.start();
+        RTF_ASSERT(wait_for([&]() { return silent.connections == 2; }, 2000));
+        int error = 0;
+        auto t = tm.open("door", error);
+        RTF_ASSERT(t != 0);
+        auto tone = s16_tone(8000, 500, 20);
+        RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+        RTF_ASSERT(wait_for([&]() { return silent.connections == 3; }, 2000));
+        this_thread::sleep_for(chrono::milliseconds(100));
+        auto started = chrono::steady_clock::now();
+        tm.stop();
+        RTF_ASSERT(elapsed_ms(started) < 1000);
+        // Interrupted isn't an answer: still not known.
+        RTF_ASSERT(tm.talk_capable("door") == -1);
+    }
 }

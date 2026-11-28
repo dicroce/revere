@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <random>
+#include <string_view>
 
 using namespace std;
 using namespace r_utils;
@@ -145,9 +146,14 @@ void r_backchannel::_connect()
 {
     if(_connected)
         return;
+    if(_interrupted)
+        R_STHROW(r_socket_exception, ("r_backchannel: stopped"));
     _sock.set_io_timeout(_io_timeout_ms);
     _sock.connect(_host, _port);
     _connected = true;
+    // An interrupt() while connecting found no socket to shut yet.
+    if(_interrupted)
+        R_STHROW(r_socket_exception, ("r_backchannel: stopped"));
 }
 
 string r_backchannel::_authorization(const string& method, const string& uri)
@@ -175,6 +181,8 @@ string r_backchannel::_authorization(const string& method, const string& uri)
 
 void r_backchannel::_send_all(const uint8_t* data, size_t size)
 {
+    if(_interrupted)
+        R_STHROW(r_socket_exception, ("r_backchannel: stopped"));
     if(r_networking::r_send(_sock, data, size, _io_timeout_ms) != (int)size)
         R_STHROW(r_socket_exception, ("r_backchannel: the camera closed the connection"));
 }
@@ -194,14 +202,60 @@ void r_backchannel::_send_request(const string& method, const string& uri, const
 
 bool r_backchannel::_fill(uint64_t timeout_ms)
 {
+    if(_interrupted)
+        R_STHROW(r_socket_exception, ("r_backchannel: stopped"));
     uint64_t wait = timeout_ms;
     if(!_sock.wait_till_recv_wont_block(wait))
         return false;
+    if(_interrupted)
+        R_STHROW(r_socket_exception, ("r_backchannel: stopped"));
     char chunk[16384];
     int n = _sock.recv(chunk, sizeof(chunk));
     if(n <= 0)
         R_STHROW(r_socket_exception, ("r_backchannel: the camera closed the connection"));
     _buf.append(chunk, (size_t)n);
+    // Whatever is kept is a part of one answer (at most MAX_HEAD + MAX_BODY), one interleaved frame (at most 64 KB)
+    // and what one read brought: more is a camera sending what we'd never use.
+    if(_buf.size() > MAX_BUFFERED)
+        R_STHROW(r_socket_exception, ("r_backchannel: the camera sent more than an answer can be"));
+    return true;
+}
+
+bool r_backchannel::_take_head(answer& a, size_t& head_end, size_t& length)
+{
+    // The blank line is looked for only within the cap: a head that never ends costs one look at MAX_HEAD bytes.
+    string_view window(_buf.data(), min(_buf.size(), MAX_HEAD + 4));
+    auto found = window.find("\r\n\r\n");
+    if(found == string_view::npos)
+    {
+        if(_buf.size() >= MAX_HEAD + 4)
+            R_STHROW(r_socket_exception, ("r_backchannel: the camera's answer has too long a head"));
+        return false;
+    }
+    head_end = found;
+    a = answer();
+    auto lines = r_string_utils::split(_buf.substr(0, head_end), "\r\n");
+    if(!lines.empty())
+        a.first_line = lines[0];
+    for(size_t i = 1; i < lines.size(); ++i)
+    {
+        auto colon = lines[i].find(':');
+        if(colon == string::npos)
+            continue;
+        auto name = r_string_utils::to_lower(r_string_utils::strip(lines[i].substr(0, colon)));
+        a.headers[name].push_back(r_string_utils::strip(lines[i].substr(colon + 1)));
+    }
+    // Digits only and at most MAX_BODY, so head_end + 4 + length can't wrap and the wait for the body is bounded.
+    length = 0;
+    auto cl = a.header("content-length");
+    if(!cl.empty())
+    {
+        if(cl.size() > 6 || cl.find_first_not_of("0123456789") != string::npos)
+            R_STHROW(r_socket_exception, ("r_backchannel: the camera's answer has a bad Content-Length"));
+        length = (size_t)stoul(cl);
+        if(length > MAX_BODY)
+            R_STHROW(r_socket_exception, ("r_backchannel: the camera's answer is too long"));
+    }
     return true;
 }
 
@@ -226,28 +280,13 @@ r_backchannel::answer r_backchannel::_read_answer()
             ;
         if(_buf.empty() || _buf[0] != '$')
         {
-            auto end = _buf.find("\r\n\r\n");
-            if(end != string::npos)
+            answer a;
+            size_t end = 0, length = 0;
+            if(_take_head(a, end, length))
             {
-                answer a;
-                auto lines = r_string_utils::split(_buf.substr(0, end), "\r\n");
-                size_t length = 0;
-                for(size_t i = 1; i < lines.size(); ++i)
-                {
-                    auto colon = lines[i].find(':');
-                    if(colon == string::npos)
-                        continue;
-                    auto name = r_string_utils::to_lower(r_string_utils::strip(lines[i].substr(0, colon)));
-                    a.headers[name].push_back(r_string_utils::strip(lines[i].substr(colon + 1)));
-                }
-                auto cl = a.header("content-length");
-                if(!cl.empty())
-                {
-                    try { length = (size_t)stoul(cl); } catch(...) { length = 0; }
-                }
                 if(_buf.size() >= end + 4 + length)
                 {
-                    auto status_parts = r_string_utils::split(lines.empty() ? string() : lines[0], ' ');
+                    auto status_parts = r_string_utils::split(a.first_line, ' ');
                     if(status_parts.size() < 2 || !r_string_utils::starts_with(status_parts[0], "RTSP/"))
                         R_THROW(("r_backchannel: not an RTSP answer"));
                     try { a.status = stoi(status_parts[1]); } catch(...) { R_THROW(("r_backchannel: not an RTSP answer")); }
@@ -280,9 +319,15 @@ r_backchannel::answer r_backchannel::_request(const string& method, const string
         if(a.status != 401 || attempt == 2)
             return a;
         string digest;
+        bool basic = false;
         for(auto& c : a.headers["www-authenticate"])
-            if(r_string_utils::starts_with(r_string_utils::to_lower(c), "digest"))
+        {
+            auto lower = r_string_utils::to_lower(c);
+            if(r_string_utils::starts_with(lower, "digest"))
                 digest = c;
+            else if(r_string_utils::starts_with(lower, "basic"))
+                basic = true;
+        }
         if(!digest.empty())
         {
             auto p = digest_params(digest);
@@ -292,7 +337,8 @@ r_backchannel::answer r_backchannel::_request(const string& method, const string
             _digest = p;
             _nc = 0;
         }
-        else if(_auth_scheme.empty())
+        // Basic sends the login in the clear: only to a camera that asks for it.
+        else if(basic && _auth_scheme.empty())
             _auth_scheme = "basic";
         else return a;
     }
@@ -350,32 +396,36 @@ void r_backchannel::start(const r_backchannel_track& track)
 
 void r_backchannel::_drain()
 {
-    // Whatever the camera sent (RTCP, an answer to keep_alive()): read and drop it, so its side never blocks.
-    while(_fill(0))
-        ;
+    // Whatever the camera sent (RTCP, an answer to keep_alive()): read and drop it, so its side never blocks. At most
+    // MAX_DRAIN a call, so a camera that never stops sending can't keep the audio from going out.
+    auto drop = [this]() {
+        while(true)
+        {
+            if(_drop_interleaved())
+                continue;
+            if(!_buf.empty() && _buf[0] != '$')
+            {
+                // An answer, with no body we care about: drop the head and its Content-Length bytes.
+                answer a;
+                size_t end = 0, length = 0;
+                if(!_take_head(a, end, length) || _buf.size() < end + 4 + length)
+                    break;
+                _buf.erase(0, end + 4 + length);
+                continue;
+            }
+            break;
+        }
+    };
+    size_t read = 0;
     while(true)
     {
-        if(_drop_interleaved())
-            continue;
-        if(!_buf.empty() && _buf[0] != '$')
-        {
-            auto end = _buf.find("\r\n\r\n");
-            if(end == string::npos)
-                break;
-            // An answer, with no body we care about: drop the head and any Content-Length bytes.
-            size_t length = 0;
-            auto lower = r_string_utils::to_lower(_buf.substr(0, end));
-            auto cl = lower.find("content-length:");
-            if(cl != string::npos)
-            {
-                try { length = (size_t)stoul(lower.substr(cl + 15)); } catch(...) {}
-            }
-            if(_buf.size() < end + 4 + length)
-                break;
-            _buf.erase(0, end + 4 + length);
-            continue;
-        }
-        break;
+        drop();
+        if(read >= MAX_DRAIN)
+            break;
+        auto before = _buf.size();
+        if(!_fill(0))
+            break;
+        read += _buf.size() - before;
     }
 }
 
@@ -415,7 +465,7 @@ void r_backchannel::stop() noexcept
 {
     if(!_connected)
         return;
-    if(_started)
+    if(_started && !_interrupted)
     {
         try
         {
@@ -430,8 +480,18 @@ void r_backchannel::stop() noexcept
     }
     _started = false;
     _session.clear();
-    try { _sock.close(); } catch(...) {}
+    {
+        lock_guard<mutex> g(_close_lock);
+        try { _sock.close(); } catch(...) {}
+    }
     _connected = false;
+}
+
+void r_backchannel::interrupt() noexcept
+{
+    _interrupted = true;
+    lock_guard<mutex> g(_close_lock);
+    try { _sock.shutdown(); } catch(...) {}
 }
 
 r_nullable<r_backchannel_track> r_vss::probe_backchannel(const string& url, const string& user, const string& password, uint64_t io_timeout_ms)
