@@ -424,6 +424,50 @@ void test_r_onvif_push::test_listener_drain_is_bounded()
     RTF_ASSERT(elapsed < 2500);
 }
 
+// The drain, seen from the client on every platform: after the refusal is read the client goes on writing the rest of
+// what it was sending, and those writes succeed because the listener is still reading them. Without the drain (or with a
+// both-ways shutdown, which ends the listener's reading) the listener has closed by then, and the writes fail with a
+// reset or a broken pipe.
+void test_r_onvif_push::test_listener_keeps_reading_after_its_reply()
+{
+    auto l = make_shared<r_onvif_push_listener>("127.0.0.1", 11060, 11079);
+    l->add("mine", "127.0.0.1", [&](const string&) {});
+
+    r_socket s;
+    s.connect("127.0.0.1", l->port());
+    string head = "POST /onvif/notify/mine HTTP/1.1\r\nContent-Length: 70000\r\n\r\n" + string(2048, 'x');
+    RTF_ASSERT(s.send(head.data(), head.size()) > 0);
+
+    // The refusal, read whole.
+    char buf[512];
+    string got;
+    for(int i = 0; i < 50 && got.find("\r\n") == string::npos; ++i)
+    {
+        uint64_t ms = 100;
+        if(!s.wait_till_recv_wont_block(ms))
+            continue;
+        int n = 0;
+        try { n = s.recv(buf, sizeof(buf)); } catch(...) { break; }
+        if(n <= 0)
+            break;
+        got.append(buf, (size_t)n);
+    }
+    RTF_ASSERT(got.compare(0, 12, "HTTP/1.1 413") == 0);
+
+    // The rest of the body, a piece every 10 ms for 200 ms: all of it is taken.
+    const string piece(1024, 'y');
+    int failed = 0;
+    for(int i = 0; i < 20; ++i)
+    {
+        int n = -1;
+        try { n = s.send(piece.data(), piece.size()); } catch(...) {}
+        if(n <= 0)
+            ++failed;
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    RTF_ASSERT_EQUAL(failed, 0);
+}
+
 void test_r_onvif_push::test_listener_bare_path()
 {
     // A camera that posts to "/" whatever address it was given: the caller's address says whose it is.
