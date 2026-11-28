@@ -52,6 +52,7 @@ R_THIRD_PARTY_HEADERS_BEGIN
 #include "r_vss/r_camera_events_keeper.h"
 #include <future>
 #include <list>
+#include "r_vss/r_talk_manager.h"
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
 R_THIRD_PARTY_HEADERS_END
@@ -390,6 +391,9 @@ public:
 
     R_API r_disco::r_devices& get_devices();
 
+    // Whether a camera can talk (r_talk_manager::talk_capable): 1 yes, 0 no, -1 not known yet.
+    R_API int talk_capable(const std::string& camera_id) const;
+
     // System-password administration from the trusted local (desktop) admin UI.
     // These bypass /set_password's appliance rule (r_vss/r_appliance.h: only the
     // local token sets an appliance's password). That's deliberate: they're
@@ -537,6 +541,8 @@ private:
     r_frame_taps _frame_taps;
     // Before _system_plugin_host, which reads from it until it's destroyed.
     r_frame_feeds _frame_feeds;
+    // Talking to doorbells (r_talk_manager.h), for plugins. Before _system_plugin_host, which closes its plugins' talks.
+    std::unique_ptr<r_talk_manager> _talk;
     std::map<std::string, int64_t> _stuck_warned;
 
     // Per-camera backoff state for cameras whose r_recording_context construction

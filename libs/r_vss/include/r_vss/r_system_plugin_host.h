@@ -23,6 +23,7 @@ namespace r_vss
 
 class r_motion_event_plugin_host;
 class r_frame_feeds;
+class r_talk_manager;
 struct r_detection;
 
 typedef void (*system_plugin_post_detection_func)(r_system_plugin_handle, const char*, int64_t, const char*, float, float, float, float, float);
@@ -207,6 +208,10 @@ public:
     // Call after construction, before start_all(). stop_all() closes their feeds.
     R_API void set_frame_source(r_frame_feeds* feeds, std::function<bool(const std::string&)> camera_recording);
 
+    // The talk functions (version 5) plugins are given with the live-frame ones: talk to cameras through talk. Call
+    // before set_frame_source(). stop_all() closes the talks a plugin left open.
+    R_API void set_talk_manager(r_talk_manager* talk);
+
 private:
     struct plugin_info;
     std::string _uninstallable_path(const std::string& plugin_name) const;
@@ -281,6 +286,7 @@ private:
     std::set<std::string> _loaded_filenames;   // Track loaded plugin filenames (dedupe BEFORE dlopen)
     std::function<void(const std::string&, const std::string&)> _api_result_fn;
     r_frame_feeds* _feeds {nullptr};
+    r_talk_manager* _talk {nullptr};
     std::function<bool(const std::string&)> _camera_recording;
 };
 

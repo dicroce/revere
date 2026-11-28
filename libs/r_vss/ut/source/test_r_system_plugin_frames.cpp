@@ -2,6 +2,7 @@
 #include "r_vss/r_system_plugin_host.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_vss/r_system_plugin.h"
+#include "r_vss/r_talk_manager.h"
 #include "r_utils/r_logger.h"
 #include <filesystem>
 #include <fstream>
@@ -72,7 +73,7 @@ void test_r_system_plugin_frames::test_a_plugin_gets_the_host_functions()
     host.set_frame_source(&feeds, _recording("cam1"));
     auto l = _lines(_top + "/frames.txt");
     RTF_ASSERT_EQUAL(l.size(), (size_t)1);
-    RTF_ASSERT(l[0] == "api version=4 size_ok=1");
+    RTF_ASSERT(l[0] == "api version=5 size_ok=1");
     // Once: a second call doesn't give them again.
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT_EQUAL(_lines(_top + "/frames.txt").size(), (size_t)1);
@@ -292,4 +293,73 @@ void test_r_system_plugin_frames::test_a_plugin_starts_at_the_newest_key_frame()
     RTF_ASSERT(l[2] == "sub ok");
     RTF_ASSERT(l[3] == "frame flags=" + to_string(R_FRAME_VIDEO | R_FRAME_KEY | R_FRAME_CODEC_CHANGED) + " ts=3 size=60 codec=h264 params=sps1 data0=3 stream=main");
     RTF_ASSERT(l[4] == "frame flags=" + to_string(R_FRAME_VIDEO) + " ts=4 size=40 codec=h264 params=sps1 data0=4 stream=main");
+}
+
+void test_r_system_plugin_frames::test_a_plugin_talks_through_the_host()
+{
+    // Without a talk manager the host still gives the functions: nothing can talk.
+    {
+        r_frame_feeds feeds;
+        r_system_plugin_host host(_top);
+        host.set_frame_source(&feeds, _recording("cam1"));
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkcap:door"));
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkopen:door"));
+        auto l = _lines(_top + "/frames.txt");
+        RTF_ASSERT(l.back() == "talkopen err=" + to_string(R_TALK_UNAVAILABLE));
+        RTF_ASSERT(l[l.size() - 2] == "talkcap 0");
+    }
+    fs::remove(_top + "/frames.txt");
+
+    // A doorbell nothing answers at, and a camera that isn't a doorbell.
+    r_disco::r_camera door;
+    door.id = "door";
+    door.kind.set_value("doorbell");
+    door.rtsp_url.set_value("rtsp://127.0.0.1:1/x");
+    r_disco::r_camera garage = door;
+    garage.id = "garage";
+    garage.kind.set_value("camera");
+    r_talk_manager::options o;
+    o.io_timeout_ms = 500;
+    r_talk_manager talk(
+        [&](const string& id) { return id == "door" ? r_utils::r_nullable<r_disco::r_camera>(door) : id == "garage" ? r_utils::r_nullable<r_disco::r_camera>(garage) : r_utils::r_nullable<r_disco::r_camera>(); },
+        [&]() { return vector<r_disco::r_camera>{door, garage}; }, o);
+    talk.probe_now();
+    {
+        r_frame_feeds feeds;
+        r_system_plugin_host host(_top);
+        host.set_talk_manager(&talk);
+        host.set_frame_source(&feeds, _recording("cam1"));
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkcap:garage"));
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkcap:door"));
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkopen:garage"));
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkopen:door"));
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkpush:1"));
+        auto l = _lines(_top + "/frames.txt");
+        vector<string> want = {"api version=5 size_ok=1", "talkcap 0", "talkcap -1", "talkopen err=" + to_string(R_TALK_UNSUPPORTED),
+                               "talkopen ok", "talkpush 0"};
+        RTF_ASSERT(l == want);
+
+        // Its audio can't reach the doorbell: the talk is over, and talk_push says why.
+        bool ended = false;
+        for(int i = 0; i < 100 && !ended; ++i)
+        {
+            this_thread::sleep_for(chrono::milliseconds(30));
+            RTF_ASSERT(host.run_plugin_action(_name(), "talkpush:1"));
+            ended = _lines(_top + "/frames.txt").back() == "talkpush " + to_string(R_TALK_ENDED_CAMERA_UNREACHABLE);
+        }
+        RTF_ASSERT(ended);
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkclose"));
+        // Closed: a push on the old handle is refused, and the camera is free again.
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkpush:1"));
+        RTF_ASSERT(_lines(_top + "/frames.txt").back() == "talkpush " + to_string(R_TALK_ENDED_CLOSED));
+
+        // One left open when the plugin stops: the host closes it, and the next person can talk.
+        RTF_ASSERT(host.run_plugin_action(_name(), "talkopen:door"));
+        RTF_ASSERT(_lines(_top + "/frames.txt").back() == "talkopen ok");
+        host.stop_all();
+    }
+    int error = 0;
+    auto t = talk.open("door", error);
+    RTF_ASSERT(t != 0 && error == 0);
+    talk.close(t);
 }

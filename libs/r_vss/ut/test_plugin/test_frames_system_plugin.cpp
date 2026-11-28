@@ -11,6 +11,10 @@
 //   race:<camera>:<threads>:<each>  threads subscribe at once, each <each> times; how many got feeds
 //   churn:<camera>:<rounds>         each round a thread reads frames, touching every byte, until
 //                                   this one unsubscribes it mid-stream; frames read and rounds ended
+//   talkcap:<camera>                talk_capable's answer
+//   talkopen:<camera>               talk_open: "talkopen ok" or its error
+//   talkpush:<n>                    n 20 ms packets of 8 kHz s16le; talk_push's last result
+//   talkclose                       talk_close
 #include "r_vss/r_system_plugin.h"
 #include <cstddef>
 #include <cstdio>
@@ -30,6 +34,7 @@ struct test_plugin
     bool enabled {true};
     const r_system_plugin_host_api* api {nullptr};
     r_frame_subscription_handle sub {nullptr};
+    r_talk_handle talk {nullptr};
 };
 
 void note(test_plugin* p, const std::string& line)
@@ -261,6 +266,28 @@ R_API void system_plugin_action(r_system_plugin_handle h, const char* action)
             ended += last == -1 ? 1 : 0;
         }
         note(p, "churn frames=" + std::string(frames > 0 ? "some" : "none") + " ended=" + std::to_string(ended));
+    }
+    else if(cmd == "talkcap")
+        note(p, "talkcap " + std::to_string(p->api->talk_capable(p->api->host, field(a, 1).c_str())));
+    else if(cmd == "talkopen")
+    {
+        int error = -1;
+        p->talk = p->api->talk_open(p->api->host, field(a, 1).c_str(), &error);
+        note(p, p->talk ? "talkopen ok" : "talkopen err=" + std::to_string(error));
+    }
+    else if(cmd == "talkpush")
+    {
+        int n = atoi(field(a, 1).c_str()), r = 0;
+        std::vector<uint8_t> pcm(320, 0);
+        for(int i = 0; i < n; ++i)
+            r = p->api->talk_push(p->api->host, p->talk, "s16le", 8000, pcm.data(), pcm.size());
+        note(p, "talkpush " + std::to_string(r));
+    }
+    else if(cmd == "talkclose")
+    {
+        p->api->talk_close(p->api->host, p->talk);
+        p->talk = nullptr;
+        note(p, "talkclose");
     }
     else if(cmd == "unsub")
     {

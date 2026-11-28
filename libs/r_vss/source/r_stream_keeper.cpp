@@ -151,6 +151,11 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
 
     _motionEngine.start();
     _system_plugin_host.connect_detection_bus(_meph);
+    // Plugins may talk to doorbells (r_system_plugin.h's talk functions).
+    _talk = std::make_unique<r_talk_manager>(
+        [this](const string& camera_id) { return _devices.get_camera_by_id(camera_id); },
+        [this]() { return _devices.get_all_cameras(); });
+    _system_plugin_host.set_talk_manager(_talk.get());
     // Plugins may read cameras' frames (r_system_plugin.h): from the cameras recording here.
     _system_plugin_host.set_frame_source(&_frame_feeds, [this](const string& camera_id) {
         std::lock_guard<std::mutex> lock(_streams_mutex);
@@ -254,6 +259,9 @@ void r_stream_keeper::start()
     );
 
     _rtsp_server_th = thread(&r_stream_keeper::_rtsp_server_entry_point, this);
+
+    // Which doorbells can talk: asked in the background.
+    _talk->start();
 
     if(_meph.has_object_detector())
     {
@@ -373,6 +381,8 @@ bool r_stream_keeper::stop()
     R_LOG_INFO("Stopping system plugins...");
     _system_plugin_host.stop_all();
     R_LOG_INFO("System plugins stopped");
+    // Talks no plugin can close any more, and the asking.
+    _talk->stop();
 
     // Now stop the web server so no new HTTP requests are handled.
     R_LOG_INFO("Stopping web server...");
@@ -441,6 +451,8 @@ bool r_stream_keeper::stop()
     R_LOG_INFO("Stopping system plugins...");
     _system_plugin_host.stop_all();
     R_LOG_INFO("System plugins stopped");
+    // Talks no plugin can close any more, and the asking.
+    _talk->stop();
     return true;
 }
 
@@ -1423,6 +1435,11 @@ void r_stream_keeper::_update_retention_cache()
         std::lock_guard<std::mutex> lock(_retention_cache_mutex);
         _retention_cache = std::move(new_cache);
     }
+}
+
+int r_stream_keeper::talk_capable(const string& camera_id) const
+{
+    return _talk ? _talk->talk_capable(camera_id) : -1;
 }
 
 r_devices& r_stream_keeper::get_devices()

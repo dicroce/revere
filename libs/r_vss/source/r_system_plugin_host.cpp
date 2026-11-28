@@ -1,6 +1,8 @@
 
 #include "r_vss/r_system_plugin_host.h"
 #include "r_vss/r_frame_feeds.h"
+#include "r_vss/r_talk_manager.h"
+#include <set>
 #include <algorithm>
 #include <cstddef>
 #include <mutex>
@@ -61,6 +63,65 @@ struct r_system_plugin_host::frame_api
     // unsubscribe from another thread meanwhile only drops the map's: the last one frees it.
     std::mutex lock;
     std::map<r_frame_subscription*, std::shared_ptr<r_frame_subscription>> subs;
+    // Talking to cameras (version 5): the manager, and the plugin's open talks, closed when it stops.
+    r_talk_manager* talk {nullptr};
+    std::set<uint64_t> talks;
+
+    static int talk_capable(void* host, const char* camera_id)
+    {
+        auto api = static_cast<frame_api*>(host);
+        if(!api->talk || !camera_id)
+            return 0;
+        return api->talk->talk_capable(camera_id);
+    }
+
+    static r_talk_handle talk_open(void* host, const char* camera_id, int* error)
+    {
+        auto api = static_cast<frame_api*>(host);
+        int why = R_TALK_UNAVAILABLE;
+        uint64_t id = 0;
+        if(api->talk && camera_id)
+            id = api->talk->open(camera_id, why);
+        if(id == 0)
+        {
+            if(error)
+                *error = why;
+            return nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> g(api->lock);
+            api->talks.insert(id);
+        }
+        if(error)
+            *error = 0;
+        // The handle is the talk's id (never 0), not a pointer to anything.
+        return reinterpret_cast<r_talk_handle>(static_cast<uintptr_t>(id));
+    }
+
+    static int talk_push(void* host, r_talk_handle handle, const char* codec, int rate, const uint8_t* data, size_t size)
+    {
+        auto api = static_cast<frame_api*>(host);
+        auto id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+        {
+            std::lock_guard<std::mutex> g(api->lock);
+            if(!api->talk || !codec || api->talks.count(id) == 0)
+                return R_TALK_ENDED_CLOSED;
+        }
+        return api->talk->push(id, codec, rate, data, size);
+    }
+
+    static void talk_close(void* host, r_talk_handle handle)
+    {
+        auto api = static_cast<frame_api*>(host);
+        auto id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+        {
+            std::lock_guard<std::mutex> g(api->lock);
+            if(api->talks.erase(id) == 0)
+                return;
+        }
+        if(api->talk)
+            api->talk->close(id);
+    }
 
     static r_frame_subscription_handle subscribe(void* host, const char* camera_id, const char* stream, uint32_t media, size_t max_queued_bytes)
     {
@@ -170,6 +231,11 @@ void r_system_plugin_host::_give_frames(plugin_info& p)
     api->table.next_frame = &frame_api::next;
     api->table.unsubscribe = &frame_api::unsubscribe;
     api->table.subscribe_frames_from = &frame_api::subscribe_from;
+    api->talk = _talk;
+    api->table.talk_capable = &frame_api::talk_capable;
+    api->table.talk_open = &frame_api::talk_open;
+    api->table.talk_push = &frame_api::talk_push;
+    api->table.talk_close = &frame_api::talk_close;
     p.frames = api;
     try
     {
@@ -179,6 +245,12 @@ void r_system_plugin_host::_give_frames(plugin_info& p)
     {
         R_LOG_ERROR("Error giving system plugin %s its host functions: %s", p.name.c_str(), e.what());
     }
+}
+
+void r_system_plugin_host::set_talk_manager(r_talk_manager* talk)
+{
+    std::lock_guard<std::mutex> g(_ops_lock);
+    _talk = talk;
 }
 
 void r_system_plugin_host::set_frame_source(r_frame_feeds* feeds, std::function<bool(const std::string&)> camera_recording)
@@ -700,6 +772,18 @@ r_system_plugin_host::~r_system_plugin_host()
                 if(_feeds)
                     _feeds->unsubscribe(sub.second->id);
             p.frames->subs.clear();
+        }
+        // Talks it never closed: closed now.
+        if(p.frames)
+        {
+            std::set<uint64_t> talks;
+            {
+                std::lock_guard<std::mutex> g(p.frames->lock);
+                talks.swap(p.frames->talks);
+            }
+            if(p.frames->talk)
+                for(auto id : talks)
+                    p.frames->talk->close(id);
         }
     }
     std::lock_guard<std::mutex> g(_list_lock);

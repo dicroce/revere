@@ -1,0 +1,832 @@
+
+#include "test_r_talk.h"
+#include "r_vss/r_backchannel.h"
+#include "r_vss/r_opus_transcoder.h"
+#include "r_vss/r_system_plugin.h"
+#include "r_vss/r_talk_audio.h"
+#include "r_vss/r_talk_manager.h"
+#include "r_av/r_audio_decoder.h"
+#include "r_utils/r_md5.h"
+#include "r_utils/r_socket.h"
+#include "r_utils/r_string_utils.h"
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace std;
+using namespace r_vss;
+using namespace r_utils;
+
+REGISTER_TEST_FIXTURE(test_r_talk);
+
+namespace
+{
+
+const double PI = 3.14159265358979323846;
+
+// The Reolink doorbell's answer to DESCRIBE with the backchannel Require (its video and audio, then the backchannel).
+const char* REOLINK_SDP =
+    "v=0\r\n"
+    "o=- 0 0 IN IP4 127.0.0.1\r\n"
+    "s=RTSP Stream (chn1 main)\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "t=0 0\r\n"
+    "m=video 0 RTP/AVP 96\r\n"
+    "a=rtpmap:96 H265/90000\r\n"
+    "a=control:track1\r\n"
+    "m=audio 0 RTP/AVP 97\r\n"
+    "a=rtpmap:97 mpeg4-generic/16000/1\r\n"
+    "a=control:track2\r\n"
+    "m=audio 0 RTP/AVP 0\r\n"
+    "a=rtpmap:0 PCMU/8000\r\n"
+    "a=sendonly\r\n"
+    "a=control:track3\r\n";
+
+// Without the Require: no backchannel track.
+const char* REOLINK_SDP_PLAIN =
+    "v=0\r\n"
+    "s=RTSP Stream (chn1 main)\r\n"
+    "t=0 0\r\n"
+    "m=video 0 RTP/AVP 96\r\n"
+    "a=rtpmap:96 H265/90000\r\n"
+    "a=control:track1\r\n"
+    "m=audio 0 RTP/AVP 97\r\n"
+    "a=rtpmap:97 mpeg4-generic/16000/1\r\n"
+    "a=control:track2\r\n";
+
+string md5_hex(const string& s)
+{
+    r_md5 h;
+    h.update((const uint8_t*)s.data(), s.size());
+    h.finalize();
+    return h.get_as_string();
+}
+
+bool wait_for(const function<bool()>& pred, int ms)
+{
+    auto end = chrono::steady_clock::now() + chrono::milliseconds(ms);
+    while(chrono::steady_clock::now() < end)
+    {
+        if(pred())
+            return true;
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    return pred();
+}
+
+// 16-bit samples back from G.711 payloads, by FFmpeg's own decoder.
+vector<int16_t> ffmpeg_g711_decode(AVCodecID id, const vector<uint8_t>& bytes)
+{
+    r_av::r_audio_decoder d(id);
+    d.set_pcm_params(8000, 1);
+    d.attach_buffer(bytes.data(), bytes.size());
+    auto st = d.decode();
+    vector<int16_t> out;
+    if(st == r_av::R_CODEC_STATE_HAS_OUTPUT || st == r_av::R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+    {
+        auto pcm = d.get(AV_SAMPLE_FMT_S16, 8000, 1);
+        out.resize(pcm->size() / 2);
+        memcpy(out.data(), pcm->data(), out.size() * 2);
+    }
+    return out;
+}
+
+// A tone's frequency from its zero crossings.
+double tone_hz(const vector<int16_t>& s, int rate)
+{
+    int crossings = 0;
+    for(size_t i = 1; i < s.size(); ++i)
+        if((s[i - 1] < 0) != (s[i] < 0))
+            ++crossings;
+    return crossings / 2.0 / ((double)s.size() / rate);
+}
+
+vector<uint8_t> s16_tone(int rate, int hz, int ms, int amplitude = 8000)
+{
+    vector<uint8_t> out;
+    int n = rate * ms / 1000;
+    for(int i = 0; i < n; ++i)
+    {
+        int16_t v = (int16_t)(amplitude * sin(2 * PI * hz * i / rate));
+        out.push_back((uint8_t)(v & 0xFF));
+        out.push_back((uint8_t)((v >> 8) & 0xFF));
+    }
+    return out;
+}
+
+// A camera's RTSP server, enough for a backchannel: Digest login, DESCRIBE (the backchannel only with the Require),
+// SETUP, PLAY, OPTIONS, TEARDOWN, and the RTP it's sent. After PLAY it sends one RTCP-like interleaved frame, which the
+// client has to read past.
+struct fake_camera
+{
+    string user {"admin"}, password {"secret"}, realm {"cam"}, nonce {"n0nce"};
+    bool offer_backchannel {true};
+    int describe_status {200};
+
+    struct rtp_packet
+    {
+        int pt {0};
+        bool marker {false};
+        uint16_t seq {0};
+        uint32_t ts {0};
+        uint32_t ssrc {0};
+        size_t payload {0};
+        uint8_t channel {0};
+    };
+
+    mutex lock;
+    vector<string> requests;        // "METHOD uri" in order
+    vector<string> requires_seen;   // the Require header of each request
+    vector<rtp_packet> rtp;
+    int teardowns {0};
+    int bad_logins {0};
+    int connections {0};
+
+    int port {0};
+    r_socket listener;
+    atomic<bool> stopping {false};
+    thread accept_thread;
+    vector<thread> clients;
+
+    string base() const { return "rtsp://127.0.0.1:" + to_string(port) + "/Preview_01_main"; }
+
+    void start()
+    {
+        mt19937 gen(random_device{}());
+        for(int tries = 0; tries < 50; ++tries)
+        {
+            int p = 20000 + (int)(gen() % 40000);
+            try
+            {
+                r_socket s;
+                s.bind(p, "127.0.0.1");
+                s.listen();
+                listener = std::move(s);
+                port = p;
+                break;
+            }
+            catch(...) {}
+        }
+        if(port == 0)
+            throw runtime_error("fake_camera: no free port");
+        accept_thread = thread([this]() {
+            while(!stopping)
+            {
+                uint64_t wait = 50;
+                if(!listener.wait_till_recv_wont_block(wait))
+                    continue;
+                try
+                {
+                    auto c = make_shared<r_socket>(listener.accept());
+                    lock_guard<mutex> g(lock);
+                    ++connections;
+                    clients.emplace_back([this, c]() { serve(*c); });
+                }
+                catch(...) {}
+            }
+        });
+    }
+
+    void stop()
+    {
+        stopping = true;
+        if(accept_thread.joinable())
+            accept_thread.join();
+        vector<thread> all;
+        {
+            lock_guard<mutex> g(lock);
+            all.swap(clients);
+        }
+        for(auto& t : all)
+            t.join();
+        listener.close();
+    }
+
+    ~fake_camera() { stop(); }
+
+    static string header(const vector<string>& lines, const string& name)
+    {
+        for(size_t i = 1; i < lines.size(); ++i)
+        {
+            auto colon = lines[i].find(':');
+            if(colon != string::npos && r_string_utils::to_lower(lines[i].substr(0, colon)) == r_string_utils::to_lower(name))
+                return r_string_utils::strip(lines[i].substr(colon + 1));
+        }
+        return string();
+    }
+
+    bool login_ok(const string& method, const string& auth)
+    {
+        if(!r_string_utils::starts_with(auth, "Digest "))
+            return false;
+        auto get = [&](const string& k) {
+            auto at = auth.find(k + "=\"");
+            if(at == string::npos)
+                return string();
+            at += k.size() + 2;
+            return auth.substr(at, auth.find('"', at) - at);
+        };
+        auto ha1 = md5_hex(get("username") + ":" + realm + ":" + password);
+        auto ha2 = md5_hex(method + ":" + get("uri"));
+        return get("username") == user && get("response") == md5_hex(ha1 + ":" + nonce + ":" + ha2);
+    }
+
+    void reply(r_socket& c, const string& cseq, const string& status, const vector<string>& headers, const string& body = string())
+    {
+        string r = "RTSP/1.0 " + status + "\r\nCSeq: " + cseq + "\r\n";
+        for(auto& h : headers)
+            r += h + "\r\n";
+        if(!body.empty())
+            r += "Content-Type: application/sdp\r\nContent-Length: " + to_string(body.size()) + "\r\n";
+        r += "\r\n" + body;
+        r_networking::r_send(c, r.data(), r.size(), 2000);
+    }
+
+    void serve(r_socket& c)
+    {
+        string buf;
+        try
+        {
+            while(!stopping)
+            {
+                uint64_t wait = 50;
+                if(c.wait_till_recv_wont_block(wait))
+                {
+                    char chunk[8192];
+                    int n = c.recv(chunk, sizeof(chunk));
+                    if(n <= 0)
+                        return;
+                    buf.append(chunk, (size_t)n);
+                }
+                while(true)
+                {
+                    if(!buf.empty() && buf[0] == '$')
+                    {
+                        if(buf.size() < 4)
+                            break;
+                        size_t n = ((uint8_t)buf[2] << 8) | (uint8_t)buf[3];
+                        if(buf.size() < 4 + n)
+                            break;
+                        auto p = (const uint8_t*)buf.data() + 4;
+                        rtp_packet r;
+                        r.channel = (uint8_t)buf[1];
+                        r.marker = (p[1] & 0x80) != 0;
+                        r.pt = p[1] & 0x7F;
+                        r.seq = (uint16_t)((p[2] << 8) | p[3]);
+                        r.ts = ((uint32_t)p[4] << 24) | ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 8) | p[7];
+                        r.ssrc = ((uint32_t)p[8] << 24) | ((uint32_t)p[9] << 16) | ((uint32_t)p[10] << 8) | p[11];
+                        r.payload = n - 12;
+                        {
+                            lock_guard<mutex> g(lock);
+                            rtp.push_back(r);
+                        }
+                        buf.erase(0, 4 + n);
+                        continue;
+                    }
+                    auto end = buf.find("\r\n\r\n");
+                    if(end == string::npos)
+                        break;
+                    auto lines = r_string_utils::split(buf.substr(0, end), "\r\n");
+                    buf.erase(0, end + 4);
+                    auto first = r_string_utils::split(lines[0], ' ');
+                    auto method = first[0], uri = first.size() > 1 ? first[1] : string();
+                    auto cseq = header(lines, "CSeq");
+                    {
+                        lock_guard<mutex> g(lock);
+                        requests.push_back(method + " " + uri);
+                        requires_seen.push_back(header(lines, "Require"));
+                    }
+                    if(!login_ok(method, header(lines, "Authorization")))
+                    {
+                        {
+                            lock_guard<mutex> g(lock);
+                            if(!header(lines, "Authorization").empty())
+                                ++bad_logins;
+                        }
+                        reply(c, cseq, "401 Unauthorized", {"WWW-Authenticate: Digest realm=\"" + realm + "\", nonce=\"" + nonce + "\""});
+                        continue;
+                    }
+                    bool require = header(lines, "Require") == "www.onvif.org/ver20/backchannel";
+                    if(method == "DESCRIBE")
+                    {
+                        if(require && describe_status == 551)
+                            reply(c, cseq, "551 Option not supported", {"Unsupported: www.onvif.org/ver20/backchannel"});
+                        else reply(c, cseq, "200 OK", {"Content-Base: " + base() + "/"}, (require && offer_backchannel) ? REOLINK_SDP : REOLINK_SDP_PLAIN);
+                    }
+                    else if(method == "SETUP")
+                        reply(c, cseq, "200 OK", {"Session: 1234ABCD;timeout=60", "Transport: RTP/AVP/TCP;unicast;interleaved=0-1"});
+                    else if(method == "PLAY")
+                    {
+                        reply(c, cseq, "200 OK", {"Session: 1234ABCD"});
+                        // Something on the other channel, as a camera's RTCP would be.
+                        string rtcp = string("$\x01\x00\x08", 4) + string(8, '\x80');
+                        r_networking::r_send(c, rtcp.data(), rtcp.size(), 2000);
+                    }
+                    else if(method == "TEARDOWN")
+                    {
+                        {
+                            lock_guard<mutex> g(lock);
+                            ++teardowns;
+                        }
+                        reply(c, cseq, "200 OK", {});
+                    }
+                    else reply(c, cseq, "200 OK", {});
+                }
+            }
+        }
+        catch(...) {}
+    }
+
+    size_t rtp_count() { lock_guard<mutex> g(lock); return rtp.size(); }
+    int teardown_count() { lock_guard<mutex> g(lock); return teardowns; }
+};
+
+r_disco::r_camera doorbell(const fake_camera& cam, const string& id = "door")
+{
+    r_disco::r_camera c;
+    c.id = id;
+    c.kind.set_value("doorbell");
+    c.rtsp_url.set_value(cam.base());
+    c.rtsp_username.set_value(cam.user);
+    c.rtsp_password.set_value(cam.password);
+    return c;
+}
+
+}
+
+void test_r_talk::test_g711_matches_ffmpeg()
+{
+    // The standard values: silence, and the loudest each way.
+    RTF_ASSERT(linear_to_ulaw(0) == 0xFF);
+    RTF_ASSERT(linear_to_alaw(0) == 0xD5);
+    RTF_ASSERT(linear_to_ulaw(32767) == 0x80);
+    RTF_ASSERT(linear_to_ulaw(-32768) == 0x00);
+    RTF_ASSERT(linear_to_alaw(32767) == 0xAA);
+    RTF_ASSERT(linear_to_alaw(-32768) == 0x2A);
+
+    // Every 16th sample value, through our encoder and FFmpeg's decoder, comes back within G.711's step for its size.
+    vector<int16_t> in;
+    for(int v = -32768; v <= 32767; v += 16)
+        in.push_back((int16_t)v);
+    vector<uint8_t> u, a;
+    for(auto s : in)
+    {
+        u.push_back(linear_to_ulaw(s));
+        a.push_back(linear_to_alaw(s));
+    }
+    auto ud = ffmpeg_g711_decode(AV_CODEC_ID_PCM_MULAW, u);
+    auto ad = ffmpeg_g711_decode(AV_CODEC_ID_PCM_ALAW, a);
+    RTF_ASSERT(ud.size() == in.size());
+    RTF_ASSERT(ad.size() == in.size());
+    for(size_t i = 0; i < in.size(); ++i)
+    {
+        // A segment's step is 1/16 of its size: the error is at most about 1/32 of the value, plus the smallest step.
+        int limit = abs((int)in[i]) / 16 + 40;
+        RTF_ASSERT(abs((int)ud[i] - (int)in[i]) <= limit);
+        RTF_ASSERT(abs((int)ad[i] - (int)in[i]) <= limit);
+    }
+}
+
+void test_r_talk::test_pick_backchannel_track()
+{
+    auto base = string("rtsp://10.0.0.9:554/Preview_01_main/");
+    auto t = pick_backchannel_track(REOLINK_SDP, base);
+    RTF_ASSERT(!t.is_null());
+    RTF_ASSERT(t.value().control == "rtsp://10.0.0.9:554/Preview_01_main/track3");
+    RTF_ASSERT(t.value().payload_type == 0);
+    RTF_ASSERT(t.value().codec == "PCMU");
+    RTF_ASSERT(t.value().rate == 8000);
+
+    // A base without the trailing slash gets one; an absolute control is kept.
+    RTF_ASSERT(pick_backchannel_track(REOLINK_SDP, "rtsp://h/s").value().control == "rtsp://h/s/track3");
+    string absolute = "m=audio 0 RTP/AVP 0\r\na=sendonly\r\na=control:rtsp://h/back\r\n";
+    RTF_ASSERT(pick_backchannel_track(absolute, "rtsp://h/s").value().control == "rtsp://h/back");
+
+    // No sendonly audio: nothing. recvonly or sendrecv audio isn't a backchannel.
+    RTF_ASSERT(pick_backchannel_track(REOLINK_SDP_PLAIN, base).is_null());
+    RTF_ASSERT(pick_backchannel_track("m=audio 0 RTP/AVP 0\r\na=recvonly\r\na=control:t\r\n", base).is_null());
+    RTF_ASSERT(pick_backchannel_track("m=audio 0 RTP/AVP 0\r\na=control:t\r\n", base).is_null());
+
+    // A static payload type without an rtpmap: 8 is PCMA at 8000.
+    auto a = pick_backchannel_track("m=audio 0 RTP/AVP 8\r\na=sendonly\r\na=control:back\r\n", base);
+    RTF_ASSERT(!a.is_null());
+    RTF_ASSERT(a.value().codec == "PCMA" && a.value().payload_type == 8 && a.value().rate == 8000);
+
+    // PCMU is picked over PCMA wherever it is: another track, or later in the same one.
+    string both = "m=audio 0 RTP/AVP 8\r\na=sendonly\r\na=control:a\r\nm=audio 0 RTP/AVP 0\r\na=sendonly\r\na=control:u\r\n";
+    RTF_ASSERT(pick_backchannel_track(both, base).value().control == base + "u");
+    string one = "m=audio 0 RTP/AVP 8 0\r\na=sendonly\r\na=control:x\r\n";
+    RTF_ASSERT(pick_backchannel_track(one, base).value().payload_type == 0);
+
+    // A dynamic type named PCMU at 16000 is taken at that rate; a codec we can't send (AAC) isn't.
+    auto w = pick_backchannel_track("m=audio 0 RTP/AVP 101\r\na=rtpmap:101 pcmu/16000\r\na=sendonly\r\na=control:w\r\n", base);
+    RTF_ASSERT(!w.is_null() && w.value().rate == 16000 && w.value().payload_type == 101);
+    RTF_ASSERT(pick_backchannel_track("m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=sendonly\r\na=control:x\r\n", base).is_null());
+
+    // sendonly at the session level applies to a section without its own direction.
+    RTF_ASSERT(!pick_backchannel_track("v=0\r\na=sendonly\r\nm=audio 0 RTP/AVP 0\r\na=control:s\r\n", base).is_null());
+}
+
+void test_r_talk::test_encoder_pcm_to_pcmu()
+{
+    r_talk_encoder enc("PCMU", 8000);
+    RTF_ASSERT(enc.samples_per_payload() == 160);
+
+    // 400 ms of a 1 kHz tone at 48 kHz, pushed in 20 ms packets.
+    auto tone = s16_tone(48000, 1000, 400);
+    size_t step = 48000 / 50 * 2;
+    for(size_t at = 0; at < tone.size(); at += step)
+        RTF_ASSERT(enc.push("s16le", 48000, tone.data() + at, min(step, tone.size() - at)));
+    auto payloads = enc.take();
+    // 20 payloads, less what the resampler still holds.
+    RTF_ASSERT(payloads.size() >= 18 && payloads.size() <= 20);
+    vector<uint8_t> all;
+    for(auto& p : payloads)
+    {
+        RTF_ASSERT(p.size() == 160);
+        all.insert(all.end(), p.begin(), p.end());
+    }
+    RTF_ASSERT(enc.take().empty());
+
+    auto back = ffmpeg_g711_decode(AV_CODEC_ID_PCM_MULAW, all);
+    // Past the resampler's start: still a 1 kHz tone at about its level.
+    vector<int16_t> steady(back.begin() + 400, back.end());
+    auto hz = tone_hz(steady, 8000);
+    RTF_ASSERT(hz > 950 && hz < 1050);
+    int peak = 0;
+    for(auto s : steady)
+        peak = max(peak, abs((int)s));
+    RTF_ASSERT(peak > 6500 && peak < 9500);
+
+    // 8 kHz in needs no resampling: 160 samples are one payload.
+    r_talk_encoder same("PCMU", 8000);
+    auto t8 = s16_tone(8000, 1000, 20);
+    RTF_ASSERT(same.push("s16le", 8000, t8.data(), t8.size()));
+    RTF_ASSERT(same.take().size() == 1);
+}
+
+void test_r_talk::test_encoder_opus_to_pcma()
+{
+    // Opus as WebRTC would send it: revere's own transcoder makes it from a second of a 1 kHz mu-law tone.
+    string caps = "audio/x-mulaw, rate=(int)8000, channels=(int)1";
+    r_opus_transcoder tc("PCMU", "encoded_audio_sample_caps=" + r_string_utils::to_base64(caps.data(), caps.size()));
+    if(!tc.ok())
+    {
+        printf("test_encoder_opus_to_pcma: no Opus encoder here (%s); skipped\n", tc.why_not().c_str());
+        return;
+    }
+    vector<vector<uint8_t>> opus;
+    for(int at = 0; at < 8000; at += 160)
+    {
+        vector<uint8_t> f(160);
+        for(int k = 0; k < 160; ++k)
+            f[k] = linear_to_ulaw((int16_t)(8000 * sin(2 * PI * 1000 * (at + k) / 8000)));
+        tc.push(f.data(), f.size(), at / 8);
+        this_thread::sleep_for(chrono::milliseconds(20));
+        for(auto& p : tc.take())
+            opus.push_back(p);
+    }
+    for(int i = 0; i < 10; ++i)
+        for(auto& p : tc.take(100))
+            opus.push_back(p);
+    RTF_ASSERT(opus.size() >= 40);
+
+    r_talk_encoder enc("PCMA", 8000);
+    for(auto& p : opus)
+        RTF_ASSERT(enc.push("opus", 48000, p.data(), p.size()));
+    auto payloads = enc.take();
+    // Each 20 ms Opus packet is a 20 ms payload, give or take the resampler.
+    RTF_ASSERT(payloads.size() + 2 >= opus.size() && payloads.size() <= opus.size());
+    vector<uint8_t> all;
+    for(auto& p : payloads)
+        all.insert(all.end(), p.begin(), p.end());
+    auto back = ffmpeg_g711_decode(AV_CODEC_ID_PCM_ALAW, all);
+    vector<int16_t> steady(back.begin() + back.size() / 4, back.end() - back.size() / 4);
+    auto hz = tone_hz(steady, 8000);
+    RTF_ASSERT(hz > 950 && hz < 1050);
+}
+
+void test_r_talk::test_encoder_refuses()
+{
+    bool threw = false;
+    try { r_talk_encoder("MPEG4-GENERIC", 16000); } catch(...) { threw = true; }
+    RTF_ASSERT(threw);
+    RTF_ASSERT(r_talk_encoder::can_send("PCMU") && r_talk_encoder::can_send("PCMA") && !r_talk_encoder::can_send("G726"));
+
+    r_talk_encoder enc("PCMU", 8000);
+    uint8_t three[3] = {1, 2, 3};
+    RTF_ASSERT(!enc.push("aac", 16000, three, 3));
+    RTF_ASSERT(!enc.push("s16le", 8000, three, 3));       // an odd number of bytes
+    RTF_ASSERT(!enc.push("s16le", 4000, three, 2));       // a rate we don't take
+    RTF_ASSERT(!enc.push("s16le", 8000, nullptr, 0));
+    RTF_ASSERT(enc.take().empty());
+}
+
+void test_r_talk::test_backchannel_session()
+{
+    fake_camera cam;
+    cam.start();
+    {
+        r_backchannel bc(cam.base(), cam.user, cam.password, 2000);
+        auto track = bc.describe();
+        RTF_ASSERT(!track.is_null());
+        RTF_ASSERT(track.value().control == cam.base() + "/track3");
+        bc.start(track.value());
+        RTF_ASSERT(bc.started());
+        RTF_ASSERT(bc.session_timeout_s() == 60);
+
+        vector<uint8_t> payload(160, 0xFF);
+        bc.send(payload.data(), payload.size(), 160, true);
+        bc.send(payload.data(), payload.size(), 160, false);
+        bc.skip(800);
+        bc.send(payload.data(), payload.size(), 160, true);
+        bc.keep_alive();
+        RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 3; }, 2000));
+        bc.stop();
+        RTF_ASSERT(!bc.started());
+    }
+    RTF_ASSERT(wait_for([&]() { return cam.teardown_count() == 1; }, 2000));
+
+    lock_guard<mutex> g(cam.lock);
+    // The login took one 401: DESCRIBE again with Digest. Every request asked for the backchannel.
+    vector<string> want = {"DESCRIBE " + cam.base(), "DESCRIBE " + cam.base(), "SETUP " + cam.base() + "/track3",
+                           "PLAY " + cam.base(), "OPTIONS " + cam.base(), "TEARDOWN " + cam.base()};
+    RTF_ASSERT(cam.requests == want);
+    for(auto& r : cam.requires_seen)
+        RTF_ASSERT(r == "www.onvif.org/ver20/backchannel");
+    RTF_ASSERT(cam.bad_logins == 0);
+    // Only the backchannel was set up: no video, no camera audio.
+    for(auto& r : cam.requests)
+        RTF_ASSERT(r.find("track1") == string::npos && r.find("track2") == string::npos);
+
+    // PCMU on channel 0, one SSRC, sequence numbers in order, and the clock: 160 a packet, plus the skipped 800.
+    auto& p = cam.rtp;
+    RTF_ASSERT(p.size() == 3);
+    for(auto& x : p)
+    {
+        RTF_ASSERT(x.pt == 0 && x.payload == 160 && x.channel == 0 && x.ssrc == p[0].ssrc);
+    }
+    RTF_ASSERT(p[0].marker && !p[1].marker && p[2].marker);
+    RTF_ASSERT((uint16_t)(p[1].seq - p[0].seq) == 1 && (uint16_t)(p[2].seq - p[1].seq) == 1);
+    RTF_ASSERT(p[1].ts - p[0].ts == 160 && p[2].ts - p[1].ts == 960);
+}
+
+void test_r_talk::test_backchannel_none_or_refused()
+{
+    fake_camera cam;
+    cam.offer_backchannel = false;
+    cam.start();
+    RTF_ASSERT(probe_backchannel(cam.base(), cam.user, cam.password, 2000).is_null());
+
+    fake_camera refuses;
+    refuses.describe_status = 551;
+    refuses.start();
+    RTF_ASSERT(probe_backchannel(refuses.base(), refuses.user, refuses.password, 2000).is_null());
+
+    // The login in the address is used when none is given, and isn't sent in the request line.
+    auto with_login = "rtsp://" + cam.user + ":" + cam.password + "@127.0.0.1:" + to_string(cam.port) + "/Preview_01_main";
+    RTF_ASSERT(probe_backchannel(with_login, "", "", 2000).is_null());
+    lock_guard<mutex> g(cam.lock);
+    for(auto& r : cam.requests)
+        RTF_ASSERT(r.find(cam.password) == string::npos);
+    RTF_ASSERT(cam.bad_logins == 0);
+}
+
+void test_r_talk::test_backchannel_wrong_login()
+{
+    fake_camera cam;
+    cam.start();
+    bool threw = false;
+    try { probe_backchannel(cam.base(), cam.user, "wrong", 2000); } catch(const std::exception&) { threw = true; }
+    RTF_ASSERT(threw);
+    lock_guard<mutex> g(cam.lock);
+    // One try with the login, not a loop of them.
+    RTF_ASSERT(cam.bad_logins == 1);
+
+    // Nothing listening: it throws.
+    bool unreachable = false;
+    try { probe_backchannel("rtsp://127.0.0.1:1/x", "a", "b", 500); } catch(const std::exception&) { unreachable = true; }
+    RTF_ASSERT(unreachable);
+}
+
+void test_r_talk::test_capability_probe()
+{
+    fake_camera cam, plain;
+    plain.offer_backchannel = false;
+    cam.start();
+    plain.start();
+
+    vector<r_disco::r_camera> cameras;
+    cameras.push_back(doorbell(cam, "door"));
+    cameras.push_back(doorbell(plain, "plain"));
+    auto not_doorbell = doorbell(cam, "garage");
+    not_doorbell.kind.set_value("camera");
+    cameras.push_back(not_doorbell);
+    auto away = doorbell(cam, "away");
+    away.rtsp_url.set_value("rtsp://127.0.0.1:1/x");
+    cameras.push_back(away);
+    mutex m;
+
+    r_talk_manager::options o;
+    o.io_timeout_ms = 1000;
+    r_talk_manager tm(
+        [&](const string& id) {
+            lock_guard<mutex> g(m);
+            for(auto& c : cameras)
+                if(c.id == id)
+                    return r_nullable<r_disco::r_camera>(c);
+            return r_nullable<r_disco::r_camera>();
+        },
+        [&]() { lock_guard<mutex> g(m); return cameras; }, o);
+
+    RTF_ASSERT(tm.talk_capable("door") == -1);
+    tm.probe_now();
+    RTF_ASSERT(tm.talk_capable("door") == 1);
+    RTF_ASSERT(tm.talk_capable("plain") == 0);
+    RTF_ASSERT(tm.talk_capable("garage") == 0);     // not a doorbell: not asked
+    RTF_ASSERT(tm.talk_capable("away") == -1);      // didn't answer: not known
+    RTF_ASSERT(tm.talk_capable("unknown") == -1);
+
+    // Asked once: a second pass sends nothing while nothing changed.
+    size_t asked = 0;
+    {
+        lock_guard<mutex> g(cam.lock);
+        asked = cam.requests.size();
+    }
+    tm.probe_now();
+    {
+        lock_guard<mutex> g(cam.lock);
+        RTF_ASSERT(cam.requests.size() == asked);
+        // The garage, which is a camera, was never asked.
+        RTF_ASSERT(asked == 2);
+    }
+
+    // A changed kind or login is asked again; a camera that's gone is forgotten.
+    {
+        lock_guard<mutex> g(m);
+        cameras[1].rtsp_url.set_value(cam.base());     // "plain" now points at a camera with a backchannel
+        cameras[2].kind.set_value("doorbell");          // the garage is now a doorbell
+        cameras.erase(cameras.begin());                 // "door" removed
+    }
+    tm.probe_now();
+    RTF_ASSERT(tm.talk_capable("plain") == 1);
+    RTF_ASSERT(tm.talk_capable("garage") == 1);
+    RTF_ASSERT(tm.talk_capable("door") == -1);
+
+}
+
+void test_r_talk::test_talk_opens_on_audio_and_closes_idle()
+{
+    fake_camera cam;
+    cam.start();
+    auto c = doorbell(cam);
+    r_talk_manager::options o;
+    o.idle_close_ms = 400;
+    o.io_timeout_ms = 2000;
+    r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                      [&]() { return vector<r_disco::r_camera>{c}; }, o);
+    tm.probe_now();
+
+    int error = -1;
+    auto t = tm.open("door", error);
+    RTF_ASSERT(t != 0 && error == 0);
+
+    // Open, but nothing sent: the backchannel isn't (the doorbell stays out of talk mode).
+    this_thread::sleep_for(chrono::milliseconds(200));
+    RTF_ASSERT(!tm.backchannel_open(t));
+    size_t probe_requests = 0;
+    {
+        lock_guard<mutex> g(cam.lock);
+        probe_requests = cam.requests.size();
+    }
+
+    // 200 ms of audio: it opens and sends about 10 payloads.
+    auto tone = s16_tone(8000, 500, 200);
+    for(size_t at = 0; at < tone.size(); at += 320)
+    {
+        RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data() + at, 320) == 0);
+        this_thread::sleep_for(chrono::milliseconds(20));
+    }
+    RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 10; }, 2000));
+    RTF_ASSERT(tm.backchannel_open(t));
+    RTF_ASSERT(tm.backchannel_sessions(t) == 1);
+
+    // Quiet for idle_close_ms: torn down, the talk still open.
+    RTF_ASSERT(wait_for([&]() { return cam.teardown_count() == 1; }, 2000));
+    RTF_ASSERT(wait_for([&]() { return !tm.backchannel_open(t); }, 1000));
+
+    // More audio opens a second session.
+    for(size_t at = 0; at < tone.size(); at += 320)
+        RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data() + at, 320) == 0);
+    RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 20; }, 2000));
+    RTF_ASSERT(tm.backchannel_sessions(t) == 2);
+
+    // Closing tears it down at once, and the talk is gone.
+    tm.close(t);
+    RTF_ASSERT(wait_for([&]() { return cam.teardown_count() == 2; }, 1000));
+    RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), 320) == R_TALK_ENDED_CLOSED);
+    tm.close(t);    // again: fine
+
+    lock_guard<mutex> g(cam.lock);
+    // Each session started with a fresh SETUP of the backchannel only.
+    int setups = 0;
+    for(size_t i = probe_requests; i < cam.requests.size(); ++i)
+        if(r_string_utils::starts_with(cam.requests[i], "SETUP "))
+        {
+            ++setups;
+            RTF_ASSERT(cam.requests[i] == "SETUP " + cam.base() + "/track3");
+        }
+    RTF_ASSERT(setups == 2);
+    // The second session's first packet starts a talk spurt.
+    RTF_ASSERT(cam.rtp[0].marker && cam.rtp[10].marker);
+}
+
+void test_r_talk::test_one_talker_per_camera()
+{
+    fake_camera cam, plain;
+    plain.offer_backchannel = false;
+    cam.start();
+    plain.start();
+    vector<r_disco::r_camera> cameras = {doorbell(cam, "door"), doorbell(plain, "plain")};
+    auto garage = doorbell(cam, "garage");
+    garage.kind.set_value("camera");
+    cameras.push_back(garage);
+    r_talk_manager tm(
+        [&](const string& id) {
+            for(auto& c : cameras)
+                if(c.id == id)
+                    return r_nullable<r_disco::r_camera>(c);
+            return r_nullable<r_disco::r_camera>();
+        },
+        [&]() { return cameras; });
+
+    // Before anything is asked, a camera that isn't a doorbell is already refused.
+    int error = 0;
+    RTF_ASSERT(tm.open("garage", error) == 0 && error == R_TALK_UNSUPPORTED);
+    RTF_ASSERT(tm.talk_capable("garage") == -1);
+    tm.probe_now();
+
+    auto first = tm.open("door", error);
+    RTF_ASSERT(first != 0);
+    RTF_ASSERT(tm.open("door", error) == 0 && error == R_TALK_BUSY);
+    RTF_ASSERT(tm.open("plain", error) == 0 && error == R_TALK_UNSUPPORTED);
+    RTF_ASSERT(tm.open("garage", error) == 0 && error == R_TALK_UNSUPPORTED);
+    RTF_ASSERT(tm.open("nowhere", error) == 0 && error == R_TALK_UNAVAILABLE);
+
+    // Once closed, the next person can talk.
+    tm.close(first);
+    auto second = tm.open("door", error);
+    RTF_ASSERT(second != 0 && second != first && error == 0);
+    tm.stop();
+    RTF_ASSERT(tm.push(second, "s16le", 8000, nullptr, 0) == R_TALK_ENDED_CLOSED);
+}
+
+void test_r_talk::test_talk_cap()
+{
+    fake_camera cam;
+    cam.start();
+    auto c = doorbell(cam);
+    r_talk_manager::options o;
+    o.max_talk_ms = 500;
+    r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                      [&]() { return vector<r_disco::r_camera>{c}; }, o);
+    int error = 0;
+    auto t = tm.open("door", error);
+    RTF_ASSERT(t != 0);
+    auto tone = s16_tone(8000, 500, 20);
+    RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+    RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, tone.data(), tone.size()) == R_TALK_ENDED_CAP; }, 2000));
+    RTF_ASSERT(wait_for([&]() { return cam.teardown_count() == 1; }, 1000));
+
+    // An ended talk still holds the camera until it's closed, but a new open replaces it.
+    auto again = tm.open("door", error);
+    RTF_ASSERT(again != 0 && error == 0);
+    tm.close(t);
+    tm.close(again);
+}
+
+void test_r_talk::test_talk_camera_unreachable()
+{
+    r_disco::r_camera c;
+    c.id = "door";
+    c.kind.set_value("doorbell");
+    c.rtsp_url.set_value("rtsp://127.0.0.1:1/x");
+    r_talk_manager::options o;
+    o.io_timeout_ms = 500;
+    r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                      [&]() { return vector<r_disco::r_camera>{c}; }, o);
+    int error = 0;
+    auto t = tm.open("door", error);
+    RTF_ASSERT(t != 0);
+    auto tone = s16_tone(8000, 500, 20);
+    RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+    RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, tone.data(), tone.size()) == R_TALK_ENDED_CAMERA_UNREACHABLE; }, 3000));
+    tm.close(t);
+}
