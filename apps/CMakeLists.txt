@@ -355,7 +355,10 @@ if(${CMAKE_SYSTEM_NAME} MATCHES "Linux")
     endif()
 
     if(DEFINED ENV{GST_TOP_DIR})
-        file(GLOB GST_LIBS "$ENV{GST_TOP_DIR}/lib/${MULTIARCH_TRIPLET}/libgst*.so*" "$ENV{GST_TOP_DIR}/lib/${MULTIARCH_TRIPLET}/libglib*.so*" "$ENV{GST_TOP_DIR}/lib/${MULTIARCH_TRIPLET}/libgobject*.so*")
+        # libopus too, when that prefix has it: the Opus plugin (libgstopus.so) needs libopus.so.0, and the plugins' RUNPATH
+        # finds it beside them. A prefix without one leaves it to the system's libopus package (libopus0 on Debian and
+        # Ubuntu, opus on Fedora): without it GStreamer loads no opusenc and the Opus restream (HomeKit audio) is off.
+        file(GLOB GST_LIBS "$ENV{GST_TOP_DIR}/lib/${MULTIARCH_TRIPLET}/libgst*.so*" "$ENV{GST_TOP_DIR}/lib/${MULTIARCH_TRIPLET}/libglib*.so*" "$ENV{GST_TOP_DIR}/lib/${MULTIARCH_TRIPLET}/libgobject*.so*" "$ENV{GST_TOP_DIR}/lib/${MULTIARCH_TRIPLET}/libopus*.so*")
         install(FILES ${GST_LIBS} DESTINATION revere)
     endif()
 
