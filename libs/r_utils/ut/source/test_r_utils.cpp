@@ -1118,6 +1118,127 @@ void test_r_utils::test_ssl_socket_still_refuses_bad_certificates()
     RTF_ASSERT(refused("untrusted-root.badssl.com", 443));
 }
 
+namespace
+{
+
+// A TLS server on a free local port with its own self-signed certificate, which answers one connection by adding one
+// to the number it is sent (what `serve` returns is joined by the caller). `port` is set when it is listening.
+struct one_shot_tls_server
+{
+    shared_ptr<r_ssl_server_config> cfg;
+    unique_ptr<r_ssl_server_socket> listener;
+    thread worker;
+    int port {0};
+    string error;
+
+    one_shot_tls_server()
+    {
+        auto pems = r_ssl_server_config::generate_self_signed();
+        cfg = make_shared<r_ssl_server_config>(pems.first, pems.second);
+        listener = make_unique<r_ssl_server_socket>(cfg);
+        for(int i = 0; i < 10 && port == 0; ++i)
+        {
+            int p = RTF_NEXT_PORT();
+            try { listener->bind(p, "127.0.0.1"); port = p; } catch(...) {}
+        }
+        listener->listen();
+    }
+    void serve_adding_one()
+    {
+        worker = thread([this]() {
+            try
+            {
+                auto conn = listener->accept();
+                uint32_t val = 0;
+                uint64_t ms = 5000;
+                if(!conn.wait_till_recv_wont_block(ms))
+                    return;
+                r_networking::r_recv(conn, &val, 4);
+                val += 1;
+                r_networking::r_send(conn, &val, 4);
+            }
+            catch(const std::exception& ex) { error = ex.what(); }
+        });
+    }
+    void serve_silently()
+    {
+        worker = thread([this]() {
+            try { auto conn = listener->accept(); uint64_t ms = 3000; conn.wait_till_recv_wont_block(ms); }
+            catch(...) {}
+        });
+    }
+    ~one_shot_tls_server() { if(worker.joinable()) worker.join(); }
+};
+
+}
+
+// One r_ssl_socket used for two connections in a row: the second one does its own handshake (a finished session from
+// the first would skip it), so the second server really is spoken to, and answers.
+void test_r_utils::test_ssl_socket_reused_object_handshakes_again()
+{
+    one_shot_tls_server first, second;
+    first.serve_adding_one();
+    second.serve_adding_one();
+
+    r_ssl_socket client(false);
+    client.set_io_timeout(3000);
+
+    client.connect("127.0.0.1", first.port);
+    uint32_t val = 41;
+    r_networking::r_send(client, &val, 4);
+    r_networking::r_recv(client, &val, 4);
+    RTF_ASSERT(val == 42);
+    client.close();
+    RTF_ASSERT(!client.valid());
+
+    bool second_ok = false;
+    uint32_t val2 = 1;
+    try
+    {
+        client.connect("127.0.0.1", second.port);
+        r_networking::r_send(client, &val2, 4);
+        r_networking::r_recv(client, &val2, 4);
+        second_ok = true;
+    }
+    catch(const std::exception&) {}
+    client.close();
+    first.worker.join();
+    second.worker.join();
+    RTF_ASSERT(second_ok);
+    RTF_ASSERT(val2 == 2);
+    RTF_ASSERT(first.error.empty());
+    RTF_ASSERT(second.error.empty());
+}
+
+// With authentication on: a good server, then the same object to one with a certificate nobody trusts. The second must be
+// refused, not taken for the first (whose result the object would otherwise still hold).
+void test_r_utils::test_ssl_socket_reused_object_refuses_a_bad_certificate_after_a_good_one()
+{
+    one_shot_tls_server bad;
+    bad.serve_silently();
+
+    r_ssl_socket client(true);
+    client.set_io_timeout(3000);
+    try { client.connect("www.google.com", 443); }
+    catch(const std::exception&)
+    {
+        fprintf(stderr, "[ssl_socket] no network: the reuse after a good server was not checked\n");
+        bad.worker.join();
+        return;
+    }
+    RTF_ASSERT(client.valid());
+    client.close();
+
+    bool threw = false;
+    try { client.connect("127.0.0.1", bad.port); }
+    catch(const std::exception&) { threw = true; }
+    const bool valid_after = client.valid();
+    client.close();
+    bad.worker.join();
+    RTF_ASSERT(threw);
+    RTF_ASSERT(!valid_after);
+}
+
 void test_r_utils::test_ssl_socket_certificate_validation()
 {
     // Test that certificate validation works correctly

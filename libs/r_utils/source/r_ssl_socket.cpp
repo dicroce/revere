@@ -318,6 +318,12 @@ void r_ssl_socket::start_tls()
     _valid = false;
     _plain = false;
 
+    // A fresh session for this connection. An object used again after close() still holds the finished session of its
+    // last connection: the handshake below would find itself done and do nothing, and the certificate result read after
+    // it would be the last connection's, so a different server would be taken for the one before it.
+    if (mbedtls_ssl_session_reset(&_ssl) != 0)
+        R_THROW(("mbedtls_ssl_session_reset() failed"));
+
     mbedtls_ssl_set_bio(&_ssl, this, _bio_send, _bio_recv, nullptr);
 
     if (mbedtls_ssl_set_hostname(&_ssl, _host.c_str()) != 0)
