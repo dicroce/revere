@@ -122,6 +122,46 @@ void test_plugin_status_line::test_plain_lines_unchanged()
     RTF_ASSERT(q.qr == "X-HM://ABC" && q.action.empty());
 }
 
+namespace
+{
+
+// Whether anything in the last frame was drawn in this colour (the text's glyph quads carry it in their vertices).
+bool _drew_in(const ImVec4& colour)
+{
+    const ImU32 wanted = ImGui::GetColorU32(colour);
+    auto* data = ImGui::GetDrawData();
+    if(!data)
+        return false;
+    for(int i = 0; i < data->CmdListsCount; ++i)
+        for(const auto& v : data->CmdLists[i]->VtxBuffer)
+            if(v.col == wanted)
+                return true;
+    return false;
+}
+
+}
+
+// "warn": true draws the line's text in the warning tone; a plain line is in the primary text colour.
+void test_plugin_status_line::test_warn_line_text_colour()
+{
+    {
+        headless_ui ui;
+        auto m = _message({{"text", "Disk nearly full"}, {"warn", true}});
+        ui.frame(m);
+        ui.frame(m);
+        RTF_ASSERT(_drew_in(r_ui_utils::theme::status_warning_text));
+        RTF_ASSERT(!_drew_in(r_ui_utils::theme::text_primary));
+    }
+    {
+        headless_ui ui;
+        auto m = _message({{"text", "Disk fine"}});
+        ui.frame(m);
+        ui.frame(m);
+        RTF_ASSERT(_drew_in(r_ui_utils::theme::text_primary));
+        RTF_ASSERT(!_drew_in(r_ui_utils::theme::status_warning_text));
+    }
+}
+
 void test_plugin_status_line::test_button_runs_action()
 {
     headless_ui ui;
