@@ -1,0 +1,677 @@
+#include "test_r_plugin_store.h"
+#include "r_vss/r_plugin_store.h"
+#include "r_utils/r_file.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace r_vss;
+using namespace r_utils;
+using namespace std;
+namespace fs = std::filesystem;
+
+REGISTER_TEST_FIXTURE(test_r_plugin_store);
+
+namespace
+{
+
+fs::path s_top;
+
+string _read(const fs::path& p)
+{
+    ifstream f(p, ios::binary);
+    stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void _write(const fs::path& p, const string& text)
+{
+    fs::create_directories(p.parent_path());
+    ofstream f(p, ios::binary);
+    f << text;
+}
+
+r_catalog_entry _plugin(const string& id, const string& file, uint32_t terms = 0, vector<string> data = {})
+{
+    r_catalog_entry e;
+    e.id = id;
+    e.name = id;
+    e.file = file;
+    e.plugin = file;
+    e.manifest = file + ".json";
+    e.signature = file + ".json.sig";
+    e.terms_version = terms;
+    if(terms)
+        e.terms_url = "https://example.com/terms";
+    e.data = data;
+    return e;
+}
+
+r_catalog_entry _link(const string& id)
+{
+    r_catalog_entry e;
+    e.id = id;
+    e.name = id;
+    e.type = r_catalog_entry_type::link;
+    e.url = "https://example.com/" + id;
+    return e;
+}
+
+// A recorder, as far as the store can tell: what is loaded, skipped and enabled, and the plugin folder.
+struct world
+{
+    mutex lock;
+    set<string> loaded;
+    vector<r_skipped_system_plugin> skipped;
+    map<string, bool> enabled;
+    vector<pair<string, bool>> enabled_calls;
+    atomic<int> fetches {0};
+    atomic<int> installs {0};
+    int fetch_failures {0};          // the first this many fetches fail
+    bool load_fails {false};
+    bool install_fails {false};
+    bool ask_more {false};
+    string revere_version {"0.0.41"};
+    string catalog_version {"0.0.41"};
+    vector<r_catalog_entry> entries;
+    // An install waits here, when set, until released.
+    bool hold_install {false};
+    bool release {false};
+    condition_variable cv;
+
+    r_plugin_store::deps make(bool release_build = true)
+    {
+        r_plugin_store::deps d;
+        d.user_dir = (s_top / "system_plugins").string();
+        d.terms_path = (s_top / "plugin_terms.json").string();
+        d.release_build = release_build;
+        d.revere_version = revere_version;
+        if(!release_build)
+            d.dev_base_version = "0.0.41";
+        d.first_backoff_ms = 5;
+        d.max_backoff_ms = 20;
+        d.fetch_catalog = [this]() {
+            ++fetches;
+            r_catalog_fetch_result r;
+            if(fetches <= fetch_failures)
+            {
+                r.status = r_plugin_install::download_failed;
+                r.detail = "no network";
+                return r;
+            }
+            r.status = r_plugin_install::ok;
+            r.release_version = catalog_version;
+            r.catalog.format = 1;
+            r.catalog.platform = "windows";
+            r.catalog.arch = "x86_64";
+            r.catalog.revere_version = catalog_version;
+            r.catalog.plugins = entries;
+            return r;
+        };
+        d.install = [this](const r_catalog_entry& e, const string& rel, const string& dir) {
+            ++installs;
+            {
+                unique_lock<mutex> g(lock);
+                if(hold_install)
+                    cv.wait(g, [this]() { return release; });
+            }
+            r_plugin_install_result r;
+            if(install_fails)
+            {
+                r.status = r_plugin_install::check_failed;
+                r.detail = "bad";
+                return r;
+            }
+            auto path = (fs::path(dir) / e.file).string();
+            _write(path, "new plugin " + e.id);
+            _write(path + ".json", "new manifest");
+            _write(path + ".json.sig", "new sig");
+            r.status = r_plugin_install::ok;
+            r.path = path;
+            r.release_version = rel;
+            return r;
+        };
+        d.load = [this](const string& path, string& why) {
+            if(load_fails)
+            {
+                why = "won't load";
+                return false;
+            }
+            lock_guard<mutex> g(lock);
+            auto stem = fs::path(path).stem().string();
+            loaded.insert(stem);
+            skipped.erase(remove_if(skipped.begin(), skipped.end(), [&](const r_skipped_system_plugin& s) { return s.name == stem; }), skipped.end());
+            return true;
+        };
+        d.loaded = [this]() { lock_guard<mutex> g(lock); return vector<string>(loaded.begin(), loaded.end()); };
+        d.skipped = [this]() { lock_guard<mutex> g(lock); return skipped; };
+        d.can_remove = [this](const string& name) { lock_guard<mutex> g(lock); return loaded.count(name) > 0 || any_of(skipped.begin(), skipped.end(), [&](const r_skipped_system_plugin& s) { return s.name == name; }); };
+        d.mark_remove = [this](const string& name, string&, const r_uninstall_mark& mark) {
+            auto path = (s_top / "system_plugins" / (name + ".dll")).string();
+            _write(plugin_uninstall_marker_path(path), uninstall_mark_text(mark));
+            return true;
+        };
+        d.is_enabled = [this](const string& name) { lock_guard<mutex> g(lock); auto it = enabled.find(name); return it == enabled.end() ? true : it->second; };
+        d.set_enabled = [this](const string& name, bool on) { lock_guard<mutex> g(lock); enabled[name] = on; enabled_calls.push_back({name, on}); };
+        d.asks_for_more = [this](const r_catalog_entry&) { return ask_more; };
+        return d;
+    }
+
+    void release_install()
+    {
+        { lock_guard<mutex> g(lock); release = true; }
+        cv.notify_all();
+    }
+};
+
+r_skipped_system_plugin _skip(const string& name, r_plugin_check status)
+{
+    r_skipped_system_plugin s;
+    s.name = name;
+    s.check.status = status;
+    return s;
+}
+
+template<class F>
+bool _until(F done, int ms = 5000)
+{
+    auto end = chrono::steady_clock::now() + chrono::milliseconds(ms);
+    while(chrono::steady_clock::now() < end)
+    {
+        if(done())
+            return true;
+        this_thread::sleep_for(chrono::milliseconds(5));
+    }
+    return done();
+}
+
+r_store_status _open(r_plugin_store& store)
+{
+    store.open();
+    RTF_ASSERT(_until([&]() { auto s = store.status(); return s.load == r_store_load::ready || s.load == r_store_load::unavailable; }));
+    return store.status();
+}
+
+r_store_status _idle(r_plugin_store& store)
+{
+    RTF_ASSERT(_until([&]() { for(const auto& e : store.status().entries) if(e.installing) return false; return true; }));
+    return store.status();
+}
+
+const r_store_entry* _find(const r_store_status& s, const string& id)
+{
+    for(const auto& e : s.entries)
+        if(e.entry.id == id)
+            return &e;
+    return nullptr;
+}
+
+// The entries most tests use: cloud (terms 2, data), second, and a link. A plugin's name is its file's name
+// without the extension.
+void _standard(world& w)
+{
+    w.entries = {_plugin("cloud", "cloud.dll", 2, {"config/cloud_cfg.json", "cloud_data"}), _plugin("second", "second.dll"), _link("site")};
+}
+
+}
+
+void test_r_plugin_store::setup()
+{
+    s_top = fs::temp_directory_path() / ("test_r_plugin_store_" + to_string(chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(s_top / "system_plugins");
+}
+
+void test_r_plugin_store::teardown()
+{
+    error_code ec;
+    fs::remove_all(s_top, ec);
+}
+
+void test_r_plugin_store::test_nothing_before_open()
+{
+    world w;
+    _standard(w);
+    r_plugin_store store(w.make());
+    auto s = store.status();
+    RTF_ASSERT(s.load == r_store_load::not_opened);
+    RTF_ASSERT(s.entries.empty());
+    RTF_ASSERT(w.fetches == 0);
+    string why;
+    RTF_ASSERT(!store.install("cloud", 2, why));   // the list isn't loaded
+    RTF_ASSERT(!why.empty());
+    // Nothing needs updating, so a start asks for nothing either.
+    store.auto_update();
+    RTF_ASSERT(w.fetches == 0);
+    RTF_ASSERT(string(store_load_name(r_store_load::loading)) == "loading");
+}
+
+void test_r_plugin_store::test_states()
+{
+    world w;
+    w.entries = {_plugin("a", "a.dll"), _plugin("b", "b.dll"), _plugin("c", "c.dll"), _plugin("d", "d.dll"), _plugin("e", "e.dll"), _link("site")};
+    w.loaded = {"b", "e"};
+    w.skipped = {_skip("c", r_plugin_check::wrong_version), _skip("d", r_plugin_check::bad_signature)};
+    _write(s_top / "system_plugins" / "e.dll.uninstall", "uninstall\n");
+    r_plugin_store store(w.make());
+    auto s = _open(store);
+    RTF_ASSERT(s.load == r_store_load::ready);
+    RTF_ASSERT(s.release_version == "0.0.41");
+    RTF_ASSERT(s.entries.size() == 6);
+    RTF_ASSERT(_find(s, "a")->state == r_plugin_state::not_installed && _find(s, "a")->can_install && !_find(s, "a")->can_remove);
+    RTF_ASSERT(_find(s, "b")->state == r_plugin_state::installed && _find(s, "b")->can_remove && !_find(s, "b")->can_install);
+    RTF_ASSERT(_find(s, "c")->state == r_plugin_state::needs_update && _find(s, "c")->can_update && !_find(s, "c")->can_install);
+    RTF_ASSERT(_find(s, "d")->state == r_plugin_state::failed_check && _find(s, "d")->can_install);   // a reinstall
+    RTF_ASSERT(_find(s, "e")->state == r_plugin_state::removal_pending && _find(s, "e")->can_undo && !_find(s, "e")->can_remove);
+    RTF_ASSERT(s.restart_needed);
+    auto site = _find(s, "site");
+    RTF_ASSERT(site->entry.type == r_catalog_entry_type::link && !site->can_install && !site->can_remove && !site->can_undo);
+    // A plugin that needs updating shows without a plugin from the catalog: names only what the catalog lists.
+    RTF_ASSERT(_find(s, "zzz") == nullptr);
+    RTF_ASSERT(store.not_running() == vector<string>({"c"}));
+}
+
+void test_r_plugin_store::test_unavailable_and_retry()
+{
+    world w;
+    _standard(w);
+    w.fetch_failures = 1;
+    r_plugin_store store(w.make());
+    auto s = _open(store);
+    RTF_ASSERT(s.load == r_store_load::unavailable);
+    RTF_ASSERT(s.unavailable_kind == "download_failed");
+    RTF_ASSERT(s.unavailable_detail == "no network");
+    RTF_ASSERT(s.entries.empty());
+    // Try again: the page opens it again.
+    s = _open(store);
+    RTF_ASSERT(s.load == r_store_load::ready);
+    RTF_ASSERT(w.fetches == 2);
+}
+
+void test_r_plugin_store::test_other_release_refused()
+{
+    world w;
+    _standard(w);
+    w.catalog_version = "0.0.30";   // a validly signed catalog, from an older release
+    r_plugin_store store(w.make(true));
+    auto s = _open(store);
+    RTF_ASSERT(s.load == r_store_load::unavailable);
+    RTF_ASSERT(s.unavailable_kind == "check_failed");
+    RTF_ASSERT(s.entries.empty());
+    string why;
+    RTF_ASSERT(!store.install("second", 0, why));
+
+    // A dev build installs from the release at or below its base, for testing.
+    world dev;
+    _standard(dev);
+    dev.revere_version = "0.0.41-dirty";
+    dev.catalog_version = "0.0.40";
+    r_plugin_store dev_store(dev.make(false));
+    RTF_ASSERT(_open(dev_store).load == r_store_load::ready);
+    RTF_ASSERT(!dev_store.status().dev_warning.empty());
+}
+
+void test_r_plugin_store::test_install_terms()
+{
+    world w;
+    _standard(w);
+    r_plugin_store store(w.make());
+    _open(store);
+    string why;
+    auto s = store.status();
+    RTF_ASSERT(_find(s, "cloud")->needs_terms);
+    RTF_ASSERT(!_find(s, "second")->needs_terms);
+
+    // None, or any version but the entry's current one, doesn't start it.
+    RTF_ASSERT(!store.install("cloud", 0, why));
+    RTF_ASSERT(!store.install("cloud", 1, why));
+    RTF_ASSERT(!store.install("cloud", 3, why));
+    RTF_ASSERT(w.installs == 0);
+    RTF_ASSERT(r_plugin_terms((s_top / "plugin_terms.json").string()).accepted_version("cloud") == 0);
+
+    // The exact version: recorded before it installs, so a failing install still has it on record.
+    w.install_fails = true;
+    RTF_ASSERT(store.install("cloud", 2, why));
+    s = _idle(store);
+    RTF_ASSERT(r_plugin_terms((s_top / "plugin_terms.json").string()).accepted_version("cloud") == 2);
+    RTF_ASSERT(_find(s, "cloud")->error_kind == "check_failed");
+    RTF_ASSERT(_find(s, "cloud")->error_detail == "bad");
+    RTF_ASSERT(!_find(s, "cloud")->needs_terms);
+
+    // Try again works, and asks nothing more.
+    w.install_fails = false;
+    RTF_ASSERT(store.install("cloud", 0, why));
+    s = _idle(store);
+    RTF_ASSERT(_find(s, "cloud")->state == r_plugin_state::installed);
+    RTF_ASSERT(_find(s, "cloud")->error_kind.empty());
+    RTF_ASSERT(_read(s_top / "system_plugins" / "cloud.dll") == "new plugin cloud");
+
+    // No terms: nothing to accept.
+    RTF_ASSERT(store.install("second", 0, why));
+    RTF_ASSERT(_find(_idle(store), "second")->state == r_plugin_state::installed);
+}
+
+void test_r_plugin_store::test_install_refusals()
+{
+    world w;
+    _standard(w);
+    w.loaded = {"second"};
+    r_plugin_store store(w.make());
+    _open(store);
+    string why;
+    RTF_ASSERT(!store.install("nope", 0, why));
+    RTF_ASSERT(why.find("nope") != string::npos);
+    RTF_ASSERT(!store.install("site", 0, why));     // a link entry has nothing to install
+    RTF_ASSERT(!store.install("second", 0, why));   // already installed
+    RTF_ASSERT(why.find("already") != string::npos);
+    RTF_ASSERT(!store.remove("site", why));
+    RTF_ASSERT(!store.remove("cloud", why));        // not installed
+    RTF_ASSERT(!store.undo_remove("second", why));  // no removal pending
+    RTF_ASSERT(w.installs == 0);
+
+    // A build that can't install (neither a release nor a dev build with a base version).
+    world odd;
+    _standard(odd);
+    auto d = odd.make(false);
+    d.dev_base_version.clear();
+    r_plugin_store odd_store(d);
+    _open(odd_store);
+    RTF_ASSERT(!odd_store.install("second", 0, why));
+    RTF_ASSERT(!odd_store.status().can_install_build);
+}
+
+void test_r_plugin_store::test_one_install_at_a_time()
+{
+    world w;
+    _standard(w);
+    w.hold_install = true;
+    r_plugin_store store(w.make());
+    _open(store);
+    string why;
+    RTF_ASSERT(store.install("second", 0, why));
+    RTF_ASSERT(_until([&]() { return w.installs == 1; }));
+    auto s = store.status();
+    RTF_ASSERT(_find(s, "second")->installing);
+    RTF_ASSERT(!_find(s, "cloud")->can_install);   // waiting for the other to finish
+    RTF_ASSERT(!store.install("cloud", 2, why));
+    RTF_ASSERT(why.find("another") != string::npos);
+    RTF_ASSERT(r_plugin_terms((s_top / "plugin_terms.json").string()).accepted_version("cloud") == 0);   // refused before it recorded anything
+    w.release_install();
+    s = _idle(store);
+    RTF_ASSERT(_find(s, "second")->state == r_plugin_state::installed);
+    RTF_ASSERT(store.install("cloud", 2, why));
+    _idle(store);
+}
+
+void test_r_plugin_store::test_failed_update_keeps_old_files()
+{
+    world w;
+    _standard(w);
+    w.skipped = {_skip("second", r_plugin_check::wrong_version)};
+    auto plugin = s_top / "system_plugins" / "second.dll";
+    _write(plugin, "old plugin");
+    _write(plugin.string() + ".json", "old manifest");
+    _write(plugin.string() + ".json.sig", "old sig");
+    w.load_fails = true;   // the new one installs but won't load
+    r_plugin_store store(w.make());
+    _open(store);
+    string why;
+    RTF_ASSERT(store.install("second", 0, why));
+    auto s = _idle(store);
+    RTF_ASSERT(_find(s, "second")->error_kind == "load_failed");
+    RTF_ASSERT(_find(s, "second")->state == r_plugin_state::needs_update);   // as it was, with its reason
+    RTF_ASSERT(_read(plugin) == "old plugin");
+    RTF_ASSERT(_read(plugin.string() + ".json") == "old manifest");
+    RTF_ASSERT(_read(plugin.string() + ".json.sig") == "old sig");
+    RTF_ASSERT(!fs::exists(plugin.string() + ".previous"));
+
+    // And when it does load, the old files are gone for good and no copies are left behind.
+    w.load_fails = false;
+    RTF_ASSERT(store.install("second", 0, why));
+    s = _idle(store);
+    RTF_ASSERT(_find(s, "second")->state == r_plugin_state::installed);
+    RTF_ASSERT(_read(plugin) == "new plugin second");
+    RTF_ASSERT(!fs::exists(plugin.string() + ".previous"));
+    RTF_ASSERT(!fs::exists(plugin.string() + ".json.previous"));
+}
+
+void test_r_plugin_store::test_remove_and_undo()
+{
+    world w;
+    _standard(w);
+    w.loaded = {"cloud"};
+    w.enabled["cloud"] = true;
+    r_plugin_store store(w.make());
+    _open(store);
+    string why;
+    RTF_ASSERT(store.remove("cloud", why));
+    // Stopped now, and marked, with what undo needs and where its data is.
+    RTF_ASSERT(w.enabled["cloud"] == false);
+    auto marker = s_top / "system_plugins" / "cloud.dll.uninstall";
+    RTF_ASSERT(fs::exists(marker));
+    auto mark = read_uninstall_mark((s_top / "system_plugins" / "cloud.dll").string());
+    RTF_ASSERT(mark.was_enabled);
+    RTF_ASSERT(mark.data == vector<string>({"config/cloud_cfg.json", "cloud_data"}));
+    auto s = store.status();
+    RTF_ASSERT(_find(s, "cloud")->state == r_plugin_state::removal_pending);
+    RTF_ASSERT(s.restart_needed);
+    RTF_ASSERT(store.remove("cloud", why));   // again: still marked, no error
+
+    // Its data is still there: nothing is deleted until the next start.
+    _write(s_top / "cloud_data" / "secret", "sealed");
+    RTF_ASSERT(store.undo_remove("cloud", why));
+    RTF_ASSERT(w.enabled["cloud"] == true);
+    RTF_ASSERT(!fs::exists(marker));
+    RTF_ASSERT(_read(s_top / "cloud_data" / "secret") == "sealed");
+    s = store.status();
+    RTF_ASSERT(_find(s, "cloud")->state == r_plugin_state::installed);
+    RTF_ASSERT(!s.restart_needed);
+    RTF_ASSERT(!store.undo_remove("cloud", why));   // nothing to undo now
+}
+
+void test_r_plugin_store::test_undo_keeps_disabled()
+{
+    world w;
+    _standard(w);
+    w.loaded = {"second"};
+    w.enabled["second"] = false;   // the person had turned it off
+    r_plugin_store store(w.make());
+    _open(store);
+    string why;
+    RTF_ASSERT(store.remove("second", why));
+    RTF_ASSERT(!read_uninstall_mark((s_top / "system_plugins" / "second.dll").string()).was_enabled);
+    RTF_ASSERT(store.undo_remove("second", why));
+    RTF_ASSERT(w.enabled["second"] == false);   // not turned on by the undo
+}
+
+void test_r_plugin_store::test_install_over_pending_removal()
+{
+    world w;
+    _standard(w);
+    w.loaded = {"second"};
+    r_plugin_store store(w.make());
+    _open(store);
+    string why;
+    RTF_ASSERT(store.remove("second", why));
+    RTF_ASSERT(w.enabled["second"] == false);
+    // Install on a pending removal is undo: no new files beside a mark that would delete them.
+    RTF_ASSERT(store.install("second", 0, why));
+    RTF_ASSERT(w.installs == 0);
+    RTF_ASSERT(w.enabled["second"] == true);
+    RTF_ASSERT(!fs::exists(s_top / "system_plugins" / "second.dll.uninstall"));
+    RTF_ASSERT(_find(store.status(), "second")->state == r_plugin_state::installed);
+
+    // A pending removal of a plugin that needs updating: undone, then updated.
+    world w2;
+    _standard(w2);
+    w2.skipped = {_skip("second", r_plugin_check::wrong_version)};
+    r_plugin_store store2(w2.make());
+    _open(store2);
+    RTF_ASSERT(store2.remove("second", why));
+    RTF_ASSERT(store2.install("second", 0, why));
+    auto s = _idle(store2);
+    RTF_ASSERT(w2.installs == 1);
+    RTF_ASSERT(!fs::exists(s_top / "system_plugins" / "second.dll.uninstall"));
+    RTF_ASSERT(_find(s, "second")->state == r_plugin_state::installed);
+}
+
+void test_r_plugin_store::test_removal_at_start()
+{
+    auto dir = s_top / "system_plugins";
+    auto plugin = dir / "cloud.dll";
+    _write(plugin, "p");
+    _write(plugin.string() + ".json", "m");
+    _write(plugin.string() + ".json.sig", "s");
+    _write(s_top / "cloud_data" / "secret", "sealed");
+    _write(s_top / "config" / "cloud_cfg.json", "{}");
+    _write(s_top / "config" / "other.json", "keep");
+    _write(s_top / "outside.txt", "keep");
+    r_uninstall_mark mark;
+    mark.data = {"config/cloud_cfg.json", "cloud_data", "../escape", "/abs", "a/../../b"};   // the last three never delete anything
+    _write(plugin_uninstall_marker_path(plugin.string()), uninstall_mark_text(mark));
+
+    string why;
+    RTF_ASSERT(remove_uninstalled_system_plugin(plugin.string(), why, s_top.string()));
+    RTF_ASSERT(!fs::exists(plugin) && !fs::exists(plugin.string() + ".json") && !fs::exists(plugin.string() + ".json.sig"));
+    RTF_ASSERT(!fs::exists(plugin_uninstall_marker_path(plugin.string())));
+    RTF_ASSERT(!fs::exists(s_top / "cloud_data"));
+    RTF_ASSERT(!fs::exists(s_top / "config" / "cloud_cfg.json"));
+    RTF_ASSERT(_read(s_top / "config" / "other.json") == "keep");
+    RTF_ASSERT(_read(s_top / "outside.txt") == "keep");
+
+    // An old mark ("uninstall") deletes the plugin and no data, as before.
+    _write(plugin, "p");
+    _write(s_top / "cloud_data" / "secret", "sealed");
+    _write(plugin_uninstall_marker_path(plugin.string()), "uninstall\n");
+    RTF_ASSERT(remove_uninstalled_system_plugin(plugin.string(), why, s_top.string()));
+    RTF_ASSERT(!fs::exists(plugin));
+    RTF_ASSERT(fs::exists(s_top / "cloud_data" / "secret"));
+}
+
+void test_r_plugin_store::test_data_paths()
+{
+    for(const char* ok : {"homekit", "config/revere_cloud_cfg.json", "a/b/c"})
+        RTF_ASSERT(plugin_data_path_ok(ok));
+    for(const char* bad : {"", "/", "/abs", "a/", "a//b", ".", "..", "a/..", "../a", "a/./b", "c:/x", "a\\b", "a:b"})
+        RTF_ASSERT(!plugin_data_path_ok(bad));
+    RTF_ASSERT(!plugin_data_path_ok(string(201, 'a')));
+
+    // The catalog takes them for a plugin, and only good ones.
+    string base = R"({"format":1,"platform":"windows","arch":"x86_64","revere_version":"0.0.41","plugins":[%s]})";
+    auto catalog = [&](const string& entry) { auto s = base; s.replace(s.find("%s"), 2, entry); return s; };
+    string plugin = R"({"id":"p","type":"plugin","name":"P","description":"d","file":"p.dll","plugin":"p.dll","manifest":"p.dll.json","signature":"p.dll.json.sig","data":%s})";
+    auto with = [&](const string& data) { auto s = plugin; s.replace(s.find("%s"), 2, data); return s; };
+    auto c = parse_plugin_catalog(catalog(with(R"(["homekit","config/x.json"])")));
+    RTF_ASSERT(c.plugins[0].data == vector<string>({"homekit", "config/x.json"}));
+    for(const char* bad : {R"(["../x"])", R"(["/x"])", R"(["a\\b"])", R"([1])", R"("homekit")", R"(["a","b","c","d","e","f","g","h","i"])"})
+    {
+        bool threw = false;
+        try { parse_plugin_catalog(catalog(with(bad))); } catch(const exception&) { threw = true; }
+        RTF_ASSERT(threw);
+    }
+    bool link_threw = false;
+    try { parse_plugin_catalog(catalog(R"({"id":"l","type":"link","name":"L","description":"d","url":"https://example.com","data":["x"]})")); } catch(const exception&) { link_threw = true; }
+    RTF_ASSERT(link_threw);
+}
+
+void test_r_plugin_store::test_auto_update()
+{
+    world w;
+    w.entries = {_plugin("a", "a.dll"), _plugin("b", "b.dll"), _plugin("c", "c.dll"), _plugin("d", "d.dll"), _plugin("e", "e.dll")};
+    // a needs updating; b needs it but is disabled; c is marked for removal; d is not installed at all; e loaded.
+    w.skipped = {_skip("a", r_plugin_check::wrong_version), _skip("b", r_plugin_check::no_manifest), _skip("c", r_plugin_check::wrong_version)};
+    w.loaded = {"e"};
+    w.enabled["b"] = false;
+    _write(s_top / "system_plugins" / "c.dll.uninstall", "uninstall\n");
+    r_plugin_store store(w.make());
+    RTF_ASSERT(store.not_running() == vector<string>({"a", "b", "c"}));
+    store.auto_update();
+    RTF_ASSERT(_until([&]() { lock_guard<mutex> g(w.lock); return w.loaded.count("a") && w.loaded.count("b"); }));
+    RTF_ASSERT(w.installs == 2);   // a and b; never c (removal pending) or d (not installed)
+    {
+        lock_guard<mutex> g(w.lock);
+        RTF_ASSERT(!w.loaded.count("c") && !w.loaded.count("d"));
+        // The plugin's own enabled flag is left alone: b stays disabled (nothing sets it).
+        RTF_ASSERT(w.enabled_calls.empty());
+        RTF_ASSERT(w.enabled["b"] == false);
+    }
+    _open(store);
+    auto s = store.status();
+    RTF_ASSERT(s.auto_updated.size() == 2);
+    RTF_ASSERT(s.auto_updated[0] == "a, from release v0.0.41");
+    RTF_ASSERT(_find(s, "c")->state == r_plugin_state::removal_pending);
+}
+
+void test_r_plugin_store::test_auto_update_waits()
+{
+    world w;
+    // cloud's terms are at version 2 and nothing was accepted; second would ask for more; third is plain.
+    w.entries = {_plugin("cloud", "cloud.dll", 2), _plugin("second", "second.dll"), _plugin("third", "third.dll")};
+    w.skipped = {_skip("cloud", r_plugin_check::wrong_version), _skip("second", r_plugin_check::wrong_version), _skip("third", r_plugin_check::wrong_version)};
+    string accept_why;
+    r_plugin_terms((s_top / "plugin_terms.json").string()).accept("cloud", 1, accept_why);   // an older terms version accepted
+    w.ask_more = true;
+    auto d = w.make();
+    d.asks_for_more = [](const r_catalog_entry& e) { return e.id == "second"; };
+    r_plugin_store store(d);
+    store.auto_update();
+    RTF_ASSERT(_until([&]() { lock_guard<mutex> g(w.lock); return w.loaded.count("third") > 0; }));
+    this_thread::sleep_for(chrono::milliseconds(50));
+    {
+        lock_guard<mutex> g(w.lock);
+        RTF_ASSERT(w.installs == 1);   // only the plain one
+        RTF_ASSERT(!w.loaded.count("cloud") && !w.loaded.count("second"));
+    }
+    // They wait for the person, and the page says why. They still show as not running.
+    auto s = _open(store);
+    RTF_ASSERT(_find(s, "cloud")->update_blocked == "terms");
+    RTF_ASSERT(_find(s, "second")->update_blocked == "more");
+    RTF_ASSERT(_find(s, "third")->update_blocked.empty());
+    RTF_ASSERT(store.not_running() == vector<string>({"cloud", "second"}));
+
+    // The person accepts: it installs.
+    string why;
+    RTF_ASSERT(store.install("cloud", 2, why));
+    RTF_ASSERT(_find(_idle(store), "cloud")->state == r_plugin_state::installed);
+}
+
+void test_r_plugin_store::test_auto_update_backoff()
+{
+    world w;
+    w.entries = {_plugin("a", "a.dll")};
+    w.skipped = {_skip("a", r_plugin_check::wrong_version)};
+    w.fetch_failures = 3;   // offline at start
+    r_plugin_store store(w.make());
+    auto begin = chrono::steady_clock::now();
+    store.auto_update();
+    // It returns at once: start isn't delayed.
+    RTF_ASSERT(chrono::steady_clock::now() - begin < chrono::milliseconds(100));
+    RTF_ASSERT(_until([&]() { lock_guard<mutex> g(w.lock); return w.loaded.count("a") > 0; }));
+    RTF_ASSERT(w.fetches == 4);   // three failures and the one that worked, spaced by the backoff (5, 10, 20 ms), not a tight loop
+    RTF_ASSERT(chrono::steady_clock::now() - begin >= chrono::milliseconds(30));
+
+    // A store that is destroyed while waiting to retry stops promptly.
+    world off;
+    off.entries = {_plugin("a", "a.dll")};
+    off.skipped = {_skip("a", r_plugin_check::wrong_version)};
+    off.fetch_failures = 1000;
+    auto d = off.make();
+    d.first_backoff_ms = 60 * 1000;
+    d.max_backoff_ms = 60 * 1000;
+    begin = chrono::steady_clock::now();
+    {
+        r_plugin_store waiting(d);
+        waiting.auto_update();
+        RTF_ASSERT(_until([&]() { return off.fetches >= 1; }));
+    }
+    RTF_ASSERT(chrono::steady_clock::now() - begin < chrono::seconds(5));
+}

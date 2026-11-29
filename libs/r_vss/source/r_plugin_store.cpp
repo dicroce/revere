@@ -1,0 +1,548 @@
+#include "r_vss/r_plugin_store.h"
+#include "r_utils/r_logger.h"
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+
+using namespace r_vss;
+using namespace r_utils;
+using namespace std;
+namespace fs = std::filesystem;
+
+const char* r_vss::store_load_name(r_store_load load)
+{
+    switch(load)
+    {
+        case r_store_load::not_opened: return "not_opened";
+        case r_store_load::loading: return "loading";
+        case r_store_load::ready: return "ready";
+        case r_store_load::unavailable: return "unavailable";
+    }
+    return "unknown";
+}
+
+// A plugin is named by its file's name without the extension, as get_loaded_plugins() names it.
+static string _plugin_name(const r_catalog_entry& e)
+{
+    auto stem = fs::u8path(e.file).stem().u8string();
+    return string(stem.begin(), stem.end());
+}
+
+static string _entry_path(const string& dir, const r_catalog_entry& e)
+{
+    auto p = (fs::u8path(dir) / fs::u8path(e.file)).u8string();
+    return string(p.begin(), p.end());
+}
+
+r_plugin_store::r_plugin_store(const deps& d) :
+    _deps(d),
+    _terms(d.terms_path)
+{
+}
+
+r_plugin_store::~r_plugin_store()
+{
+    {
+        lock_guard<mutex> g(_lock);
+        _stop = true;
+    }
+    _wake.notify_all();
+    if(_fetch_thread.joinable())
+        _fetch_thread.join();
+    if(_install_thread.joinable())
+        _install_thread.join();
+    if(_auto_thread.joinable())
+        _auto_thread.join();
+}
+
+// A dev build (a base version and not a release) may install too, for testing.
+bool r_plugin_store::_can_install_build() const
+{
+    return _deps.release_build || !_deps.dev_base_version.empty();
+}
+
+r_plugin_state r_plugin_store::_state_of_locked(const r_catalog_entry& e, string& detail) const
+{
+    return plugin_entry_state(e,
+                              _deps.loaded ? _deps.loaded() : vector<string>(),
+                              _deps.skipped ? _deps.skipped() : vector<r_skipped_system_plugin>(),
+                              _deps.user_dir, detail);
+}
+
+void r_plugin_store::open()
+{
+    lock_guard<mutex> g(_lock);
+    if(_load == r_store_load::loading)
+        return;
+    if(!_deps.fetch_catalog)
+        return;
+    if(_fetch_thread.joinable())
+        _fetch_thread.join();   // the last fetch's thread, already done
+    _load = r_store_load::loading;
+    _fetch_thread = std::thread(&r_plugin_store::_run_fetch, this);
+}
+
+void r_plugin_store::_run_fetch()
+{
+    r_catalog_fetch_result r;
+    try
+    {
+        r = _deps.fetch_catalog();
+    }
+    catch(const exception& e)
+    {
+        r.status = r_plugin_install::download_failed;
+        r.detail = e.what();
+    }
+
+    // A release build takes only its own release's catalog, even one that is validly signed: an old catalog
+    // served again must not install an older plugin.
+    if(r.ok() && _deps.release_build && r.catalog.revere_version != _deps.revere_version)
+    {
+        r.status = r_plugin_install::check_failed;
+        r.check = r_plugin_check::wrong_version;
+        r.detail = "the catalog is for release v" + r.catalog.revere_version + ", not this build's";
+    }
+
+    lock_guard<mutex> g(_lock);
+    if(r.ok())
+    {
+        _fetched = std::move(r);
+        _load = r_store_load::ready;
+        _unavailable_kind.clear();
+        _unavailable_detail.clear();
+    }
+    else
+    {
+        _unavailable_kind = plugin_install_name(r.status);
+        _unavailable_detail = r.detail;
+        _load = r_store_load::unavailable;
+    }
+}
+
+r_store_status r_plugin_store::status() const
+{
+    lock_guard<mutex> g(_lock);
+    r_store_status s;
+    s.load = _load;
+    s.unavailable_kind = _unavailable_kind;
+    s.unavailable_detail = _unavailable_detail;
+    s.can_install_build = _can_install_build();
+    if(!_deps.release_build && !_deps.dev_base_version.empty())
+    {
+        s.dev_warning = _installed_release.empty()
+            ? "Dev build (" + _deps.revere_version + "): plugins install from the newest release at or below v" +
+              _deps.dev_base_version + ", for testing. They may not match this build."
+            : "Dev build (" + _deps.revere_version + "): a plugin was installed from release v" + _installed_release +
+              ", for testing. It may not match this build.";
+    }
+    if(_load != r_store_load::ready)
+        return s;
+
+    s.release_version = _fetched.release_version;
+    s.auto_updated = _auto_updated;
+    auto skipped = _deps.skipped ? _deps.skipped() : vector<r_skipped_system_plugin>();
+    auto loaded = _deps.loaded ? _deps.loaded() : vector<string>();
+    for(const auto& e : _fetched.catalog.plugins)
+    {
+        r_store_entry out;
+        out.entry = e;
+        if(e.type == r_catalog_entry_type::plugin)
+        {
+            out.state = plugin_entry_state(e, loaded, skipped, _deps.user_dir, out.state_detail);
+            out.installing = (_installing_id == e.id);
+            out.needs_terms = _terms.needs_acceptance(e);
+            for(const auto& f : _failures)
+                if(f.id == e.id) { out.error_kind = f.kind; out.error_detail = f.detail; }
+            bool idle = _installing_id.empty() && _can_install_build();
+            out.can_install = idle && (out.state == r_plugin_state::not_installed || out.state == r_plugin_state::failed_check);
+            out.can_update = idle && out.state == r_plugin_state::needs_update;
+            bool removable = out.state == r_plugin_state::installed || out.state == r_plugin_state::needs_update ||
+                             out.state == r_plugin_state::failed_check;
+            out.can_remove = removable && _installing_id.empty() && _deps.can_remove && _deps.can_remove(_plugin_name(e));
+            out.can_undo = out.state == r_plugin_state::removal_pending;
+            if(out.state == r_plugin_state::needs_update)
+            {
+                if(out.needs_terms)
+                    out.update_blocked = "terms";
+                else if(_deps.asks_for_more && _deps.asks_for_more(e))
+                    out.update_blocked = "more";
+            }
+            if(out.state == r_plugin_state::removal_pending)
+                s.restart_needed = true;
+        }
+        s.entries.push_back(std::move(out));
+    }
+    return s;
+}
+
+// The plugin's files as the installer writes them: the plugin, its manifest and its signature.
+static vector<string> _plugin_files(const string& dir, const r_catalog_entry& e)
+{
+    auto path = _entry_path(dir, e);
+    return {path, plugin_manifest_path(path), plugin_signature_path(path)};
+}
+
+// Copies the plugin's files beside themselves as <file>.previous, before an update touches them. Returns whether
+// there was anything to keep.
+static bool _keep_previous(const vector<string>& files)
+{
+    bool any = false;
+    error_code ec;
+    for(const auto& f : files)
+    {
+        auto from = fs::u8path(f);
+        if(!fs::exists(from, ec))
+            continue;
+        fs::copy_file(from, fs::u8path(f + ".previous"), fs::copy_options::overwrite_existing, ec);
+        if(ec)
+            return false;
+        any = true;
+    }
+    return any;
+}
+
+static void _restore_previous(const vector<string>& files)
+{
+    error_code ec;
+    for(const auto& f : files)
+    {
+        auto prev = fs::u8path(f + ".previous");
+        if(fs::exists(prev, ec))
+            fs::rename(prev, fs::u8path(f), ec);
+    }
+}
+
+static void _drop_previous(const vector<string>& files)
+{
+    error_code ec;
+    for(const auto& f : files)
+        fs::remove(fs::u8path(f + ".previous"), ec);
+}
+
+bool r_plugin_store::_undo_locked(const r_catalog_entry& entry, string& why)
+{
+    auto path = _entry_path(_deps.user_dir, entry);
+    auto marker = fs::u8path(plugin_uninstall_marker_path(path));
+    error_code ec;
+    if(!fs::exists(marker, ec))
+    {
+        why = entry.name + " isn't set to be removed";
+        return false;
+    }
+    // What the removal remembered, before the mark goes: the plugin runs again as it was.
+    auto mark = read_uninstall_mark(path);
+    if(!fs::remove(marker, ec) || ec)
+    {
+        why = "could not take the removal mark back: " + ec.message();
+        return false;
+    }
+    auto name = _plugin_name(entry);
+    auto loaded = _deps.loaded ? _deps.loaded() : vector<string>();
+    if(_deps.set_enabled && find(loaded.begin(), loaded.end(), name) != loaded.end())
+        _deps.set_enabled(name, mark.was_enabled);
+    R_LOG_INFO("Removal of plugin %s undone", entry.id.c_str());
+    return true;
+}
+
+bool r_plugin_store::install(const string& id, uint32_t accepted_terms_version, string& why)
+{
+    lock_guard<mutex> g(_lock);
+    if(_load != r_store_load::ready)
+    {
+        why = "the plugin list isn't loaded";
+        return false;
+    }
+    const r_catalog_entry* entry = _fetched.catalog.find(id);
+    if(!entry)
+    {
+        why = "no plugin '" + id + "' is offered";
+        return false;
+    }
+    if(entry->type != r_catalog_entry_type::plugin)
+    {
+        why = entry->name + " isn't installed from here";
+        return false;
+    }
+    if(!_can_install_build())
+    {
+        why = "only a release build of revere, or a dev build with a release version, installs plugins";
+        return false;
+    }
+    if(!_installing_id.empty())
+    {
+        why = "another plugin is being installed";
+        return false;
+    }
+    string detail;
+    auto state = _state_of_locked(*entry, detail);
+    // Installing over a pending removal is undoing it, then updating if the plugin still needs it: never new files
+    // beside a mark that would delete them at the next start.
+    if(state == r_plugin_state::removal_pending)
+    {
+        if(!_undo_locked(*entry, why))
+            return false;
+        state = _state_of_locked(*entry, detail);
+        if(state == r_plugin_state::installed)
+            return true;   // it was only removal-pending: undone, running again
+    }
+    if(state == r_plugin_state::installed)
+    {
+        why = entry->name + " is already installed";
+        return false;
+    }
+    if(_terms.needs_acceptance(*entry))
+    {
+        // The version in front of the person must be this entry's current terms.
+        if(accepted_terms_version != entry->terms_version)
+        {
+            why = "the terms for " + entry->name + " (version " + to_string(entry->terms_version) + ") must be accepted first";
+            return false;
+        }
+        // Recorded before the install starts: an install that fails half-way still has its terms on record.
+        string terms_why;
+        if(!_terms.accept(entry->id, entry->terms_version, terms_why))
+        {
+            why = "could not record the terms acceptance: " + terms_why;
+            return false;
+        }
+        R_LOG_INFO("Terms version %u for plugin %s accepted", (unsigned)entry->terms_version, entry->id.c_str());
+    }
+
+    if(_install_thread.joinable())
+        _install_thread.join();   // the last install's thread, already done
+    _installing_id = entry->id;
+    _failures.erase(remove_if(_failures.begin(), _failures.end(), [&](const failure& f) { return f.id == entry->id; }), _failures.end());
+    _install_thread = std::thread(&r_plugin_store::_run_install, this, *entry, _fetched.release_version);
+    return true;
+}
+
+void r_plugin_store::_do_install(const r_catalog_entry& entry, const string& release_version, string& kind, string& detail)
+{
+    auto files = _plugin_files(_deps.user_dir, entry);
+    // A plugin that's found but not loaded keeps its old files until the new ones have installed and loaded: a bad
+    // update leaves it exactly as it was, skipped with its reason.
+    bool kept = _keep_previous(files);
+    try
+    {
+        R_LOG_INFO("Installing plugin %s into %s", entry.id.c_str(), _deps.user_dir.c_str());
+        auto r = _deps.install(entry, release_version, _deps.user_dir);
+        if(!r.ok())
+        {
+            kind = plugin_install_name(r.status);
+            detail = r.detail;
+        }
+        else
+        {
+            {
+                lock_guard<mutex> g(_lock);
+                _installed_release = r.release_version;
+            }
+            string why;
+            if(!_deps.load(r.path, why))
+            {
+                kind = "load_failed";
+                detail = why;
+            }
+        }
+    }
+    catch(const exception& e)
+    {
+        kind = "download_failed";
+        detail = e.what();
+    }
+    if(kept)
+    {
+        if(kind.empty())
+            _drop_previous(files);
+        else
+            _restore_previous(files);
+    }
+}
+
+void r_plugin_store::_run_install(r_catalog_entry entry, string release_version)
+{
+    string kind, detail;
+    _do_install(entry, release_version, kind, detail);
+    if(kind.empty())
+        R_LOG_INFO("Plugin %s installed and started", entry.id.c_str());
+    else
+        R_LOG_ERROR("Install of plugin %s failed (%s): %s", entry.id.c_str(), kind.c_str(), detail.c_str());
+
+    lock_guard<mutex> g(_lock);
+    if(!kind.empty())
+        _failures.push_back({entry.id, kind, detail});
+    _installing_id.clear();
+}
+
+bool r_plugin_store::remove(const string& id, string& why)
+{
+    lock_guard<mutex> g(_lock);
+    if(_load != r_store_load::ready)
+    {
+        why = "the plugin list isn't loaded";
+        return false;
+    }
+    const r_catalog_entry* entry = _fetched.catalog.find(id);
+    if(!entry || entry->type != r_catalog_entry_type::plugin)
+    {
+        why = "no plugin '" + id + "' is offered";
+        return false;
+    }
+    if(!_installing_id.empty())
+    {
+        why = "a plugin is being installed";
+        return false;
+    }
+    string detail;
+    auto state = _state_of_locked(*entry, detail);
+    if(state == r_plugin_state::removal_pending)
+        return true;   // already marked
+    if(state == r_plugin_state::not_installed)
+    {
+        why = entry->name + " isn't installed";
+        return false;
+    }
+    auto name = _plugin_name(*entry);
+    if(!_deps.can_remove || !_deps.can_remove(name))
+    {
+        why = entry->name + " can't be removed from here";
+        return false;
+    }
+    // The mark remembers whether it was enabled (undo puts that back) and where its data is (it goes at the next start).
+    r_uninstall_mark mark;
+    mark.was_enabled = _deps.is_enabled ? _deps.is_enabled(name) : true;
+    mark.data = entry->data;
+    if(!_deps.mark_remove(name, why, mark))
+        return false;
+    // Stopped now, not at the restart: a plugin that looks removed isn't left running for days.
+    if(state == r_plugin_state::installed && _deps.set_enabled)
+        _deps.set_enabled(name, false);
+    return true;
+}
+
+bool r_plugin_store::undo_remove(const string& id, string& why)
+{
+    lock_guard<mutex> g(_lock);
+    if(_load != r_store_load::ready)
+    {
+        why = "the plugin list isn't loaded";
+        return false;
+    }
+    const r_catalog_entry* entry = _fetched.catalog.find(id);
+    if(!entry || entry->type != r_catalog_entry_type::plugin)
+    {
+        why = "no plugin '" + id + "' is offered";
+        return false;
+    }
+    return _undo_locked(*entry, why);
+}
+
+vector<string> r_plugin_store::not_running() const
+{
+    vector<string> names;
+    for(const auto& sk : (_deps.skipped ? _deps.skipped() : vector<r_skipped_system_plugin>()))
+    {
+        if(sk.needs_update())
+            names.push_back(sk.name);
+    }
+    return names;
+}
+
+void r_plugin_store::auto_update()
+{
+    if(!_can_install_build() || !_deps.fetch_catalog)
+        return;
+    if(not_running().empty())
+        return;   // nothing needs updating: no request
+    lock_guard<mutex> g(_lock);
+    if(_auto_thread.joinable())
+        return;   // already running (it ends itself when there's nothing left to try)
+    _auto_thread = std::thread(&r_plugin_store::_run_auto_update, this);
+}
+
+void r_plugin_store::_run_auto_update()
+{
+    int64_t backoff = _deps.first_backoff_ms;
+    for(;;)
+    {
+        bool retry = false;   // a fetch or an install failed: another go after the backoff
+        r_catalog_fetch_result c;
+        try
+        {
+            R_LOG_INFO("A plugin needs updating; checking the plugin catalog");
+            c = _deps.fetch_catalog();
+        }
+        catch(const exception& e)
+        {
+            c.status = r_plugin_install::download_failed;
+            c.detail = e.what();
+        }
+        if(c.ok() && _deps.release_build && c.catalog.revere_version != _deps.revere_version)
+        {
+            c.status = r_plugin_install::check_failed;
+            c.detail = "the catalog is for release v" + c.catalog.revere_version + ", not this build's";
+        }
+        if(!c.ok())
+        {
+            R_LOG_INFO("No automatic plugin update yet (%s): %s", plugin_install_name(c.status), c.detail.c_str());
+            // Unavailable and not found are not worth retrying soon; only a failed fetch is.
+            retry = c.status == r_plugin_install::download_failed;
+        }
+        else
+        {
+            for(const auto& e : c.catalog.plugins)
+            {
+                if(e.type != r_catalog_entry_type::plugin)
+                    continue;
+                {
+                    lock_guard<mutex> g(_lock);
+                    if(_stop)
+                        return;
+                    string detail;
+                    // Only a plugin that's found but not loaded; never a new one, and never one marked for removal.
+                    if(_state_of_locked(e, detail) != r_plugin_state::needs_update)
+                        continue;
+                    // A changed terms version, or a new version that asks for more, waits for the person.
+                    if(_terms.needs_acceptance(e))
+                    {
+                        R_LOG_INFO("Plugin %s needs updating, but its terms changed: waiting for the Plugins page", e.id.c_str());
+                        continue;
+                    }
+                    if(_deps.asks_for_more && _deps.asks_for_more(e))
+                    {
+                        R_LOG_INFO("Plugin %s needs updating, but the new version asks for more: waiting for the Plugins page", e.id.c_str());
+                        continue;
+                    }
+                    if(!_installing_id.empty())
+                        continue;   // the person started one
+                    _installing_id = e.id;
+                    _failures.erase(remove_if(_failures.begin(), _failures.end(), [&](const failure& f) { return f.id == e.id; }), _failures.end());
+                }
+                // Loaded with the plugin's own enabled flag: one the person disabled stays disabled.
+                string kind, detail;
+                _do_install(e, c.release_version, kind, detail);
+                if(kind.empty())
+                    R_LOG_INFO("Plugin %s updated automatically to release v%s", e.id.c_str(), c.release_version.c_str());
+                else
+                    R_LOG_ERROR("Automatic update of plugin %s failed (%s): %s", e.id.c_str(), kind.c_str(), detail.c_str());
+                lock_guard<mutex> g(_lock);
+                if(kind.empty())
+                    _auto_updated.push_back(e.name + ", from release v" + c.release_version);
+                else
+                {
+                    _failures.push_back({e.id, kind, detail});
+                    retry = true;
+                }
+                _installing_id.clear();
+            }
+        }
+        if(!retry)
+            return;
+        // Waits, and wakes early only to stop: a failed fetch is retried with a backoff, never in a tight loop.
+        unique_lock<mutex> g(_lock);
+        if(_wake.wait_for(g, chrono::milliseconds(backoff), [this]() { return _stop; }))
+            return;
+        backoff = min(backoff * 2, _deps.max_backoff_ms);
+    }
+}

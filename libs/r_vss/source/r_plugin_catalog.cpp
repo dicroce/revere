@@ -193,9 +193,23 @@ r_plugin_catalog r_vss::parse_plugin_catalog(const string& json)
                 if(!_plain_file_name(name))
                     R_STHROW(r_invalid_argument_exception, ("Plugin catalog entry \"%s\": \"%s\" isn't a plain file name.", e.id.c_str(), name.c_str()));
             }
+            auto data = p.find("data");
+            if(data != p.end())
+            {
+                if(!data->is_array() || data->size() > 8)
+                    R_STHROW(r_invalid_argument_exception, ("Plugin catalog entry \"%s\": data isn't a list of up to 8 paths.", e.id.c_str()));
+                for(const auto& d : *data)
+                {
+                    if(!d.is_string() || !plugin_data_path_ok(d.get<string>()))
+                        R_STHROW(r_invalid_argument_exception, ("Plugin catalog entry \"%s\": data has a path that isn't under the data folder.", e.id.c_str()));
+                    e.data.push_back(d.get<string>());
+                }
+            }
         }
         else
         {
+            if(p.contains("data"))
+                R_STHROW(r_invalid_argument_exception, ("Plugin catalog link entry \"%s\" has data.", e.id.c_str()));
             e.url = str(p, "url");
             if(!_https(e.url))
                 R_STHROW(r_invalid_argument_exception, ("Plugin catalog entry \"%s\": url isn't an https url.", e.id.c_str()));
