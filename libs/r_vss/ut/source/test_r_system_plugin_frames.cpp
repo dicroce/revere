@@ -1,5 +1,6 @@
 #include "test_r_system_plugin_frames.h"
 #include "r_vss/r_system_plugin_host.h"
+#include "r_vss/r_plugin_states.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_vss/r_system_plugin.h"
 #include "r_vss/r_talk_manager.h"
@@ -73,10 +74,211 @@ void test_r_system_plugin_frames::test_a_plugin_gets_the_host_functions()
     host.set_frame_source(&feeds, _recording("cam1"));
     auto l = _lines(_top + "/frames.txt");
     RTF_ASSERT_EQUAL(l.size(), (size_t)1);
-    RTF_ASSERT(l[0] == "api version=5 size_ok=1");
+    RTF_ASSERT(l[0] == "api version=6 size_ok=1");
     // Once: a second call doesn't give them again.
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT_EQUAL(_lines(_top + "/frames.txt").size(), (size_t)1);
+}
+
+static string _cloud_name()
+{
+    return fs::path(TEST_FRAMES_CLOUD_PLUGIN).stem().string();
+}
+
+static void _add_plugin(const string& top, const char* path)
+{
+    fs::copy_file(path, fs::path(top) / "system_plugins" / fs::path(path).filename());
+}
+
+// set_plugin_state (host API version 6): a plugin's whole state, replaced on each change, with a version that moves only
+// when something did.
+void test_r_system_plugin_frames::test_a_plugin_publishes_its_state()
+{
+    r_frame_feeds feeds;
+    r_system_plugin_host host(_top);
+    host.set_frame_source(&feeds, _recording("cam1"));
+    const string guid = "com.revere.test.frames";
+
+    // Nothing yet: version 0, no plugins.
+    RTF_ASSERT(host.get_plugin_states_json() == "{\"plugins\":{},\"version\":0}");
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1,\"mode\":\"live\"}"));
+    RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)1);
+    // The same JSON written another way (key order, spacing): nothing changed, the version stays.
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{ \"mode\" : \"live\", \"v\" : 1 }"));
+    RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)1);
+    // A change moves it by one.
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1,\"mode\":\"off\"}"));
+    RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)2);
+    // Refused: not an object, not JSON, empty; the last state stays and the version doesn't move.
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:[1,2]"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:not json"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:"));
+    RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)2);
+    // Over 256 KB: refused too.
+    {
+        const string big = "{\"x\":\"" + string(r_plugin_states::MAX_STATE_BYTES, 'a') + "\"}";
+        r_plugin_states st;
+        RTF_ASSERT_EQUAL(st.set("g", big), -1);
+        RTF_ASSERT_EQUAL(st.version(), (int64_t)0);
+    }
+    RTF_ASSERT(host.get_plugin_states_json() == "{\"plugins\":{\"" + guid + "\":{\"mode\":\"off\",\"v\":1}},\"version\":2}");
+
+    auto l = _lines(_top + "/frames.txt");
+    RTF_ASSERT_EQUAL(l.size(), (size_t)7);
+    RTF_ASSERT(l[1] == "state r=0" && l[2] == "state r=0" && l[3] == "state r=0");
+    RTF_ASSERT(l[4] == "state r=-1" && l[5] == "state r=-1" && l[6] == "state r=-1");
+}
+
+// get_plugin_states through the C table: only the cloud plugin may read; the length, a cut, and no buffer.
+void test_r_system_plugin_frames::test_only_the_cloud_plugin_reads_the_states()
+{
+    _add_plugin(_top, TEST_FRAMES_CLOUD_PLUGIN);
+    r_frame_feeds feeds;
+    r_system_plugin_host host(_top);
+    host.set_frame_source(&feeds, _recording("cam1"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1}"));
+    const string expected = "{\"plugins\":{\"com.revere.test.frames\":{\"v\":1}},\"version\":1}";
+
+    RTF_ASSERT(host.run_plugin_action(_cloud_name(), "states:0"));
+    RTF_ASSERT(host.run_plugin_action(_cloud_name(), "states:10"));
+    RTF_ASSERT(host.run_plugin_action(_cloud_name(), "states:" + to_string(expected.size() + 1)));
+    // Another plugin gets nothing: -1, and its buffer is untouched.
+    RTF_ASSERT(host.run_plugin_action(_name(), "states:100"));
+
+    auto c = _lines(_top + "/cloud.txt");
+    RTF_ASSERT_EQUAL(c.size(), (size_t)4);
+    RTF_ASSERT(c[1] == "states n=" + to_string(expected.size()) + " guard=ok text=");
+    RTF_ASSERT(c[2] == "states n=" + to_string(expected.size()) + " guard=ok text=" + expected.substr(0, 9));
+    RTF_ASSERT(c[3] == "states n=" + to_string(expected.size()) + " guard=ok text=" + expected);
+    auto l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "states n=-1 guard=ok text=");
+}
+
+// plugin_action: queued for the UI's thread, by GUID; only the cloud plugin may ask; the answer says it was queued.
+void test_r_system_plugin_frames::test_a_plugin_action_is_queued_for_the_ui_thread()
+{
+    _add_plugin(_top, TEST_ACTION_PLUGIN);
+    _add_plugin(_top, TEST_NO_ACTION_PLUGIN);
+    _add_plugin(_top, TEST_FRAMES_CLOUD_PLUGIN);
+    r_frame_feeds feeds;
+    r_system_plugin_host host(_top);
+    host.set_frame_source(&feeds, _recording("cam1"));
+
+    const string act = "{\"action\":\"set_mode\",\"camera\":\"c1\"}";
+    // What the plugin is given: the action with "from": "remote" added, since it came this way.
+    const string got = "{\"action\":\"set_mode\",\"camera\":\"c1\",\"from\":\"remote\"}";
+    RTF_ASSERT(host.plugin_action("com.revere.test.action", act) == "{\"ok\":true}");
+    // Queued, not run: the plugin has not been called on this thread.
+    RTF_ASSERT(!fs::exists(_top + "/actions.txt"));
+    RTF_ASSERT_EQUAL(host.run_queued_plugin_actions(), (size_t)1);
+    // The plugin was given the action JSON as its string, once.
+    auto actions = _lines(_top + "/actions.txt");
+    RTF_ASSERT_EQUAL(actions.size(), (size_t)1);
+    RTF_ASSERT(actions[0] == got);
+    // No such plugin; one with no action function; an action that isn't a JSON object: nothing queued.
+    RTF_ASSERT(host.plugin_action("com.revere.test.nobody", act) == "{\"error\":\"no such plugin\",\"ok\":false}");
+    RTF_ASSERT(host.plugin_action("com.revere.test.no_action", act) == "{\"error\":\"the plugin takes no actions\",\"ok\":false}");
+    RTF_ASSERT(host.plugin_action("com.revere.test.action", "try_again") == "{\"error\":\"the action isn't a JSON object\",\"ok\":false}");
+    RTF_ASSERT(host.plugin_action("com.revere.test.action", "[1]") == "{\"error\":\"the action isn't a JSON object\",\"ok\":false}");
+    RTF_ASSERT_EQUAL(host.run_queued_plugin_actions(), (size_t)0);
+
+    // From the cloud plugin, through the C table: the result in its buffer, queued, run later on the UI's thread.
+    RTF_ASSERT(host.run_plugin_action(_cloud_name(), "act:com.revere.test.action:" + act));
+    RTF_ASSERT(host.run_plugin_action(_cloud_name(), "act:com.revere.test.nobody:" + act));
+    RTF_ASSERT(host.run_plugin_action(_cloud_name(), "act:com.revere.test.frames:" + act));
+    RTF_ASSERT_EQUAL(_lines(_top + "/actions.txt").size(), (size_t)1);          // not yet
+    RTF_ASSERT_EQUAL(host.run_queued_plugin_actions(), (size_t)2);
+    RTF_ASSERT_EQUAL(_lines(_top + "/actions.txt").size(), (size_t)2);
+    auto c = _lines(_top + "/cloud.txt");
+    RTF_ASSERT(c[1] == "act n=11 text={\"ok\":true}");
+    RTF_ASSERT(c[2] == "act n=37 text={\"error\":\"no such plugin\",\"ok\":false}");
+    RTF_ASSERT(c[3] == "act n=11 text={\"ok\":true}");
+    // The frames plugin was handed its action (it notes a JSON action).
+    auto l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "json action " + got);
+
+    // Any other plugin: not allowed, and nothing is queued.
+    RTF_ASSERT(host.run_plugin_action(_name(), "act:com.revere.test.action:" + act));
+    RTF_ASSERT_EQUAL(host.run_queued_plugin_actions(), (size_t)0);
+    l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "act n=34 text={\"error\":\"not allowed\",\"ok\":false}");
+    RTF_ASSERT_EQUAL(_lines(_top + "/actions.txt").size(), (size_t)2);
+}
+
+// An action that comes through plugin_action says it did: "from" is "remote", whatever the caller wrote there.
+void test_r_system_plugin_frames::test_an_action_through_plugin_action_says_it_came_from_remote()
+{
+    _add_plugin(_top, TEST_ACTION_PLUGIN);
+    r_frame_feeds feeds;
+    r_system_plugin_host host(_top);
+    host.set_frame_source(&feeds, _recording("cam1"));
+    // None, a lie ("local"), a null, an object, a number: all become "remote".
+    for(const string from : {string(""), string(",\"from\":\"local\""), string(",\"from\":null"), string(",\"from\":{\"x\":1}"), string(",\"from\":7")})
+        RTF_ASSERT(host.plugin_action("com.revere.test.action", "{\"set\":\"broker\",\"value\":\"x\"" + from + "}") == "{\"ok\":true}");
+    RTF_ASSERT_EQUAL(host.run_queued_plugin_actions(), (size_t)5);
+    auto a = _lines(_top + "/actions.txt");
+    RTF_ASSERT_EQUAL(a.size(), (size_t)5);
+    for(const auto& l : a)
+        RTF_ASSERT(l == "{\"from\":\"remote\",\"set\":\"broker\",\"value\":\"x\"}");
+    // A plugin's own panel button doesn't go through it, and sends no "from".
+    RTF_ASSERT(host.run_plugin_action("test_action_system_plugin", "{\"set\":\"broker\",\"value\":\"y\"}"));
+    a = _lines(_top + "/actions.txt");
+    RTF_ASSERT(a.back() == "{\"set\":\"broker\",\"value\":\"y\"}");
+}
+
+// The state call never calls back into the plugin: a plugin that holds its own lock while publishing, and whose enabled export
+// takes the same lock, can't deadlock the host.
+void test_r_system_plugin_frames::test_set_plugin_state_does_not_ask_the_plugin_whether_it_is_enabled()
+{
+    r_frame_feeds feeds;
+    r_system_plugin_host host(_top);
+    host.set_frame_source(&feeds, _recording("cam1"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "enabledcalls:reset"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1}"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":2}"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "enabledcalls:count"));
+    auto l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "enabledcalls 0");
+    // And enabling and disabling it from the host still moves what it may say.
+    host.set_plugin_enabled(_name(), false);
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":3}"));
+    l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "state r=-1");
+    host.set_plugin_enabled(_name(), true);
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":4}"));
+    l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "state r=0");
+}
+
+// A plugin that is disabled or stopped has no state: it is dropped (the version rises), a disabled plugin can't set one,
+// and enabling it lets it again.
+void test_r_system_plugin_frames::test_a_disabled_or_stopped_plugin_has_no_state()
+{
+    r_frame_feeds feeds;
+    r_system_plugin_host host(_top);
+    host.set_frame_source(&feeds, _recording("cam1"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1}"));
+    RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)1);
+
+    host.set_plugin_enabled(_name(), false);
+    RTF_ASSERT(host.get_plugin_states_json() == "{\"plugins\":{},\"version\":2}");
+    // Disabled: its state is refused.
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":2}"));
+    RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)2);
+    // Enabled again: it may.
+    host.set_plugin_enabled(_name(), true);
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":2}"));
+    RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)3);
+    RTF_ASSERT(host.get_plugin_states_json() == "{\"plugins\":{\"com.revere.test.frames\":{\"v\":2}},\"version\":3}");
+
+    // Stopped (as when the host is going): dropped again, and it can't set one meanwhile.
+    host.stop_all();
+    RTF_ASSERT(host.get_plugin_states_json() == "{\"plugins\":{},\"version\":4}");
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":3}"));
+    RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)4);
+
+    auto l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l[1] == "state r=0" && l[2] == "state r=-1" && l[3] == "state r=0" && l[4] == "state r=-1");
 }
 
 void test_r_system_plugin_frames::test_a_plugin_reads_a_cameras_frames()
@@ -335,7 +537,7 @@ void test_r_system_plugin_frames::test_a_plugin_talks_through_the_host()
         RTF_ASSERT(host.run_plugin_action(_name(), "talkopen:door"));
         RTF_ASSERT(host.run_plugin_action(_name(), "talkpush:1"));
         auto l = _lines(_top + "/frames.txt");
-        vector<string> want = {"api version=5 size_ok=1", "talkcap 0", "talkcap -1", "talkopen err=" + to_string(R_TALK_UNSUPPORTED),
+        vector<string> want = {"api version=6 size_ok=1", "talkcap 0", "talkcap -1", "talkopen err=" + to_string(R_TALK_UNSUPPORTED),
                                "talkopen ok", "talkpush 0"};
         RTF_ASSERT(l == want);
 

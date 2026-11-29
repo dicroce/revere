@@ -5,6 +5,7 @@
 #include "r_vss/r_system_plugin.h"
 #include "r_vss/r_plugin_notifier.h"
 #include "r_vss/r_plugin_manifest.h"
+#include "r_vss/r_plugin_states.h"
 #include "r_utils/r_dynamic_library.h"
 #include "r_utils/r_macro.h"
 
@@ -212,6 +213,16 @@ public:
     // before set_frame_source(). stop_all() closes the talks a plugin left open.
     R_API void set_talk_manager(r_talk_manager* talk);
 
+    // What plugins have said about themselves (set_plugin_state, host API version 6), as get_plugin_states() gives it:
+    // {"version", "plugins": {"<GUID>": <state>}}. The version rises with every change.
+    R_API std::string get_plugin_states_json() const { return _states.json(); }
+    R_API int64_t plugin_states_version() const { return _states.version(); }
+
+    // Queues an action for the loaded plugin with this GUID (queue_plugin_action: it runs on the UI's thread, as its
+    // panel's button does); the result is {"ok": true} once queued, or {"ok": false, "error": "..."} when it could not be
+    // (the host API's plugin_action).
+    R_API std::string plugin_action(const std::string& plugin_guid, const std::string& action_json);
+
 private:
     struct plugin_info;
     std::string _uninstallable_path(const std::string& plugin_name) const;
@@ -224,6 +235,12 @@ private:
     plugin_info* _find(const std::string& plugin_name);
 
     void _dispatch_detection(const r_detection& det, int64_t posted_at_ms);
+    bool _may_publish_state(const std::string& guid);
+    // Whether the plugin is on, as the host last knew it (read when it loaded, and kept by set_plugin_enabled), so that a
+    // plugin's own set_plugin_state call never calls back into the plugin.
+    void _note_enabled(const std::string& guid, bool enabled);
+    std::mutex _enabled_lock;
+    std::map<std::string, bool> _enabled_by_guid;
     void _on_api_result(const char* name, const char* json);
     static void _api_result_bridge(const char* result_type, const char* json, void* user_data);
     struct frame_api;
@@ -288,6 +305,7 @@ private:
     r_frame_feeds* _feeds {nullptr};
     r_talk_manager* _talk {nullptr};
     std::function<bool(const std::string&)> _camera_recording;
+    r_plugin_states _states;
 };
 
 }

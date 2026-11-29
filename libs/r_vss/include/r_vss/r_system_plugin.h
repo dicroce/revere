@@ -183,11 +183,10 @@ R_API void system_plugin_action(r_system_plugin_handle plugin, const char* actio
 
 // The table's version is also what a plugin reads of the host's status lines: 4 and up draws a list line (see
 // system_plugin_action's lines above). The table itself gained nothing in 4, so a version is a floor and not a promise
-// of the fields: a plugin reads a field only after checking that struct_size covers it (the version 3 fields, which come
-// with the plugin state in their own change, are the case). That keeps this change and that one independent of the
-// order they land in.
+// of the fields: a plugin reads a field only after checking that struct_size covers it.
 // 5 adds talking to cameras (talk_capable, talk_open, talk_push, talk_close), at the table's end.
-#define R_SYSTEM_PLUGIN_HOST_API_VERSION 5
+// 6 adds what plugins say about themselves (set_plugin_state, get_plugin_states, plugin_action), after those.
+#define R_SYSTEM_PLUGIN_HOST_API_VERSION 6
 
 typedef struct r_frame_subscription* r_frame_subscription_handle;
 
@@ -287,6 +286,34 @@ typedef struct r_system_plugin_host_api
     // Ends the talk and frees its handle; its backchannel is torn down at once. Every talk_open that returned a
     // handle needs one, ended or not.
     void (*talk_close)(void* host, r_talk_handle talk);
+
+    // Version 6: what plugins say about themselves, for screens beyond revere's own panel (the cloud's app and portal). A
+    // plugin calls these only when version >= 6 and struct_size covers them.
+    //
+    // set_plugin_state: the plugin hands revere its whole state, a JSON object, on every change; it replaces the last
+    // one. Returns 0, or -1 when the text isn't a JSON object or is over 256 KB (the last state then stays). The same
+    // state again (the same JSON, however written) changes nothing, so a plugin may call it on every change. It
+    // never holds anything secret: a state is shown on other screens and sent to the cloud.
+    int (*set_plugin_state)(void* host, const char* state_json);
+
+    // get_plugin_states: every plugin's state, as {"version": 41, "plugins": {"<plugin GUID>": <state>}}, copied
+    // snprintf-style (the full length is returned; capacity or more means it was cut; no buffer asks the length). The
+    // version rises by one with every change of any plugin's state, so a reader that wants to know whether anything
+    // changed reads the version. Only the cloud plugin (GUID com.revere.cloud) may call it; any other plugin gets -1. A
+    // plugin's state is dropped, and the version rises, when the plugin is disabled, stopped or unloaded; and
+    // set_plugin_state from a disabled plugin returns -1.
+    int (*get_plugin_states)(void* host, char* buf, size_t capacity);
+
+    // plugin_action: asks for an action on the plugin with this GUID, as a button in its panel does. The action is a
+    // JSON object, handed to the plugin's system_plugin_action as its string, which is only ever called on the UI's
+    // thread: the action is queued for it, and the result, copied snprintf-style, says only that it was queued:
+    // {"ok": true}, or {"ok": false, "error": "..."} (no such plugin, it takes no actions, the action isn't a JSON object,
+    // it could not be queued, or "not allowed"). It never waits for the action, and never calls the plugin on the
+    // caller's thread. The action the plugin gets has "from": "remote" in it, set by the host over anything the caller
+    // wrote there, so a plugin can tell a change that came this way from one made on the recorder's own screen (a button
+    // in its panel sends no "from"): a setting that is only for the recorder's own screen is the plugin's to refuse. Returns the result's full length, or negative when it can't say. Only the cloud plugin
+    // (com.revere.cloud) may call it; any other gets {"ok": false, "error": "not allowed"}.
+    int (*plugin_action)(void* host, const char* plugin_guid, const char* action_json, char* result, size_t capacity);
 } r_system_plugin_host_api;
 
 // Optional: the host calls this once after load_system_plugin, before start, with the
