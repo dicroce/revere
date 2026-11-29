@@ -1,6 +1,7 @@
 #include "test_r_plugin_store.h"
 #include "r_vss/r_plugin_store.h"
 #include "r_utils/r_file.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
