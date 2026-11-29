@@ -507,7 +507,7 @@ jobs:
 
   # Signs the cloud plugin's manifest (project-planning docs/IN_APP_PLUGIN_INSTALL.md,
   # section 2a). The only job that sees the signing key: it runs in the protected
-  # `release` environment (v* tags only, after an approval from Tony or Scott),
+  # `release` environment (v* tags only, after an approval from a maintainer),
   # checks out no code, runs no repo scripts, installs nothing, and uses only
   # GitHub's own actions. Shell tracing (set -x) stays off here.
   sign:
