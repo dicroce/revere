@@ -1237,6 +1237,8 @@ void test_r_utils::test_ssl_socket_reused_object_refuses_a_bad_certificate_after
     bad.worker.join();
     RTF_ASSERT(threw);
     RTF_ASSERT(!valid_after);
+}
+
 // A server that accepts the connection and never says a word: the TLS handshake gives up after the I/O timeout (a bit
 // more, for the wait that was running), throws, and leaves the socket closed, instead of retrying for ever.
 void test_r_utils::test_ssl_socket_handshake_times_out_against_a_silent_server()
@@ -1278,6 +1280,58 @@ void test_r_utils::test_ssl_socket_handshake_times_out_against_a_silent_server()
     RTF_ASSERT(threw);
     RTF_ASSERT(!valid_after);
     RTF_ASSERT(elapsed >= 900);     // it did wait for the timeout
+    RTF_ASSERT(elapsed < 3500);
+}
+
+// A server that never goes quiet for the whole I/O timeout: it sends the start of a long TLS record and then a byte
+// every 150 ms. Each wait ends with data, so nothing times out by itself, and mbedtls stays inside one call waiting for
+// the rest of the record: the handshake's own deadline has to end it, from the read.
+void test_r_utils::test_ssl_socket_handshake_times_out_against_a_trickling_server()
+{
+    using namespace std::chrono;
+
+    int port = 0;
+    r_raw_socket listener;
+    for(int i = 0; i < 10 && port == 0; ++i)
+    {
+        int p = RTF_NEXT_PORT();
+        try { listener.bind(p, "127.0.0.1"); port = p; } catch(...) {}
+    }
+    RTF_ASSERT(port != 0);
+    listener.listen();
+
+    atomic<bool> done{false};
+    thread server([&]() {
+        try
+        {
+            auto held = listener.accept();
+            // A handshake record (type 22, version 3.3) 16 KB long: its header, then its body one byte at a time.
+            const unsigned char header[5] = {22, 3, 3, 0x40, 0x00};
+            held.send(header, sizeof(header));
+            const unsigned char one = 0x01;
+            for(int i = 0; i < 100 && !done; ++i)     // up to 15 s
+            {
+                if(held.send(&one, 1) <= 0)
+                    break;
+                this_thread::sleep_for(milliseconds(150));
+            }
+        }
+        catch(...) {}
+    });
+
+    r_ssl_socket client(false);
+    client.set_io_timeout(1000);
+    auto start = steady_clock::now();
+    bool threw = false;
+    try { client.connect("127.0.0.1", port); }
+    catch(const std::exception&) { threw = true; }
+    auto elapsed = duration_cast<milliseconds>(steady_clock::now() - start).count();
+    const bool valid_after = client.valid();
+
+    done = true;
+    server.join();
+    RTF_ASSERT(threw);
+    RTF_ASSERT(!valid_after);
     RTF_ASSERT(elapsed < 3500);
 }
 
