@@ -9,6 +9,7 @@
 //   wake                            a thread waits in next_frame; unsubscribe from here; its result
 //   stale                           unsubscribe, then next_frame on the old handle
 //   race:<camera>:<threads>:<each>  threads subscribe at once, each <each> times; how many got feeds
+//   enabledcalls:reset|count        how many times the host asked system_plugin_enabled
 //   state:<json>                    set_plugin_state with the rest of the line; its result
 //   states:<capacity>               get_plugin_states into a buffer of that many bytes (0: no buffer); its result and text
 //   act:<guid>:<json>               plugin_action on that plugin, into a 200 byte buffer; its result and text
@@ -94,8 +95,13 @@ R_API void destroy_system_plugin(r_system_plugin_handle h)
     delete static_cast<test_plugin*>(h);
 }
 
+// How many times the host asked whether it's enabled (enabledcalls:count), so a test can tell it never does so from inside a
+// call of the plugin's own (set_plugin_state).
+static std::atomic<int> g_enabled_calls{0};
+
 R_API bool system_plugin_enabled(r_system_plugin_handle h)
 {
+    ++g_enabled_calls;
     return static_cast<test_plugin*>(h)->enabled;
 }
 
@@ -286,6 +292,13 @@ R_API void system_plugin_action(r_system_plugin_handle h, const char* action)
     }
     else if(cmd == "talkcap")
         note(p, "talkcap " + std::to_string(p->api->talk_capable(p->api->host, field(a, 1).c_str())));
+    else if(cmd == "enabledcalls")
+    {
+        if(field(a, 1) == "reset")
+            g_enabled_calls = 0;
+        else
+            note(p, "enabledcalls " + std::to_string(g_enabled_calls.load()));
+    }
     else if(cmd == "state")
     {
         if(p->api->version < 6 || p->api->struct_size < sizeof(r_system_plugin_host_api) || !p->api->set_plugin_state)

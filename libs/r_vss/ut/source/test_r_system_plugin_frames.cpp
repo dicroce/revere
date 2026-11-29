@@ -165,6 +165,8 @@ void test_r_system_plugin_frames::test_a_plugin_action_is_queued_for_the_ui_thre
     host.set_frame_source(&feeds, _recording("cam1"));
 
     const string act = "{\"action\":\"set_mode\",\"camera\":\"c1\"}";
+    // What the plugin is given: the action with "from": "remote" added, since it came this way.
+    const string got = "{\"action\":\"set_mode\",\"camera\":\"c1\",\"from\":\"remote\"}";
     RTF_ASSERT(host.plugin_action("com.revere.test.action", act) == "{\"ok\":true}");
     // Queued, not run: the plugin has not been called on this thread.
     RTF_ASSERT(!fs::exists(_top + "/actions.txt"));
@@ -172,7 +174,7 @@ void test_r_system_plugin_frames::test_a_plugin_action_is_queued_for_the_ui_thre
     // The plugin was given the action JSON as its string, once.
     auto actions = _lines(_top + "/actions.txt");
     RTF_ASSERT_EQUAL(actions.size(), (size_t)1);
-    RTF_ASSERT(actions[0] == act);
+    RTF_ASSERT(actions[0] == got);
     // No such plugin; one with no action function; an action that isn't a JSON object: nothing queued.
     RTF_ASSERT(host.plugin_action("com.revere.test.nobody", act) == "{\"error\":\"no such plugin\",\"ok\":false}");
     RTF_ASSERT(host.plugin_action("com.revere.test.no_action", act) == "{\"error\":\"the plugin takes no actions\",\"ok\":false}");
@@ -193,7 +195,7 @@ void test_r_system_plugin_frames::test_a_plugin_action_is_queued_for_the_ui_thre
     RTF_ASSERT(c[3] == "act n=11 text={\"ok\":true}");
     // The frames plugin was handed its action (it notes a JSON action).
     auto l = _lines(_top + "/frames.txt");
-    RTF_ASSERT(l.back() == "json action " + act);
+    RTF_ASSERT(l.back() == "json action " + got);
 
     // Any other plugin: not allowed, and nothing is queued.
     RTF_ASSERT(host.run_plugin_action(_name(), "act:com.revere.test.action:" + act));
@@ -201,6 +203,51 @@ void test_r_system_plugin_frames::test_a_plugin_action_is_queued_for_the_ui_thre
     l = _lines(_top + "/frames.txt");
     RTF_ASSERT(l.back() == "act n=34 text={\"error\":\"not allowed\",\"ok\":false}");
     RTF_ASSERT_EQUAL(_lines(_top + "/actions.txt").size(), (size_t)2);
+}
+
+// An action that comes through plugin_action says it did: "from" is "remote", whatever the caller wrote there.
+void test_r_system_plugin_frames::test_an_action_through_plugin_action_says_it_came_from_remote()
+{
+    _add_plugin(_top, TEST_ACTION_PLUGIN);
+    r_frame_feeds feeds;
+    r_system_plugin_host host(_top);
+    host.set_frame_source(&feeds, _recording("cam1"));
+    // None, a lie ("local"), a null, an object, a number: all become "remote".
+    for(const string from : {string(""), string(",\"from\":\"local\""), string(",\"from\":null"), string(",\"from\":{\"x\":1}"), string(",\"from\":7")})
+        RTF_ASSERT(host.plugin_action("com.revere.test.action", "{\"set\":\"broker\",\"value\":\"x\"" + from + "}") == "{\"ok\":true}");
+    RTF_ASSERT_EQUAL(host.run_queued_plugin_actions(), (size_t)5);
+    auto a = _lines(_top + "/actions.txt");
+    RTF_ASSERT_EQUAL(a.size(), (size_t)5);
+    for(const auto& l : a)
+        RTF_ASSERT(l == "{\"from\":\"remote\",\"set\":\"broker\",\"value\":\"x\"}");
+    // A plugin's own panel button doesn't go through it, and sends no "from".
+    RTF_ASSERT(host.run_plugin_action("test_action_system_plugin", "{\"set\":\"broker\",\"value\":\"y\"}"));
+    a = _lines(_top + "/actions.txt");
+    RTF_ASSERT(a.back() == "{\"set\":\"broker\",\"value\":\"y\"}");
+}
+
+// The state call never calls back into the plugin: a plugin that holds its own lock while publishing, and whose enabled export
+// takes the same lock, can't deadlock the host.
+void test_r_system_plugin_frames::test_set_plugin_state_does_not_ask_the_plugin_whether_it_is_enabled()
+{
+    r_frame_feeds feeds;
+    r_system_plugin_host host(_top);
+    host.set_frame_source(&feeds, _recording("cam1"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "enabledcalls:reset"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1}"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":2}"));
+    RTF_ASSERT(host.run_plugin_action(_name(), "enabledcalls:count"));
+    auto l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "enabledcalls 0");
+    // And enabling and disabling it from the host still moves what it may say.
+    host.set_plugin_enabled(_name(), false);
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":3}"));
+    l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "state r=-1");
+    host.set_plugin_enabled(_name(), true);
+    RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":4}"));
+    l = _lines(_top + "/frames.txt");
+    RTF_ASSERT(l.back() == "state r=0");
 }
 
 // A plugin that is disabled or stopped has no state: it is dropped (the version rises), a disabled plugin can't set one,

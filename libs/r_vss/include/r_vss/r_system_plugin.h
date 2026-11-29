@@ -309,7 +309,9 @@ typedef struct r_system_plugin_host_api
     // thread: the action is queued for it, and the result, copied snprintf-style, says only that it was queued:
     // {"ok": true}, or {"ok": false, "error": "..."} (no such plugin, it takes no actions, the action isn't a JSON object,
     // it could not be queued, or "not allowed"). It never waits for the action, and never calls the plugin on the
-    // caller's thread. Returns the result's full length, or negative when it can't say. Only the cloud plugin
+    // caller's thread. The action the plugin gets has "from": "remote" in it, set by the host over anything the caller
+    // wrote there, so a plugin can tell a change that came this way from one made on the recorder's own screen (a button
+    // in its panel sends no "from"): a setting that is only for the recorder's own screen is the plugin's to refuse. Returns the result's full length, or negative when it can't say. Only the cloud plugin
     // (com.revere.cloud) may call it; any other gets {"ok": false, "error": "not allowed"}.
     int (*plugin_action)(void* host, const char* plugin_guid, const char* action_json, char* result, size_t capacity);
 } r_system_plugin_host_api;

@@ -659,6 +659,20 @@ bool r_system_plugin_host::_load(const std::string& path, std::string& why)
             plugin_guid,
             plugin_version
         };
+        // Read once here, on the host's own thread, so a plugin's set_plugin_state never has to ask it (_may_publish_state).
+        try
+        {
+            _note_enabled(plugin_guid, enabled_func(plugin_handle));
+        }
+        catch(const std::exception&)
+        {
+            _note_enabled(plugin_guid, false);
+        }
+        // The plugin that may read every plugin's state and ask for actions is picked by the GUID it gives. A build that
+        // requires signed plugins only loads what its keys signed, so only the cloud's can give it; one that doesn't would
+        // take any plugin's word.
+        if(plugin_guid == PLUGIN_STATES_READER_GUID && !_require_signed)
+            R_LOG_WARNING("System plugin %s claims the GUID that may read every plugin's state and run actions on them, and this build doesn't require signed plugins: nothing checks that it is the cloud's.", plugin_name.c_str());
         p.set_host_api_func = set_host_api_func;
         p.post_motion_func = post_motion_func;
         p.camera_state_func = camera_state_func;
@@ -1006,6 +1020,7 @@ void r_system_plugin_host::set_plugin_enabled(const std::string& plugin_name, bo
         {
             p->set_enabled_func(p->plugin_handle, enabled);
             R_LOG_INFO("Set plugin %s enabled=%s", plugin_name.c_str(), enabled ? "true" : "false");
+            _note_enabled(p->guid, enabled);
             // Disabled, it has nothing to say: what it said before is gone from the states (and the version moves).
             if(!enabled)
                 _states.remove(p->guid);
@@ -1017,7 +1032,14 @@ void r_system_plugin_host::set_plugin_enabled(const std::string& plugin_name, bo
     }
 }
 
-// Whether the plugin with this GUID may have a state: it is loaded and enabled, and the host isn't stopping.
+void r_system_plugin_host::_note_enabled(const std::string& guid, bool enabled)
+{
+    std::lock_guard<std::mutex> g(_enabled_lock);
+    _enabled_by_guid[guid] = enabled;
+}
+
+// Whether the plugin with this GUID may have a state: it is loaded and on, and the host isn't stopping. It never calls the
+// plugin: this runs inside the plugin's own set_plugin_state, which may hold a lock its enabled export takes.
 bool r_system_plugin_host::_may_publish_state(const std::string& guid)
 {
     {
@@ -1025,19 +1047,9 @@ bool r_system_plugin_host::_may_publish_state(const std::string& guid)
         if(!_dispatch_open)
             return false;
     }
-    for(auto p : _snapshot())
-        if(p->guid == guid)
-        {
-            try
-            {
-                return p->plugin_handle && (!p->enabled_func || p->enabled_func(p->plugin_handle));
-            }
-            catch(const std::exception&)
-            {
-                return false;
-            }
-        }
-    return false;
+    std::lock_guard<std::mutex> g(_enabled_lock);
+    auto it = _enabled_by_guid.find(guid);
+    return it != _enabled_by_guid.end() && it->second;
 }
 
 bool r_system_plugin_host::run_plugin_action(const std::string& plugin_name, const std::string& action)
@@ -1089,11 +1101,17 @@ std::string r_system_plugin_host::plugin_action(const std::string& plugin_guid, 
         nlohmann::json j = {{"ok", false}, {"error", why}};
         return j.dump();
     };
-    // The action is a JSON object ({"set": ..., "value": ...}), as the contract has it.
+    // The action is a JSON object ({"set": ..., "value": ...}), as the contract has it. It comes through this call from the
+    // cloud, not from the plugin's own panel, and says so: "from" is "remote", whatever the caller put there, so a plugin can
+    // tell it from a button and keep what's only for the recorder's own screen to itself.
+    std::string action;
     try
     {
-        if(!nlohmann::json::parse(action_json).is_object())
+        auto j = nlohmann::json::parse(action_json);
+        if(!j.is_object())
             return fail("the action isn't a JSON object");
+        j["from"] = "remote";
+        action = j.dump();
     }
     catch(const std::exception&)
     {
@@ -1113,7 +1131,7 @@ std::string r_system_plugin_host::plugin_action(const std::string& plugin_guid, 
         return fail("no such plugin");
     if(!has_action)
         return fail("the plugin takes no actions");
-    if(!queue_plugin_action(name, action_json))
+    if(!queue_plugin_action(name, action))
         return fail("the action could not be queued");
     return "{\"ok\":true}";
 }

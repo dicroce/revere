@@ -236,6 +236,11 @@ private:
 
     void _dispatch_detection(const r_detection& det, int64_t posted_at_ms);
     bool _may_publish_state(const std::string& guid);
+    // Whether the plugin is on, as the host last knew it (read when it loaded, and kept by set_plugin_enabled), so that a
+    // plugin's own set_plugin_state call never calls back into the plugin.
+    void _note_enabled(const std::string& guid, bool enabled);
+    std::mutex _enabled_lock;
+    std::map<std::string, bool> _enabled_by_guid;
     void _on_api_result(const char* name, const char* json);
     static void _api_result_bridge(const char* result_type, const char* json, void* user_data);
     struct frame_api;
