@@ -202,6 +202,10 @@ void test_r_plugin_setup::test_parse_rejects()
     RTF_ASSERT(_malformed(one(R"({"id": "a", "scope": "plugin", "type": "text", "name": "A", "max": 4097})")));
     RTF_ASSERT(_malformed(one(R"({"id": "a", "scope": "plugin", "type": "text", "name": "A", "max": -1})")));
     RTF_ASSERT(_malformed(one(R"({"id": "a", "scope": "plugin", "type": "text", "name": "A", "pattern": "("})")));
+    // A pattern keeps its values short: max at most 256 with one.
+    RTF_ASSERT(_malformed(one(R"({"id": "a", "scope": "plugin", "type": "text", "name": "A", "pattern": "[a-z]*", "max": 257})")));
+    RTF_ASSERT(!_malformed(one(R"({"id": "a", "scope": "plugin", "type": "text", "name": "A", "pattern": "[a-z]*", "max": 256})")));
+    RTF_ASSERT(!_malformed(one(R"({"id": "a", "scope": "plugin", "type": "text", "name": "A", "max": 4096})")));
     RTF_ASSERT(_malformed(one(R"({"id": "a", "scope": "plugin", "type": "text", "name": "A", "format": "email"})")));
     RTF_ASSERT(_malformed(one(R"({"id": "a", "scope": "plugin", "type": "number", "name": "A", "min": 5, "max": 1})")));
     RTF_ASSERT(_malformed(one(R"({"id": "a", "scope": "plugin", "type": "number", "name": "A", "step": 0})")));
@@ -528,7 +532,17 @@ void test_r_plugin_setup::test_change_text_formats()
     RTF_ASSERT(!url("https://h.example/in?a=1&API_KEY=abc"));
     RTF_ASSERT(!url("https://h.example/in?password=abc"));
     RTF_ASSERT(!url("https://h.example/in?x=1&sig=abc#top"));
-    RTF_ASSERT(url("https://h.example/in#token=abc"));    // a fragment isn't a query
+    RTF_ASSERT(url("https://h.example/in#section-2"));
+    RTF_ASSERT(url("https://h.example/in?camera=front#top"));
+    // After the #, as an OAuth answer puts it, too; and however it's percent-encoded, or split by ";".
+    RTF_ASSERT(!url("https://h.example/in#access_token=abc"));
+    RTF_ASSERT(!url("https://h.example/in#a=1&token=abc"));
+    RTF_ASSERT(!url("https://h.example/in?%74oken=abc"));
+    RTF_ASSERT(!url("https://h.example/in?%2574oken=abc"));
+    RTF_ASSERT(!url("https://h.example/in?a=1;api%5Fkey=abc"));
+    RTF_ASSERT(url("https://h.example/in?camera=%46ront"));   // a decoded value is a value, not a key
+    RTF_ASSERT(url("https://h.example/in?q=%"));               // a stray % is kept as it is
+    RTF_ASSERT(_check(R"({"set": "broker", "value": "https://h.example/in#access_token=abc"})").error.find("after its #") != string::npos);
 
     auto other = parse_plugin_setup("1.0", R"({"settings": [
         {"id": "h", "scope": "plugin", "type": "text", "format": "host", "name": "Host"},
@@ -692,6 +706,26 @@ void test_r_plugin_setup::test_errors_never_hold_the_value()
         RTF_ASSERT(c.log_text().find(v) == string::npos);
         RTF_ASSERT(c.message.empty());
     }
+    // An undeclared key or id that was sent is quoted cut to 64 bytes, without control characters.
+    const string long_id(200, 'x');
+    for(auto change : {R"({"set": ")" + long_id + R"(", "value": 1})", R"({"do": ")" + long_id + R"("})",
+                       R"({"set": "snapshots", "value": true, ")" + long_id + R"(": 1})",
+                       R"({"add": "hooks", "value": {")" + long_id + R"(": 1}})"})
+    {
+        auto c = _check(change);
+        RTF_ASSERT(!c.ok);
+        RTF_ASSERT(c.error.find(string(64, 'x') + "...") != string::npos);
+        RTF_ASSERT(c.error.find(string(65, 'x')) == string::npos);
+        RTF_ASSERT(c.error.size() < 160);
+    }
+    auto ctl = _check(R"({"set": "a\nb\u0007c", "value": 1})");
+    RTF_ASSERT(!ctl.ok);
+    RTF_ASSERT(ctl.error.find("\"abc\"") != string::npos);
+    RTF_ASSERT(ctl.error.find('\n') == string::npos);
+    // A cut never splits a character: 63 x and an e-acute (two bytes) is kept whole, then cut.
+    auto utf = _check("{\"set\": \"" + string(63, 'x') + "\xc3\xa9yyyy\", \"value\": 1}");
+    RTF_ASSERT(utf.error.find(string(63, 'x') + "\xc3\xa9...") != string::npos);
+
     // An accepted one's log text has no value either; only its message, for the plugin, does.
     auto ok = _check(R"({"edit": "hooks", "item": "hook-1", "value": {"secret": "Zq9Kx7Wv"}})");
     RTF_ASSERT(ok.ok);

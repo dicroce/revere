@@ -34,9 +34,11 @@ namespace r_vss
 //             "multiple": true makes the value an array of option values (none, one or several, no repeats, at
 //             most "max", which defaults to the number of options). An empty array means none.
 //   "text":   "max" characters (default 256, at most 4096), an optional "pattern" (an ECMAScript regex the whole
-//             value must match) and an optional "format": "url" (scheme://host[:port][/...], refused with a login
-//             in it or a query key that looks like a token or a password), "host" (a name or an IP address) or
-//             "address" (a host and an optional port).
+//             value must match; keep it simple, as std::regex backtracks, and with one "max" is at most 256) and an
+//             optional "format": "url" (scheme://host[:port][/...], refused with a login in it, or a key in its
+//             query or after its # that looks like a token or a password, however it's percent-encoded; a token in
+//             the path can't be told from a path, so an address that holds one is a secret), "host" (a name or an
+//             IP address) or "address" (a host and an optional port).
 //   "secret": as text, but write-only: the value is never shown, kept in state or logged. Its value in a change
 //             is a string, or null to clear it.
 //   "number": optional "min", "max" and "step" (a value is min, or 0 without one, plus a whole number of steps).
@@ -176,7 +178,10 @@ struct r_setup_change
 // a camera's and only then, and the camera is one revere has; it isn't from the cloud when the setting, action
 // or field says "remote": false; and the value has the declared type and limits, and for a choice is among the
 // options now (the declared ones, or the state's). An item to edit or remove is one the state lists, and an add
-// doesn't take a group past its max.
+// doesn't take a group past its max. A remove from the cloud is checked against the group's "remote" only: taking
+// an item away sends nothing anywhere new, and its fields' "remote": false still keeps the cloud from adding one or
+// changing where one points. A reason may quote an undeclared key or id that was sent, cut to 64 bytes and without
+// control characters.
 R_API r_setup_change check_setup_change(const r_plugin_setup& setup, const std::string& change_json, const r_setup_context& context);
 
 }
