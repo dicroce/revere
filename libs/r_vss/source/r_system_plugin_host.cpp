@@ -893,7 +893,12 @@ bool r_vss::plugin_data_path_ok(const std::string& path, const std::string& plug
     if (bare.compare(0, 7, "revere_") == 0 && bare.size() > 7)
         bare = bare.substr(7);
     const auto first = _lower(names[0]);
-    if (first == id || first == bare)
+    // Revere's own top-level names are never a plugin's folder, whatever its id strips to ("revere_config" is "config").
+    static const char* const reserved[] = {"config", "system_plugins", "video", "logs", "secret", "entitlements", "exports"};
+    bool first_reserved = false;
+    for (const auto* r : reserved)
+        first_reserved = first_reserved || first == r;
+    if (!first_reserved && (first == id || first == bare))
         return true;
     // One file of the shared config folder, named for the plugin.
     return names.size() == 2 && first == "config" && _lower(names[1]).compare(0, id.size() + 1, id + "_") == 0;
@@ -947,20 +952,26 @@ bool r_vss::remove_uninstalled_system_plugin(const std::string& plugin_path, std
             if (!plugin_data_path_ok(rel, mark.id))
                 continue;
             const auto target = fs::path(top_dir) / fs::path(rel);
-            // A symlinked parent could lead out of the data folder: where the parent really is must stay inside it.
-            // (The last name may itself be a link: removing it removes the link, not what it points at.)
-            std::error_code pec;
-            const auto parent = fs::weakly_canonical(target.parent_path(), pec);
-            auto inside = [&](const fs::path& p) {
-                auto r = root.generic_string();
+            auto inside = [](const fs::path& under, const fs::path& p) {
+                auto r = under.generic_string();
                 auto q = p.generic_string();
                 if (!r.empty() && r.back() != '/')
                     r += '/';
                 return q.size() >= r.size() && q.compare(0, r.size(), r) == 0;
             };
-            if (root_ec || pec || !inside(parent / "x"))
+            // A symlinked folder could lead out: where the path really is must stay inside the plugin's own folder (the
+            // first name), which itself must really be inside the data folder. A one-name path is that folder, whose parent
+            // must be the data folder. (The last name may itself be a link: removing it removes the link, not its target.)
+            std::error_code pec, oec;
+            const auto parent = fs::weakly_canonical(target.parent_path(), pec);
+            const auto first_dir = rel.substr(0, rel.find('/'));
+            const bool one_name = first_dir == rel;
+            const auto own = fs::weakly_canonical(fs::path(top_dir) / first_dir, oec);
+            const bool stays = !root_ec && !pec && !oec && (one_name ? inside(root, parent / "x")
+                                                                    : inside(root, own / "x") && inside(own, parent / "x"));
+            if (!stays)
             {
-                R_LOG_WARNING("Uninstall: %s is not under the data folder once its folders are resolved; not deleted", rel.c_str());
+                R_LOG_WARNING("Uninstall: %s is not inside the plugin's own folder once its folders are resolved; not deleted", rel.c_str());
                 continue;
             }
             std::error_code dec;

@@ -12,7 +12,7 @@
       Updated at start: {{ store.auto_updated.join('; ') }}
     </div>
 
-    <div v-if="restarting" class="note warning" role="status">{{ RESTARTING_TEXT }}</div>
+    <div v-if="restarting" class="note warning" role="status">{{ restartText(restartElapsed) }}</div>
     <div v-else-if="store && store.restart_needed" class="note warning">{{ restartNote(store.can_restart) }}</div>
 
     <p v-if="store && store.dev_warning" class="muted">{{ store.dev_warning }}</p>
@@ -64,7 +64,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { getPluginStore, openPluginStore, installPlugin, removePlugin, undoRemovePlugin, restartRevere } from '../api.js'
-import { entryStatus, entryActions, removeNote, announcement, unavailableText, termsNote, restartNote, RESTARTING_TEXT, NETWORK_NOTE } from '../utils/pluginStore.js'
+import { entryStatus, entryActions, removeNote, announcement, unavailableText, termsNote, restartNote, restartText, restartIsOver, NETWORK_NOTE } from '../utils/pluginStore.js'
 
 const emit = defineEmits(['settings', 'badge'])
 // Whether an installed plugin's settings can be opened from here (the plugin settings view, when it is there).
@@ -78,6 +78,8 @@ const restarting = ref(false)
 let pollId = null
 // Revere stopped answering after Restart now: the next answer means it is back.
 let wentAway = false
+let restartedAt = 0
+const restartElapsed = ref(0)
 
 const entries = computed(() => (store.value ? store.value.entries : []))
 const status = (e) => entryStatus(e, entries.value, store.value ? store.value.release_version : '')
@@ -94,9 +96,13 @@ function take(next) {
 
 async function refresh() {
   try {
-    take(await getPluginStore())
+    const next = await getPluginStore()
     // Back after a restart: the page reloads to meet the new Revere.
-    if (restarting.value && wentAway) window.location.reload()
+    if (restarting.value && restartIsOver(wentAway, next)) {
+      window.location.reload()
+      return
+    }
+    take(next)
   } catch (e) {
     // While Revere restarts it doesn't answer: that is expected, not an error to show.
     if (restarting.value) wentAway = true
@@ -147,6 +153,8 @@ async function restart() {
     await restartRevere()
     restarting.value = true
     wentAway = false
+    restartedAt = Date.now()
+    restartElapsed.value = 0
     announced.value = 'Restarting Revere'
   } catch (err) {
     actionError.value = err.message
@@ -156,7 +164,10 @@ async function restart() {
 onMounted(() => {
   open()
   // An install runs in the background, and the loading list fills in: poll, reading only (no new fetch).
-  pollId = setInterval(refresh, 1500)
+  pollId = setInterval(() => {
+    if (restarting.value) restartElapsed.value = Date.now() - restartedAt
+    refresh()
+  }, 1500)
 })
 onUnmounted(() => clearInterval(pollId))
 </script>

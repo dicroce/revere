@@ -117,7 +117,7 @@ string store_terms_note(const r_store_entry& e)
 string store_restart_note(bool can_restart)
 {
     return can_restart ? "A removal is waiting for Revere to restart."
-                       : "A removal is waiting for Revere to restart. Restart it from its service.";
+                       : "A removal is waiting for Revere to restart. Restart Revere yourself to finish.";
 }
 
 }

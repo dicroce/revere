@@ -593,6 +593,34 @@ void test_r_plugin_store::test_removal_through_a_symlink()
     fs::remove_all(elsewhere, ec);
 }
 
+void test_r_plugin_store::test_removal_stays_in_the_plugins_folder()
+{
+    // The path as resolved must stay inside the plugin's own folder: a folder of the data folder that the plugin's own is
+    // a link to is not followed, and neither is a link inside it that leaves it.
+    auto dir = s_top / "system_plugins";
+    auto plugin = dir / "cloud.dll";
+    _write(plugin, "p");
+    auto elsewhere = s_top.parent_path() / (s_top.filename().string() + "_other");
+    _write(elsewhere / "precious", "keep");
+    _write(s_top / "cloud" / "mine", "mine");
+    error_code ec;
+    fs::create_directory_symlink(elsewhere, s_top / "cloud" / "out", ec);
+    if(ec)
+    {
+        fs::remove_all(elsewhere);
+        return;   // no symlinks here
+    }
+    r_uninstall_mark mark;
+    mark.id = "cloud";
+    mark.data = {"cloud/out/precious", "cloud/mine"};
+    _write(plugin_uninstall_marker_path(plugin.string()), uninstall_mark_text(mark));
+    string why;
+    RTF_ASSERT(remove_uninstalled_system_plugin(plugin.string(), why, s_top.string()));
+    RTF_ASSERT(_read(elsewhere / "precious") == "keep");   // through the link: not deleted
+    RTF_ASSERT(!fs::exists(s_top / "cloud" / "mine"));
+    fs::remove_all(elsewhere, ec);
+}
+
 void test_r_plugin_store::test_manifest_asks_for_more()
 {
     auto manifest = [](const string& api) {
@@ -643,6 +671,14 @@ void test_r_plugin_store::test_data_paths()
         RTF_ASSERT(!plugin_data_path_ok(bad, "revere_homekit"));
     RTF_ASSERT(!plugin_data_path_ok(string("homekit/") + string(200, 'a'), "revere_homekit"));
     RTF_ASSERT(!plugin_data_path_ok("homekit", ""));   // no id to check against
+    // An id that strips to one of revere's own names doesn't make them its folder.
+    for(const char* reserved : {"config", "system_plugins", "video", "logs", "secret"})
+    {
+        RTF_ASSERT(!plugin_data_path_ok(reserved, string("revere_") + reserved));
+        RTF_ASSERT(!plugin_data_path_ok(reserved, reserved));
+        RTF_ASSERT(!plugin_data_path_ok(string(reserved) + "/x", string("revere_") + reserved));
+    }
+    RTF_ASSERT(plugin_data_path_ok("config/revere_config_cfg.json", "revere_config"));   // still its own file in the shared folder
 
     // The catalog takes them for a plugin, and only good ones.
     string base = R"({"format":1,"platform":"windows","arch":"x86_64","revere_version":"0.0.41","plugins":[%s]})";

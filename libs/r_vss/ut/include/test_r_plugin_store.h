@@ -17,6 +17,7 @@ public:
       TEST(test_r_plugin_store::test_install_over_pending_removal);
       TEST(test_r_plugin_store::test_removal_at_start);
       TEST(test_r_plugin_store::test_removal_through_a_symlink);
+      TEST(test_r_plugin_store::test_removal_stays_in_the_plugins_folder);
       TEST(test_r_plugin_store::test_manifest_asks_for_more);
       TEST(test_r_plugin_store::test_stale_previous_files);
       TEST(test_r_plugin_store::test_data_paths);
@@ -44,6 +45,7 @@ public:
     void test_install_over_pending_removal();
     void test_removal_at_start();
     void test_removal_through_a_symlink();
+    void test_removal_stays_in_the_plugins_folder();
     void test_manifest_asks_for_more();
     void test_stale_previous_files();
     void test_data_paths();

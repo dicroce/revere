@@ -82,11 +82,25 @@ export function termsNote(entry) {
 
 // The notice for a removal that waits for a restart; says where to restart it when this run can't restart itself.
 export function restartNote(canRestart) {
-  return canRestart ? 'A removal is waiting for Revere to restart.' : 'A removal is waiting for Revere to restart. Restart it from its service.'
+  return canRestart ? 'A removal is waiting for Revere to restart.' : 'A removal is waiting for Revere to restart. Restart Revere yourself to finish.'
 }
 
 // Said while Revere restarts, instead of the fetch errors the page would otherwise show.
 export const RESTARTING_TEXT = 'Restarting… this page reconnects when Revere is back.'
+// After about a minute with no answer: say so, rather than wait on for ever.
+export const RESTART_STALLED_AFTER_MS = 60_000
+export const RESTART_STALLED_TEXT = "Revere hasn't come back after a minute. Check that it is running, then reload this page."
+
+// What the page says while a restart is under way, for the time since Restart now was pressed.
+export function restartText(elapsedMs) {
+  return elapsedMs >= RESTART_STALLED_AFTER_MS ? RESTART_STALLED_TEXT : RESTARTING_TEXT
+}
+
+// Whether the answer to a read means Revere is back after a restart: it answered after it had gone away, or it answers
+// without the removal still waiting (a fast restart is over before the page ever saw it go away).
+export function restartIsOver(wentAway, store) {
+  return !!wentAway || !!(store && store.restart_needed === false)
+}
 
 // What Remove does to the plugin's settings, said before it is pressed.
 export function removeNote(entry) {

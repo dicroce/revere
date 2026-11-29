@@ -71,7 +71,7 @@ void test_plugin_store_text::test_states_and_buttons()
     // Where this run can't restart itself, Restart now would strand the person: not offered.
     RTF_ASSERT(_labels(pending, {pending}, false, false) == vector<string>({"Undo"}));
     RTF_ASSERT(store_restart_note(true) == "A removal is waiting for Revere to restart.");
-    RTF_ASSERT(store_restart_note(false).find("Restart it from its service") != string::npos);
+    RTF_ASSERT(store_restart_note(false).find("Restart Revere yourself") != string::npos);
 }
 
 void test_plugin_store_text::test_waiting_and_failed()
