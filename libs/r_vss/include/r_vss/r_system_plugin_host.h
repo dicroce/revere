@@ -97,10 +97,33 @@ struct r_skipped_system_plugin
     }
 };
 
+// Whether path is somewhere a plugin called plugin_id may keep data that goes with it when it is removed: a plain
+// relative path under the data folder, 1 to 200 characters, '/' between names, no empty, "." or ".." name, none that
+// ends in a dot or a space (Windows drops those, so "a. " would be "a"), no ':' or '\\' or control character, and
+// either
+//   - inside the plugin's own folder: the first name is the id, or the id without its "revere_" ("homekit"), in any case; or
+//   - one file of the shared config folder that is the plugin's own: "config/<id>_...".
+// So a catalog entry can't name another plugin's data, revere's own, or the data folder itself.
+R_API bool plugin_data_path_ok(const std::string& path, const std::string& plugin_id);
+
+// What the user's uninstall mark remembers: whether the plugin was enabled (undo puts that back), and the
+// plugin's data paths under the data folder (the catalog's), which go with it at the next start.
+struct r_uninstall_mark
+{
+    std::string id;   // the catalog id the data paths were checked against (plugin_data_path_ok); empty in an old mark
+    bool was_enabled {true};
+    std::vector<std::string> data;
+};
+
+// The mark file's contents: json {"id":"revere_homekit","was_enabled":true,"data":["homekit"]}. An old mark ("uninstall\n"), or one that
+// doesn't read, gives the defaults: enabled, no data.
+R_API std::string uninstall_mark_text(const r_uninstall_mark& mark);
+R_API r_uninstall_mark read_uninstall_mark(const std::string& plugin_path);
+
 // Deletes a plugin the user uninstalled (marked by mark_for_uninstall()): its manifest,
-// signature and file, then the mark. False, with why, if the plugin file is still there,
-// in which case the mark stays, the plugin isn't loaded, and the next start tries again.
-R_API bool remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why);
+// signature and file, then the data its mark lists (under top_dir, when given), then the mark. False, with why,
+// if the plugin file is still there, in which case the mark stays, the plugin isn't loaded, and the next start tries again.
+R_API bool remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why, const std::string& top_dir = std::string());
 
 class r_system_plugin_host
 {
@@ -137,7 +160,7 @@ public:
     // Marks that copy to be deleted, with its manifest and signature, at the next start
     // (plugin_uninstall_marker_path()); it isn't loaded then. Nothing is unloaded now: the
     // caller restarts revere. False, with why, if it can't be marked.
-    R_API bool mark_for_uninstall(const std::string& plugin_name, std::string& why);
+    R_API bool mark_for_uninstall(const std::string& plugin_name, std::string& why, const r_uninstall_mark& mark = r_uninstall_mark());
 
     // Start all loaded plugins
     R_API void start_all();

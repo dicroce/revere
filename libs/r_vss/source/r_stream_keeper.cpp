@@ -18,6 +18,7 @@
 #include "r_vss/r_plugin_installer.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_file.h"
+#include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_time_utils.h"
@@ -109,6 +110,70 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         d.loaded = [this]() { return _system_plugin_host.get_loaded_plugins(); };
         d.skipped = [this]() { return _system_plugin_host.get_skipped_plugins(); };
         d.check = []() { return check_revere_cloud_update(); };
+        d.other_install_running = [this]() { return _plugin_store.installing(); };
+        return d;
+    }()),
+    _plugin_store([&]() {
+        r_plugin_store::deps d;
+        d.user_dir = _system_plugin_host.user_plugin_dir();
+        d.terms_path = top_dir + PATH_SLASH + "plugin_terms.json";
+        d.release_build = is_release_version(revere_version());
+        d.revere_version = revere_version();
+        if(!d.release_build)
+            d.dev_base_version = release_base_version(revere_version());
+        d.other_install_running = [this]() { return _cloud_install.status().state == r_cloud_state::installing; };
+        d.fetch_catalog = []() { return fetch_plugin_catalog(); };
+        d.install = [](const r_catalog_entry& entry, const std::string& release, const std::string& dir) {
+            return install_catalog_plugin(entry, release, dir);
+        };
+        d.load = [this](const std::string& path, std::string& why) { return _system_plugin_host.load_and_start(path, why); };
+        d.loaded = [this]() { return _system_plugin_host.get_loaded_plugins(); };
+        d.skipped = [this]() { return _system_plugin_host.get_skipped_plugins(); };
+        d.can_remove = [this](const std::string& name) { return _system_plugin_host.can_uninstall(name); };
+        d.mark_remove = [this](const std::string& name, std::string& why, const r_uninstall_mark& mark) {
+            return _system_plugin_host.mark_for_uninstall(name, why, mark);
+        };
+        // Revere Cloud's earlier install kept its accepted terms in revere_cloud_terms.json: the version of its terms
+        // that the catalog's entry numbers 1 (scripts/release/plugin_catalog_entries.json).
+        d.legacy_terms = [top_dir](const std::string& id) -> uint32_t {
+            if(id != "revere_cloud")
+                return 0;
+            try
+            {
+                auto path = top_dir + PATH_SLASH + "revere_cloud_terms.json";
+                if(!r_fs::file_exists(path))
+                    return 0;
+                auto bytes = r_fs::read_file(path);
+                auto j = nlohmann::json::parse(std::string(bytes.begin(), bytes.end()), nullptr, false);
+                if(j.is_object() && j.contains("version") && j["version"].is_string() && j["version"].get<std::string>() == REVERE_CLOUD_TERMS_VERSION)
+                    return 1;
+            }
+            catch(...)
+            {
+            }
+            return 0;
+        };
+        // Whether the new version asks for more than the installed copy declared (its manifest's plugin interface). The new
+        // manifest is read from the release; one that can't be read, or no installed one, counts as asking for more.
+        d.asks_for_more = [this](const r_catalog_entry& entry, const std::string& release) {
+            try
+            {
+                auto assets = catalog_entry_assets(release, entry);
+                auto fresh = http_get(assets.manifest_url, 64 * 1024);
+                auto installed_path = plugin_manifest_path(_system_plugin_host.user_plugin_dir() + PATH_SLASH + entry.file);
+                if(!r_fs::file_exists(installed_path))
+                    return true;
+                auto installed = r_fs::read_file(installed_path);
+                return manifest_asks_for_more(std::string(installed.begin(), installed.end()), std::string(fresh.begin(), fresh.end()));
+            }
+            catch(...)
+            {
+                return true;
+            }
+        };
+        d.plugin_version = [this](const std::string& name) { return _system_plugin_host.get_plugin_version(name); };
+        d.is_enabled = [this](const std::string& name) { return _system_plugin_host.is_plugin_enabled(name); };
+        d.set_enabled = [this](const std::string& name, bool enabled) { _system_plugin_host.set_plugin_enabled(name, enabled); };
         return d;
     }()),
     _keep_awake(top_dir),
@@ -181,6 +246,8 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
     // A Revere Cloud built for an older revere wasn't loaded: see whether this
     // release has its update, so the UIs can offer it.
     _cloud_install.check_for_update();
+    // A plugin built for an older revere that the catalog has an update for is updated now, in the background.
+    _plugin_store.auto_update();
 }
 
 r_stream_keeper::~r_stream_keeper() noexcept

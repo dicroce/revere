@@ -11,6 +11,7 @@
 #include "r_vss/r_motion_event_plugin_host.h"
 #include "r_utils/r_dynamic_library.h"
 #include "r_utils/r_file.h"
+#include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_logger.h"
 #include <cstdlib>
 #include <filesystem>
@@ -457,7 +458,7 @@ r_system_plugin_host::r_system_plugin_host(const std::string& top_dir, const r_s
                 if (fs::exists(fs::path(plugin_uninstall_marker_path(entry.path().string())), mec))
                 {
                     std::string why;
-                    if (remove_uninstalled_system_plugin(entry.path().string(), why))
+                    if (remove_uninstalled_system_plugin(entry.path().string(), why, _top_dir))
                         R_LOG_INFO("Uninstalled system plugin %s", entry.path().string().c_str());
                     else R_LOG_ERROR("System plugin %s was uninstalled, so it isn't loaded, but it couldn't be deleted (%s). Revere tries again at its next start.",
                                      entry.path().string().c_str(), why.c_str());
@@ -924,8 +925,131 @@ std::vector<std::string> r_system_plugin_host::get_loaded_plugins() const
     return plugin_names;
 }
 
-bool r_vss::remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why)
+static std::string _lower(std::string s)
 {
+    for (auto& c : s)
+        c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+bool r_vss::plugin_data_path_ok(const std::string& path, const std::string& plugin_id)
+{
+    if (plugin_id.empty() || path.empty() || path.size() > 200 || path.front() == '/' || path.back() == '/')
+        return false;
+    if (path.find_first_of(":\\") != std::string::npos)
+        return false;
+    for (unsigned char c : path)
+        if (c < 0x20 || c == 0x7f)
+            return false;
+    std::vector<std::string> names;
+    size_t start = 0;
+    while (start <= path.size())
+    {
+        auto end = path.find('/', start);
+        auto name = path.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        // Windows drops a trailing dot or space, so "a. " is "a": refused, whatever the platform.
+        if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ')
+            return false;
+        names.push_back(name);
+        if (end == std::string::npos)
+            break;
+        start = end + 1;
+    }
+    const auto id = _lower(plugin_id);
+    std::string bare = id;
+    if (bare.compare(0, 7, "revere_") == 0 && bare.size() > 7)
+        bare = bare.substr(7);
+    const auto first = _lower(names[0]);
+    // Revere's own top-level names are never a plugin's folder, whatever its id strips to ("revere_config" is "config").
+    static const char* const reserved[] = {"config", "system_plugins", "video", "logs", "secret", "entitlements", "exports"};
+    bool first_reserved = false;
+    for (const auto* r : reserved)
+        first_reserved = first_reserved || first == r;
+    if (!first_reserved && (first == id || first == bare))
+        return true;
+    // One file of the shared config folder, named for the plugin.
+    return names.size() == 2 && first == "config" && _lower(names[1]).compare(0, id.size() + 1, id + "_") == 0;
+}
+
+std::string r_vss::uninstall_mark_text(const r_uninstall_mark& mark)
+{
+    nlohmann::json j = {{"id", mark.id}, {"was_enabled", mark.was_enabled}, {"data", mark.data}};
+    return j.dump() + "\n";
+}
+
+r_uninstall_mark r_vss::read_uninstall_mark(const std::string& plugin_path)
+{
+    r_uninstall_mark m;
+    try
+    {
+        auto bytes = r_fs::read_file(plugin_uninstall_marker_path(plugin_path));
+        auto j = nlohmann::json::parse(std::string(bytes.begin(), bytes.end()), nullptr, false);
+        if (!j.is_object())
+            return m;
+        if (j.contains("id") && j["id"].is_string())
+            m.id = j["id"].get<std::string>();
+        if (j.contains("was_enabled") && j["was_enabled"].is_boolean())
+            m.was_enabled = j["was_enabled"].get<bool>();
+        // Only paths that are the plugin's own: an old mark, or one with no id, has none to delete.
+        if (j.contains("data") && j["data"].is_array())
+        {
+            for (const auto& d : j["data"])
+                if (d.is_string() && plugin_data_path_ok(d.get<std::string>(), m.id))
+                    m.data.push_back(d.get<std::string>());
+        }
+    }
+    catch (const std::exception&)
+    {
+    }
+    return m;
+}
+
+bool r_vss::remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why, const std::string& top_dir)
+{
+    // Read first: the mark goes last, and what it lists is deleted before it.
+    auto mark = read_uninstall_mark(plugin_path);
+    // Its data first, so a failure keeps the plugin's files and its mark and the next start tries again. Only paths
+    // that stay under the data folder, whatever the mark says.
+    if (!top_dir.empty())
+    {
+        std::error_code root_ec;
+        const auto root = fs::weakly_canonical(fs::path(top_dir), root_ec);
+        for (const auto& rel : mark.data)
+        {
+            if (!plugin_data_path_ok(rel, mark.id))
+                continue;
+            const auto target = fs::path(top_dir) / fs::path(rel);
+            auto inside = [](const fs::path& under, const fs::path& p) {
+                auto r = under.generic_string();
+                auto q = p.generic_string();
+                if (!r.empty() && r.back() != '/')
+                    r += '/';
+                return q.size() >= r.size() && q.compare(0, r.size(), r) == 0;
+            };
+            // A symlinked folder could lead out: where the path really is must stay inside the plugin's own folder (the
+            // first name), which itself must really be inside the data folder. A one-name path is that folder, whose parent
+            // must be the data folder. (The last name may itself be a link: removing it removes the link, not its target.)
+            std::error_code pec, oec;
+            const auto parent = fs::weakly_canonical(target.parent_path(), pec);
+            const auto first_dir = rel.substr(0, rel.find('/'));
+            const bool one_name = first_dir == rel;
+            const auto own = fs::weakly_canonical(fs::path(top_dir) / first_dir, oec);
+            const bool stays = !root_ec && !pec && !oec && (one_name ? inside(root, parent / "x")
+                                                                    : inside(root, own / "x") && inside(own, parent / "x"));
+            if (!stays)
+            {
+                R_LOG_WARNING("Uninstall: %s is not inside the plugin's own folder once its folders are resolved; not deleted", rel.c_str());
+                continue;
+            }
+            std::error_code dec;
+            fs::remove_all(target, dec);
+            if (dec)
+            {
+                why = "couldn't delete " + rel + ": " + dec.message();
+                return false;
+            }
+        }
+    }
     // The manifest first: without it a release build won't load what's left.
     for (const auto& path : {plugin_manifest_path(plugin_path), plugin_signature_path(plugin_path), plugin_path})
     {
@@ -972,7 +1096,7 @@ bool r_system_plugin_host::can_uninstall(const std::string& plugin_name) const
     return !_uninstallable_path(plugin_name).empty();
 }
 
-bool r_system_plugin_host::mark_for_uninstall(const std::string& plugin_name, std::string& why)
+bool r_system_plugin_host::mark_for_uninstall(const std::string& plugin_name, std::string& why, const r_uninstall_mark& info)
 {
     auto path = _uninstallable_path(plugin_name);
     if (path.empty())
@@ -982,7 +1106,7 @@ bool r_system_plugin_host::mark_for_uninstall(const std::string& plugin_name, st
     }
     try
     {
-        const std::string mark = "uninstall\n";
+        const std::string mark = uninstall_mark_text(info);
         r_fs::atomic_write_file((const uint8_t*)mark.data(), mark.size(), plugin_uninstall_marker_path(path));
     }
     catch (const std::exception& e)

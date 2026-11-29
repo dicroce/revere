@@ -6,6 +6,9 @@
 
 #ifdef IS_WINDOWS
 #include <windows.h>
+#else
+#include <csignal>      // the headless restart asked for from the web UI
+#include <unistd.h>
 #endif
 #include <SDL.h>
 #ifdef IS_WINDOWS
@@ -1678,6 +1681,53 @@ void configure_camera_setup_wizard(
         }
     );
 
+    // The Plugins window: what the release's signed list offers, with Install, Update, Remove, Undo and Restart now.
+    camera_setup_wizard.add_step(
+        "plugin_store",
+        [&camera_setup_wizard, &stream_keeper, &ui_state](){
+            // What the last action was refused with, shown in the window until the next action.
+            static std::string last_error;
+            ImGui::OpenPopup("Plugins");
+            revere::plugin_store_modal(
+                GImGui,
+                "Plugins",
+                stream_keeper.plugin_store().status(),
+                false,   // a plugin's settings open from here once that view exists
+                stream_keeper.can_restart(),
+                last_error,
+                [&](const r_vss::r_store_entry& e, revere::store_action action){
+                    auto& store = stream_keeper.plugin_store();
+                    std::string why;
+                    bool ok = true;
+                    last_error.clear();
+                    switch(action)
+                    {
+                        case revere::store_action::install:
+                        case revere::store_action::update:
+                            ok = store.install(e.entry.id, e.needs_terms ? e.entry.terms_version : 0, why);
+                            break;
+                        case revere::store_action::remove: ok = store.remove(e.entry.id, why); break;
+                        case revere::store_action::undo: ok = store.undo_remove(e.entry.id, why); break;
+                        case revere::store_action::restart:
+                            ui_state.plugin_to_uninstall_label = "the removed plugins";
+                            ui_state.restart_requested = true;
+                            break;
+                        case revere::store_action::open_site: revere::open_url_in_browser(e.entry.url); break;
+                        case revere::store_action::view_terms: revere::open_url_in_browser(e.entry.terms_url); break;
+                        case revere::store_action::settings: break;
+                    }
+                    if(!ok)
+                    {
+                        R_LOG_ERROR("Plugins: %s: %s", e.entry.id.c_str(), why.c_str());
+                        last_error = e.entry.name + ": " + why;
+                    }
+                },
+                [&](){ last_error.clear(); stream_keeper.plugin_store().open(); },
+                [&](){ last_error.clear(); camera_setup_wizard.cancel(); }
+            );
+        }
+    );
+
     camera_setup_wizard.add_step(
         "update_revere_cloud",
         [&camera_setup_wizard, &stream_keeper](){
@@ -2929,6 +2979,13 @@ int main(int argc, char** argv)
     // until told to stop. Everything the web UI drives — camera setup/recording,
     // the REST API and bundled web UI on :8088 — works without the desktop
     // window. This is the entry point for running Revere as a Linux/macOS daemon.
+    // The Plugins page's "Restart now": the window restarts itself; a headless run only where a service manager
+    // starts it again (systemd sets INVOCATION_ID for a service; Windows has no such restart here).
+#ifdef IS_WINDOWS
+    streamKeeper.set_can_restart(!r_args::check_argument(args, "--headless"));
+#else
+    streamKeeper.set_can_restart(!r_args::check_argument(args, "--headless") || getenv("INVOCATION_ID") != nullptr);
+#endif
     if(r_args::check_argument(args, "--headless"))
     {
         R_LOG_INFO("========================================");
@@ -2952,6 +3009,17 @@ int main(int argc, char** argv)
             while(!actions_stop)
             {
                 streamKeeper.run_queued_system_plugin_actions();
+                // "Restart now" from the web UI: exit the way a stop does, and the service manager (systemd's
+                // Restart=always) starts it again.
+                if(streamKeeper.take_restart_request())
+                {
+#ifdef IS_WINDOWS
+                    R_LOG_WARNING("A restart was asked for; a headless Revere on Windows can't restart itself. Restart it from its service.");
+#else
+                    R_LOG_INFO("Stopping for the restart the Plugins page asked for");
+                    kill(getpid(), SIGTERM);
+#endif
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         });
@@ -3935,6 +4003,12 @@ int main(int argc, char** argv)
     };
     main_window_actions.run_plugin_action = [&](const std::string& name, const std::string& action){
         // The Revere Cloud row revere adds itself (not the plugin's): update it from About Revere Cloud.
+        if(action == "revere:open_plugins")
+        {
+            streamKeeper.plugin_store().open();
+            camera_setup_wizard.next("plugin_store");
+            return;
+        }
         if(name == r_vss::REVERE_CLOUD_PLUGIN_NAME && action == "revere:install_cloud")
         {
             camera_setup_wizard.next("about_revere_cloud");
@@ -4073,6 +4147,13 @@ int main(int argc, char** argv)
 
         if(tray)
             tray->pump();
+
+        // "Restart now" from the web UI's Plugins tab: the same restart.
+        if(streamKeeper.take_restart_request())
+        {
+            ui_state.plugin_to_uninstall_label = "the removed plugins";
+            ui_state.restart_requested = true;
+        }
 
         // A plugin marked for uninstall: restart, and the new copy deletes it. The
         // window is wanted back, so not --start_minimized even if this one was.
@@ -4284,7 +4365,13 @@ int main(int argc, char** argv)
             },
             [&](bool enabled){
                 streamKeeper.set_substreams_enabled(enabled);
-            }
+            },
+            [&](){
+                // The window was opened: the only thing that asks for the plugin list.
+                streamKeeper.plugin_store().open();
+                camera_setup_wizard.next("plugin_store");
+            },
+            streamKeeper.plugin_store().not_running().size()
         );
         revere::main_window_view_menu(main_window_state);
 
@@ -4372,6 +4459,24 @@ int main(int argc, char** argv)
                 pv.status_message = nlohmann::json{{"lines", lines}}.dump();
                 plugin_views.push_back(std::move(pv));
             }
+        }
+
+        // Any other plugin that's there but not running because it needs an update: a row that says so and
+        // points at the Plugins window.
+        for(const auto& name : streamKeeper.plugin_store().not_running())
+        {
+            if(name == r_vss::REVERE_CLOUD_PLUGIN_NAME)
+                continue;   // its own row, above
+            revere::plugin_view pv;
+            pv.name = name;
+            pv.display_name = name;
+            pv.has_status = true;
+            pv.has_toggle = false;
+            pv.status_label = "Needs updating";
+            pv.status_color = r_ui_utils::theme::status_warning_dot;
+            nlohmann::json line = {{"text", "Not running: needs an update. Open Plugins."}, {"action", "revere:open_plugins"}, {"action_label", "Open Plugins"}};
+            pv.status_message = nlohmann::json{{"lines", nlohmann::json::array({line})}}.dump();
+            plugin_views.push_back(std::move(pv));
         }
 
         main_window_state.cameras_loaded = cameras_loaded;

@@ -215,6 +215,12 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/system_plugin_action", &r_ws::_post_system_plugin_action);
     route(METHOD_GET, "/revere_cloud_install", &r_ws::_get_revere_cloud_install);
     route(METHOD_POST, "/revere_cloud_install", &r_ws::_post_revere_cloud_install);
+    route(METHOD_GET, "/plugin_store", &r_ws::_get_plugin_store);
+    route(METHOD_POST, "/plugin_store/open", &r_ws::_post_plugin_store_open);
+    route(METHOD_POST, "/plugin_store/install", &r_ws::_post_plugin_store_install);
+    route(METHOD_POST, "/plugin_store/remove", &r_ws::_post_plugin_store_remove);
+    route(METHOD_POST, "/plugin_store/undo", &r_ws::_post_plugin_store_undo);
+    route(METHOD_POST, "/plugin_store/restart", &r_ws::_post_plugin_store_restart);
     route(METHOD_GET, "/keep_awake", &r_ws::_get_keep_awake);
     route(METHOD_POST, "/keep_awake", &r_ws::_post_keep_awake);
 
@@ -4913,6 +4919,173 @@ r_http::r_server_response r_ws::_post_system_plugin_action(r_utils::r_socket_bas
 //  "update_check": "not_checked"|"checking"|"available"|"unavailable", for a plugin
 //  that needs updating: "available" means the UI asks the user, and POST updates it,
 //  "update_version": the release the update comes from, "update_detail": why there's none}
+// The Plugins page, as both UIs read it. A plugin entry's own settings and status are not here: they stay in
+// /system_plugins and the plugin's own actions.
+static json _plugin_store_json(r_stream_keeper& keeper)
+{
+    auto s = keeper.plugin_store().status();
+    json entries = json::array();
+    for(const auto& e : s.entries)
+    {
+        auto stem = filesystem::u8path(e.entry.file).stem().u8string();
+        string name(stem.begin(), stem.end());
+        json j = {
+            {"id", e.entry.id},
+            {"type", e.entry.type == r_catalog_entry_type::link ? "link" : "plugin"},
+            {"name", e.entry.name},
+            {"description", e.entry.description},
+            {"source", e.entry.source == r_catalog_source::closed ? "closed" : "open"},
+            {"beta", e.entry.beta},
+            {"terms_url", e.entry.terms_url},
+            {"terms_version", e.entry.terms_version},
+            {"needs_terms", e.needs_terms},
+            {"url", e.entry.url},
+            {"plugin_name", name},
+            {"state", e.entry.type == r_catalog_entry_type::link ? "link" : plugin_state_name(e.state)},
+            {"state_detail", e.state_detail},
+            {"installed_version", e.installed_version},
+            {"installing", e.installing},
+            {"error_kind", e.error_kind},
+            {"error_text", e.error_kind.empty() ? string() : store_error_text(e.error_kind)},
+            {"error_detail", e.error_detail},
+            {"can_install", e.can_install},
+            {"can_update", e.can_update},
+            {"can_remove", e.can_remove},
+            {"can_undo", e.can_undo},
+            {"update_blocked", e.update_blocked},
+            {"removes_settings", !e.entry.data.empty()}
+        };
+        entries.push_back(j);
+    }
+    auto not_running = keeper.plugin_store().not_running();
+    return json{
+        {"load", store_load_name(s.load)},
+        {"unavailable_kind", s.unavailable_kind},
+        {"unavailable_text", s.load == r_store_load::unavailable ? store_unavailable_text(s.unavailable_kind) : string()},
+        {"unavailable_detail", s.unavailable_detail},
+        {"release_version", s.release_version},
+        {"dev_warning", s.dev_warning},
+        {"can_install_build", s.can_install_build},
+        {"restart_needed", s.restart_needed},
+        {"can_restart", keeper.can_restart()},
+        {"auto_updated", s.auto_updated},
+        {"not_running", not_running},
+        {"entries", entries}
+    };
+}
+
+// The local token is a system plugin's: a plugin must not be able to install or remove plugins, so the routes that change
+// what runs refuse it, and a POST never reads the session cookie (r_web_password::request_token), so a page on another
+// site can't post here either. Only a signed-in person's Bearer token gets through.
+static bool _from_a_person(r_ws_auth& auth, const r_nullable<string>& token)
+{
+    return !token.is_null() && !auth.is_local_token(token.value());
+}
+
+r_http::r_server_response r_ws::_get_plugin_store(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    return _json_reply(_plugin_store_json(_stream_keeper));
+}
+
+r_http::r_server_response r_ws::_post_plugin_store_open(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    // The page was opened (or Try again): the only thing that fetches the catalog.
+    _stream_keeper.plugin_store().open();
+    return _json_reply(_plugin_store_json(_stream_keeper), response_accepted);
+}
+
+// {"id": "...", "accept_terms_version": 2} for an install; {"id": "..."} for the rest.
+static bool _store_request(const r_http::r_server_request& request, string& id, uint32_t& terms)
+{
+    auto body = request.get_body_as_string();
+    auto req = body.empty() ? json::object() : json::parse(body, nullptr, false);
+    if(!req.is_object() || !req.contains("id") || !req["id"].is_string())
+        return false;
+    if(req.contains("accept_terms_version") && !req["accept_terms_version"].is_number_unsigned())
+        return false;
+    id = req["id"].get<string>();
+    terms = req.contains("accept_terms_version") ? (uint32_t)req["accept_terms_version"].get<uint64_t>() : 0;
+    return true;
+}
+
+r_http::r_server_response r_ws::_post_plugin_store_install(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!_from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person installs plugins.");
+    string id, why;
+    uint32_t terms = 0;
+    if(!_store_request(request, id, terms))
+        return _json_error(response_bad_request, "Expected {\"id\": \"...\", \"accept_terms_version\": 2}.");
+    auto status = _stream_keeper.plugin_store().status();
+    bool known = false;
+    for(const auto& e : status.entries)
+        known = known || e.entry.id == id;
+    if(!known)
+        return _json_error(response_not_found, "No plugin '" + id + "' is offered.");
+    if(!_stream_keeper.plugin_store().install(id, terms, why))
+        return _json_error(response_bad_request, why);
+    return _json_reply(_plugin_store_json(_stream_keeper), response_accepted);
+}
+
+r_http::r_server_response r_ws::_post_plugin_store_remove(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!_from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person removes plugins.");
+    string id, why;
+    uint32_t terms = 0;
+    if(!_store_request(request, id, terms))
+        return _json_error(response_bad_request, "Expected {\"id\": \"...\"}.");
+    auto status = _stream_keeper.plugin_store().status();
+    bool known = false;
+    for(const auto& e : status.entries)
+        known = known || e.entry.id == id;
+    if(!known)
+        return _json_error(response_not_found, "No plugin '" + id + "' is offered.");
+    if(!_stream_keeper.plugin_store().remove(id, why))
+        return _json_error(response_bad_request, why);
+    return _json_reply(_plugin_store_json(_stream_keeper));
+}
+
+r_http::r_server_response r_ws::_post_plugin_store_undo(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!_from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person changes plugins.");
+    string id, why;
+    uint32_t terms = 0;
+    if(!_store_request(request, id, terms))
+        return _json_error(response_bad_request, "Expected {\"id\": \"...\"}.");
+    auto status = _stream_keeper.plugin_store().status();
+    bool known = false;
+    for(const auto& e : status.entries)
+        known = known || e.entry.id == id;
+    if(!known)
+        return _json_error(response_not_found, "No plugin '" + id + "' is offered.");
+    if(!_stream_keeper.plugin_store().undo_remove(id, why))
+        return _json_error(response_bad_request, why);
+    return _json_reply(_plugin_store_json(_stream_keeper));
+}
+
+// "Restart now" on a pending removal: asks the program's main loop to restart revere (the desktop app, as for an
+// uninstall; headless under systemd, which starts it again).
+r_http::r_server_response r_ws::_post_plugin_store_restart(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!_from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person restarts Revere.");
+    if(!_stream_keeper.can_restart())
+        return _json_error(response_bad_request, "This Revere can't restart itself: restart it from its service.");
+    if(!_stream_keeper.plugin_store().status().restart_needed)
+        return _json_error(response_bad_request, "Nothing is waiting for a restart.");
+    R_LOG_INFO("Plugins: a restart was asked for from the web UI");
+    _stream_keeper.request_restart();
+    return _json_reply(json{{"restarting", true}}, response_accepted);
+}
+
 static json _cloud_install_json(const r_cloud_install_status& s)
 {
     auto version = revere_version();

@@ -277,6 +277,14 @@ private:
     // Revere Cloud's in-app install: its state, and starting one.
     r_http::r_server_response _get_revere_cloud_install(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_revere_cloud_install(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    // The Plugins page (r_plugin_store.h): GET reads, POST opens it (fetches the catalog), installs, removes, undoes
+    // a removal, or restarts revere. The POSTs that change what runs refuse the local token (a plugin's).
+    r_http::r_server_response _get_plugin_store(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_open(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_install(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_remove(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_undo(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_restart(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _get_keep_awake(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_keep_awake(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 

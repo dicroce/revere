@@ -7,6 +7,7 @@
 #include "r_vss/r_motion_event_plugin_host.h"
 #include "r_vss/r_system_plugin_host.h"
 #include "r_vss/r_cloud_install.h"
+#include "r_vss/r_plugin_store.h"
 #include "r_vss/r_ws.h"
 #include "r_vss/r_prune.h"
 #include "r_vss/r_camera_stats.h"
@@ -438,6 +439,17 @@ public:
     R_API r_cloud_install_status get_cloud_install_status() const;
     R_API bool start_cloud_install(const std::string& accepted_terms_version, std::string& why);
 
+    // The Plugins page's engine (r_vss/r_plugin_store.h), for the desktop and web UIs.
+    R_API r_plugin_store& plugin_store() { return _plugin_store; }
+    // The Plugins page's "Restart now" (a removal waits for the next start): asked for from any thread, and taken by
+    // the program's main loop, which restarts revere the way it does for an uninstall.
+    R_API void request_restart() { _restart_requested = true; }
+    // Whether this run can restart itself: the program says (the desktop app can; a headless one only under a service
+    // manager that starts it again). The Plugins page shows "Restart now" only when it can.
+    R_API void set_can_restart(bool can) { _can_restart = can; }
+    R_API bool can_restart() const { return _can_restart; }
+    R_API bool take_restart_request() { return _restart_requested.exchange(false); }
+
     // "Keep this computer awake": the setting, the OS request and power events.
     R_API r_keep_awake& keep_awake() { return _keep_awake; }
 
@@ -618,6 +630,9 @@ private:
     r_motion_engine _motionEngine;
     r_system_plugin_host _system_plugin_host;
     r_cloud_install _cloud_install;   // after _system_plugin_host, which it loads into: destroyed first
+    r_plugin_store _plugin_store;     // the same: it loads into _system_plugin_host
+    std::atomic<bool> _restart_requested {false};
+    std::atomic<bool> _can_restart {false};
     r_keep_awake _keep_awake;
     r_substream_setting _substream_setting;
     r_ws _ws;
