@@ -261,6 +261,10 @@ class PluginScripts(unittest.TestCase):
             s1(settings=[setting(name="")]),
             s1(settings=[{"id": "a", "scope": "plugin", "name": "A"}]),
             s1(actions=[{"id": "a", "scope": "plugin"}]),
+            # Not JSON numbers: revere would refuse the manifest at load.
+            '{"setup_api": "1.0", "setup": {"settings": [{"id": "n", "scope": "plugin", "type": "number", "name": "N", "max": NaN}]}}',
+            '{"setup_api": "1.0", "setup": {"settings": [{"id": "n", "scope": "plugin", "type": "number", "name": "N", "min": -Infinity}]}}',
+            '{"setup_api": "1.0", "setup": {"later": Infinity}}',
         ]
         for i, case in enumerate(cases):
             r = self.manifest_with(self.setup_file(case, f"bad{i}.json"))

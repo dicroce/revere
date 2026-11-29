@@ -74,9 +74,12 @@ def read_setup(path):
     """The declaration's "setup_api" and "setup", checked for shape; exits with why when it isn't one."""
     def bad(why):
         sys.exit(f"error: {path}: {why}")
+    def no_constant(name):
+        # NaN and Infinity aren't JSON: revere's parser refuses them, and so the manifest, at load.
+        raise ValueError(f"{name} isn't a JSON number")
     try:
         with open(path, "rb") as f:
-            d = json.loads(f.read().decode("utf-8"))
+            d = json.loads(f.read().decode("utf-8"), parse_constant=no_constant)
     except (OSError, ValueError) as e:
         bad(f"isn't a JSON file ({e})")
     if not isinstance(d, dict) or set(d) != {"setup_api", "setup"}:
@@ -167,7 +170,7 @@ def main():
     if setup:
         manifest["setup_api"], manifest["setup"] = setup
     # Compact and with no trailing newline: these exact bytes are what's signed.
-    body = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+    body = json.dumps(manifest, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(body) > MAX_MANIFEST_BYTES:
         sys.exit(f"error: the manifest is {len(body)} bytes, more than the {MAX_MANIFEST_BYTES} revere reads")
 
