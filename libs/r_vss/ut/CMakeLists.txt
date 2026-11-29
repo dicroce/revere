@@ -77,6 +77,8 @@ add_executable(
     source/test_r_system_plugin_dirs.cpp
     include/test_r_plugin_manifest.h
     source/test_r_plugin_manifest.cpp
+    include/test_r_plugin_setup.h
+    source/test_r_plugin_setup.cpp
     include/test_r_plugin_loader.h
     source/test_r_plugin_loader.cpp
     include/test_r_plugin_installer.h

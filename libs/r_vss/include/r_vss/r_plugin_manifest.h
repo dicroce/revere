@@ -2,6 +2,7 @@
 #define _r_vss_r_plugin_manifest_h
 
 #include "r_utils/r_macro.h"
+#include "r_vss/r_plugin_setup.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,12 +33,18 @@ struct r_plugin_manifest
     // R_SYSTEM_PLUGIN_API_VERSION packs them. 0 if the manifest names none, as those
     // written before it don't.
     uint32_t plugin_api {0};
+    // Optional: what can be set on the plugin, "setup_api" and "setup" (r_plugin_setup.h). has_setup is false
+    // when the manifest has neither.
+    bool has_setup {false};
+    r_plugin_setup setup;
 };
 
 // The manifest in json. Throws r_invalid_argument_exception if it isn't one:
 // not json, a field missing or of the wrong type, an unknown format, an empty
-// file name or one with a folder in it, a sha256 that isn't 64 lowercase hex digits, or a
-// "plugin_api" that isn't a plugin interface version (parse_plugin_api()).
+// file name or one with a folder in it, a sha256 that isn't 64 lowercase hex digits, a
+// "plugin_api" that isn't a plugin interface version (parse_plugin_api()), or a "setup" that is malformed, or
+// without its "setup_api", or the other way round (parse_plugin_setup()). A malformed setup means the plugin
+// isn't loaded.
 R_API r_plugin_manifest parse_plugin_manifest(const std::string& json);
 
 // What a plugin's check found. Anything but ok means: don't load it.
