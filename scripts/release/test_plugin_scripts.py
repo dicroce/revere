@@ -78,11 +78,11 @@ class PluginScripts(unittest.TestCase):
         r = self.catalog()
         self.assertEqual(r.returncode, 0, r.stderr)
         _, c = self.read()
-        self.assertEqual(c["plugins"][0]["data"], ["config/revere_cloud_cfg.json", "exports"])
+        self.assertEqual(c["plugins"][0]["data"], ["config/revere_cloud_cfg.json"])
 
     def test_catalog_refuses_data_outside_the_data_folder(self):
         self.plugin("revere_cloud_system_plugin.so", "cloud")
-        for bad in (["../x"], ["/etc"], ["a/../b"], ["a\\b"], "homekit", ["x"] * 9, [3]):
+        for bad in (["../x"], ["/etc"], ["a/../b"], ["a\\b"], "homekit", ["x"] * 9, [3], ["homekit"], ["video"], ["config"], ["config/other.json"], ["revere_cloud/a."], ["revere_cloud/a "]):
             with open(os.path.join(HERE, "plugin_catalog_entries.json")) as f:
                 entries = json.load(f)
             entries["plugins"][0]["data"] = bad

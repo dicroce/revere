@@ -49,7 +49,7 @@ export function entryStatus(entry, entries = [], releaseVersion = '') {
 
 // The buttons, in order: [{ id: 'install'|'update'|'remove'|'undo'|'restart'|'open'|'settings', label, primary }].
 // One step for terms: "Accept and install" is the install button itself; the terms are on the entry.
-export function entryActions(entry, entries = [], { canOpenSettings = false } = {}) {
+export function entryActions(entry, entries = [], { canOpenSettings = false, canRestart = true } = {}) {
   if (entry.installing) return []
   if (entry.type === 'link') return [{ id: 'open', label: 'Open site', primary: true }]
   const waiting = !!installingElsewhere(entry, entries)
@@ -64,12 +64,29 @@ export function entryActions(entry, entries = [], { canOpenSettings = false } = 
   }
   if (entry.can_undo) {
     out.push({ id: 'undo', label: 'Undo', primary: true })
-    out.push({ id: 'restart', label: 'Restart now', primary: false })
+    // Where this run can't restart itself, Restart now would strand the person: not offered.
+    if (canRestart) out.push({ id: 'restart', label: 'Restart now', primary: false })
   }
   if (entry.state === 'installed' && canOpenSettings) out.push({ id: 'settings', label: 'Settings', primary: false })
   if (entry.can_remove) out.push({ id: 'remove', label: 'Remove', primary: false })
   return out
 }
+
+// The terms line under an entry that waits for them: what installing agrees to, or, for an update, that they changed.
+export function termsNote(entry) {
+  if (!entry.needs_terms) return ''
+  if (entry.can_update) return `The terms changed (version ${entry.terms_version}).`
+  if (entry.can_install) return `By installing it you agree to its terms (version ${entry.terms_version}).`
+  return ''
+}
+
+// The notice for a removal that waits for a restart; says where to restart it when this run can't restart itself.
+export function restartNote(canRestart) {
+  return canRestart ? 'A removal is waiting for Revere to restart.' : 'A removal is waiting for Revere to restart. Restart it from its service.'
+}
+
+// Said while Revere restarts, instead of the fetch errors the page would otherwise show.
+export const RESTARTING_TEXT = 'Restarting… this page reconnects when Revere is back.'
 
 // What Remove does to the plugin's settings, said before it is pressed.
 export function removeNote(entry) {

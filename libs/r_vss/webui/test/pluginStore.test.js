@@ -1,7 +1,7 @@
 // Run with: npm test (node's built-in test runner; no extra dependencies).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { entryStatus, entryActions, removeNote, announcement, badgeCount, unavailableText, domainOf } from '../src/utils/pluginStore.js'
+import { entryStatus, entryActions, removeNote, announcement, badgeCount, unavailableText, domainOf, termsNote, restartNote, RESTARTING_TEXT } from '../src/utils/pluginStore.js'
 
 const base = { id: 'a', name: 'Alpha', type: 'plugin', state: 'not_installed', installing: false, can_install: true, needs_terms: false, error_kind: '' }
 const ids = (entry, entries = [entry], opts) => entryActions(entry, entries, opts).map((a) => a.id)
@@ -81,4 +81,19 @@ test('the badge counts what is not running; the unavailable words are the server
   assert.equal(badgeCount({}), 0)
   assert.equal(unavailableText({ unavailable_text: "Couldn't reach the plugin list." }), "Couldn't reach the plugin list.")
   assert.equal(unavailableText({}), "Plugins aren't available right now.")
+})
+
+test('Restart now is offered only where this run can restart itself', () => {
+  const pending = { ...base, state: 'removal_pending', can_install: false, can_undo: true }
+  assert.deepEqual(entryActions(pending, [pending], { canRestart: true }).map((a) => a.label), ['Undo', 'Restart now'])
+  assert.deepEqual(entryActions(pending, [pending], { canRestart: false }).map((a) => a.label), ['Undo'])
+  assert.equal(restartNote(true), 'A removal is waiting for Revere to restart.')
+  assert.match(restartNote(false), /Restart it from its service/)
+  assert.match(RESTARTING_TEXT, /reconnects when Revere is back/)
+})
+
+test('the terms line: what installing agrees to, but for an update only that they changed', () => {
+  assert.equal(termsNote({ ...base, needs_terms: true, can_install: true, terms_version: 2 }), 'By installing it you agree to its terms (version 2).')
+  assert.equal(termsNote({ ...base, needs_terms: true, can_install: false, can_update: true, terms_version: 3 }), 'The terms changed (version 3).')
+  assert.equal(termsNote({ ...base, needs_terms: false, can_install: true }), '')
 })

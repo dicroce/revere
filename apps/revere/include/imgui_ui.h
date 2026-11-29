@@ -197,15 +197,12 @@ uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAM
 
         ImGui::EndMenu();
     }
-    // "Plugins (1)" when a plugin isn't running because it needs an update: the badge, outside the Plugins window.
+    // One click: the menu bar's own item opens the window. "Plugins (1)" when a plugin isn't running because it needs
+    // an update: the badge, outside the Plugins window.
     {
         const std::string plugins_menu = (plugins_not_running ? "Plugins (" + std::to_string(plugins_not_running) + ")" : std::string("Plugins")) + "###plugins_menu";
-        if (ImGui::BeginMenu(plugins_menu.c_str()))
-        {
-            if (ImGui::MenuItem("Browse and manage plugins..."))
-                open_plugins_cb();
-            ImGui::EndMenu();
-        }
+        if (ImGui::MenuItem(plugins_menu.c_str()))
+            open_plugins_cb();
     }
     if (ImGui::BeginMenu("Revere Cloud"))
     {
@@ -849,6 +846,8 @@ void plugin_store_modal(
     const std::string& name,
     const r_vss::r_store_status& s,
     bool can_open_settings,
+    bool can_restart,
+    const std::string& error,
     ACTION_CB action_cb,
     RETRY_CB retry_cb,
     CLOSE_CB close_cb
@@ -888,7 +887,10 @@ void plugin_store_modal(
         for(const auto& updated : s.auto_updated)
             paragraph("Updated at start: " + updated, &r_ui_utils::theme::status_success_text);
         if(s.restart_needed)
-            paragraph("A removal is waiting for Revere to restart.", &r_ui_utils::theme::status_warning_text);
+            paragraph(store_restart_note(can_restart), &r_ui_utils::theme::status_warning_text);
+        // What the last action was refused with (an install that wouldn't start, a removal that couldn't be marked).
+        if(!error.empty())
+            paragraph(error, &r_ui_utils::theme::status_danger_text);
 
         if(s.load == r_vss::r_store_load::not_opened || s.load == r_vss::r_store_load::loading)
             paragraph("Loading plugins...", &r_ui_utils::theme::text_secondary);
@@ -919,8 +921,9 @@ void plugin_store_modal(
                 ImGui::PushTextWrapPos(width - 48.0f);
                 ImGui::TextColored(r_ui_utils::theme::text_secondary, "%s", e.entry.description.c_str());
                 ImGui::TextColored(tone_color(status.tone), "%s", status.text.c_str());
-                if(e.needs_terms && (e.can_install || e.can_update))
-                    ImGui::TextWrapped("By installing it you agree to its terms (version %u).", (unsigned)e.entry.terms_version);
+                auto terms_note = store_terms_note(e);
+                if(!terms_note.empty())
+                    ImGui::TextWrapped("%s", terms_note.c_str());
                 if(e.can_remove)
                     ImGui::TextColored(r_ui_utils::theme::text_secondary, "%s", store_remove_note(e).c_str());
                 if(!e.error_detail.empty() && !e.error_kind.empty())
@@ -932,7 +935,7 @@ void plugin_store_modal(
                         action_cb(e, store_action::view_terms);
                     ImGui::SameLine();
                 }
-                for(const auto& b : store_entry_buttons(e, s.entries, can_open_settings))
+                for(const auto& b : store_entry_buttons(e, s.entries, can_open_settings, can_restart))
                 {
                     if(ImGui::Button((b.label + "##b").c_str()))
                         action_cb(e, b.action);

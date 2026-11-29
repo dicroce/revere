@@ -42,13 +42,21 @@ def https(url):
     return isinstance(url, str) and url.startswith("https://") and len(url) > 8 and not re.search(r"\s", url)
 
 
-def data_path_ok(path):
-    """A plain relative path under the data folder (the same rule as plugin_data_path_ok in r_system_plugin_host.h)."""
+def data_path_ok(path, ident):
+    """A plugin's own data under the data folder (the same rule as plugin_data_path_ok in r_system_plugin_host.h): its
+    folder (its id, or the id without "revere_"), or one config file named for it."""
     if not isinstance(path, str) or not 1 <= len(path) <= 200 or path.startswith("/") or path.endswith("/"):
         return False
-    if ":" in path or "\\" in path:
+    if ":" in path or "\\" in path or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path):
         return False
-    return all(name not in ("", ".", "..") for name in path.split("/"))
+    names = path.split("/")
+    if any(n in ("", ".", "..") or n.endswith((".", " ")) for n in names):
+        return False
+    bare = ident.lower()[len("revere_"):] if ident.lower().startswith("revere_") and len(ident) > 7 else ident.lower()
+    first = names[0].lower()
+    if first in (ident.lower(), bare):
+        return True
+    return len(names) == 2 and first == "config" and names[1].lower().startswith(ident.lower() + "_")
 
 
 def list_entry(entry, platform, arch, version, asset_platform, directory):
@@ -107,8 +115,8 @@ def list_entry(entry, platform, arch, version, asset_platform, directory):
     # Where the plugin keeps its data, which goes with it when it is removed: paths under the data folder.
     data = entry.get("data")
     if data is not None:
-        if not isinstance(data, list) or len(data) > 8 or not all(data_path_ok(d) for d in data):
-            fail(f"entry {ident}: data isn't a list of up to 8 plain paths under the data folder")
+        if not isinstance(data, list) or len(data) > 8 or not all(data_path_ok(d, ident) for d in data):
+            fail(f"entry {ident}: data isn't a list of up to 8 paths that are the plugin's own (its folder, or a config file named for it)")
         if data:
             out["data"] = data
     if held:

@@ -42,6 +42,7 @@ struct r_store_entry
     r_catalog_entry entry;
     r_plugin_state state {r_plugin_state::not_installed};   // a link entry is always not_installed
     std::string state_detail;       // why a plugin that needs updating or failed its check isn't loaded
+    std::string installed_version;  // the loaded plugin's own version; empty if it isn't loaded or reports none
     bool installing {false};        // this entry's install is running
     bool needs_terms {false};       // installing it must wait for its terms (a new or higher terms_version)
     // The last install of this entry's failure, until another starts or it succeeds; empty kind if none.
@@ -71,6 +72,12 @@ struct r_store_status
     std::vector<r_store_entry> entries;
 };
 
+// Whether a plugin's new manifest asks for more than the one installed: what a manifest declares of what the plugin
+// needs from revere, today the plugin interface it was built for (plugin_api, which packs major and minor). A later
+// one asks for more. A manifest that can't be read, or no installed one to compare with, asks for more too: nothing
+// shows it doesn't. New declarations compare here as they are added.
+R_API bool manifest_asks_for_more(const std::string& installed_manifest_json, const std::string& new_manifest_json);
+
 class r_plugin_store
 {
 public:
@@ -95,9 +102,12 @@ public:
         std::function<bool()> other_install_running;
         // A terms version accepted before the store kept them (Revere Cloud's own terms file), by plugin id; 0 if none.
         std::function<uint32_t(const std::string& id)> legacy_terms;
-        // Whether installing entry would ask for more than the installed plugin had (a host capability, a setup
-        // declaration): optional; none declared today. A plugin that does waits for the person.
-        std::function<bool(const r_catalog_entry& entry)> asks_for_more;
+        // Whether the plugin version in release_version would ask for more than the installed copy had (see
+        // manifest_asks_for_more()). It may use the network, so it is asked from the background threads only, never under
+        // the store's lock; a plugin that does waits for the person. Optional: none given, none asks for more.
+        std::function<bool(const r_catalog_entry& entry, const std::string& release_version)> asks_for_more;
+        // A loaded plugin's own version (get_plugin_version); optional.
+        std::function<std::string(const std::string& name)> plugin_version;
         // The first wait before auto_update() tries again after a failure, doubled up to max_backoff_ms.
         int64_t first_backoff_ms {60 * 1000};
         int64_t max_backoff_ms {6 * 60 * 60 * 1000};
@@ -147,6 +157,7 @@ private:
     bool _needs_terms(const r_catalog_entry& e) const;
     r_plugin_state _state_of_locked(const r_catalog_entry& e, std::string& detail) const;
     void _run_fetch();
+    void _recover_previous();
     void _run_install(r_catalog_entry entry, std::string release_version);
     void _run_auto_update();
     bool _undo_locked(const r_catalog_entry& entry, std::string& why);
@@ -164,6 +175,7 @@ private:
     struct failure { std::string id; std::string kind; std::string detail; };
     std::vector<failure> _failures;
     std::string _installed_release;
+    std::vector<std::string> _asks_more;   // ids whose update asks for more, worked out where the catalog is fetched
     std::vector<std::string> _auto_updated;
     bool _stop {false};
     std::condition_variable _wake;

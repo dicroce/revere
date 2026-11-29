@@ -38,7 +38,7 @@ store_line store_entry_status(const r_store_entry& e, const vector<r_store_entry
     switch(e.state)
     {
         case r_plugin_state::installed:
-            return {"Installed", store_tone::ok};
+            return {e.installed_version.empty() ? string("Installed") : "Installed " + e.installed_version, store_tone::ok};
         case r_plugin_state::needs_update:
         {
             string text = "Not running: needs an update";
@@ -65,7 +65,7 @@ store_line store_entry_status(const r_store_entry& e, const vector<r_store_entry
     return {"Not installed", store_tone::neutral};
 }
 
-vector<store_button> store_entry_buttons(const r_store_entry& e, const vector<r_store_entry>& all, bool can_open_settings)
+vector<store_button> store_entry_buttons(const r_store_entry& e, const vector<r_store_entry>& all, bool can_open_settings, bool can_restart)
 {
     vector<store_button> out;
     if(e.installing)
@@ -87,7 +87,8 @@ vector<store_button> store_entry_buttons(const r_store_entry& e, const vector<r_
     if(e.can_undo)
     {
         out.push_back({store_action::undo, "Undo", true});
-        out.push_back({store_action::restart, "Restart now", false});
+        if(can_restart)
+            out.push_back({store_action::restart, "Restart now", false});
     }
     if(e.state == r_plugin_state::installed && can_open_settings)
         out.push_back({store_action::settings, "Settings", false});
@@ -102,11 +103,21 @@ string store_remove_note(const r_store_entry& e)
                                 : "Removing it deletes its settings and saved passwords when Revere restarts. Undo keeps them.";
 }
 
-string store_menu_label(size_t not_running)
+string store_terms_note(const r_store_entry& e)
 {
-    if(not_running == 0)
-        return "Plugins...";
-    return "Plugins... (" + to_string(not_running) + " not running)";
+    if(!e.needs_terms)
+        return string();
+    if(e.can_update)
+        return "The terms changed (version " + to_string(e.entry.terms_version) + ").";
+    if(e.can_install)
+        return "By installing it you agree to its terms (version " + to_string(e.entry.terms_version) + ").";
+    return string();
+}
+
+string store_restart_note(bool can_restart)
+{
+    return can_restart ? "A removal is waiting for Revere to restart."
+                       : "A removal is waiting for Revere to restart. Restart it from its service.";
 }
 
 }

@@ -12,9 +12,8 @@
       Updated at start: {{ store.auto_updated.join('; ') }}
     </div>
 
-    <div v-if="store && store.restart_needed" class="note warning">
-      A removal is waiting for Revere to restart.
-    </div>
+    <div v-if="restarting" class="note warning" role="status">{{ RESTARTING_TEXT }}</div>
+    <div v-else-if="store && store.restart_needed" class="note warning">{{ restartNote(store.can_restart) }}</div>
 
     <p v-if="store && store.dev_warning" class="muted">{{ store.dev_warning }}</p>
 
@@ -40,9 +39,9 @@
         <p class="status" :class="status(e).tone">{{ status(e).text }}</p>
 
         <!-- terms, inline, with the button that accepts them -->
-        <p v-if="e.needs_terms && (e.can_install || e.can_update)" class="terms">
-          By installing it you agree to its
-          <a :href="safeUrl(e.terms_url)" target="_blank" rel="noopener noreferrer">terms</a> (version {{ e.terms_version }}).
+        <p v-if="termsNote(e)" class="terms">
+          {{ termsNote(e) }}
+          <a :href="safeUrl(e.terms_url)" target="_blank" rel="noopener noreferrer">View the terms</a>
         </p>
         <p v-if="e.can_remove" class="muted small">{{ removeNote(e) }}</p>
         <p v-if="e.error_detail && e.error_kind" class="muted small">{{ e.error_detail }}</p>
@@ -65,7 +64,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { getPluginStore, openPluginStore, installPlugin, removePlugin, undoRemovePlugin, restartRevere } from '../api.js'
-import { entryStatus, entryActions, removeNote, announcement, unavailableText, NETWORK_NOTE } from '../utils/pluginStore.js'
+import { entryStatus, entryActions, removeNote, announcement, unavailableText, termsNote, restartNote, RESTARTING_TEXT, NETWORK_NOTE } from '../utils/pluginStore.js'
 
 const emit = defineEmits(['settings', 'badge'])
 // Whether an installed plugin's settings can be opened from here (the plugin settings view, when it is there).
@@ -77,10 +76,12 @@ const actionError = ref('')
 const announced = ref('')
 const restarting = ref(false)
 let pollId = null
+// Revere stopped answering after Restart now: the next answer means it is back.
+let wentAway = false
 
 const entries = computed(() => (store.value ? store.value.entries : []))
 const status = (e) => entryStatus(e, entries.value, store.value ? store.value.release_version : '')
-const actions = (e) => entryActions(e, entries.value, { canOpenSettings: props.canOpenSettings })
+const actions = (e) => entryActions(e, entries.value, { canOpenSettings: props.canOpenSettings, canRestart: !!(store.value && store.value.can_restart) })
 // Only http(s) links are followed.
 const safeUrl = (u) => (/^https:\/\//.test(u || '') ? u : '#')
 
@@ -94,8 +95,12 @@ function take(next) {
 async function refresh() {
   try {
     take(await getPluginStore())
+    // Back after a restart: the page reloads to meet the new Revere.
+    if (restarting.value && wentAway) window.location.reload()
   } catch (e) {
-    actionError.value = e.message
+    // While Revere restarts it doesn't answer: that is expected, not an error to show.
+    if (restarting.value) wentAway = true
+    else actionError.value = e.message
   }
 }
 
@@ -137,14 +142,14 @@ async function act(e, id) {
 }
 
 async function restart() {
-  restarting.value = true
   actionError.value = ''
   try {
     await restartRevere()
+    restarting.value = true
+    wentAway = false
     announced.value = 'Restarting Revere'
   } catch (err) {
     actionError.value = err.message
-    restarting.value = false
   }
 }
 

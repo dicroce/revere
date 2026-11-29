@@ -163,7 +163,7 @@ struct world
         };
         d.is_enabled = [this](const string& name) { lock_guard<mutex> g(lock); auto it = enabled.find(name); return it == enabled.end() ? true : it->second; };
         d.set_enabled = [this](const string& name, bool on) { lock_guard<mutex> g(lock); enabled[name] = on; enabled_calls.push_back({name, on}); };
-        d.asks_for_more = [this](const r_catalog_entry&) { return ask_more; };
+        d.asks_for_more = [this](const r_catalog_entry&, const string&) { return ask_more; };
         return d;
     }
 
@@ -220,7 +220,7 @@ const r_store_entry* _find(const r_store_status& s, const string& id)
 // without the extension.
 void _standard(world& w)
 {
-    w.entries = {_plugin("cloud", "cloud.dll", 2, {"config/cloud_cfg.json", "cloud_data"}), _plugin("second", "second.dll"), _link("site")};
+    w.entries = {_plugin("cloud", "cloud.dll", 2, {"config/cloud_cfg.json", "cloud/data"}), _plugin("second", "second.dll"), _link("site")};
 }
 
 }
@@ -460,18 +460,19 @@ void test_r_plugin_store::test_remove_and_undo()
     RTF_ASSERT(fs::exists(marker));
     auto mark = read_uninstall_mark((s_top / "system_plugins" / "cloud.dll").string());
     RTF_ASSERT(mark.was_enabled);
-    RTF_ASSERT(mark.data == vector<string>({"config/cloud_cfg.json", "cloud_data"}));
+    RTF_ASSERT(mark.id == "cloud");
+    RTF_ASSERT(mark.data == vector<string>({"config/cloud_cfg.json", "cloud/data"}));
     auto s = store.status();
     RTF_ASSERT(_find(s, "cloud")->state == r_plugin_state::removal_pending);
     RTF_ASSERT(s.restart_needed);
     RTF_ASSERT(store.remove("cloud", why));   // again: still marked, no error
 
     // Its data is still there: nothing is deleted until the next start.
-    _write(s_top / "cloud_data" / "secret", "sealed");
+    _write(s_top / "cloud" / "data" / "secret", "sealed");
     RTF_ASSERT(store.undo_remove("cloud", why));
     RTF_ASSERT(w.enabled["cloud"] == true);
     RTF_ASSERT(!fs::exists(marker));
-    RTF_ASSERT(_read(s_top / "cloud_data" / "secret") == "sealed");
+    RTF_ASSERT(_read(s_top / "cloud" / "data" / "secret") == "sealed");
     s = store.status();
     RTF_ASSERT(_find(s, "cloud")->state == r_plugin_state::installed);
     RTF_ASSERT(!s.restart_needed);
@@ -531,48 +532,126 @@ void test_r_plugin_store::test_removal_at_start()
     _write(plugin, "p");
     _write(plugin.string() + ".json", "m");
     _write(plugin.string() + ".json.sig", "s");
-    _write(s_top / "cloud_data" / "secret", "sealed");
+    _write(s_top / "cloud" / "secret", "sealed");
     _write(s_top / "config" / "cloud_cfg.json", "{}");
     _write(s_top / "config" / "other.json", "keep");
+    _write(s_top / "homekit" / "pairing", "someone else's");
     _write(s_top / "outside.txt", "keep");
     r_uninstall_mark mark;
-    mark.data = {"config/cloud_cfg.json", "cloud_data", "../escape", "/abs", "a/../../b"};   // the last three never delete anything
+    mark.id = "cloud";
+    // Its own folder and its own config file go. Another plugin's folder, revere's own, the shared config folder
+    // itself, and anything that leaves the data folder never do.
+    mark.data = {"config/cloud_cfg.json", "cloud", "homekit", "video", "config", "../escape", "/abs", "a/../../b"};
     _write(plugin_uninstall_marker_path(plugin.string()), uninstall_mark_text(mark));
 
     string why;
     RTF_ASSERT(remove_uninstalled_system_plugin(plugin.string(), why, s_top.string()));
     RTF_ASSERT(!fs::exists(plugin) && !fs::exists(plugin.string() + ".json") && !fs::exists(plugin.string() + ".json.sig"));
     RTF_ASSERT(!fs::exists(plugin_uninstall_marker_path(plugin.string())));
-    RTF_ASSERT(!fs::exists(s_top / "cloud_data"));
+    RTF_ASSERT(!fs::exists(s_top / "cloud"));
     RTF_ASSERT(!fs::exists(s_top / "config" / "cloud_cfg.json"));
     RTF_ASSERT(_read(s_top / "config" / "other.json") == "keep");
+    RTF_ASSERT(_read(s_top / "homekit" / "pairing") == "someone else's");
     RTF_ASSERT(_read(s_top / "outside.txt") == "keep");
 
-    // An old mark ("uninstall") deletes the plugin and no data, as before.
+    // An old mark ("uninstall", or no id) deletes the plugin and no data, as before.
     _write(plugin, "p");
-    _write(s_top / "cloud_data" / "secret", "sealed");
+    _write(s_top / "cloud" / "secret", "sealed");
     _write(plugin_uninstall_marker_path(plugin.string()), "uninstall\n");
     RTF_ASSERT(remove_uninstalled_system_plugin(plugin.string(), why, s_top.string()));
     RTF_ASSERT(!fs::exists(plugin));
-    RTF_ASSERT(fs::exists(s_top / "cloud_data" / "secret"));
+    RTF_ASSERT(fs::exists(s_top / "cloud" / "secret"));
+    _write(plugin, "p");
+    _write(plugin_uninstall_marker_path(plugin.string()), "{\"was_enabled\":true,\"data\":[\"cloud\"]}\n");   // data, but no id to check it against
+    RTF_ASSERT(remove_uninstalled_system_plugin(plugin.string(), why, s_top.string()));
+    RTF_ASSERT(fs::exists(s_top / "cloud" / "secret"));
+}
+
+void test_r_plugin_store::test_removal_through_a_symlink()
+{
+    // A folder of the plugin's own that is a link to somewhere else: what is under the link is not deleted (the link is).
+    auto dir = s_top / "system_plugins";
+    auto plugin = dir / "cloud.dll";
+    _write(plugin, "p");
+    auto elsewhere = s_top.parent_path() / (s_top.filename().string() + "_elsewhere");
+    _write(elsewhere / "precious", "keep");
+    error_code ec;
+    fs::create_directory_symlink(elsewhere, s_top / "cloud", ec);
+    if(ec)
+    {
+        fs::remove_all(elsewhere);
+        return;   // no symlinks here (an unprivileged Windows): nothing to check
+    }
+    r_uninstall_mark mark;
+    mark.id = "cloud";
+    mark.data = {"cloud/sub/file", "cloud"};
+    _write(plugin_uninstall_marker_path(plugin.string()), uninstall_mark_text(mark));
+    string why;
+    RTF_ASSERT(remove_uninstalled_system_plugin(plugin.string(), why, s_top.string()));
+    RTF_ASSERT(_read(elsewhere / "precious") == "keep");   // not followed
+    RTF_ASSERT(!fs::exists(plugin));
+    fs::remove_all(elsewhere, ec);
+}
+
+void test_r_plugin_store::test_manifest_asks_for_more()
+{
+    auto manifest = [](const string& api) {
+        return string("{\"format\":1,\"platform\":\"linux\",\"arch\":\"x86_64\",\"revere_version\":\"0.0.41\",\"file\":\"p.so\",\"size\":1,") +
+               "\"sha256\":\"" + string(64, 'a') + "\"" + (api.empty() ? string() : ",\"plugin_api\":\"" + api + "\"") + "}";
+    };
+    RTF_ASSERT(!manifest_asks_for_more(manifest("1.0"), manifest("1.0")));
+    RTF_ASSERT(!manifest_asks_for_more(manifest("1.2"), manifest("1.0")));   // fewer is not more
+    RTF_ASSERT(manifest_asks_for_more(manifest("1.0"), manifest("1.1")));    // a later interface asks for more
+    RTF_ASSERT(manifest_asks_for_more(manifest(""), manifest("1.0")));       // none declared before, one now
+    // What can't be read, or isn't there, can't be shown not to ask for more.
+    RTF_ASSERT(manifest_asks_for_more("", manifest("1.0")));
+    RTF_ASSERT(manifest_asks_for_more("not json", manifest("1.0")));
+    RTF_ASSERT(manifest_asks_for_more(manifest("1.0"), "not json"));
+}
+
+void test_r_plugin_store::test_stale_previous_files()
+{
+    // A cut-short update leaves .previous copies. One whose original is there is stale and goes; one whose original
+    // is missing is the plugin as it was, and is put back. Found when the store starts.
+    auto dir = s_top / "system_plugins";
+    _write(dir / "a.dll", "now");
+    _write(dir / "a.dll.previous", "old");
+    _write(dir / "a.dll.json.previous", "old manifest");   // its manifest is missing: restored
+    _write(dir / "b.dll.json", "now");
+    _write(dir / "b.dll.json.previous", "old");
+    world w;
+    r_plugin_store store(w.make());
+    RTF_ASSERT(_read(dir / "a.dll") == "now");
+    RTF_ASSERT(!fs::exists(dir / "a.dll.previous"));
+    RTF_ASSERT(_read(dir / "a.dll.json") == "old manifest");
+    RTF_ASSERT(!fs::exists(dir / "a.dll.json.previous"));
+    RTF_ASSERT(_read(dir / "b.dll.json") == "now");
+    RTF_ASSERT(!fs::exists(dir / "b.dll.json.previous"));
 }
 
 void test_r_plugin_store::test_data_paths()
 {
-    for(const char* ok : {"homekit", "config/revere_cloud_cfg.json", "a/b/c"})
-        RTF_ASSERT(plugin_data_path_ok(ok));
-    for(const char* bad : {"", "/", "/abs", "a/", "a//b", ".", "..", "a/..", "../a", "a/./b", "c:/x", "a\\b", "a:b"})
-        RTF_ASSERT(!plugin_data_path_ok(bad));
-    RTF_ASSERT(!plugin_data_path_ok(string(201, 'a')));
+    // A plugin's own: its folder (its id, or the id without "revere_"), or one config file named for it. In any case.
+    for(const char* ok : {"revere_homekit", "homekit", "HomeKit/db/x", "revere_homekit/a", "config/revere_homekit_cfg.json", "Config/REVERE_HOMEKIT_x"})
+        RTF_ASSERT(plugin_data_path_ok(ok, "revere_homekit"));
+    // Not its own: another's folder, revere's, the shared folder, a file of another's, or the data folder's own names.
+    for(const char* other : {"revere_cloud", "cloud", "video", "config", "config/revere_cloud_cfg.json", "config/other.json", "config/homekit_cfg.json/x", "system_plugins"})
+        RTF_ASSERT(!plugin_data_path_ok(other, "revere_homekit"));
+    // Malformed.
+    for(const char* bad : {"", "/", "/homekit", "homekit/", "homekit//x", ".", "..", "homekit/..", "../homekit", "homekit/./x", "c:/x", "homekit\\x", "homekit:x",
+                           "homekit./x", "homekit /x", "homekit/x.", "homekit/x ", "homekit/a\x01b"})
+        RTF_ASSERT(!plugin_data_path_ok(bad, "revere_homekit"));
+    RTF_ASSERT(!plugin_data_path_ok(string("homekit/") + string(200, 'a'), "revere_homekit"));
+    RTF_ASSERT(!plugin_data_path_ok("homekit", ""));   // no id to check against
 
     // The catalog takes them for a plugin, and only good ones.
     string base = R"({"format":1,"platform":"windows","arch":"x86_64","revere_version":"0.0.41","plugins":[%s]})";
     auto catalog = [&](const string& entry) { auto s = base; s.replace(s.find("%s"), 2, entry); return s; };
     string plugin = R"({"id":"p","type":"plugin","name":"P","description":"d","file":"p.dll","plugin":"p.dll","manifest":"p.dll.json","signature":"p.dll.json.sig","data":%s})";
     auto with = [&](const string& data) { auto s = plugin; s.replace(s.find("%s"), 2, data); return s; };
-    auto c = parse_plugin_catalog(catalog(with(R"(["homekit","config/x.json"])")));
-    RTF_ASSERT(c.plugins[0].data == vector<string>({"homekit", "config/x.json"}));
-    for(const char* bad : {R"(["../x"])", R"(["/x"])", R"(["a\\b"])", R"([1])", R"("homekit")", R"(["a","b","c","d","e","f","g","h","i"])"})
+    auto c = parse_plugin_catalog(catalog(with(R"(["p","config/p_cfg.json"])")));
+    RTF_ASSERT(c.plugins[0].data == vector<string>({"p", "config/p_cfg.json"}));
+    for(const char* bad : {R"(["../x"])", R"(["/x"])", R"(["a\\b"])", R"([1])", R"("p")", R"(["other"])", R"(["config"])", R"(["config/other.json"])", R"(["p","p","p","p","p","p","p","p","p"])"})
     {
         bool threw = false;
         try { parse_plugin_catalog(catalog(with(bad))); } catch(const exception&) { threw = true; }
@@ -621,7 +700,7 @@ void test_r_plugin_store::test_auto_update_waits()
     r_plugin_terms((s_top / "plugin_terms.json").string()).accept("cloud", 1, accept_why);   // an older terms version accepted
     w.ask_more = true;
     auto d = w.make();
-    d.asks_for_more = [](const r_catalog_entry& e) { return e.id == "second"; };
+    d.asks_for_more = [](const r_catalog_entry& e, const string&) { return e.id == "second"; };
     r_plugin_store store(d);
     store.auto_update();
     RTF_ASSERT(_until([&]() { lock_guard<mutex> g(w.lock); return w.loaded.count("third") > 0; }));

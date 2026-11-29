@@ -858,29 +858,50 @@ std::vector<std::string> r_system_plugin_host::get_loaded_plugins() const
     return plugin_names;
 }
 
-bool r_vss::plugin_data_path_ok(const std::string& path)
+static std::string _lower(std::string s)
 {
-    if (path.empty() || path.size() > 200 || path.front() == '/' || path.back() == '/')
+    for (auto& c : s)
+        c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+bool r_vss::plugin_data_path_ok(const std::string& path, const std::string& plugin_id)
+{
+    if (plugin_id.empty() || path.empty() || path.size() > 200 || path.front() == '/' || path.back() == '/')
         return false;
     if (path.find_first_of(":\\") != std::string::npos)
         return false;
+    for (unsigned char c : path)
+        if (c < 0x20 || c == 0x7f)
+            return false;
+    std::vector<std::string> names;
     size_t start = 0;
     while (start <= path.size())
     {
         auto end = path.find('/', start);
         auto name = path.substr(start, end == std::string::npos ? std::string::npos : end - start);
-        if (name.empty() || name == "." || name == "..")
+        // Windows drops a trailing dot or space, so "a. " is "a": refused, whatever the platform.
+        if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ')
             return false;
+        names.push_back(name);
         if (end == std::string::npos)
             break;
         start = end + 1;
     }
-    return true;
+    const auto id = _lower(plugin_id);
+    std::string bare = id;
+    if (bare.compare(0, 7, "revere_") == 0 && bare.size() > 7)
+        bare = bare.substr(7);
+    const auto first = _lower(names[0]);
+    if (first == id || first == bare)
+        return true;
+    // One file of the shared config folder, named for the plugin.
+    return names.size() == 2 && first == "config" && _lower(names[1]).compare(0, id.size() + 1, id + "_") == 0;
 }
 
 std::string r_vss::uninstall_mark_text(const r_uninstall_mark& mark)
 {
-    nlohmann::json j = {{"was_enabled", mark.was_enabled}, {"data", mark.data}};
+    nlohmann::json j = {{"id", mark.id}, {"was_enabled", mark.was_enabled}, {"data", mark.data}};
     return j.dump() + "\n";
 }
 
@@ -893,12 +914,15 @@ r_uninstall_mark r_vss::read_uninstall_mark(const std::string& plugin_path)
         auto j = nlohmann::json::parse(std::string(bytes.begin(), bytes.end()), nullptr, false);
         if (!j.is_object())
             return m;
+        if (j.contains("id") && j["id"].is_string())
+            m.id = j["id"].get<std::string>();
         if (j.contains("was_enabled") && j["was_enabled"].is_boolean())
             m.was_enabled = j["was_enabled"].get<bool>();
+        // Only paths that are the plugin's own: an old mark, or one with no id, has none to delete.
         if (j.contains("data") && j["data"].is_array())
         {
             for (const auto& d : j["data"])
-                if (d.is_string() && plugin_data_path_ok(d.get<std::string>()))
+                if (d.is_string() && plugin_data_path_ok(d.get<std::string>(), m.id))
                     m.data.push_back(d.get<std::string>());
         }
     }
@@ -916,12 +940,31 @@ bool r_vss::remove_uninstalled_system_plugin(const std::string& plugin_path, std
     // that stay under the data folder, whatever the mark says.
     if (!top_dir.empty())
     {
+        std::error_code root_ec;
+        const auto root = fs::weakly_canonical(fs::path(top_dir), root_ec);
         for (const auto& rel : mark.data)
         {
-            if (!plugin_data_path_ok(rel))
+            if (!plugin_data_path_ok(rel, mark.id))
                 continue;
+            const auto target = fs::path(top_dir) / fs::path(rel);
+            // A symlinked parent could lead out of the data folder: where the parent really is must stay inside it.
+            // (The last name may itself be a link: removing it removes the link, not what it points at.)
+            std::error_code pec;
+            const auto parent = fs::weakly_canonical(target.parent_path(), pec);
+            auto inside = [&](const fs::path& p) {
+                auto r = root.generic_string();
+                auto q = p.generic_string();
+                if (!r.empty() && r.back() != '/')
+                    r += '/';
+                return q.size() >= r.size() && q.compare(0, r.size(), r) == 0;
+            };
+            if (root_ec || pec || !inside(parent / "x"))
+            {
+                R_LOG_WARNING("Uninstall: %s is not under the data folder once its folders are resolved; not deleted", rel.c_str());
+                continue;
+            }
             std::error_code dec;
-            fs::remove_all(fs::path(top_dir) / fs::path(rel), dec);
+            fs::remove_all(target, dec);
             if (dec)
             {
                 why = "couldn't delete " + rel + ": " + dec.message();

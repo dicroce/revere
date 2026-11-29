@@ -12,8 +12,7 @@
       "asset": "cloud",
       "file": "revere_cloud_system_plugin",
       "data": [
-        "config/revere_cloud_cfg.json",
-        "exports"
+        "config/revere_cloud_cfg.json"
       ]
     },
     {

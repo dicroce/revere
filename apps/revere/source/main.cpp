@@ -1685,16 +1685,21 @@ void configure_camera_setup_wizard(
     camera_setup_wizard.add_step(
         "plugin_store",
         [&camera_setup_wizard, &stream_keeper, &ui_state](){
+            // What the last action was refused with, shown in the window until the next action.
+            static std::string last_error;
             ImGui::OpenPopup("Plugins");
             revere::plugin_store_modal(
                 GImGui,
                 "Plugins",
                 stream_keeper.plugin_store().status(),
                 false,   // a plugin's settings open from here once that view exists
+                stream_keeper.can_restart(),
+                last_error,
                 [&](const r_vss::r_store_entry& e, revere::store_action action){
                     auto& store = stream_keeper.plugin_store();
                     std::string why;
                     bool ok = true;
+                    last_error.clear();
                     switch(action)
                     {
                         case revere::store_action::install:
@@ -1712,10 +1717,13 @@ void configure_camera_setup_wizard(
                         case revere::store_action::settings: break;
                     }
                     if(!ok)
+                    {
                         R_LOG_ERROR("Plugins: %s: %s", e.entry.id.c_str(), why.c_str());
+                        last_error = e.entry.name + ": " + why;
+                    }
                 },
-                [&](){ stream_keeper.plugin_store().open(); },
-                [&](){ camera_setup_wizard.cancel(); }
+                [&](){ last_error.clear(); stream_keeper.plugin_store().open(); },
+                [&](){ last_error.clear(); camera_setup_wizard.cancel(); }
             );
         }
     );
@@ -2971,6 +2979,13 @@ int main(int argc, char** argv)
     // until told to stop. Everything the web UI drives — camera setup/recording,
     // the REST API and bundled web UI on :8088 — works without the desktop
     // window. This is the entry point for running Revere as a Linux/macOS daemon.
+    // The Plugins page's "Restart now": the window restarts itself; a headless run only where a service manager
+    // starts it again (systemd sets INVOCATION_ID for a service; Windows has no such restart here).
+#ifdef IS_WINDOWS
+    streamKeeper.set_can_restart(!r_args::check_argument(args, "--headless"));
+#else
+    streamKeeper.set_can_restart(!r_args::check_argument(args, "--headless") || getenv("INVOCATION_ID") != nullptr);
+#endif
     if(r_args::check_argument(args, "--headless"))
     {
         R_LOG_INFO("========================================");

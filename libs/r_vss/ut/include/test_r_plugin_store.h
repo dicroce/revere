@@ -16,6 +16,9 @@ public:
       TEST(test_r_plugin_store::test_undo_keeps_disabled);
       TEST(test_r_plugin_store::test_install_over_pending_removal);
       TEST(test_r_plugin_store::test_removal_at_start);
+      TEST(test_r_plugin_store::test_removal_through_a_symlink);
+      TEST(test_r_plugin_store::test_manifest_asks_for_more);
+      TEST(test_r_plugin_store::test_stale_previous_files);
       TEST(test_r_plugin_store::test_data_paths);
       TEST(test_r_plugin_store::test_auto_update);
       TEST(test_r_plugin_store::test_auto_update_waits);
@@ -40,6 +43,9 @@ public:
     void test_undo_keeps_disabled();
     void test_install_over_pending_removal();
     void test_removal_at_start();
+    void test_removal_through_a_symlink();
+    void test_manifest_asks_for_more();
+    void test_stale_previous_files();
     void test_data_paths();
     void test_auto_update();
     void test_auto_update_waits();

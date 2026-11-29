@@ -4943,7 +4943,7 @@ static json _plugin_store_json(r_stream_keeper& keeper)
             {"plugin_name", name},
             {"state", e.entry.type == r_catalog_entry_type::link ? "link" : plugin_state_name(e.state)},
             {"state_detail", e.state_detail},
-            {"installed_version", e.state == r_plugin_state::installed ? keeper.get_system_plugin_version(name) : string()},
+            {"installed_version", e.installed_version},
             {"installing", e.installing},
             {"error_kind", e.error_kind},
             {"error_text", e.error_kind.empty() ? string() : store_error_text(e.error_kind)},
@@ -4967,6 +4967,7 @@ static json _plugin_store_json(r_stream_keeper& keeper)
         {"dev_warning", s.dev_warning},
         {"can_install_build", s.can_install_build},
         {"restart_needed", s.restart_needed},
+        {"can_restart", keeper.can_restart()},
         {"auto_updated", s.auto_updated},
         {"not_running", not_running},
         {"entries", entries}
@@ -5076,6 +5077,8 @@ r_http::r_server_response r_ws::_post_plugin_store_restart(r_utils::r_socket_bas
     _require_auth(request);
     if(!_from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person restarts Revere.");
+    if(!_stream_keeper.can_restart())
+        return _json_error(response_bad_request, "This Revere can't restart itself: restart it from its service.");
     if(!_stream_keeper.plugin_store().status().restart_needed)
         return _json_error(response_bad_request, "Nothing is waiting for a restart.");
     R_LOG_INFO("Plugins: a restart was asked for from the web UI");

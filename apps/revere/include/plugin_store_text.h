@@ -35,7 +35,7 @@ std::string store_domain(const std::string& url);
 store_line store_entry_status(const r_vss::r_store_entry& e, const std::vector<r_vss::r_store_entry>& all, const std::string& release_version);
 
 // The buttons, in order. One step for terms: "Accept and install" is the install button itself.
-std::vector<store_button> store_entry_buttons(const r_vss::r_store_entry& e, const std::vector<r_vss::r_store_entry>& all, bool can_open_settings);
+std::vector<store_button> store_entry_buttons(const r_vss::r_store_entry& e, const std::vector<r_vss::r_store_entry>& all, bool can_open_settings, bool can_restart);
 
 // What Remove does to the plugin's settings, said before it's pressed.
 std::string store_remove_note(const r_vss::r_store_entry& e);
@@ -43,8 +43,12 @@ std::string store_remove_note(const r_vss::r_store_entry& e);
 // What the network is used for, at the foot of the window.
 extern const char* const store_network_note;
 
-// "Plugins" in the menu, with how many are not running because they need an update.
-std::string store_menu_label(size_t not_running);
+// The terms line under an entry that waits for them: what installing agrees to, or, for an update, that they changed.
+// Empty when nothing is waiting.
+std::string store_terms_note(const r_vss::r_store_entry& e);
+
+// The notice for a removal that waits for a restart; says where to restart it when this run can't restart itself.
+std::string store_restart_note(bool can_restart);
 
 }
 

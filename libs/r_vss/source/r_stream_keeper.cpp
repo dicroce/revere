@@ -153,6 +153,25 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
             }
             return 0;
         };
+        // Whether the new version asks for more than the installed copy declared (its manifest's plugin interface). The new
+        // manifest is read from the release; one that can't be read, or no installed one, counts as asking for more.
+        d.asks_for_more = [this](const r_catalog_entry& entry, const std::string& release) {
+            try
+            {
+                auto assets = catalog_entry_assets(release, entry);
+                auto fresh = http_get(assets.manifest_url, 64 * 1024);
+                auto installed_path = plugin_manifest_path(_system_plugin_host.user_plugin_dir() + PATH_SLASH + entry.file);
+                if(!r_fs::file_exists(installed_path))
+                    return true;
+                auto installed = r_fs::read_file(installed_path);
+                return manifest_asks_for_more(std::string(installed.begin(), installed.end()), std::string(fresh.begin(), fresh.end()));
+            }
+            catch(...)
+            {
+                return true;
+            }
+        };
+        d.plugin_version = [this](const std::string& name) { return _system_plugin_host.get_plugin_version(name); };
         d.is_enabled = [this](const std::string& name) { return _system_plugin_host.is_plugin_enabled(name); };
         d.set_enabled = [this](const std::string& name, bool enabled) { _system_plugin_host.set_plugin_enabled(name, enabled); };
         return d;

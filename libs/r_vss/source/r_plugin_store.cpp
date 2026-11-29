@@ -1,4 +1,5 @@
 #include "r_vss/r_plugin_store.h"
+#include "r_vss/r_plugin_manifest.h"
 #include "r_utils/r_logger.h"
 #include <algorithm>
 #include <chrono>
@@ -60,10 +61,53 @@ static string _entry_path(const string& dir, const r_catalog_entry& e)
     return string(p.begin(), p.end());
 }
 
+bool r_vss::manifest_asks_for_more(const string& installed_manifest_json, const string& new_manifest_json)
+{
+    try
+    {
+        auto now = parse_plugin_manifest(new_manifest_json);
+        auto was = parse_plugin_manifest(installed_manifest_json);
+        return now.plugin_api > was.plugin_api;
+    }
+    catch(const exception&)
+    {
+        return true;
+    }
+}
+
 r_plugin_store::r_plugin_store(const deps& d) :
     _deps(d),
     _terms(d.terms_path)
 {
+    _recover_previous();
+}
+
+// An update that was cut short (a crash, a power cut) can leave <file>.previous copies of the plugin's files beside
+// them. One whose original is there is stale and goes; one whose original is missing is the plugin as it was, and is
+// put back.
+void r_plugin_store::_recover_previous()
+{
+    error_code ec;
+    if(_deps.user_dir.empty() || !fs::is_directory(fs::u8path(_deps.user_dir), ec))
+        return;
+    vector<fs::path> found;
+    for(const auto& item : fs::directory_iterator(fs::u8path(_deps.user_dir), ec))
+    {
+        if(item.is_regular_file(ec) && item.path().extension() == ".previous")
+            found.push_back(item.path());
+    }
+    for(const auto& prev : found)
+    {
+        auto original = prev;
+        original.replace_extension();   // drops ".previous"
+        if(fs::exists(original, ec))
+            fs::remove(prev, ec);
+        else
+        {
+            fs::rename(prev, original, ec);
+            R_LOG_WARNING("Plugin file %s was missing; restored it from the copy an interrupted update left", original.string().c_str());
+        }
+    }
 }
 
 r_plugin_store::~r_plugin_store()
@@ -140,9 +184,29 @@ void r_plugin_store::_run_fetch()
         r.detail = "the catalog is for release v" + r.catalog.revere_version + ", not this build's";
     }
 
+    // Which plugins that need an update would ask for more: worked out here, where the network may be used, not under the lock.
+    vector<string> asks_more;
+    if(r.ok() && _deps.asks_for_more)
+    {
+        for(const auto& e : r.catalog.plugins)
+        {
+            if(e.type != r_catalog_entry_type::plugin)
+                continue;
+            string detail;
+            r_plugin_state state;
+            {
+                lock_guard<mutex> g(_lock);
+                state = _state_of_locked(e, detail);
+            }
+            if(state == r_plugin_state::needs_update && _deps.asks_for_more(e, r.release_version))
+                asks_more.push_back(e.id);
+        }
+    }
+
     lock_guard<mutex> g(_lock);
     if(r.ok())
     {
+        _asks_more = std::move(asks_more);
         _fetched = std::move(r);
         _load = r_store_load::ready;
         _unavailable_kind.clear();
@@ -186,6 +250,8 @@ r_store_status r_plugin_store::status() const
         if(e.type == r_catalog_entry_type::plugin)
         {
             out.state = plugin_entry_state(e, loaded, skipped, _deps.user_dir, out.state_detail);
+            if(out.state == r_plugin_state::installed && _deps.plugin_version)
+                out.installed_version = _deps.plugin_version(_plugin_name(e));
             out.installing = (_installing_id == e.id);
             out.needs_terms = _needs_terms(e);
             for(const auto& f : _failures)
@@ -201,7 +267,7 @@ r_store_status r_plugin_store::status() const
             {
                 if(out.needs_terms)
                     out.update_blocked = "terms";
-                else if(_deps.asks_for_more && _deps.asks_for_more(e))
+                else if(find(_asks_more.begin(), _asks_more.end(), e.id) != _asks_more.end())
                     out.update_blocked = "more";
             }
             if(out.state == r_plugin_state::removal_pending)
@@ -455,6 +521,7 @@ bool r_plugin_store::remove(const string& id, string& why)
     }
     // The mark remembers whether it was enabled (undo puts that back) and where its data is (it goes at the next start).
     r_uninstall_mark mark;
+    mark.id = entry->id;
     mark.was_enabled = _deps.is_enabled ? _deps.is_enabled(name) : true;
     mark.data = entry->data;
     if(!_deps.mark_remove(name, why, mark))
@@ -547,14 +614,25 @@ void r_plugin_store::_run_auto_update()
                     // Only a plugin that's found but not loaded; never a new one, and never one marked for removal.
                     if(_state_of_locked(e, detail) != r_plugin_state::needs_update)
                         continue;
-                    // A changed terms version, or a new version that asks for more, waits for the person.
+                    // A changed terms version waits for the person.
                     if(_needs_terms(e))
                     {
                         R_LOG_INFO("Plugin %s needs updating, but its terms changed: waiting for the Plugins page", e.id.c_str());
                         continue;
                     }
-                    if(_deps.asks_for_more && _deps.asks_for_more(e))
+                }
+                // A new version that asks for more than the installed one had waits too. It may use the network, so it is
+                // asked outside the lock; unknown counts as yes.
+                bool more = false;
+                try { more = _deps.asks_for_more && _deps.asks_for_more(e, c.release_version); } catch(...) { more = true; }
+                {
+                    lock_guard<mutex> g(_lock);
+                    if(_stop)
+                        return;
+                    if(more)
                     {
+                        if(find(_asks_more.begin(), _asks_more.end(), e.id) == _asks_more.end())
+                            _asks_more.push_back(e.id);
                         R_LOG_INFO("Plugin %s needs updating, but the new version asks for more: waiting for the Plugins page", e.id.c_str());
                         continue;
                     }
