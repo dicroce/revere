@@ -114,6 +114,41 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.REVERE_CLOUD_TOKEN }}
 
+      # The Apple Home plugin, version-locked to the tag like revere_cloud. It's
+      # private, so REVERE_HOMEKIT_TOKEN (read access to revere-video/revere_homekit)
+      # reads it. It's built with every release. While its entry in
+      # scripts/release/plugin_catalog_entries.json is held it's only built, as a
+      # check: nothing of it is written out, signed, uploaded or released.
+      - name: Determine revere_homekit ref
+        id: homekitref
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REVERE_HOMEKIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if gh api "repos/revere-video/revere_homekit/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              echo "ref=${tag}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::revere_homekit is missing tag '${tag}'. Tag it too:"
+              echo "::error::(cd revere_homekit && git tag ${tag} && git push origin ${tag})"
+              exit 1
+            fi
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout revere_homekit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: revere-video/revere_homekit
+          ref: ${{ steps.homekitref.outputs.ref }}
+          path: revere_homekit
+          # Full history + tags: the plugin's version comes from git describe.
+          fetch-depth: 0
+          token: ${{ secrets.REVERE_HOMEKIT_TOKEN }}
+
       # The Intel build's pinned Homebrew (see the top of this file): brew and
       # homebrew-core at fixed commits, formulae read from the tap rather than the
       # API (which is today's), and nothing updated behind our back.
@@ -208,7 +243,7 @@ jobs:
           set -euo pipefail
           cmake -S revere -B build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DEXTERNAL_PLUGIN_REPOS="${GITHUB_WORKSPACE}/revere_cloud" \
+            -DEXTERNAL_PLUGIN_REPOS="${GITHUB_WORKSPACE}/revere_cloud;${GITHUB_WORKSPACE}/revere_homekit" \
             -DREVERE_REQUIRE_SIGNED_PLUGINS="${REQUIRE_SIGNED_PLUGINS}" \
             -DCMAKE_INSTALL_PREFIX="${GITHUB_WORKSPACE}/macos-install" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${{ matrix.min_macos }}" \
@@ -458,7 +493,7 @@ jobs:
           [ "$fail" -eq 0 ] || exit 1
           echo "OK: one LGPL FFmpeg per app bundle, no GPL libraries or plugins"
 
-      # Every Mach-O in the bundles, and the cloud plugin, must be this build's
+      # Every Mach-O in the bundles, and the plugins, must be this build's
       # architecture and need no macOS newer than min_macos: a Homebrew dylib built
       # for a newer macOS would make the stated minimum untrue.
       - name: Verify the minimum macOS and architecture
@@ -471,7 +506,12 @@ jobs:
             otool -l "$1" 2>/dev/null | awk '/LC_BUILD_VERSION/{b=1} /LC_VERSION_MIN_MACOSX/{v=1} b&&$1=="minos"{print $2; exit} v&&$1=="version"{print $2; exit}'
           }
           checked=0; bad=0
-          plugin="$(find build -name 'revere_cloud_system_plugin.dylib' -type f | head -1)"
+          plugins=()
+          for name in revere_cloud_system_plugin revere_homekit_system_plugin; do
+            f="$(find build -name "$name.dylib" -type f | head -1)"
+            if [ -z "$f" ]; then echo "::error::$name.dylib not found"; exit 1; fi
+            plugins+=( "$f" )
+          done
           while IFS= read -r f; do
             file -b "$f" | grep -q 'Mach-O' || continue
             checked=$((checked+1))
@@ -480,7 +520,7 @@ jobs:
             m="$(minos_of "$f")"
             if [ -z "$m" ]; then echo "::warning::no minimum macOS recorded in $f"; continue; fi
             if newer "$m" "$want"; then echo "::error::$f needs macOS $m (the build's minimum is $want)"; bad=$((bad+1)); fi
-          done < <(find macos-install/Revere.app macos-install/Vision.app $plugin -type f 2>/dev/null)
+          done < <(find macos-install/Revere.app macos-install/Vision.app "${plugins[@]}" -type f 2>/dev/null)
           echo "checked $checked Mach-O files for $arch, macOS $want or older; $bad wrong"
           [ "$checked" -gt 0 ] || { echo "::error::no Mach-O files found to check"; exit 1; }
           [ "$bad" -eq 0 ] || exit 1
@@ -551,7 +591,7 @@ jobs:
           [ "$ok" -eq 1 ] || { echo "::error::hdiutil create failed after retries"; exit 1; }
           echo "=== dist ==="; ls -la dist
 
-      # Point the cloud plugin at the libraries of the revere that loads it. The
+      # Point each plugin at the libraries of the revere that loads it. The
       # plugin is dlopen'd by the running revere, so @executable_path is that
       # app's Contents/MacOS wherever the plugin file sits (~/Library/Application
       # Support/...). It names revere's libraries @rpath/libr_*.dylib, and its
@@ -567,53 +607,55 @@ jobs:
       # FFmpeg) is renamed @rpath/<the file Contents/libs has>. A source build
       # has no such file, so the second check below fails on it: link it through
       # revere's libraries instead.
-      - name: Rewrite cloud plugin deps to the app bundle libs
+      - name: Rewrite the plugins' deps to the app bundle libs
         run: |
           set -euo pipefail
-          plugin="$(find build -name 'revere_cloud_system_plugin.dylib' -type f | head -1)"
-          if [ -z "$plugin" ]; then echo "::error::cloud plugin dylib not found"; exit 1; fi
-          libdir="macos-install/Revere.app/Contents/libs"
-          echo "=== plugin deps BEFORE rewrite ==="; otool -L "$plugin"; otool -l "$plugin" | grep -A2 LC_RPATH || true
+          for name in revere_cloud_system_plugin revere_homekit_system_plugin; do
+            plugin="$(find build -name "$name.dylib" -type f | head -1)"
+            if [ -z "$plugin" ]; then echo "::error::$name.dylib not found"; exit 1; fi
+            libdir="macos-install/Revere.app/Contents/libs"
+            echo "=== plugin deps BEFORE rewrite ==="; otool -L "$plugin"; otool -l "$plugin" | grep -A2 LC_RPATH || true
 
-          # The plugin links SHORT sonames (libavcodec.62.dylib) but dylibbundler
-          # copies the symlink TARGETS under their full versioned names
-          # (libavcodec.62.28.103.dylib) and does not recreate the short names.
-          # Resolve by library "stem" (the part before the first version digit).
-          resolve_bundled() {  # $1 = dep basename -> echoes bundled basename or empty
-            local b="$1"
-            if [ -e "$libdir/$b" ]; then echo "$b"; return; fi
-            local stem="${b%%.[0-9]*}"
-            (cd "$libdir" && ls -1 "${stem}".*.dylib "${stem}".dylib 2>/dev/null | head -1) || true
-          }
+            # The plugin links SHORT sonames (libavcodec.62.dylib) but dylibbundler
+            # copies the symlink TARGETS under their full versioned names
+            # (libavcodec.62.28.103.dylib) and does not recreate the short names.
+            # Resolve by library "stem" (the part before the first version digit).
+            resolve_bundled() {  # $1 = dep basename -> echoes bundled basename or empty
+              local b="$1"
+              if [ -e "$libdir/$b" ]; then echo "$b"; return; fi
+              local stem="${b%%.[0-9]*}"
+              (cd "$libdir" && ls -1 "${stem}".*.dylib "${stem}".dylib 2>/dev/null | head -1) || true
+            }
 
-          chmod u+w "$plugin"
-          while read -r dep; do
-            case "$dep" in
-              /usr/lib/*|/System/*|@*) continue;;
-            esac
-            target="$(resolve_bundled "$(basename "$dep")")"
-            if [ -z "$target" ]; then echo "::error::no bundled lib matches the plugin's $dep"; exit 1; fi
-            install_name_tool -change "$dep" "@rpath/$target" "$plugin"
-            echo "$dep -> @rpath/$target"
-          done < <(otool -l "$plugin" | awk '$1=="cmd"{k=($2 ~ /^LC_(LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD|LAZY_LOAD)_DYLIB$/); next} k && $1=="name"{print $2; k=0}')
+            chmod u+w "$plugin"
+            while read -r dep; do
+              case "$dep" in
+                /usr/lib/*|/System/*|@*) continue;;
+              esac
+              target="$(resolve_bundled "$(basename "$dep")")"
+              if [ -z "$target" ]; then echo "::error::no bundled lib matches the plugin's $dep"; exit 1; fi
+              install_name_tool -change "$dep" "@rpath/$target" "$plugin"
+              echo "$dep -> @rpath/$target"
+            done < <(otool -l "$plugin" | awk '$1=="cmd"{k=($2 ~ /^LC_(LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD|LAZY_LOAD)_DYLIB$/); next} k && $1=="name"{print $2; k=0}')
 
-          # Its rpaths, whatever CMake gave it, become the two above, in order.
-          while read -r rp; do
-            [ -n "$rp" ] || continue
-            install_name_tool -delete_rpath "$rp" "$plugin"
-          done < <(otool -l "$plugin" | awk '/cmd LC_RPATH/{r=1; next} r && $1=="path"{print $2; r=0}')
-          install_name_tool -add_rpath "@executable_path/../libs/" -add_rpath "@executable_path/../lib" "$plugin"
-          echo "=== plugin deps AFTER rewrite ==="; otool -L "$plugin"; otool -l "$plugin" | grep -A2 LC_RPATH
+            # Its rpaths, whatever CMake gave it, become the two above, in order.
+            while read -r rp; do
+              [ -n "$rp" ] || continue
+              install_name_tool -delete_rpath "$rp" "$plugin"
+            done < <(otool -l "$plugin" | awk '/cmd LC_RPATH/{r=1; next} r && $1=="path"{print $2; r=0}')
+            install_name_tool -add_rpath "@executable_path/../libs/" -add_rpath "@executable_path/../lib" "$plugin"
+            echo "=== plugin deps AFTER rewrite ==="; otool -L "$plugin"; otool -l "$plugin" | grep -A2 LC_RPATH
 
-          # install_name_tool invalidated the plugin's signature; re-sign ad-hoc or
-          # dlopen can be rejected for a bad signature on arm64.
-          codesign --force --sign - "$plugin"
-          codesign --verify --verbose=2 "$plugin" && echo "plugin verify OK"
-          bash revere/scripts/macos/rpaths.sh "$plugin"
-          # Every library it loads is in the release app, and in this run's own
-          # build of revere (build/bin/revere.app), laid out as a source build is.
-          bash revere/scripts/macos/deps.sh --app macos-install/Revere.app "$plugin"
-          bash revere/scripts/macos/deps.sh --app build/bin/revere.app "$plugin"
+            # install_name_tool invalidated the plugin's signature; re-sign ad-hoc or
+            # dlopen can be rejected for a bad signature on arm64.
+            codesign --force --sign - "$plugin"
+            codesign --verify --verbose=2 "$plugin" && echo "plugin verify OK"
+            bash revere/scripts/macos/rpaths.sh "$plugin"
+            # Every library it loads is in the release app, and in this run's own
+            # build of revere (build/bin/revere.app), laid out as a source build is.
+            bash revere/scripts/macos/deps.sh --app macos-install/Revere.app "$plugin"
+            bash revere/scripts/macos/deps.sh --app build/bin/revere.app "$plugin"
+          done
 
       # The cloud plugin as its .command will install it (after the install_name_tool
       # and codesign above), and its manifest. The .command is packed by
@@ -629,6 +671,19 @@ jobs:
           python3 revere/scripts/release/write_plugin_manifest.py \
             --plugin "$plugin" --version "${version#v}" --platform macos --arch "${{ matrix.arch }}" \
             --asset-platform "${{ matrix.asset }}" --out cloud
+
+      # The Apple Home plugin as rewritten and re-signed above, in the same folder:
+      # the sign job signs every manifest there. While its catalog entry is held, this
+      # writes nothing. It lands under build/_deps/revere_homekit-build/.
+      - name: Write the Apple Home plugin's manifest
+        run: |
+          set -euo pipefail
+          plugin="$(find build -name 'revere_homekit_system_plugin.dylib' -type f | head -1)"
+          if [ -z "$plugin" ]; then echo "::error::Apple Home plugin dylib not found"; exit 1; fi
+          version="$(git -C revere describe --tags --match 'v[0-9]*' --always)"
+          python3 revere/scripts/release/write_plugin_manifest.py \
+            --plugin "$plugin" --version "${version#v}" --platform macos --arch "${{ matrix.arch }}" \
+            --asset-platform "${{ matrix.asset }}" --asset homekit --out cloud
 
       # The catalog the Store lists plugins from (libs/r_vss/r_plugin_catalog.h): what this
       # platform's release ships, in the folder with the plugins. The sign job signs it too.
@@ -860,6 +915,26 @@ jobs:
                 exit 1
               fi
             done
+          done
+
+      # Only the plugins the catalog lists are published. A held one never gets
+      # here (write_plugin_manifest.py writes nothing for it); this leaves out
+      # anything else the catalog doesn't list.
+      - name: Leave out the plugins the catalog doesn't list
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          catalogs=(dist/*-plugins.json)
+          if [ ${#catalogs[@]} -eq 0 ]; then echo "::error::no plugin catalog in dist"; exit 1; fi
+          for p in dist/*-plugin.so dist/*-plugin.dll dist/*-plugin.dylib; do
+            name="$(basename "$p")"
+            if jq -e -s --arg name "$name" 'any(.[].plugins[]; .plugin == $name)' "${catalogs[@]}" >/dev/null; then
+              echo "listed: $name"
+            else
+              echo "not listed, so not published: $name"
+              rm -f "$p" "$p.json" "$p.json.sig"
+            fi
           done
 
       - name: Create/update public release and upload macOS assets

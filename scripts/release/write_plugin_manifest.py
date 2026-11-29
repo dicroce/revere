@@ -23,6 +23,10 @@ is the plugin interface, "<major>.<minor>": R_SYSTEM_PLUGIN_API_MAJOR and _MINOR
 read from libs/r_vss/include/r_vss/r_system_plugin.h in this checkout (the one the
 plugin was built against). revere refuses a plugin for another major, or a later
 minor, before opening it.
+
+A plugin whose catalog entry (plugin_catalog_entries.json, matched by --asset) is
+held gets nothing written: no asset and no manifest, so nothing of it is signed or
+uploaded. Its build still runs, so it's still checked that it builds.
 """
 
 import argparse
@@ -35,6 +39,7 @@ import sys
 
 PLATFORMS = {"windows": ".dll", "macos": ".dylib", "linux": ".so"}
 ARCHES = {"x86_64", "arm64"}
+ENTRIES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugin_catalog_entries.json")
 API_HEADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
                           "libs", "r_vss", "include", "r_vss", "r_system_plugin.h")
 
@@ -64,6 +69,8 @@ def main():
     p.add_argument("--asset", default="cloud",
                    help="the plugin's part of the asset names: revere-v0.0.41-linux-<asset>-plugin.so (default: cloud)")
     p.add_argument("--out", required=True, help="folder to write the asset and manifest into")
+    p.add_argument("--entries", default=ENTRIES,
+                   help="the catalog entries file, for whether this plugin is held (default: plugin_catalog_entries.json beside this script)")
     a = p.parse_args()
 
     version = a.version[1:] if a.version.startswith("v") else a.version
@@ -81,6 +88,12 @@ def main():
         sys.exit(f"error: {file_name} isn't a {ext} file, as a {a.platform} plugin must be")
 
     data = open(a.plugin, "rb").read()
+
+    entries = json.load(open(a.entries)).get("plugins", [])
+    held = [e for e in entries if e.get("type") == "plugin" and e.get("asset") == a.asset and e.get("held")]
+    if held:
+        print(f"{held[0].get('id')} is held: {file_name} was built, and nothing is written for it")
+        return
     manifest = {
         "format": 1,
         "platform": a.platform,

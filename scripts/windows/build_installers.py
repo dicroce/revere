@@ -5,8 +5,9 @@ Must be run from x64 Native Tools Command Prompt for Visual Studio.
 
 Installs to a local staging directory (build/stage by default), so no admin
 rights are required. All paths are overridable via environment variables
-(REVERE_DIR, REVERE_CLOUD_DIR, REVERE_INSTALL_DIR, REVERE_RELEASES_DIR,
-INNO_COMPILER, VC_REDIST_PATH) for CI use.
+(REVERE_DIR, REVERE_CLOUD_DIR, REVERE_HOMEKIT_DIR, REVERE_INSTALL_DIR,
+REVERE_RELEASES_DIR, INNO_COMPILER, VC_REDIST_PATH) for CI use. REVERE_HOMEKIT_DIR
+is optional: when it's set, the Apple Home plugin is built too.
 
 Usage:
     python build_installers.py [options]
@@ -58,6 +59,8 @@ SYSTEM_DLL_RE = re.compile(
 # and falls back to the historical local-dev default when the variable is unset.
 REVERE_DIR = Path(os.environ.get("REVERE_DIR", r"c:\dev\revere"))
 REVERE_CLOUD_DIR = Path(os.environ.get("REVERE_CLOUD_DIR", r"c:\dev\revere_cloud"))
+# The Apple Home plugin (revere_homekit), built only when this is set (the release CI sets it).
+REVERE_HOMEKIT_DIR = Path(os.environ["REVERE_HOMEKIT_DIR"]) if os.environ.get("REVERE_HOMEKIT_DIR") else None
 BUILD_DIR = REVERE_DIR / "build"
 # Install/staging directory. Defaults to a local staging dir inside the build tree
 # so packaging needs no admin rights and never touches Program Files. CMake lays
@@ -175,6 +178,11 @@ def clean_build_directory():
         print("No installer files found to delete.")
 
 
+def plugin_repos():
+    """The plugin repos built with revere: Revere Cloud, and Apple Home when REVERE_HOMEKIT_DIR is set."""
+    return [REVERE_CLOUD_DIR] + ([REVERE_HOMEKIT_DIR] if REVERE_HOMEKIT_DIR else [])
+
+
 def configure_cmake():
     """Configure CMake with external plugin."""
     BUILD_DIR.mkdir(exist_ok=True)
@@ -182,7 +190,7 @@ def configure_cmake():
     cmd = [
         "cmake",
         f"-DCMAKE_INSTALL_PREFIX={INSTALL_DIR.as_posix()}",
-        f"-DEXTERNAL_PLUGIN_REPOS={REVERE_CLOUD_DIR.as_posix()}",
+        f"-DEXTERNAL_PLUGIN_REPOS={';'.join(d.as_posix() for d in plugin_repos())}",
     ]
     # Release tag builds load only signed system plugins (CI sets this to ON).
     require_signed = os.environ.get("REVERE_REQUIRE_SIGNED_PLUGINS", "")
@@ -312,9 +320,9 @@ def verify_dependencies():
 # names them: its icon and the shared app icons the installer itself uses.
 VISION_EXTRA_FILES = {"v.ico", "v.png", "r.ico", "r.png"}
 
-# Revere Cloud's plugin, its manifest and signature: never in the Revere
-# installer (see write_component_lists).
-CLOUD_PLUGIN_PREFIX = "revere_cloud_system_plugin"
+# The opt-in plugins (Revere Cloud and Apple Home), their manifests and
+# signatures: never in the Revere installer (see write_component_lists).
+OPT_IN_PLUGIN_PREFIXES = ("revere_cloud_system_plugin", "revere_homekit_system_plugin")
 
 
 def write_component_lists():
@@ -326,8 +334,8 @@ def write_component_lists():
     and go: vision.exe plus the GStreamer plugins it loads at runtime, and
     everything those import, recursively, from the staged tree. Every other
     top-level file, and the models/motion_plugins/system_plugins trees, goes
-    with Revere, except Revere Cloud's plugin, which is opt-in and has its own
-    installer. A Vision-only install over an existing full one deletes the
+    with Revere, except the opt-in plugins: Revere Cloud, which has its own
+    installer, and Apple Home, installed from inside Revere. A Vision-only install over an existing full one deletes the
     Revere-only files (InstallDelete), so the old recorder can't linger.
     """
     print(f"\n{'='*60}")
@@ -382,13 +390,14 @@ def write_component_lists():
     for d in ("models", "motion_plugins"):
         if (STAGING_DIR / d).is_dir():
             lines.append(f'Source: "{{#StagingDir}}\\{d}\\*"; DestDir: "{{app}}\\{d}"; Components: revere; Flags: ignoreversion recursesubdirs createallsubdirs')
-    # System plugins, but never Revere Cloud: it's opt-in, installed only by its
-    # own installer or from inside Revere. The build stages it (EXTERNAL_PLUGIN_REPOS)
-    # for the cloud installer, so it's left out here by name.
+    # System plugins, but never the opt-in ones: Revere Cloud and Apple Home are
+    # installed only by Revere Cloud's own installer or from inside Revere. The
+    # build stages them (EXTERNAL_PLUGIN_REPOS) for their release assets, so
+    # they're left out here by name.
     plugins_dir = STAGING_DIR / "system_plugins"
     if plugins_dir.is_dir():
         for p in sorted(plugins_dir.iterdir()):
-            if p.is_file() and not p.name.lower().startswith(CLOUD_PLUGIN_PREFIX):
+            if p.is_file() and not p.name.lower().startswith(OPT_IN_PLUGIN_PREFIXES):
                 lines.append(f'Source: "{{#StagingDir}}\\system_plugins\\{p.name}"; DestDir: "{{app}}\\system_plugins"; Components: revere; Flags: ignoreversion')
     lines += ["",
               "[InstallDelete]",
@@ -464,6 +473,9 @@ def check_prerequisites():
 
     if not REVERE_CLOUD_DIR.exists():
         errors.append(f"Revere Cloud directory not found: {REVERE_CLOUD_DIR}")
+
+    if REVERE_HOMEKIT_DIR and not REVERE_HOMEKIT_DIR.exists():
+        errors.append(f"Apple Home plugin directory not found: {REVERE_HOMEKIT_DIR}")
 
     if not INNO_COMPILER.exists():
         errors.append(f"Inno Setup compiler not found: {INNO_COMPILER}")

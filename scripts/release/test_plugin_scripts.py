@@ -25,13 +25,15 @@ class PluginScripts(unittest.TestCase):
         self.out = os.path.join(self.tmp.name, "out")
         os.makedirs(self.build)
 
-    def plugin(self, name, asset, platform="linux", arch="x86_64", asset_platform="linux", version="0.0.41"):
+    def plugin(self, name, asset, platform="linux", arch="x86_64", asset_platform="linux", version="0.0.41", entries=None):
         path = os.path.join(self.build, name)
         with open(path, "wb") as f:
             f.write(b"plugin " + name.encode())
         r = run(MANIFEST, "--plugin", path, "--version", version, "--platform", platform, "--arch", arch,
-                "--asset-platform", asset_platform, "--asset", asset, "--out", self.out)
+                "--asset-platform", asset_platform, "--asset", asset, "--out", self.out,
+                "--entries", entries or self.entries_without_held())
         self.assertEqual(r.returncode, 0, r.stderr)
+        return r
 
     def catalog(self, *extra, platform="linux", arch="x86_64", asset_platform="linux", version="0.0.41"):
         return run(CATALOG, "--dir", self.out, "--version", version, "--platform", platform, "--arch", arch,
@@ -71,10 +73,70 @@ class PluginScripts(unittest.TestCase):
         self.assertEqual(e["manifest"], "revere-v0.0.41-linux-cloud-plugin.so.json")
         self.assertEqual(e["signature"], "revere-v0.0.41-linux-cloud-plugin.so.json.sig")
 
+    def entries_without_held(self):
+        with open(os.path.join(HERE, "plugin_catalog_entries.json")) as f:
+            entries = json.load(f)
+        for entry in entries["plugins"]:
+            entry.pop("held", None)
+        path = os.path.join(self.tmp.name, "entries.json")
+        with open(path, "w") as f:
+            json.dump(entries, f)
+        return path
+
+    def test_a_held_plugin_gets_no_asset_or_manifest(self):
+        # Built, but nothing of it is written, so nothing is signed or uploaded.
+        held = os.path.join(HERE, "plugin_catalog_entries.json")
+        self.plugin("revere_cloud_system_plugin.so", "cloud", entries=held)
+        r = self.plugin("revere_homekit_system_plugin.so", "homekit", entries=held)
+        self.assertIn("revere_homekit is held", r.stdout)
+        self.assertEqual(sorted(os.listdir(self.out)), [
+            "revere-v0.0.41-linux-cloud-plugin.so", "revere-v0.0.41-linux-cloud-plugin.so.json"])
+        # By default it reads the entries beside it, where Apple Home is held.
+        path = os.path.join(self.build, "revere_homekit_system_plugin.so")
+        r = run(MANIFEST, "--plugin", path, "--version", "0.0.41", "--platform", "linux", "--arch", "x86_64",
+                "--asset-platform", "linux", "--asset", "homekit", "--out", self.out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any("homekit" in n for n in os.listdir(self.out)))
+        # A plugin that wasn't built still fails.
+        r = run(MANIFEST, "--plugin", os.path.join(self.build, "missing.so"), "--version", "0.0.41", "--platform", "linux",
+                "--arch", "x86_64", "--asset-platform", "linux", "--asset", "homekit", "--out", self.out, "--entries", held)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_catalog_holds_homekit_back(self):
+        # Even if a held plugin's asset is there, the catalog leaves it out.
+        self.plugin("revere_cloud_system_plugin.so", "cloud")
+        self.plugin("revere_homekit_system_plugin.so", "homekit")
+        r = self.catalog()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("revere_homekit: held", r.stdout)
+        _, c = self.read()
+        self.assertEqual([e["id"] for e in c["plugins"]], ["revere_cloud"])
+        self.assertNotIn("homekit", json.dumps(c))
+
+    def test_a_held_plugin_is_still_checked(self):
+        self.plugin("revere_cloud_system_plugin.so", "cloud")
+        self.plugin("renamed_system_plugin.so", "homekit")
+        r = self.catalog()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("installs as", r.stderr)
+
+    def test_held_must_be_true_or_false(self):
+        os.makedirs(self.out)
+        path = os.path.join(self.tmp.name, "entries.json")
+        for held in ("yes", 1, None):
+            json.dump({"format": 1, "plugins": [{"id": "site", "type": "link", "name": "Site", "description": "d",
+                                                 "url": "https://example.test/x", "held": held}]}, open(path, "w"))
+            self.assertNotEqual(self.catalog("--entries", path).returncode, 0, held)
+        json.dump({"format": 1, "plugins": [{"id": "site", "type": "link", "name": "Site", "description": "d",
+                                             "url": "https://example.test/x", "held": True}]}, open(path, "w"))
+        self.assertEqual(self.catalog("--entries", path).returncode, 0)
+        self.assertEqual(self.read()[1]["plugins"], [])
+
     def test_catalog_lists_homekit_once_it_ships(self):
         self.plugin("revere_cloud_system_plugin.dylib", "cloud", "macos", "arm64", "macos")
         self.plugin("revere_homekit_system_plugin.dylib", "homekit", "macos", "arm64", "macos")
-        self.assertEqual(self.catalog(platform="macos", arch="arm64", asset_platform="macos").returncode, 0)
+        r = self.catalog("--entries", self.entries_without_held(), platform="macos", arch="arm64", asset_platform="macos")
+        self.assertEqual(r.returncode, 0, r.stderr)
         _, c = self.read("macos")
         self.assertEqual([e["id"] for e in c["plugins"]], ["revere_cloud", "revere_homekit"])
         self.assertTrue(c["plugins"][1]["beta"])
