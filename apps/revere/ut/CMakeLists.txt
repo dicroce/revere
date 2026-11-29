@@ -21,6 +21,9 @@ add_executable(
     include/test_cloud_download.h
     source/test_cloud_download.cpp
     ../source/cloud_download.cpp
+    include/test_plugin_store_text.h
+    source/test_plugin_store_text.cpp
+    ../source/plugin_store_text.cpp
     include/test_render_policy.h
     source/test_render_policy.cpp
     include/test_main_window_address.h

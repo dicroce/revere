@@ -13,6 +13,8 @@
 #include "r_vss/r_camera_stats.h"
 #include "r_vss/r_keep_awake.h"
 #include "r_vss/r_cloud_install.h"
+#include "r_vss/r_plugin_store.h"
+#include "plugin_store_text.h"
 #include "cloud_download.h"
 #include <map>
 #include <memory>
@@ -128,8 +130,8 @@ inline void pop_menu_bar_style()
     ImGui::PopStyleVar(4);
 }
 
-template<typename EXIT_CB, typename MINIMIZE_CB, typename ADD_RTSP_SOURCE_CAMERA_CB, typename LAUNCH_VISION_CB, typename DOWNLOAD_REVERE_CLOUD_CB, typename GET_STARTUP_STATE_CB, typename SET_STARTUP_STATE_CB, typename GET_KEEP_AWAKE_CB, typename SET_KEEP_AWAKE_CB, typename OPEN_WEB_UI_CB, typename SET_SYSTEM_PASSWORD_CB, typename REMOTE_ACCESS_CB, typename ABOUT_CB, typename GET_SUBSTREAMS_CB, typename SET_SUBSTREAMS_CB>
-uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAMERA_CB add_rtsp_source_camera_cb, LAUNCH_VISION_CB launch_vision_cb, DOWNLOAD_REVERE_CLOUD_CB download_revere_cloud_cb, GET_STARTUP_STATE_CB get_startup_state_cb, SET_STARTUP_STATE_CB set_startup_state_cb, GET_KEEP_AWAKE_CB get_keep_awake_cb, SET_KEEP_AWAKE_CB set_keep_awake_cb, OPEN_WEB_UI_CB open_web_ui_cb, SET_SYSTEM_PASSWORD_CB set_system_password_cb, REMOTE_ACCESS_CB remote_access_cb, ABOUT_CB about_cb, GET_SUBSTREAMS_CB get_substreams_cb, SET_SUBSTREAMS_CB set_substreams_cb)
+template<typename EXIT_CB, typename MINIMIZE_CB, typename ADD_RTSP_SOURCE_CAMERA_CB, typename LAUNCH_VISION_CB, typename DOWNLOAD_REVERE_CLOUD_CB, typename GET_STARTUP_STATE_CB, typename SET_STARTUP_STATE_CB, typename GET_KEEP_AWAKE_CB, typename SET_KEEP_AWAKE_CB, typename OPEN_WEB_UI_CB, typename SET_SYSTEM_PASSWORD_CB, typename REMOTE_ACCESS_CB, typename ABOUT_CB, typename GET_SUBSTREAMS_CB, typename SET_SUBSTREAMS_CB, typename OPEN_PLUGINS_CB>
+uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAMERA_CB add_rtsp_source_camera_cb, LAUNCH_VISION_CB launch_vision_cb, DOWNLOAD_REVERE_CLOUD_CB download_revere_cloud_cb, GET_STARTUP_STATE_CB get_startup_state_cb, SET_STARTUP_STATE_CB set_startup_state_cb, GET_KEEP_AWAKE_CB get_keep_awake_cb, SET_KEEP_AWAKE_CB set_keep_awake_cb, OPEN_WEB_UI_CB open_web_ui_cb, SET_SYSTEM_PASSWORD_CB set_system_password_cb, REMOTE_ACCESS_CB remote_access_cb, ABOUT_CB about_cb, GET_SUBSTREAMS_CB get_substreams_cb, SET_SUBSTREAMS_CB set_substreams_cb, OPEN_PLUGINS_CB open_plugins_cb, size_t plugins_not_running)
 {
     push_menu_bar_style();
     ImGui::BeginMainMenuBar();
@@ -194,6 +196,16 @@ uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAM
             remote_access_cb();
 
         ImGui::EndMenu();
+    }
+    // "Plugins (1)" when a plugin isn't running because it needs an update: the badge, outside the Plugins window.
+    {
+        const std::string plugins_menu = (plugins_not_running ? "Plugins (" + std::to_string(plugins_not_running) + ")" : std::string("Plugins")) + "###plugins_menu";
+        if (ImGui::BeginMenu(plugins_menu.c_str()))
+        {
+            if (ImGui::MenuItem("Browse and manage plugins..."))
+                open_plugins_cb();
+            ImGui::EndMenu();
+        }
     }
     if (ImGui::BeginMenu("Revere Cloud"))
     {
@@ -821,6 +833,127 @@ void about_revere_cloud_modal(
             }
         }
 
+        ImGui::Spacing();
+        ImGui::EndPopup();
+    }
+}
+
+// The Plugins window (r_vss/r_plugin_store.h): what the release's signed list offers, and what each plugin's state
+// is, with Install, Update, Remove, Undo and Restart now. The words are plugin_store_text.h's (the web UI's Plugins tab
+// says the same).
+//   action_cb(entry, action): do one of store_action on that entry (a link entry's open_site opens its url).
+//   retry_cb(): ask for the list again.  close_cb(): the window was closed.
+template<typename ACTION_CB, typename RETRY_CB, typename CLOSE_CB>
+void plugin_store_modal(
+    ImGuiContext*,
+    const std::string& name,
+    const r_vss::r_store_status& s,
+    bool can_open_settings,
+    ACTION_CB action_cb,
+    RETRY_CB retry_cb,
+    CLOSE_CB close_cb
+)
+{
+    const float width = 720.0f;
+    ImGui::SetNextWindowSize(ImVec2(width, 0));
+    if (begin_modal(name.c_str()))
+    {
+        auto tone_color = [](store_tone t) {
+            switch(t)
+            {
+                case store_tone::ok: return r_ui_utils::theme::status_success_text;
+                case store_tone::warning: return r_ui_utils::theme::status_warning_text;
+                case store_tone::error: return r_ui_utils::theme::status_danger_text;
+                default: return r_ui_utils::theme::text_secondary;
+            }
+        };
+        auto paragraph = [&](const std::string& text, const ImVec4* color = nullptr) {
+            ImGui::SetCursorPosX(16.0f);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width - 32.0f);
+            if(color)
+                ImGui::PushStyleColor(ImGuiCol_Text, *color);
+            ImGui::TextWrapped("%s", text.c_str());
+            if(color)
+                ImGui::PopStyleColor();
+            ImGui::PopTextWrapPos();
+        };
+
+        ImGui::Spacing();
+        paragraph("Plugins", nullptr);
+        paragraph("Add-ons for this Revere, installed from the signed list for this version.", &r_ui_utils::theme::text_secondary);
+        ImGui::Spacing();
+
+        if(!s.dev_warning.empty())
+            paragraph(s.dev_warning, &r_ui_utils::theme::status_warning_text);
+        for(const auto& updated : s.auto_updated)
+            paragraph("Updated at start: " + updated, &r_ui_utils::theme::status_success_text);
+        if(s.restart_needed)
+            paragraph("A removal is waiting for Revere to restart.", &r_ui_utils::theme::status_warning_text);
+
+        if(s.load == r_vss::r_store_load::not_opened || s.load == r_vss::r_store_load::loading)
+            paragraph("Loading plugins...", &r_ui_utils::theme::text_secondary);
+        else if(s.load == r_vss::r_store_load::unavailable)
+        {
+            paragraph(r_vss::store_unavailable_text(s.unavailable_kind), &r_ui_utils::theme::status_danger_text);
+            ImGui::SetCursorPosX(16.0f);
+            if(ImGui::Button("Try again"))
+                retry_cb();
+        }
+        else
+        {
+            ImGui::BeginChild("##store_entries", ImVec2(width - 16.0f, 380.0f), true);
+            for(size_t i = 0; i < s.entries.size(); ++i)
+            {
+                const auto& e = s.entries[i];
+                ImGui::PushID((int)i);
+                auto status = store_entry_status(e, s.entries, s.release_version);
+                ImGui::TextUnformatted(e.entry.name.c_str());
+                if(e.entry.beta)
+                {
+                    ImGui::SameLine();
+                    ImGui::TextColored(r_ui_utils::theme::status_warning_text, "Beta");
+                }
+                ImGui::SameLine();
+                ImGui::TextColored(r_ui_utils::theme::text_secondary, "%s",
+                                   e.entry.source == r_vss::r_catalog_source::closed ? "Not open source" : "Open source");
+                ImGui::PushTextWrapPos(width - 48.0f);
+                ImGui::TextColored(r_ui_utils::theme::text_secondary, "%s", e.entry.description.c_str());
+                ImGui::TextColored(tone_color(status.tone), "%s", status.text.c_str());
+                if(e.needs_terms && (e.can_install || e.can_update))
+                    ImGui::TextWrapped("By installing it you agree to its terms (version %u).", (unsigned)e.entry.terms_version);
+                if(e.can_remove)
+                    ImGui::TextColored(r_ui_utils::theme::text_secondary, "%s", store_remove_note(e).c_str());
+                if(!e.error_detail.empty() && !e.error_kind.empty())
+                    ImGui::TextColored(r_ui_utils::theme::text_secondary, "%s", e.error_detail.c_str());
+                ImGui::PopTextWrapPos();
+                if(e.needs_terms && !e.entry.terms_url.empty() && (e.can_install || e.can_update))
+                {
+                    if(ImGui::Button("View the terms"))
+                        action_cb(e, store_action::view_terms);
+                    ImGui::SameLine();
+                }
+                for(const auto& b : store_entry_buttons(e, s.entries, can_open_settings))
+                {
+                    if(ImGui::Button((b.label + "##b").c_str()))
+                        action_cb(e, b.action);
+                    ImGui::SameLine();
+                }
+                ImGui::NewLine();
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+        }
+
+        ImGui::Spacing();
+        paragraph(store_network_note, &r_ui_utils::theme::text_secondary);
+        ImGui::Spacing();
+        ImGui::SetCursorPosX(16.0f);
+        if(ImGui::Button("Close"))
+        {
+            close_cb();
+            ImGui::CloseCurrentPopup();
+        }
         ImGui::Spacing();
         ImGui::EndPopup();
     }
