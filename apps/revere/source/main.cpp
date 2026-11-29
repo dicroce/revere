@@ -2958,6 +2958,8 @@ int main(int argc, char** argv)
 
         r_shutdown_signal::wait();
 
+        // This join waits for an action in progress. A plugin whose system_plugin_action never returns would stop the
+        // shutdown here, before the stuck-teardown check below can end the process.
         actions_stop = true;
         actions_thread.join();
 

@@ -30,7 +30,8 @@ struct plugin_action_host
 // panel's button or radio row does on the desktop (the plugin hears it on the UI thread, a moment after the answer). Like Revere's other writes it needs a valid token
 // (401 without); a body that isn't {"name", "action"} strings is 400; a plugin that isn't loaded is 404;
 // and an action the plugin isn't offering in its status message is 400, so the web can only press what a
-// panel shows. Answers {"name", "action"} when it was run.
+// panel shows. Answers {"name", "action"} once the action is queued: the plugin hears it a moment later, on the UI
+// thread, so the answer says it was accepted, not that it has run.
 R_API r_http::r_server_response post_system_plugin_action(const r_http::r_server_request& request, r_ws_auth& auth, const plugin_action_host& host);
 
 }

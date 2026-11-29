@@ -8,6 +8,7 @@ public:
       TEST(test_plugin_status_line::test_action_needs_a_label);
       TEST(test_plugin_status_line::test_plain_lines_unchanged);
       TEST(test_plugin_status_line::test_button_runs_action);
+      TEST(test_plugin_status_line::test_warn_line_text_colour);
       TEST(test_plugin_status_line::test_confirm_asks_first);
       TEST(test_plugin_status_line::test_question_dropped_with_its_line);
       TEST(test_plugin_status_line::test_choice_line);
@@ -30,6 +31,7 @@ public:
     void test_action_needs_a_label();
     void test_plain_lines_unchanged();
     void test_button_runs_action();
+    void test_warn_line_text_colour();
     void test_confirm_asks_first();
     void test_question_dropped_with_its_line();
     void test_choice_line();
