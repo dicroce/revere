@@ -47,6 +47,7 @@ public:
       TEST(test_r_utils::test_ssl_socket_still_refuses_bad_certificates);
       TEST(test_r_utils::test_ssl_socket_reused_object_handshakes_again);
       TEST(test_r_utils::test_ssl_socket_reused_object_refuses_a_bad_certificate_after_a_good_one);
+      TEST(test_r_utils::test_ssl_socket_handshake_times_out_against_a_silent_server);
       TEST(test_r_utils::test_ssl_socket_no_auth);
       TEST(test_r_utils::test_ssl_socket_destructor);
       TEST(test_r_utils::test_ssl_socket_send_recv);
@@ -178,6 +179,7 @@ public:
     void test_ssl_socket_still_refuses_bad_certificates();
     void test_ssl_socket_reused_object_handshakes_again();
     void test_ssl_socket_reused_object_refuses_a_bad_certificate_after_a_good_one();
+    void test_ssl_socket_handshake_times_out_against_a_silent_server();
     void test_ssl_socket_no_auth();
     void test_ssl_socket_destructor();
     void test_ssl_socket_send_recv();

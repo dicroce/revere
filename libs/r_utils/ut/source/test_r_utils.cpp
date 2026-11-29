@@ -1237,6 +1237,48 @@ void test_r_utils::test_ssl_socket_reused_object_refuses_a_bad_certificate_after
     bad.worker.join();
     RTF_ASSERT(threw);
     RTF_ASSERT(!valid_after);
+// A server that accepts the connection and never says a word: the TLS handshake gives up after the I/O timeout (a bit
+// more, for the wait that was running), throws, and leaves the socket closed, instead of retrying for ever.
+void test_r_utils::test_ssl_socket_handshake_times_out_against_a_silent_server()
+{
+    using namespace std::chrono;
+
+    int port = 0;
+    r_raw_socket listener;
+    for(int i = 0; i < 10 && port == 0; ++i)
+    {
+        int p = RTF_NEXT_PORT();
+        try { listener.bind(p, "127.0.0.1"); port = p; } catch(...) {}
+    }
+    RTF_ASSERT(port != 0);
+    listener.listen();
+
+    atomic<bool> done{false};
+    thread server([&]() {
+        try
+        {
+            auto held = listener.accept();      // accepted, and held open without a word
+            while(!done)
+                this_thread::sleep_for(milliseconds(20));
+        }
+        catch(...) {}
+    });
+
+    r_ssl_socket client(false);
+    client.set_io_timeout(1000);
+    auto start = steady_clock::now();
+    bool threw = false;
+    try { client.connect("127.0.0.1", port); }
+    catch(const std::exception&) { threw = true; }
+    auto elapsed = duration_cast<milliseconds>(steady_clock::now() - start).count();
+    const bool valid_after = client.valid();
+
+    done = true;
+    server.join();
+    RTF_ASSERT(threw);
+    RTF_ASSERT(!valid_after);
+    RTF_ASSERT(elapsed >= 900);     // it did wait for the timeout
+    RTF_ASSERT(elapsed < 3500);
 }
 
 void test_r_utils::test_ssl_socket_certificate_validation()
