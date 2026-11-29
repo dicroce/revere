@@ -118,6 +118,16 @@ r_plugin_manifest r_vss::parse_plugin_manifest(const string& json)
     if(api != j.end() && (!api->is_string() || !parse_plugin_api(api->get<string>(), m.plugin_api)))
         R_STHROW(r_invalid_argument_exception, ("Plugin manifest's plugin_api isn't a plugin interface version, \"<major>.<minor>\"."));
 
+    auto setup_api = j.find("setup_api");
+    auto setup = j.find("setup");
+    if(setup_api != j.end() || setup != j.end())
+    {
+        if(setup_api == j.end() || !setup_api->is_string() || setup == j.end())
+            R_STHROW(r_invalid_argument_exception, ("Plugin manifest has a setup without a setup_api string, or the other way round."));
+        m.setup = parse_plugin_setup(setup_api->get<string>(), setup->dump());
+        m.has_setup = true;
+    }
+
     if(m.file.empty() || m.file.find_first_of("/\\:") != string::npos || m.file == "." || m.file == "..")
         R_STHROW(r_invalid_argument_exception, ("Plugin manifest's file \"%s\" isn't a plain file name.", m.file.c_str()));
     if(!_is_lower_hex_sha256(m.sha256))
