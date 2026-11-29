@@ -186,9 +186,32 @@ R_API void system_plugin_action(r_system_plugin_handle plugin, const char* actio
 // of the fields: a plugin reads a field only after checking that struct_size covers it (the version 3 fields, which come
 // with the plugin state in their own change, are the case). That keeps this change and that one independent of the
 // order they land in.
-#define R_SYSTEM_PLUGIN_HOST_API_VERSION 4
+// 5 adds talking to cameras (talk_capable, talk_open, talk_push, talk_close), at the table's end.
+#define R_SYSTEM_PLUGIN_HOST_API_VERSION 5
 
 typedef struct r_frame_subscription* r_frame_subscription_handle;
+
+// ---- Talking to a camera (version 5) ----
+// A person's audio played on a camera's speaker, over its ONVIF RTSP backchannel. Today only doorbells
+// (r_disco::camera_kind) whose backchannel takes G.711 can.
+typedef struct r_talk* r_talk_handle;
+
+// Why talk_open refused.
+enum
+{
+    R_TALK_UNSUPPORTED = 1,   // the camera can't talk: no backchannel, or not a doorbell
+    R_TALK_BUSY        = 2,   // someone is already talking to it
+    R_TALK_UNAVAILABLE = 3    // not now: the camera isn't one revere has, or has no stream address
+};
+
+// Why a talk is over, as talk_push returns it (always negative).
+enum
+{
+    R_TALK_ENDED_CAMERA_UNREACHABLE = -1,   // its backchannel couldn't be opened, or was lost
+    R_TALK_ENDED_CAP                = -2,   // it reached revere's cap on a talk's length (300 s)
+    R_TALK_ENDED_ERROR              = -3,   // the camera answered without a backchannel after all, or another fault
+    R_TALK_ENDED_CLOSED             = -4    // talk_close was called (or the handle is unknown)
+};
 
 enum
 {
@@ -247,6 +270,23 @@ typedef struct r_system_plugin_host_api
     // Version 2. As subscribe_frames, with flags (R_SUBSCRIBE_*): null for a flag the host
     // doesn't know. A plugin checks version >= 2 before calling it.
     r_frame_subscription_handle (*subscribe_frames_from)(void* host, const char* camera_id, const char* stream, uint32_t media, size_t max_queued_bytes, uint32_t flags);
+
+    // Version 5: talking to a camera. A plugin calls these only when version >= 5 and struct_size covers them.
+    //
+    // Whether camera_id can talk: 1 yes, 0 no, -1 not known yet. Revere asks each doorbell once when it first sees
+    // it, and again when its kind, address or login changes.
+    int (*talk_capable)(void* host, const char* camera_id);
+    // Starts a talk on camera_id: its handle, or null with *error set to an R_TALK_* reason. One talk per camera. The
+    // backchannel opens on the talk's first audio, and closes 10 s after its last (the next audio opens it again):
+    // Reolink doorbells keep their chime quiet while one is open. A talk lasts at most 300 s.
+    r_talk_handle (*talk_open)(void* host, const char* camera_id, int* error);
+    // Audio for the talk, from any one thread: codec "opus" (one Opus packet as WebRTC sends it, 48 kHz; rate is
+    // ignored) or "s16le" (16-bit little-endian mono PCM at rate). Revere decodes, resamples and encodes it for the
+    // backchannel. 0 when taken; otherwise the talk is over and this is its R_TALK_ENDED_* reason: close it.
+    int (*talk_push)(void* host, r_talk_handle talk, const char* codec, int rate, const uint8_t* data, size_t size);
+    // Ends the talk and frees its handle; its backchannel is torn down at once. Every talk_open that returned a
+    // handle needs one, ended or not.
+    void (*talk_close)(void* host, r_talk_handle talk);
 } r_system_plugin_host_api;
 
 // Optional: the host calls this once after load_system_plugin, before start, with the

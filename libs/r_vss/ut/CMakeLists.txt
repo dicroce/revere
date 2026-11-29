@@ -120,6 +120,8 @@ add_executable(
     source/test_r_restream_mount.cpp
     include/test_r_opus_transcoder.h
     source/test_r_opus_transcoder.cpp
+    include/test_r_talk.h
+    source/test_r_talk.cpp
     include/test_r_substream_recorder.h
     source/test_r_substream_recorder.cpp
     include/test_r_system_plugin_action.h

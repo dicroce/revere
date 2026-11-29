@@ -1048,6 +1048,9 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"kind_setting", c.kind.is_null() ? json(nullptr) : json(c.kind.value())},
                     // A doorbell's press source (r_disco::camera_press_source): "onvif" or "reolink_email".
                     {"press_source", r_disco::camera_press_source(c)},
+                    // Whether a person can talk through it (its ONVIF backchannel, r_talk_manager.h): true or false,
+                    // or null until revere has asked it.
+                    {"talk", [&]() { auto t = _stream_keeper.talk_capable(c.id); return t < 0 ? json(nullptr) : json(t == 1); }()},
                     // The tier in use now and why; null while not recording.
                     {"motion_tier", motion_tier},
                     // How far its frames reach us behind live; null while not recording.
