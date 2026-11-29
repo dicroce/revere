@@ -21,6 +21,32 @@ const char* r_vss::store_load_name(r_store_load load)
     return "unknown";
 }
 
+string r_vss::store_unavailable_text(const string& kind)
+{
+    if(kind == "download_failed")
+        return "Couldn't reach the plugin list.";
+    if(kind == "not_available")
+        return "No plugins are offered for this system.";
+    if(kind == "check_failed")
+        return "The plugin list didn't pass verification, so it isn't shown.";
+    return "Plugins aren't available right now.";
+}
+
+string r_vss::store_error_text(const string& kind)
+{
+    if(kind == "download_failed")
+        return "Couldn't download";
+    if(kind == "check_failed")
+        return "Didn't pass verification, nothing was installed";
+    if(kind == "not_available")
+        return "Not available for this system";
+    if(kind == "write_failed")
+        return "Couldn't be saved on this computer";
+    if(kind == "load_failed")
+        return "Installed, but it wouldn't start";
+    return "Couldn't be installed";
+}
+
 // A plugin is named by its file's name without the extension, as get_loaded_plugins() names it.
 static string _plugin_name(const r_catalog_entry& e)
 {
@@ -53,6 +79,16 @@ r_plugin_store::~r_plugin_store()
         _install_thread.join();
     if(_auto_thread.joinable())
         _auto_thread.join();
+}
+
+// Whether installing entry waits for its terms: it has a terms version, and neither r_plugin_terms nor an earlier
+// record of the same acceptance (legacy_terms: Revere Cloud's own terms file) has accepted that version.
+bool r_plugin_store::_needs_terms(const r_catalog_entry& e) const
+{
+    if(e.terms_version == 0)
+        return false;
+    uint32_t legacy = _deps.legacy_terms ? _deps.legacy_terms(e.id) : 0;
+    return max(_terms.accepted_version(e.id), legacy) < e.terms_version;
 }
 
 // A dev build (a base version and not a release) may install too, for testing.
@@ -151,7 +187,7 @@ r_store_status r_plugin_store::status() const
         {
             out.state = plugin_entry_state(e, loaded, skipped, _deps.user_dir, out.state_detail);
             out.installing = (_installing_id == e.id);
-            out.needs_terms = _terms.needs_acceptance(e);
+            out.needs_terms = _needs_terms(e);
             for(const auto& f : _failures)
                 if(f.id == e.id) { out.error_kind = f.kind; out.error_detail = f.detail; }
             bool idle = _installing_id.empty() && _can_install_build();
@@ -245,8 +281,16 @@ bool r_plugin_store::_undo_locked(const r_catalog_entry& entry, string& why)
     return true;
 }
 
+bool r_plugin_store::installing() const
+{
+    lock_guard<mutex> g(_lock);
+    return !_installing_id.empty();
+}
+
 bool r_plugin_store::install(const string& id, uint32_t accepted_terms_version, string& why)
 {
+    // Asked before the lock: Revere Cloud's install asks this store the same under its own lock.
+    bool other_running = _deps.other_install_running && _deps.other_install_running();
     lock_guard<mutex> g(_lock);
     if(_load != r_store_load::ready)
     {
@@ -269,7 +313,7 @@ bool r_plugin_store::install(const string& id, uint32_t accepted_terms_version, 
         why = "only a release build of revere, or a dev build with a release version, installs plugins";
         return false;
     }
-    if(!_installing_id.empty())
+    if(!_installing_id.empty() || other_running)
     {
         why = "another plugin is being installed";
         return false;
@@ -291,7 +335,7 @@ bool r_plugin_store::install(const string& id, uint32_t accepted_terms_version, 
         why = entry->name + " is already installed";
         return false;
     }
-    if(_terms.needs_acceptance(*entry))
+    if(_needs_terms(*entry))
     {
         // The version in front of the person must be this entry's current terms.
         if(accepted_terms_version != entry->terms_version)
@@ -504,7 +548,7 @@ void r_plugin_store::_run_auto_update()
                     if(_state_of_locked(e, detail) != r_plugin_state::needs_update)
                         continue;
                     // A changed terms version, or a new version that asks for more, waits for the person.
-                    if(_terms.needs_acceptance(e))
+                    if(_needs_terms(e))
                     {
                         R_LOG_INFO("Plugin %s needs updating, but its terms changed: waiting for the Plugins page", e.id.c_str());
                         continue;

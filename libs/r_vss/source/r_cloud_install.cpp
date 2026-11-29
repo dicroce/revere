@@ -157,6 +157,11 @@ bool r_cloud_install::start(const string& accepted_terms_version, string& why)
         why = "Revere Cloud is already being installed";
         return false;
     }
+    if(_deps.other_install_running && _deps.other_install_running())
+    {
+        why = "another plugin is being installed";
+        return false;
+    }
     auto loaded = _deps.loaded ? _deps.loaded() : vector<string>();
     if(find(loaded.begin(), loaded.end(), REVERE_CLOUD_PLUGIN_NAME) != loaded.end())
     {

@@ -250,3 +250,21 @@ void test_r_web_password::test_appliance_change_needs_local_token()
     RTF_ASSERT(_set_password(b, LOOPBACK, "cloud-2", LOCAL_TOKEN) == 200);
     RTF_ASSERT(_is(b, "cloud-2"));
 }
+
+// The Plugins page's install and remove are POSTs: a page on another site can make a browser send the session cookie,
+// but never the Bearer header, so a POST that carries only the cookie must have no token (no CSRF).
+void test_r_web_password::test_post_never_reads_the_cookie()
+{
+    auto token_of = [](const string& method, const string& headers) {
+        fake_socket sok("127.0.0.1", method + " /plugin_store/install HTTP/1.1\r\nHost: localhost\r\n" + headers + "Content-Length: 0\r\n\r\n");
+        r_server_request request;
+        request.read_request(sok);
+        return r_web_password::request_token(request);
+    };
+    const string cookie = "Cookie: revere_session=tok\r\n";
+    RTF_ASSERT(token_of("POST", cookie).is_null());
+    RTF_ASSERT(token_of("DELETE", cookie).is_null());
+    RTF_ASSERT(!token_of("GET", cookie).is_null() && token_of("GET", cookie).value() == "tok");   // a read may use it
+    auto bearer = token_of("POST", "Authorization: Bearer abc\r\n" + cookie);
+    RTF_ASSERT(!bearer.is_null() && bearer.value() == "abc");
+}

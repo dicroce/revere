@@ -32,6 +32,11 @@ enum class r_store_load
 // "not_opened", "loading", ... for status JSON.
 R_API const char* store_load_name(r_store_load load);
 
+// What the page says, in plain words, for a failed catalog fetch (plugin_install_name()'s kind) and for a failed
+// install (also "load_failed"); the same in both UIs. An unknown kind gets a general line.
+R_API std::string store_unavailable_text(const std::string& kind);
+R_API std::string store_error_text(const std::string& kind);
+
 struct r_store_entry
 {
     r_catalog_entry entry;
@@ -86,6 +91,10 @@ public:
         std::function<bool(const std::string& name, std::string& why, const r_uninstall_mark& mark)> mark_remove;   // mark_for_uninstall
         std::function<bool(const std::string& name)> is_enabled;                        // is_plugin_enabled
         std::function<void(const std::string& name, bool enabled)> set_enabled;         // set_plugin_enabled
+        // Revere Cloud's own install (the older route) is running: an install here waits. Optional.
+        std::function<bool()> other_install_running;
+        // A terms version accepted before the store kept them (Revere Cloud's own terms file), by plugin id; 0 if none.
+        std::function<uint32_t(const std::string& id)> legacy_terms;
         // Whether installing entry would ask for more than the installed plugin had (a host capability, a setup
         // declaration): optional; none declared today. A plugin that does waits for the person.
         std::function<bool(const r_catalog_entry& entry)> asks_for_more;
@@ -126,12 +135,16 @@ public:
     // version waits for the person. Does nothing unless some plugin needs updating, so no request goes out then.
     R_API void auto_update();
 
+    // Whether an install (a person's, or an automatic update) is running now.
+    R_API bool installing() const;
+
     // The plugins that are found but not loaded because they need updating (built for another revere): what the
     // UIs badge and what a plugin's status line says ("Not running: needs an update"). Needs no catalog, so no request.
     R_API std::vector<std::string> not_running() const;
 
 private:
     bool _can_install_build() const;
+    bool _needs_terms(const r_catalog_entry& e) const;
     r_plugin_state _state_of_locked(const r_catalog_entry& e, std::string& detail) const;
     void _run_fetch();
     void _run_install(r_catalog_entry entry, std::string release_version);

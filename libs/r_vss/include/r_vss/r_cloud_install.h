@@ -89,6 +89,7 @@ public:
         std::function<std::vector<std::string>()> loaded;                       // get_loaded_plugins
         std::function<std::vector<r_skipped_system_plugin>()> skipped;          // get_skipped_plugins
         std::function<r_plugin_install_result()> check;                         // check_revere_cloud_update
+        std::function<bool()> other_install_running;   // the Plugins page is installing one: this waits (optional)
     };
 
     R_API explicit r_cloud_install(const deps& d);

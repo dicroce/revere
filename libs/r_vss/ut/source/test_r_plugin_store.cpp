@@ -675,3 +675,28 @@ void test_r_plugin_store::test_auto_update_backoff()
     }
     RTF_ASSERT(chrono::steady_clock::now() - begin < chrono::seconds(5));
 }
+
+void test_r_plugin_store::test_legacy_terms()
+{
+    // Terms accepted before the store kept them (Revere Cloud's own file) count, so the first update after the
+    // store arrives isn't held for terms the person already accepted.
+    world w;
+    _standard(w);
+    w.skipped = {_skip("cloud", r_plugin_check::wrong_version)};
+    auto d = w.make();
+    d.legacy_terms = [](const string& id) -> uint32_t { return id == "cloud" ? 2 : 0; };
+    r_plugin_store store(d);
+    auto s = _open(store);
+    RTF_ASSERT(!_find(s, "cloud")->needs_terms);
+    RTF_ASSERT(_find(s, "cloud")->update_blocked.empty());
+    store.auto_update();
+    RTF_ASSERT(_until([&]() { lock_guard<mutex> g(w.lock); return w.loaded.count("cloud") > 0; }));
+
+    // A higher terms version than the old record still asks.
+    world w2;
+    w2.entries = {_plugin("cloud", "cloud.dll", 3)};
+    auto d2 = w2.make();
+    d2.legacy_terms = [](const string&) -> uint32_t { return 2; };
+    r_plugin_store store2(d2);
+    RTF_ASSERT(_find(_open(store2), "cloud")->needs_terms);
+}
