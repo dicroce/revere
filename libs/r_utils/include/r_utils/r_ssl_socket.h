@@ -20,6 +20,7 @@ extern "C" {
 #include <mutex>
 #include <functional>
 #include <cstdint>
+#include <chrono>
 
 namespace r_utils {
 
@@ -88,6 +89,10 @@ private:
     // because Windows fetches trusted roots on demand and the handshake can only see the ones already in its store.
     bool _verify_after_handshake {false};
     uint64_t _ioTimeOut;
+    // While the handshake runs: when it must be over (checked by start_tls between retries and by every read of the
+    // connection, so a server that trickles bytes can't keep mbedtls inside one call for ever).
+    bool _handshake_has_deadline {false};
+    std::chrono::steady_clock::time_point _handshake_deadline;
 };
 
 } // namespace r_utils

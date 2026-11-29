@@ -4,6 +4,7 @@
 #include "r_utils/r_tls_fingerprint.h"
 #include <stdexcept>
 #include <cstring>
+#include <chrono>
 
 #ifndef IS_WINDOWS
 #include <sys/socket.h>
@@ -134,6 +135,10 @@ int r_ssl_socket::_bio_send(void* ctx, const unsigned char* buf, size_t len)
 int r_ssl_socket::_bio_recv(void* ctx, unsigned char* buf, size_t len)
 {
     auto* self = static_cast<r_ssl_socket*>(ctx);
+    // The handshake's time is up (see start_tls): a server that sends a byte now and then keeps mbedtls inside one call,
+    // reading, and its retry loop never gets to look at the clock, so the read does.
+    if (self->_handshake_has_deadline && std::chrono::steady_clock::now() >= self->_handshake_deadline)
+        return MBEDTLS_ERR_SSL_TIMEOUT;
 #ifdef IS_WINDOWS
     // Every read of the connection waits first, with the socket's own wait, which a shutdown() from another thread
     // ends (a blocking recv() isn't woken by it on Windows: it would wait out the whole timeout). It has to be here,
@@ -329,14 +334,37 @@ void r_ssl_socket::start_tls()
     if (mbedtls_ssl_set_hostname(&_ssl, _host.c_str()) != 0)
         R_THROW(("mbedtls_ssl_set_hostname() failed"));
 
+    // The whole handshake gets the I/O timeout, not each wait in it: a server that accepts and then says nothing would
+    // otherwise keep this loop retrying WANT_READ for ever. The deadline is looked at after each retry, so the longest
+    // the handshake can take is the timeout plus the one wait that was running when it passed.
+    const auto handshake_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(_ioTimeOut);
+    _handshake_deadline = handshake_deadline;
+    _handshake_has_deadline = true;
+    struct deadline_off { bool& on; ~deadline_off() { on = false; } } deadline_guard{_handshake_has_deadline};
+
     int ret;
     while ((ret = mbedtls_ssl_handshake(&_ssl)) != 0)
     {
+        // Also when a read gave up on the deadline: the same answer as running out of time between retries.
+        if (ret == MBEDTLS_ERR_SSL_TIMEOUT)
+        {
+            _sok.close();
+            std::string error_msg = "TLS handshake with " + _host + " timed out after " + std::to_string(_ioTimeOut) + " ms";
+            R_THROW((error_msg.c_str()));
+        }
+
         if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE)
         {
             char error_buf[100];
             mbedtls_strerror(ret, error_buf, sizeof(error_buf));
             std::string error_msg = std::string("mbedtls_ssl_handshake() failed: ") + error_buf + " (code: " + std::to_string(ret) + ")";
+            R_THROW((error_msg.c_str()));
+        }
+
+        if (std::chrono::steady_clock::now() >= handshake_deadline)
+        {
+            _sok.close();
+            std::string error_msg = "TLS handshake with " + _host + " timed out after " + std::to_string(_ioTimeOut) + " ms";
             R_THROW((error_msg.c_str()));
         }
     }
