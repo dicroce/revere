@@ -332,6 +332,35 @@ export async function startRevereCloudInstall(acceptTermsVersion) {
   return res.json()
 }
 
+// The Plugins page (GET /plugin_store; see utils/pluginStore.js for the words). Nothing here fetches the plugin list
+// except openPluginStore(): the page was opened, or Try again.
+// { load: 'not_opened'|'loading'|'ready'|'unavailable', unavailable_text, release_version, restart_needed,
+//   not_running: [plugin names that need an update], auto_updated: ['Revere Cloud, from release v0.0.41'],
+//   entries: [{ id, type: 'plugin'|'link', name, description, source: 'open'|'closed', beta, state, installed_version,
+//     installing, needs_terms, terms_url, terms_version, error_kind, error_text, can_install, can_update, can_remove,
+//     can_undo, update_blocked: ''|'terms'|'more', removes_settings, url, plugin_name }] }
+export async function getPluginStore() {
+  const res = await apiFetch('/plugin_store')
+  return res.json()
+}
+
+async function postPluginStore(path, body) {
+  const res = await apiFetch(`/plugin_store/${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  })
+  return res.json()
+}
+
+export const openPluginStore = () => postPluginStore('open')
+// acceptTermsVersion: the entry's terms_version, when the person just accepted it.
+export const installPlugin = (id, acceptTermsVersion) =>
+  postPluginStore('install', acceptTermsVersion ? { id, accept_terms_version: acceptTermsVersion } : { id })
+export const removePlugin = (id) => postPluginStore('remove', { id })
+export const undoRemovePlugin = (id) => postPluginStore('undo', { id })
+export const restartRevere = () => postPluginStore('restart')
+
 // "Keep this computer awake":
 // { enabled, on_battery, power: 'ac'|'battery'|'unknown', wanted, held,
 //   problem, unavailable, events: [{ what: 'asleep'|'paused', start_ms, end_ms }] newest first }

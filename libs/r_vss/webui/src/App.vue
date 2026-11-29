@@ -22,6 +22,9 @@
         <button :class="{ active: tab === 'manage' }" @click="goTab('manage')">Config</button>
         <button :class="{ active: tab === 'live' }" @click="goTab('live')">Live</button>
         <button :class="{ active: tab === 'timeline' }" @click="goTab('timeline')">Timeline</button>
+        <button :class="{ active: tab === 'plugins' }" @click="goTab('plugins')">
+          Plugins<span v-if="pluginBadge > 0" class="badge" :aria-label="`, ${pluginBadge} not running: needs an update`">{{ pluginBadge }}</span>
+        </button>
       </nav>
       <span class="spacer"></span>
       <button class="signout" @click="leaveOrAsk(signOut, pendingLeave)">Sign out</button>
@@ -29,6 +32,7 @@
 
     <main class="content">
       <ManageTab v-if="tab === 'manage'" />
+      <StoreTab v-else-if="tab === 'plugins'" @badge="pluginBadge = $event" @settings="goTab('manage')" />
 
       <template v-else>
         <div v-if="error" class="error">{{ error }}</div>
@@ -70,9 +74,11 @@
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { isAuthed, getAuthStatus, getCameras, getVersion, logout, ensureSessionCookie } from './api.js'
+import { isAuthed, getAuthStatus, getCameras, getVersion, logout, ensureSessionCookie, getPluginStore } from './api.js'
+import { badgeCount } from './utils/pluginStore.js'
 import CameraCard from './components/CameraCard.vue'
 import CameraView from './components/CameraView.vue'
+import StoreTab from './components/StoreTab.vue'
 import ManageTab from './components/ManageTab.vue'
 import TimelineView from './components/TimelineView.vue'
 import LoginView from './components/LoginView.vue'
@@ -85,6 +91,13 @@ const appliance = ref(false)
 const authed = computed(() => isAuthed())
 
 const tab = ref('manage')
+// Plugins that aren't running because they need an update: the badge on the Plugins tab, read without a network
+// request (GET /plugin_store never fetches the plugin list).
+const pluginBadge = ref(0)
+async function loadPluginBadge() {
+  if (!authed.value) return
+  try { pluginBadge.value = badgeCount(await getPluginStore()) } catch { /* an older Revere: no badge */ }
+}
 // What to do once the person has said to discard their unsaved camera properties (see utils/unsaved.js).
 const pendingLeave = ref(null)
 function goTab(t) {
@@ -150,6 +163,7 @@ const versionDetails = computed(() => {
 })
 
 async function loadLive() {
+  loadPluginBadge()
   if (!authed.value) return
   try {
     const cams = await getCameras() // apiFetch attaches the token; clears it on 401
@@ -248,6 +262,19 @@ onUnmounted(() => clearInterval(pollId))
 
 .tabs button:hover { color: #ccc; }
 .tabs button.active { color: #fff; background: #363636; }
+.badge {
+  display: inline-block;
+  margin-left: 0.4rem;
+  min-width: 1.1rem;
+  padding: 0 0.3rem;
+  border-radius: 9px;
+  background: #e0a83a;
+  color: #1a1a1a;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1.1rem;
+  text-align: center;
+}
 
 .header .spacer { flex: 1; }
 
