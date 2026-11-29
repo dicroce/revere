@@ -184,7 +184,7 @@ const vector<string>& r_vss::trusted_plugin_keys()
 {
     // The release signing key's public half (P-256). Its private half is the
     // REVERE_PLUGIN_SIGNING_KEY secret in dicroce/revere's release environment, and
-    // Scott's encrypted offline copy. Generated 2026-11-12.
+    // an encrypted offline copy. Generated 2026-11-12.
     static const vector<string> keys = {
         "-----BEGIN PUBLIC KEY-----\n"
         "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyoJaveiI9dV8iMd1BCuTJ5waLQlE\n"

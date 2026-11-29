@@ -279,7 +279,7 @@ void test_r_plugin_manifest::test_names_and_paths()
     auto arch = plugin_arch();
     RTF_ASSERT(arch == "x86_64" || arch == "arm64");
 
-    // The release key, and only it: a signature Scott made with its private half
+    // The release key, and only it: a signature made with its private half
     // over this text (openssl dgst -sha256 -sign, 2026-11-12) verifies with it.
     RTF_ASSERT_EQUAL(trusted_plugin_keys().size(), (size_t)1);
     const string text = "revere plugin key check 2026-11-12";

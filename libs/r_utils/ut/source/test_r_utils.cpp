@@ -147,16 +147,16 @@ void test_r_utils::test_string_utils_split()
 
 void test_r_utils::test_string_utils_basic_format()
 {
-    auto str = r_string_utils::format( "I am %d years old and my name is %s.", 44, "Tony");
-    RTF_ASSERT(str == "I am 44 years old and my name is Tony.");
+    auto str = r_string_utils::format( "I am %d years old and my name is %s.", 44, "Sam");
+    RTF_ASSERT(str == "I am 44 years old and my name is Sam.");
 }
 
 void test_r_utils::test_string_utils_basic_format_buffer()
 {
     char buffer[4096];
-    auto truncated = r_string_utils::format_buffer(buffer, 4096, "I am %d years old and my name is %s.", 41, "Tony");
+    auto truncated = r_string_utils::format_buffer(buffer, 4096, "I am %d years old and my name is %s.", 41, "Sam");
     RTF_ASSERT(truncated == false);
-    RTF_ASSERT(string(buffer) == "I am 41 years old and my name is Tony.");
+    RTF_ASSERT(string(buffer) == "I am 41 years old and my name is Sam.");
 }
 
 void test_r_utils::test_string_utils_numeric_conversion()
