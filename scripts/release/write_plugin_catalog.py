@@ -42,6 +42,15 @@ def https(url):
     return isinstance(url, str) and url.startswith("https://") and len(url) > 8 and not re.search(r"\s", url)
 
 
+def data_path_ok(path):
+    """A plain relative path under the data folder (the same rule as plugin_data_path_ok in r_system_plugin_host.h)."""
+    if not isinstance(path, str) or not 1 <= len(path) <= 200 or path.startswith("/") or path.endswith("/"):
+        return False
+    if ":" in path or "\\" in path:
+        return False
+    return all(name not in ("", ".", "..") for name in path.split("/"))
+
+
 def list_entry(entry, platform, arch, version, asset_platform, directory):
     """The catalog entry for this platform, or None if the release doesn't ship it here."""
     ident = entry.get("id")
@@ -95,6 +104,13 @@ def list_entry(entry, platform, arch, version, asset_platform, directory):
     if entry.get("file") and file_name != entry["file"] + PLATFORMS[platform]:
         fail(f"{plugin}.json installs as {file_name}, the entry expects {entry['file'] + PLATFORMS[platform]}")
     out.update({"file": file_name, "plugin": plugin, "manifest": plugin + ".json", "signature": plugin + ".json.sig"})
+    # Where the plugin keeps its data, which goes with it when it is removed: paths under the data folder.
+    data = entry.get("data")
+    if data is not None:
+        if not isinstance(data, list) or len(data) > 8 or not all(data_path_ok(d) for d in data):
+            fail(f"entry {ident}: data isn't a list of up to 8 plain paths under the data folder")
+        if data:
+            out["data"] = data
     if held:
         print(f"{ident}: held, so not listed")
         return None

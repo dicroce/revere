@@ -134,7 +134,7 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
             return _system_plugin_host.mark_for_uninstall(name, why, mark);
         };
         // Revere Cloud's earlier install kept its accepted terms in revere_cloud_terms.json: the version of its terms
-        // that the catalog's entry numbers 2.
+        // that the catalog's entry numbers 1 (scripts/release/plugin_catalog_entries.json).
         d.legacy_terms = [top_dir](const std::string& id) -> uint32_t {
             if(id != "revere_cloud")
                 return 0;
@@ -146,7 +146,7 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
                 auto bytes = r_fs::read_file(path);
                 auto j = nlohmann::json::parse(std::string(bytes.begin(), bytes.end()), nullptr, false);
                 if(j.is_object() && j.contains("version") && j["version"].is_string() && j["version"].get<std::string>() == REVERE_CLOUD_TERMS_VERSION)
-                    return 2;
+                    return 1;
             }
             catch(...)
             {

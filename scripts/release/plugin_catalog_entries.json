@@ -10,7 +10,11 @@
       "terms_url": "https://revere.video/terms",
       "terms_version": 1,
       "asset": "cloud",
-      "file": "revere_cloud_system_plugin"
+      "file": "revere_cloud_system_plugin",
+      "data": [
+        "config/revere_cloud_cfg.json",
+        "exports"
+      ]
     },
     {
       "id": "revere_homekit",
@@ -23,7 +27,10 @@
       "terms_url": "https://revere.video/terms",
       "terms_version": 1,
       "asset": "homekit",
-      "file": "revere_homekit_system_plugin"
+      "file": "revere_homekit_system_plugin",
+      "data": [
+        "homekit"
+      ]
     }
   ]
 }
