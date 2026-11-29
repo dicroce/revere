@@ -15,9 +15,9 @@ its plugin was written as (--asset in write_plugin_manifest.py: "cloud" is
 revere-v0.0.41-linux-cloud-plugin.so) and is listed only if that asset and its
 manifest are in --dir, so a plugin the release doesn't ship for this platform
 isn't offered; the manifest decides the file name it installs as. An entry of type
-"link" is always listed. An entry with "held": true is never listed, even when its
-plugin was built: the release builds and signs it, and the catalog leaves it out
-until the entry's "held" is removed. The bytes written are compact and have no trailing newline,
+"link" is always listed. An entry with "held": true is never listed, until its "held"
+is removed. write_plugin_manifest.py writes nothing for a held plugin, so it isn't
+in --dir; if it is, it's checked like any other and still left out. The bytes written are compact and have no trailing newline,
 because these exact bytes are what's signed.
 """
 
@@ -96,7 +96,7 @@ def list_entry(entry, platform, arch, version, asset_platform, directory):
         fail(f"{plugin}.json installs as {file_name}, the entry expects {entry['file'] + PLATFORMS[platform]}")
     out.update({"file": file_name, "plugin": plugin, "manifest": plugin + ".json", "signature": plugin + ".json.sig"})
     if held:
-        print(f"{ident}: held, so not listed (its plugin is built and signed)")
+        print(f"{ident}: held, so not listed")
         return None
     return out
 

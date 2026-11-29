@@ -116,8 +116,9 @@ jobs:
 
       # The Apple Home plugin, version-locked to the tag like revere_cloud. It's
       # private, so REVERE_HOMEKIT_TOKEN (read access to revere-video/revere_homekit)
-      # reads it. It's built and signed with every release; whether the Store lists
-      # it is scripts/release/plugin_catalog_entries.json's "held".
+      # reads it. It's built with every release. While its entry in
+      # scripts/release/plugin_catalog_entries.json is held it's only built, as a
+      # check: nothing of it is written out, signed, uploaded or released.
       - name: Determine revere_homekit ref
         id: homekitref
         shell: bash
@@ -672,7 +673,8 @@ jobs:
             --asset-platform "${{ matrix.asset }}" --out cloud
 
       # The Apple Home plugin as rewritten and re-signed above, in the same folder:
-      # the sign job signs every manifest there. It lands under build/_deps/revere_homekit-build/.
+      # the sign job signs every manifest there. While its catalog entry is held, this
+      # writes nothing. It lands under build/_deps/revere_homekit-build/.
       - name: Write the Apple Home plugin's manifest
         run: |
           set -euo pipefail
@@ -915,9 +917,9 @@ jobs:
             done
           done
 
-      # Only the plugins the catalog lists are published. One it holds back
-      # (plugin_catalog_entries.json's "held") was built and signed, and stays in
-      # this run's artifacts, but isn't attached to the public release.
+      # Only the plugins the catalog lists are published. A held one never gets
+      # here (write_plugin_manifest.py writes nothing for it); this leaves out
+      # anything else the catalog doesn't list.
       - name: Leave out the plugins the catalog doesn't list
         shell: bash
         run: |
