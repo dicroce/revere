@@ -23,6 +23,7 @@ constexpr size_t MAX_CONFIRM = 500;
 constexpr size_t MAX_TEXT = 4096;
 constexpr size_t MAX_GROUP_ITEMS = 64;
 constexpr size_t MAX_OPTIONS = 256;
+constexpr size_t MAX_PATTERN_TEXT = 256;
 
 [[noreturn]] void _bad(const string& what)
 {
@@ -74,6 +75,46 @@ bool _has_control(const string& s)
             return true;
     }
     return false;
+}
+
+// Sender text in a reason (an unknown key, or an id that isn't declared): at most 64 bytes, cut on a character, and
+// without control characters, so a reason stays one short line whatever was sent.
+string _echo(const string& s)
+{
+    string out;
+    for(size_t i = 0; i < s.size(); ++i)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if(c < 0x20 || c == 0x7F)
+            continue;
+        if(out.size() >= 64 && (c & 0xC0) != 0x80)
+            return out + "...";
+        out += (char)c;
+    }
+    return out;
+}
+
+// %XX decoded, as a server reads a query, until nothing changes: %2574oken is "token" too.
+string _percent_decode(string s)
+{
+    for(int round = 0; round < 4; ++round)
+    {
+        string out;
+        for(size_t i = 0; i < s.size(); ++i)
+        {
+            if(s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2]))
+            {
+                out += (char)stoi(s.substr(i + 1, 2), nullptr, 16);
+                i += 2;
+            }
+            else
+                out += s[i];
+        }
+        if(out == s)
+            break;
+        s = out;
+    }
+    return s;
 }
 
 r_setup_type _type_of(const string& s)
@@ -204,6 +245,10 @@ struct reader
                 v.pattern = str(o, "pattern", where, MAX_HELP, false);
                 if(!v.pattern.empty())
                 {
+                    // std::regex backtracks, and recurses on each character in some libraries: a value it matches is
+                    // kept short.
+                    if(v.max_length > MAX_PATTERN_TEXT)
+                        _bad(where + " has a \"pattern\", so its \"max\" is at most " + to_string(MAX_PATTERN_TEXT));
                     try
                     {
                         regex re(v.pattern, regex::ECMAScript);
@@ -457,24 +502,30 @@ string _url_problem(const string& s)
         return "has a login in it; the login goes in its own setting";
     if(!_is_address(authority))
         return "doesn't name a host, or its port isn't one";
-    auto q = s.find('?');
-    if(q != string::npos)
-    {
-        auto query = s.substr(q + 1);
-        query = query.substr(0, query.find('#'));
+    // The query's keys, and the fragment's (an OAuth-style #access_token=), each decoded as a server reads it. A token
+    // in the path itself (/hooks/<token>) can't be told from a path, so it isn't caught: a plugin whose address holds
+    // one declares it a secret.
+    auto secret_key_in = [](const string& part) {
         size_t start = 0;
-        while(start <= query.size())
+        while(start <= part.size())
         {
-            auto amp = query.find('&', start);
-            auto pair = query.substr(start, amp == string::npos ? string::npos : amp - start);
-            auto key = pair.substr(0, pair.find('='));
-            if(_url_query_key_is_secret(key))
-                return "has what looks like a token or a password in its query; that goes in its own setting";
-            if(amp == string::npos)
+            auto sep = part.find_first_of("&;", start);
+            auto pair = part.substr(start, sep == string::npos ? string::npos : sep - start);
+            if(_url_query_key_is_secret(_percent_decode(pair.substr(0, pair.find('=')))))
+                return true;
+            if(sep == string::npos)
                 break;
-            start = amp + 1;
+            start = sep + 1;
         }
-    }
+        return false;
+    };
+    auto hash = s.find('#');
+    auto q = s.find('?');
+    if(q != string::npos && (hash == string::npos || q < hash) &&
+       secret_key_in(s.substr(q + 1, hash == string::npos ? string::npos : hash - q - 1)))
+        return "has what looks like a token or a password in its query; that goes in its own setting";
+    if(hash != string::npos && secret_key_in(s.substr(hash + 1)))
+        return "has what looks like a token or a password after its #; that goes in its own setting";
     return string();
 }
 
@@ -765,7 +816,7 @@ r_setup_change r_vss::check_setup_change(const r_plugin_setup& setup, const stri
         for(auto it = j.begin(); it != j.end(); ++it)
         {
             if(allowed.count(it.key()) == 0)
-                _refuse("the change has a key it can't have: \"" + it.key() + "\"");
+                _refuse("the change has a key it can't have: \"" + _echo(it.key()) + "\"");
         }
 
         // What it names.
@@ -778,7 +829,7 @@ r_setup_change r_vss::check_setup_change(const r_plugin_setup& setup, const stri
         {
             action = setup.find_action(c.id);
             if(!action)
-                _refuse("the plugin has no action \"" + c.id + "\"");
+                _refuse("the plugin has no action \"" + _echo(c.id) + "\"");
             scope = action->scope;
             remote = action->remote;
             name = action->name;
@@ -787,7 +838,7 @@ r_setup_change r_vss::check_setup_change(const r_plugin_setup& setup, const stri
         {
             setting = setup.find_setting(c.id);
             if(!setting)
-                _refuse("the plugin has no setting \"" + c.id + "\"");
+                _refuse("the plugin has no setting \"" + _echo(c.id) + "\"");
             bool is_group = setting->type == r_setup_type::group;
             if(c.kind == "set" ? is_group : !is_group)
                 _refuse(setting->name + (is_group ? " is a group: add, edit or remove its items" : " isn't a group"));
@@ -916,7 +967,7 @@ r_setup_change r_vss::check_setup_change(const r_plugin_setup& setup, const stri
                             field = &f;
                     }
                     if(!field)
-                        _refuse(setting->name + " has no field \"" + it.key() + "\"");
+                        _refuse(setting->name + " has no field \"" + _echo(it.key()) + "\"");
                     if(context.from_cloud && !field->remote)
                         _refuse(setting->name + ": " + field->name + " is changed on the recorder only");
                     _check_value(*field, it.value(), setting->name + ": " + field->name, options_in_state, setting->id + "." + field->id);
