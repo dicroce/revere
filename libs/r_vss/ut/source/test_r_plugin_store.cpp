@@ -638,6 +638,59 @@ void test_r_plugin_store::test_manifest_asks_for_more()
     RTF_ASSERT(manifest_asks_for_more(manifest("1.0"), "not json"));
 }
 
+void test_r_plugin_store::test_manifest_setup_asks_for_more()
+{
+    auto manifest = [](const string& setup) {
+        return string("{\"format\":1,\"platform\":\"linux\",\"arch\":\"x86_64\",\"revere_version\":\"0.0.41\",\"file\":\"p.so\",\"size\":1,") +
+               "\"sha256\":\"" + string(64, 'a') + "\",\"plugin_api\":\"1.0\"" + (setup.empty() ? string() : ",\"setup_api\":\"1.0\",\"setup\":" + setup) + "}";
+    };
+    auto sw = [](const string& extra) {
+        return "{\"settings\":[{\"id\":\"mode\",\"scope\":\"plugin\",\"type\":\"switch\",\"name\":\"Mode\"" + extra + "}]}";
+    };
+    auto text = [](const string& extra) {
+        return "{\"settings\":[{\"id\":\"url\",\"scope\":\"plugin\",\"type\":\"text\",\"name\":\"Url\"" + extra + "}]}";
+    };
+    auto act = [](const string& extra) {
+        return "{\"actions\":[{\"id\":\"reset\",\"scope\":\"plugin\",\"name\":\"Reset\"" + extra + "}]}";
+    };
+    // The same, or with only a name or help changed: nothing more.
+    RTF_ASSERT(!manifest_asks_for_more(manifest(sw("")), manifest(sw(""))));
+    RTF_ASSERT(!manifest_asks_for_more(manifest(sw("")), manifest(sw(",\"help\":\"New words\""))));
+    // No declaration, or an empty one, asks for nothing; a declaration where there was none asks for what it has.
+    RTF_ASSERT(!manifest_asks_for_more(manifest(sw("")), manifest("")));
+    RTF_ASSERT(!manifest_asks_for_more(manifest(""), manifest("{\"settings\":[]}")));
+    RTF_ASSERT(manifest_asks_for_more(manifest(""), manifest(sw(""))));
+    // A setting or action the installed one hadn't.
+    RTF_ASSERT(manifest_asks_for_more(manifest(sw("")), manifest(text(""))));
+    RTF_ASSERT(manifest_asks_for_more(manifest(sw("")), manifest(act(""))));
+    // One that is gone is less.
+    RTF_ASSERT(!manifest_asks_for_more(manifest(text("")), manifest("{\"settings\":[]}")));
+    // The cloud may now change what it couldn't; the other way is less.
+    RTF_ASSERT(manifest_asks_for_more(manifest(sw(",\"remote\":false")), manifest(sw(""))));
+    RTF_ASSERT(!manifest_asks_for_more(manifest(sw("")), manifest(sw(",\"remote\":false"))));
+    RTF_ASSERT(manifest_asks_for_more(manifest(act(",\"remote\":false")), manifest(act(""))));
+    // An action that asked first no longer does.
+    RTF_ASSERT(manifest_asks_for_more(manifest(act(",\"confirm\":\"Sure?\"")), manifest(act(""))));
+    RTF_ASSERT(!manifest_asks_for_more(manifest(act("")), manifest(act(",\"confirm\":\"Sure?\""))));
+    // A changed limit waits, wider or narrower.
+    RTF_ASSERT(manifest_asks_for_more(manifest(text(",\"max\":100")), manifest(text(",\"max\":200"))));
+    RTF_ASSERT(manifest_asks_for_more(manifest(text(",\"max\":200")), manifest(text(",\"max\":100"))));
+    RTF_ASSERT(manifest_asks_for_more(manifest(text(",\"format\":\"host\"")), manifest(text(",\"format\":\"url\""))));
+    RTF_ASSERT(manifest_asks_for_more(manifest(sw("")), manifest(R"({"settings":[{"id":"mode","scope":"camera","type":"switch","name":"Mode"}]})")));
+    // A group's new field asks; one more item allowed asks.
+    auto group = [](const string& fields, const string& extra) {
+        return "{\"settings\":[{\"id\":\"cams\",\"scope\":\"plugin\",\"type\":\"group\",\"name\":\"Cams\"" + extra +
+               ",\"fields\":[" + fields + "]}]}";
+    };
+    string host = R"({"id":"host","type":"text","name":"Host"})";
+    string port = R"({"id":"port","type":"number","name":"Port"})";
+    RTF_ASSERT(!manifest_asks_for_more(manifest(group(host, "")), manifest(group(host, ""))));
+    RTF_ASSERT(manifest_asks_for_more(manifest(group(host, "")), manifest(group(host + "," + port, ""))));
+    RTF_ASSERT(manifest_asks_for_more(manifest(group(host, "")), manifest(group(host, ",\"max\":32"))));
+    // A later minor's unknown type is not shown to be the same as what was there.
+    RTF_ASSERT(manifest_asks_for_more(manifest(sw("")), manifest(R"({"settings":[{"id":"mode","scope":"plugin","type":"switch","name":"Mode"},{"id":"x","scope":"plugin","type":"switch","name":"X"}]})")));
+}
+
 void test_r_plugin_store::test_stale_previous_files()
 {
     // A cut-short update leaves .previous copies. One whose original is there is stale and goes; one whose original
