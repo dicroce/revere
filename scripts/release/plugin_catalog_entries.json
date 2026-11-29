@@ -19,6 +19,7 @@
       "description": "Show your cameras in the Apple Home app on your iPhone, iPad and Mac, on your home network. Video goes straight from this computer to your Apple devices on your home network.",
       "source": "closed",
       "beta": true,
+      "held": true,
       "terms_url": "https://revere.video/terms",
       "terms_version": 1,
       "asset": "homekit",

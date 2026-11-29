@@ -104,6 +104,41 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.REVERE_CLOUD_TOKEN }}
 
+      # The Apple Home plugin, version-locked to the tag like revere_cloud. It's
+      # private, so REVERE_HOMEKIT_TOKEN (read access to revere-video/revere_homekit)
+      # reads it. It's built and signed with every release; whether the Store lists
+      # it is scripts/release/plugin_catalog_entries.json's "held".
+      - name: Determine revere_homekit ref
+        id: homekitref
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REVERE_HOMEKIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if curl -sf -o /dev/null -H "Authorization: Bearer ${GH_TOKEN}" \
+                "https://api.github.com/repos/revere-video/revere_homekit/git/ref/tags/${tag}"; then
+              echo "ref=${tag}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::revere_homekit is missing tag '${tag}'. Tag it too:"
+              echo "::error::(cd revere_homekit && git tag ${tag} && git push origin ${tag})"
+              exit 1
+            fi
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout revere_homekit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: revere-video/revere_homekit
+          ref: ${{ steps.homekitref.outputs.ref }}
+          path: revere_homekit
+          # Full history + tags: the plugin's version comes from git describe.
+          fetch-depth: 0
+          token: ${{ secrets.REVERE_HOMEKIT_TOKEN }}
+
       # Static NCNN, linked into the yolox plugin: a .deb has no linuxdeploy
       # step to bundle a shared libncnn the way the AppImage does.
       - name: Restore cached NCNN
@@ -156,7 +191,7 @@ jobs:
           cmake -S revere -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DREVERE_PORTABLE_BUILD=ON \
-            -DEXTERNAL_PLUGIN_REPOS="${GITHUB_WORKSPACE}/revere_cloud" \
+            -DEXTERNAL_PLUGIN_REPOS="${GITHUB_WORKSPACE}/revere_cloud;${GITHUB_WORKSPACE}/revere_homekit" \
             -DREVERE_REQUIRE_SIGNED_PLUGINS="${REQUIRE_SIGNED_PLUGINS}"
         env:
           NCNN_TOP_DIR: ${{ github.workspace }}/ncnn-install
@@ -202,6 +237,17 @@ jobs:
             --plugin "${GITHUB_WORKSPACE}/build/system_plugins/revere_cloud_system_plugin.so" \
             --version "${version#v}" --platform linux --arch arm64 --asset-platform linux-arm64 \
             --out cloud
+
+      # The Apple Home plugin, in the same folder: the sign job signs every manifest there.
+      - name: Write the Apple Home plugin's manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(git -C revere describe --tags --match 'v[0-9]*' --always)"
+          python3 revere/scripts/release/write_plugin_manifest.py \
+            --plugin "${GITHUB_WORKSPACE}/build/system_plugins/revere_homekit_system_plugin.so" \
+            --version "${version#v}" --platform linux --arch arm64 --asset-platform linux-arm64 \
+            --asset homekit --out cloud
 
       # The catalog the Store lists plugins from (libs/r_vss/r_plugin_catalog.h): what this
       # platform's release ships, in the folder with the plugins. The sign job signs it too.
@@ -484,6 +530,26 @@ jobs:
                 exit 1
               fi
             done
+          done
+
+      # Only the plugins the catalog lists are published. One it holds back
+      # (plugin_catalog_entries.json's "held") was built and signed, and stays in
+      # this run's artifacts, but isn't attached to the public release.
+      - name: Leave out the plugins the catalog doesn't list
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          catalogs=(dist/*-plugins.json)
+          if [ ${#catalogs[@]} -eq 0 ]; then echo "::error::no plugin catalog in dist"; exit 1; fi
+          for p in dist/*-plugin.so dist/*-plugin.dll dist/*-plugin.dylib; do
+            name="$(basename "$p")"
+            if jq -e -s --arg name "$name" 'any(.[].plugins[]; .plugin == $name)' "${catalogs[@]}" >/dev/null; then
+              echo "listed: $name"
+            else
+              echo "not listed, so not published: $name"
+              rm -f "$p" "$p.json" "$p.json.sig"
+            fi
           done
 
       - name: Create/update public release and upload Linux arm64 assets

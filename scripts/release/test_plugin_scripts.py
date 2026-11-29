@@ -71,10 +71,51 @@ class PluginScripts(unittest.TestCase):
         self.assertEqual(e["manifest"], "revere-v0.0.41-linux-cloud-plugin.so.json")
         self.assertEqual(e["signature"], "revere-v0.0.41-linux-cloud-plugin.so.json.sig")
 
+    def entries_without_held(self):
+        with open(os.path.join(HERE, "plugin_catalog_entries.json")) as f:
+            entries = json.load(f)
+        for entry in entries["plugins"]:
+            entry.pop("held", None)
+        path = os.path.join(self.tmp.name, "entries.json")
+        with open(path, "w") as f:
+            json.dump(entries, f)
+        return path
+
+    def test_catalog_holds_homekit_back(self):
+        # Built and signed, but not listed while its entry is held.
+        self.plugin("revere_cloud_system_plugin.so", "cloud")
+        self.plugin("revere_homekit_system_plugin.so", "homekit")
+        r = self.catalog()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("revere_homekit: held", r.stdout)
+        _, c = self.read()
+        self.assertEqual([e["id"] for e in c["plugins"]], ["revere_cloud"])
+        self.assertNotIn("homekit", json.dumps(c))
+
+    def test_a_held_plugin_is_still_checked(self):
+        self.plugin("revere_cloud_system_plugin.so", "cloud")
+        self.plugin("renamed_system_plugin.so", "homekit")
+        r = self.catalog()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("installs as", r.stderr)
+
+    def test_held_must_be_true_or_false(self):
+        os.makedirs(self.out)
+        path = os.path.join(self.tmp.name, "entries.json")
+        for held in ("yes", 1, None):
+            json.dump({"format": 1, "plugins": [{"id": "site", "type": "link", "name": "Site", "description": "d",
+                                                 "url": "https://example.test/x", "held": held}]}, open(path, "w"))
+            self.assertNotEqual(self.catalog("--entries", path).returncode, 0, held)
+        json.dump({"format": 1, "plugins": [{"id": "site", "type": "link", "name": "Site", "description": "d",
+                                             "url": "https://example.test/x", "held": True}]}, open(path, "w"))
+        self.assertEqual(self.catalog("--entries", path).returncode, 0)
+        self.assertEqual(self.read()[1]["plugins"], [])
+
     def test_catalog_lists_homekit_once_it_ships(self):
         self.plugin("revere_cloud_system_plugin.dylib", "cloud", "macos", "arm64", "macos")
         self.plugin("revere_homekit_system_plugin.dylib", "homekit", "macos", "arm64", "macos")
-        self.assertEqual(self.catalog(platform="macos", arch="arm64", asset_platform="macos").returncode, 0)
+        r = self.catalog("--entries", self.entries_without_held(), platform="macos", arch="arm64", asset_platform="macos")
+        self.assertEqual(r.returncode, 0, r.stderr)
         _, c = self.read("macos")
         self.assertEqual([e["id"] for e in c["plugins"]], ["revere_cloud", "revere_homekit"])
         self.assertTrue(c["plugins"][1]["beta"])
