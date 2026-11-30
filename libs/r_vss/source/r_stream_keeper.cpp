@@ -1279,7 +1279,8 @@ bool r_stream_keeper::is_recording(const string& id)
 
 void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, int64_t now_steady_ms,
                                       std::vector<std::shared_ptr<r_recording_context>>& doomed,
-                                      std::vector<std::string>& substreams_to_give_up)
+                                      std::vector<std::string>& substreams_to_give_up,
+                                      const std::function<bool(const std::string&, const r_recording_context&)>& lagging)
 {
     for(auto it = streams.begin(); !_stopping && it != streams.end();)
     {
@@ -1317,7 +1318,7 @@ void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_re
             doomed.push_back(it->second);
             it = streams.erase(it);
         }
-        else if(_lag_reconnect(it->first, *it->second))
+        else if(lagging ? lagging(it->first, *it->second) : _lag_reconnect(it->first, *it->second))
         {
             _reconnects.record(it->first);
             _frame_feeds.camera_restarted(it->first);
