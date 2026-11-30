@@ -8,9 +8,11 @@
 #include "r_utils/r_logger.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_time_utils.h"
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <tuple>
 
 using namespace r_vss;
@@ -45,6 +47,9 @@ struct playback_mount
 typedef map<string, pair<GstRTSPMediaFactory*, int64_t>> unused_mounts;
 const char* UNUSED_MOUNTS_KEY = "r-playback-unused-mounts";
 std::mutex _unused_lock;
+
+// playback_sessions_alive().
+std::atomic<size_t> _sessions_alive {0};
 
 void _free_unused_mounts(gpointer data)
 {
@@ -250,6 +255,8 @@ void _playback_entry_point(playback_restreaming_state* prs)
         {
             if(_time_to_get_more_data(prs))
             {
+                const auto fetched_from = prs->query_start;
+                size_t posted = 0;
                 auto video_buffer = query_get_video(prs->top_dir, prs->devices, prs->camera_id, prs->query_start, prs->query_end);
 
                 prs->query_start = prs->query_end;
@@ -301,14 +308,20 @@ void _playback_entry_point(playback_restreaming_state* prs)
                         {
                             prs->video_samples.post(fc);
                             prs->last_posted_v_ts = ts;
+                            ++posted;
                         }
                         else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO)
                         {
                             prs->audio_samples.post(fc);
                             prs->last_posted_a_ts = ts;
+                            ++posted;
                         }
                     }
                 }
+
+                auto wait_ms = playback_reader_wait_ms(posted, fetched_from, system_clock::now());
+                if(wait_ms > 0 && prs->running)
+                    this_thread::sleep_for(chrono::milliseconds(wait_ms));
             }
             else this_thread::sleep_for(chrono::milliseconds(200));
         }
@@ -346,11 +359,13 @@ void _playback_restream_cleanup(gpointer data)
     }
 
     delete prs;
+    --_sessions_alive;
 }
 
 void _configure_session(GstRTSPMediaFactory* factory, GstRTSPMedia* media, const playback_mount& pm)
 {
     auto prs = new playback_restreaming_state(pm.top_dir, *pm.devices);
+    ++_sessions_alive;
     prs->media = media;
     prs->mounts = GST_RTSP_MOUNT_POINTS(g_object_ref(pm.mounts));
     prs->factory = factory;
@@ -447,6 +462,17 @@ void _free_playback_mount(gpointer data, GClosure*)
     delete static_cast<playback_mount*>(data);
 }
 
+// end_rtsp_sessions(): every client, and every session, goes.
+GstRTSPFilterResult _remove_client(GstRTSPServer*, GstRTSPClient*, gpointer)
+{
+    return GST_RTSP_FILTER_REMOVE;
+}
+
+GstRTSPFilterResult _remove_session(GstRTSPSessionPool*, GstRTSPSession*, gpointer)
+{
+    return GST_RTSP_FILTER_REMOVE;
+}
+
 }
 
 r_nullable<r_camera> r_vss::playback_camera(const vector<r_camera>& cameras, const string& name)
@@ -493,6 +519,31 @@ size_t r_vss::remove_unused_playback_mounts(GstRTSPMountPoints* mounts, int64_t 
         it = u.erase(it);
     }
     return removed;
+}
+
+size_t r_vss::playback_sessions_alive()
+{
+    return _sessions_alive;
+}
+
+bool r_vss::end_rtsp_sessions(GstRTSPServer* server, int wait_ms)
+{
+    g_list_free_full(gst_rtsp_server_client_filter(server, _remove_client, nullptr), g_object_unref);
+    if(auto pool = gst_rtsp_server_get_session_pool(server))
+    {
+        g_list_free_full(gst_rtsp_session_pool_filter(pool, _remove_session, nullptr), g_object_unref);
+        g_object_unref(pool);
+    }
+    // The medias go on the server's own threads, a moment after their clients.
+    const auto until = steady_clock::now() + milliseconds(wait_ms);
+    while(_sessions_alive > 0 && steady_clock::now() < until)
+        this_thread::sleep_for(milliseconds(10));
+    return _sessions_alive == 0;
+}
+
+int r_vss::playback_reader_wait_ms(size_t posted, system_clock::time_point query_start, system_clock::time_point now)
+{
+    return (posted == 0 && query_start > now) ? (int)PLAYBACK_READER_IDLE_MS : 0;
 }
 
 bool r_vss::add_playback_mount(GstRTSPMountPoints* mounts, const string& url, const string& top_dir, r_devices& devices,

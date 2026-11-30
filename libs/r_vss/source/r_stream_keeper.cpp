@@ -25,6 +25,9 @@
 
 #include <algorithm>
 
+// How long stop() waits for the sessions open on the RTSP server to end.
+enum { RTSP_SESSIONS_END_MS = 5000 };
+
 static gboolean _quit_rtsp_loop(gpointer loop)
 {
     g_main_loop_quit((GMainLoop*)loop);
@@ -491,6 +494,18 @@ bool r_stream_keeper::stop()
 
     // Substream recorders (keeper thread only, and it's joined): stopped before the recordings they follow.
     _substreams.clear();
+
+    // What is still open on the RTSP server ends while its loop runs to end it. A playback session left open when the
+    // loop stops is never closed, and its reader went on reading storage through the devices while they were freed.
+    // The wait is bounded: a reader that won't end is logged and left, and never holds the stop up.
+    if(_server && GST_IS_RTSP_SERVER(_server))
+    {
+        R_LOG_INFO("Ending rtsp sessions...");
+        if(end_rtsp_sessions(_server, RTSP_SESSIONS_END_MS))
+            R_LOG_INFO("Rtsp sessions ended");
+        else
+            R_LOG_ERROR("%u playback session(s) still open after %d ms; stopping without them", (unsigned)playback_sessions_alive(), (int)RTSP_SESSIONS_END_MS);
+    }
 
     // Wake the RTSP server's blocking loop (it has no timer to notice _running by itself).
     {

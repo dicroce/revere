@@ -70,6 +70,8 @@ struct recording
 
     recording()
     {
+        // No session of an earlier test is still reading the recording this one replaces.
+        RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)0);
         base = r_time_utils::tp_to_epoch_millis(std::chrono::system_clock::now()) - 400000;
         r_storage::r_storage_file::allocate(PB_NTS, 2 * 1024 * 1024, 4);
         {
@@ -158,6 +160,11 @@ struct rtsp_server
 
     ~rtsp_server()
     {
+        // What is still open ends while the loop still runs to end it. A viewer's leaving is taken up a moment later,
+        // on the server's own threads: a session still open when the loop stops is never closed, and its reader
+        // then goes on reading the recording after the test is over, while the next test writes a new one in its
+        // place. The next recording checks that none was left.
+        end_rtsp_sessions(server, 5000);
         g_main_loop_quit(loop);
         th.join();
         if(auto src = g_main_context_find_source_by_id(ctx, source_id))
@@ -432,4 +439,78 @@ void test_r_playback_restream::test_unused_mount_expires()
     RTF_ASSERT_EQUAL(remove_unused_playback_mounts(rs.mounts, t + 200 * UNUSED_PLAYBACK_MOUNT_MS), (size_t)0);
     RTF_ASSERT(mounted(rs.mounts, third));
     gst_rtsp_mount_points_remove_factory(rs.mounts, third.c_str());
+}
+
+void test_r_playback_restream::test_server_end_closes_open_sessions()
+{
+    recording rec;
+    rtsp_server rs;
+
+    auto path = rec.path(0, FRAMES * 1000 / FPS);
+    RTF_ASSERT(add_playback_mount(rs.mounts, path, PB_TOP, *rec.devices, "cam-pb", rec.base, rec.base + FRAMES * 1000 / FPS));
+
+    // A viewer still connected, its session still playing, when the server is to stop: the session is closed and its
+    // reader joined before the loop goes. Left open, the reader read on through devices that were being freed.
+    viewer v(rs.url(path));
+    RTF_ASSERT(v.take(3) == 3);
+    RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)1);
+    RTF_ASSERT(end_rtsp_sessions(rs.server, 5000));
+    RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)0);
+}
+
+// A "media-configure" handler that keeps a ref on the media in *to.
+static void hold_media(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer to)
+{
+    *static_cast<GstRTSPMedia**>(to) = GST_RTSP_MEDIA(g_object_ref(media));
+}
+
+void test_r_playback_restream::test_server_end_gives_up_on_a_stuck_session()
+{
+    recording rec;
+    rtsp_server rs;
+
+    auto path = rec.path(0, FRAMES * 1000 / FPS);
+    RTF_ASSERT(add_playback_mount(rs.mounts, path, PB_TOP, *rec.devices, "cam-pb", rec.base, rec.base + FRAMES * 1000 / FPS));
+
+    // A session that won't go (here: something else holds its media) is not waited on for ever: the wait ends at its
+    // limit and says so.
+    GstRTSPMedia* held = nullptr;
+    // Let go of whatever happens, before the server goes.
+    shared_ptr<GstRTSPMedia*> letting_go(&held, [](GstRTSPMedia** m) { if(*m) g_object_unref(*m); });
+    auto factory = gst_rtsp_mount_points_match(rs.mounts, path.c_str(), nullptr);
+    RTF_ASSERT(factory != nullptr);
+    g_signal_connect(factory, "media-configure", (GCallback)hold_media, &held);
+    g_object_unref(factory);
+    {
+        viewer v(rs.url(path));
+        RTF_ASSERT(v.take(3) == 3);
+        RTF_ASSERT(held != nullptr);
+
+        const auto before = chrono::steady_clock::now();
+        RTF_ASSERT(!end_rtsp_sessions(rs.server, 300));
+        const auto took = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - before).count();
+        RTF_ASSERT(took >= 300 && took < 3000);
+        RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)1);
+    }
+    // Let go of, it ends like any other.
+    g_object_unref(held);
+    held = nullptr;
+    RTF_ASSERT(end_rtsp_sessions(rs.server, 5000));
+}
+
+void test_r_playback_restream::test_reader_waits_past_the_present()
+{
+    const auto now = chrono::system_clock::now();
+    // Nothing read, and the window already past the present: nothing can be there until more is recorded, so the
+    // reader waits before it looks again (it used to fetch again at once, for as long as the viewer stayed).
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, now + chrono::milliseconds(1), now), (int)PLAYBACK_READER_IDLE_MS);
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, now + chrono::hours(1), now), (int)PLAYBACK_READER_IDLE_MS);
+    // Short enough that playback at the live edge still gets a new frame promptly.
+    RTF_ASSERT(PLAYBACK_READER_IDLE_MS > 0 && PLAYBACK_READER_IDLE_MS <= 100);
+    // Nothing read in a window in the past is a gap in the recording: crossed at once.
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, now, now), 0);
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, now - chrono::hours(1), now), 0);
+    // Frames read: on to the next fetch, wherever the window is.
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(1, now + chrono::hours(1), now), 0);
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(40, now - chrono::hours(1), now), 0);
 }
