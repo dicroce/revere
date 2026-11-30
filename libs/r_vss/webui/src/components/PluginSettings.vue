@@ -26,7 +26,7 @@ import { ref, computed, watch, onMounted, onUnmounted, h, defineComponent } from
 import { getSystemPluginSetup, changeSystemPluginSetup, getCameras } from '../api.js'
 import {
   setupModel, currentValue, optionsFor, controlValue, valueProblem, setChange, actionChange, addChange, editChange,
-  removeChange, groupItems, changedFields, refusalText,
+  removeChange, groupItems, changedFields, refusalText, refusalHint,
 } from '../utils/pluginSetup.js'
 import SetupControl from './SetupControl.vue'
 
@@ -60,17 +60,23 @@ async function load() {
   }
 }
 
-// After a change: the plugin takes it on the recorder's own thread a moment later, then says so in its state.
+// After a change: the plugin takes it on the recorder's own thread a moment later, then says so in its state. Every
+// setting sent since the last look drops its draft once the state is read again, so what shows is the plugin's.
 let reloadId = null
+const sentKeys = new Set()
 function reloadSoon(key) {
+  sentKeys.add(key)
   clearTimeout(reloadId)
   reloadId = setTimeout(async () => {
     await load()
-    delete drafts.value[key]
+    for (const k of sentKeys) delete drafts.value[k]
+    sentKeys.clear()
   }, 1200)
 }
 
-async function send(key, change) {
+// keepDraft: false for a control that sends as it's picked (a switch, a single choice), so a refused pick goes back to
+// what the plugin has; true for a typed value, which stays to be corrected.
+async function send(key, change, { keepDraft = true, hint = '' } = {}) {
   if (sending.value) return
   sending.value = key
   problems.value[key] = ''
@@ -80,17 +86,30 @@ async function send(key, change) {
     notes.value[key] = 'Sent.'
     reloadSoon(key)
   } catch (e) {
-    problems.value[key] = refusalText(0, { error: e.message })
+    problems.value[key] = refusalText(0, { error: e.message }) + (hint ? ` ${hint}` : '')
+    if (!keepDraft) delete drafts.value[key]
   } finally {
     sending.value = ''
   }
+}
+
+// The inline question before something that can't be undone (an action's confirm, removing an item, clearing a
+// secret): the question, the button that does it, and Cancel.
+function confirmBox(ask, onCancel, busy) {
+  return h('div', { class: 'confirm', role: 'alertdialog', 'aria-label': ask.label }, [
+    h('p', ask.question),
+    h('div', { class: 'actions' }, [
+      h('button', { class: ask.danger ? 'danger small' : 'primary small', disabled: busy, onClick: () => { onCancel(); ask.go() } }, ask.label),
+      h('button', { class: 'ghost small', onClick: onCancel }, 'Cancel'),
+    ]),
+  ])
 }
 
 // One setting or action, with its control, its words and its result.
 const SetupItem = defineComponent({
   props: { item: Object, camera: String },
   setup(p) {
-    const confirming = ref(false)
+    const asking = ref(null)   // { question, label, danger, go }: the inline question showing, if any
     const actionValue = ref('')
     const groupForm = ref(null)   // { mode: 'add' | 'edit', item?, values, before }
     return () => {
@@ -110,23 +129,25 @@ const SetupItem = defineComponent({
         ...(extra || []),
       ])
       const help = it.help ? h('p', { class: 'help' }, it.help) : null
+      const tag = it.remote === false ? h('span', { class: 'tag', title: 'Changed on this recorder only, never from the Revere app' }, 'This recorder only') : null
+      const ask = (a) => { asking.value = a }
+      const unask = () => { asking.value = null }
 
       if (it.kind === 'action') {
+        // An action that takes a value: its name over the field, which the button beside it sends. One that takes none:
+        // the button itself heads it. Either way its tag is in the head and its help under it.
         const value = it.value && typeof it.value === 'object' ? it.value : null
         const go = () => send(key, actionChange(it, p.camera, value ? controlValue(value, actionValue.value) : undefined))
-        const press = () => (it.confirm ? (confirming.value = true) : go())
-        return h('div', { class: 'action' }, [
-          value ? h(SetupControl, { setting: { ...value, name: it.name }, modelValue: actionValue.value, disabled: busy, 'onUpdate:modelValue': (v) => (actionValue.value = v) }) : null,
-          confirming.value
-            ? h('div', { class: 'confirm', role: 'alertdialog', 'aria-label': it.name }, [
-                h('p', it.confirm),
-                h('div', { class: 'actions' }, [
-                  h('button', { class: it.danger ? 'danger small' : 'primary small', disabled: busy, onClick: () => { confirming.value = false; go() } }, it.name),
-                  h('button', { class: 'ghost small', onClick: () => (confirming.value = false) }, 'Cancel'),
-                ]),
-              ])
-            : h('button', { class: (it.danger ? 'danger-ghost' : 'ghost') + ' small', disabled: busy, onClick: press }, it.name),
-          it.remote === false ? h('span', { class: 'tag' }, 'This recorder only') : null,
+        const press = () => (it.confirm ? ask({ question: it.confirm, label: it.name, danger: it.danger, go }) : go())
+        const button = h('button', { class: (it.danger ? 'danger-ghost' : 'ghost') + ' small', disabled: busy, onClick: press }, it.name)
+        return h('div', { class: 'action-item' }, [
+          value ? head() : h('div', { class: 'item-head' }, [button, tag]),
+          help,
+          value ? h('div', { class: 'action' }, [
+            h(SetupControl, { setting: { ...value, name: it.name }, modelValue: actionValue.value, disabled: busy, 'onUpdate:modelValue': (v) => (actionValue.value = v) }),
+            button,
+          ]) : null,
+          asking.value ? confirmBox(asking.value, unask, busy) : null,
           ...footer,
         ])
       }
@@ -157,7 +178,8 @@ const SetupItem = defineComponent({
                 h('span', { class: 'item-label' }, i.label),
                 i.summary ? h('span', { class: 'muted' }, i.summary) : null,
                 h('button', { class: 'ghost small', disabled: busy, onClick: () => openEdit(i) }, 'Edit'),
-                h('button', { class: 'danger-ghost small', disabled: busy, onClick: () => send(key, removeChange(it, i.id, p.camera)) }, 'Remove'),
+                h('button', { class: 'danger-ghost small', disabled: busy, onClick: () => ask({
+                  question: `Remove ${i.label} from ${it.name}?`, label: 'Remove', danger: true, go: () => send(key, removeChange(it, i.id, p.camera)) }) }, 'Remove'),
               ])))
             : h('p', { class: 'muted' }, 'None yet.'),
           form
@@ -177,6 +199,7 @@ const SetupItem = defineComponent({
                 ]),
               ])
             : (items.length < most ? h('button', { class: 'ghost small', disabled: busy, onClick: openAdd }, 'Add') : null),
+          asking.value ? confirmBox(asking.value, unask, busy) : null,
           ...footer,
         ])
       }
@@ -189,7 +212,7 @@ const SetupItem = defineComponent({
         const v = controlValue(it, raw)
         if (immediate) {
           drafts.value[key] = v
-          send(key, setChange(it, v, p.camera))
+          send(key, setChange(it, v, p.camera), { keepDraft: false })
         } else drafts.value[key] = it.type === 'number' ? raw : v
       }
       const value = controlValue(it, shown)
@@ -198,17 +221,19 @@ const SetupItem = defineComponent({
       const local = changed ? valueProblem(it, value, options) : ''
       // Save once something has changed; a secret can also be cleared, as nothing says whether it's set.
       const saveRow = immediate || (!changed && it.type !== 'secret') ? null : h('div', { class: 'actions' }, [
-        changed ? h('button', { class: 'primary small', disabled: busy || !!local, onClick: () => send(key, setChange(it, value, p.camera)) }, 'Save') : null,
-        it.type === 'secret' ? h('button', { class: 'ghost small', disabled: busy, onClick: () => send(key, setChange(it, null, p.camera)) }, 'Clear') : null,
+        changed ? h('button', { class: 'primary small', disabled: busy || !!local, onClick: () => send(key, setChange(it, value, p.camera), { hint: refusalHint(it) }) }, 'Save') : null,
+        it.type === 'secret' ? h('button', { class: 'ghost small', disabled: busy, onClick: () => ask({
+          question: `Clear the ${it.name.toLowerCase()} saved on this recorder?`, label: 'Clear', danger: true, go: () => send(key, setChange(it, null, p.camera)) }) }, 'Clear') : null,
         local ? h('span', { class: 'error' }, local) : null,
       ])
       return h('div', [
         it.type === 'switch' ? null : head(),
         help && it.type !== 'switch' ? help : null,
         h(SetupControl, { setting: it, modelValue: shown, options, disabled: busy, radioName: key, 'onUpdate:modelValue': update }),
-        it.type === 'switch' && it.remote === false ? h('span', { class: 'tag' }, 'This recorder only') : null,
+        it.type === 'switch' ? tag : null,
         it.type === 'switch' ? help : null,
         saveRow,
+        asking.value ? confirmBox(asking.value, unask, busy) : null,
         ...footer,
       ])
     }
@@ -241,6 +266,8 @@ onUnmounted(() => {
 :deep(.error) { color: #e05555; font-size: 0.8rem; }
 :deep(.actions) { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.3rem; }
 :deep(.action) { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+:deep(.action .field) { max-width: 18rem; }
+:deep(.action-item) { display: flex; flex-direction: column; gap: 0.35rem; }
 :deep(.confirm) { display: flex; flex-direction: column; gap: 0.35rem; padding: 0.5rem 0.6rem; border: 1px solid #4a3a2a; border-radius: 4px; background: #241d16; }
 :deep(.group-items) { list-style: none; display: flex; flex-direction: column; gap: 0.3rem; padding: 0; margin: 0; }
 :deep(.group-items li) { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }

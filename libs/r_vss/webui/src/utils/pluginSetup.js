@@ -142,6 +142,13 @@ export function changedFields(group, before, after) {
   return out
 }
 
+// What to add to a refusal of a typed value so the person can fix it: the setting's help says what it wants, so
+// nothing when there is help; otherwise, for one with a pattern, the pattern it has to match.
+export function refusalHint(setting) {
+  if (str(setting.help) || !str(setting.pattern)) return ''
+  return `It has to match ${setting.pattern}.`
+}
+
 // What the page says of a refusal: revere's words ({ error }), or the HTTP status's when there are none.
 export function refusalText(status, body) {
   const e = str(obj(body)?.error)

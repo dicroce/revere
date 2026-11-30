@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   setupModel, currentValue, optionsFor, controlValue, valueProblem, setChange, actionChange, addChange, editChange,
-  removeChange, groupItems, changedFields, refusalText,
+  removeChange, groupItems, changedFields, refusalText, refusalHint,
 } from '../src/utils/pluginSetup.js'
 
 const setup = {
@@ -119,6 +119,9 @@ test('a group\'s items, and an edit sends only what changed (a secret left empty
   assert.deepEqual(changedFields(hooks, before, { url: 'https://b', events: ['ring'], secret: '' }), { url: 'https://b' })
   assert.deepEqual(changedFields(hooks, before, { url: 'https://a', events: [], secret: 'new' }), { events: [], secret: 'new' })
   assert.deepEqual(changedFields(hooks, before, { other: 1 }), {})
+  // As the page opens an edit: from nothing, so a secret left empty must not count as a change.
+  assert.deepEqual(changedFields(hooks, {}, { secret: '' }), {})
+  assert.deepEqual(changedFields(hooks, {}, { url: 'https://c', secret: '' }), { url: 'https://c' })
 })
 
 test('a refusal says revere\'s reason, as a sentence, or what its status means', () => {
@@ -128,4 +131,11 @@ test('a refusal says revere\'s reason, as a sentence, or what its status means',
   assert.equal(refusalText(409, null), 'Turn the plugin on first.')
   assert.equal(refusalText(404, { error: 7 }), 'This plugin has no settings here.')
   assert.equal(refusalText(500, {}), "That couldn't be changed.")
+})
+
+test('a refused typed value says what it has to match, when its help doesn\'t already', () => {
+  assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*' }), 'It has to match [a-z/]*.')
+  assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*', help: 'Lower-case letters and /' }), '')
+  assert.equal(refusalHint({ type: 'text' }), '')
+  assert.equal(refusalHint({ type: 'number', min: 1 }), '')
 })
