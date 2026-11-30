@@ -136,6 +136,8 @@ add_executable(
     source/test_r_system_plugin_motion.cpp
     include/test_r_system_plugin_frames.h
     source/test_r_system_plugin_frames.cpp
+    include/test_r_plugin_setup_routing.h
+    source/test_r_plugin_setup_routing.cpp
 )
 
 # System plugins for test_r_system_plugin_action and test_r_plugin_loader: one with

@@ -13,12 +13,75 @@
 #include "r_utils/r_file.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_logger.h"
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 
 using namespace r_vss;
 using namespace r_utils;
 namespace fs = std::filesystem;
+
+namespace
+{
+
+// An id for the log: at most 64 printable ASCII characters, or "?" for anything else.
+std::string _log_id(const nlohmann::json& v)
+{
+    if(!v.is_string())
+        return "?";
+    auto s = v.get<std::string>();
+    if(s.empty() || s.size() > 64)
+        return "?";
+    for(unsigned char ch : s)
+        if(ch < 0x20 || ch > 0x7e)
+            return "?";
+    return s;
+}
+
+const char* const SETUP_KINDS[] = {"set", "do", "add", "edit", "remove"};
+
+bool _is_setup_change(const nlohmann::json& j)
+{
+    for(auto k : SETUP_KINDS)
+        if(j.contains(k))
+            return true;
+    return false;
+}
+
+// What the log says of an action. One from a status message is its id, as the plugin offered it. A JSON one (a setup
+// change, or the cloud's) is its kind and ids only: what it sets, the camera and the item, never a value.
+std::string _describe_action(const std::string& action)
+{
+    auto j = nlohmann::json::parse(action, nullptr, false);
+    if(!j.is_object())
+    {
+        // The first 64 characters, any that aren't printable ASCII as '?'.
+        std::string s = action.substr(0, 64);
+        for(auto& ch : s)
+            if((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7e)
+                ch = '?';
+        return action.size() > 64 ? s + "..." : s;
+    }
+    std::string s;
+    for(auto k : {"set", "do", "add", "edit", "remove", "action"})
+        if(j.contains(k))
+            s += std::string(s.empty() ? "" : " ") + k + " " + _log_id(j[k]);
+    if(s.empty())
+        s = "a JSON action";
+    for(auto k : {"camera", "item"})
+        if(j.contains(k))
+            s += std::string(" ") + k + " " + _log_id(j[k]);
+    if(j.contains("from"))
+        s += " from " + _log_id(j["from"]);
+    return s;
+}
+
+int64_t _steady_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+}
 
 // C API function pointer types
 typedef const char* (*get_system_plugin_guid_func)();
@@ -557,6 +620,20 @@ bool r_system_plugin_host::_load(const std::string& path, std::string& why)
     if (!api_check.ok())
         return refuse(api_check);
 
+    // What can be set on it (r_plugin_setup.h), from its manifest, also before it's opened: changes are checked
+    // against it, so one whose setup is malformed isn't loaded.
+    std::shared_ptr<const r_plugin_setup> setup;
+    {
+        std::string setup_why;
+        if (!read_plugin_setup(path, setup, setup_why))
+        {
+            r_plugin_check_result check;
+            check.status = r_plugin_check::malformed;
+            check.detail = setup_why;
+            return refuse(check);
+        }
+    }
+
     try
     {
         std::unique_ptr<r_dynamic_library> lib;
@@ -681,6 +758,7 @@ bool r_system_plugin_host::_load(const std::string& path, std::string& why)
         if (post_motion_func || camera_state_func || doorbell_ring_func)
             p.notifier = std::make_shared<r_plugin_notifier>();
         p.path = path;
+        p.setup = setup;
 
         // Wired up before anything else can see it.
         if (set_api_result_cb_func && _api_result_fn)
@@ -1166,6 +1244,11 @@ void r_system_plugin_host::_note_enabled(const std::string& guid, bool enabled)
 // plugin: this runs inside the plugin's own set_plugin_state, which may hold a lock its enabled export takes.
 bool r_system_plugin_host::_may_publish_state(const std::string& guid)
 {
+    return _plugin_on(guid);
+}
+
+bool r_system_plugin_host::_plugin_on(const std::string& guid)
+{
     {
         std::shared_lock<std::shared_mutex> r(_dispatch_gate);
         if(!_dispatch_open)
@@ -1184,12 +1267,12 @@ bool r_system_plugin_host::run_plugin_action(const std::string& plugin_name, con
     try
     {
         p->action_func(p->plugin_handle, action.c_str());
-        R_LOG_INFO("Ran plugin %s action %s", plugin_name.c_str(), action.c_str());
+        R_LOG_INFO("Ran plugin %s action %s", plugin_name.c_str(), _describe_action(action).c_str());
         return true;
     }
     catch (const std::exception& e)
     {
-        R_LOG_ERROR("Error running plugin %s action %s: %s", plugin_name.c_str(), action.c_str(), e.what());
+        R_LOG_ERROR("Error running plugin %s action %s: %s", plugin_name.c_str(), _describe_action(action).c_str(), e.what());
         return false;
     }
 }
@@ -1228,36 +1311,129 @@ std::string r_system_plugin_host::plugin_action(const std::string& plugin_guid, 
     // The action is a JSON object ({"set": ..., "value": ...}), as the contract has it. It comes through this call from the
     // cloud, not from the plugin's own panel, and says so: "from" is "remote", whatever the caller put there, so a plugin can
     // tell it from a button and keep what's only for the recorder's own screen to itself.
-    std::string action;
-    try
-    {
-        auto j = nlohmann::json::parse(action_json);
-        if(!j.is_object())
-            return fail("the action isn't a JSON object");
-        j["from"] = "remote";
-        action = j.dump();
-    }
-    catch(const std::exception&)
-    {
+    auto j = nlohmann::json::parse(action_json, nullptr, false);
+    if(!j.is_object())
         return fail("the action isn't a JSON object");
-    }
 
     std::string name;
-    bool has_action = false;
+    bool has_action = false, has_setup = false;
     for(auto p : _snapshot())
         if(p->guid == plugin_guid && p->plugin_handle)
         {
             name = p->name;
             has_action = p->action_func != nullptr;
+            has_setup = p->setup != nullptr;
             break;
         }
     if(name.empty())
         return fail("no such plugin");
     if(!has_action)
         return fail("the plugin takes no actions");
+
+    // A setup change to a plugin that declares its setup is checked against it (change_plugin_setup), which says where it
+    // came from.
+    if(has_setup && _is_setup_change(j))
+    {
+        j.erase("from");
+        auto r = change_plugin_setup(name, j.dump(), true);
+        return r.queued ? "{\"ok\":true}" : fail(r.error);
+    }
+
+    // Anything else passes as before: any action to a plugin that declares no setup, and for now one that isn't a setup
+    // change to a plugin that does (the cloud's older shapes).
+    j["from"] = "remote";
+    const auto action = j.dump();
     if(!queue_plugin_action(name, action))
         return fail("the action could not be queued");
     return "{\"ok\":true}";
+}
+
+r_plugin_setup_result r_system_plugin_host::change_plugin_setup(const std::string& plugin_name, const std::string& change_json, bool from_cloud)
+{
+    r_plugin_setup_result r;
+    auto p = _find(plugin_name);
+    if(!p || !p->plugin_handle || !p->action_func)
+    {
+        r.status = 404;
+        r.error = "no such plugin";
+        return r;   // not logged: the name is the caller's, not a plugin's
+    }
+    auto refused = [&](int status, const std::string& why) {
+        r.status = status;
+        r.error = why;
+        R_LOG_WARNING("Plugin %s: a setup change %s was refused: %s", plugin_name.c_str(), from_cloud ? "from the cloud" : "from this recorder", why.c_str());
+        return r;
+    };
+    if(!p->setup)
+        return refused(404, "the plugin declares no setup");
+    if(!_plugin_on(p->guid))
+        return refused(409, "the plugin is off");
+    if(!_setup_change_allowed(plugin_name))
+        return refused(429, "too many changes at once; try again in a moment");
+
+    r_setup_context context;
+    context.state_json = _states.get(p->guid);
+    context.camera_exists = [this](const std::string& camera_id) { return _camera_known(camera_id); };
+    context.from_cloud = from_cloud;
+    auto c = check_setup_change(*p->setup, change_json, context);
+    if(!c.ok)
+        return refused(400, c.error);
+
+    // Where it came from is the host's to say, never the caller's.
+    auto message = nlohmann::json::parse(c.message, nullptr, false);
+    if(!message.is_object())
+        return refused(400, "the change couldn't be written again");
+    message["from"] = from_cloud ? "remote" : "local";
+    if(!queue_plugin_action(plugin_name, message.dump()))
+        return refused(404, "the plugin takes no actions");
+
+    R_LOG_INFO("Plugin %s: queued setup change %s %s", plugin_name.c_str(), c.log_text().c_str(), from_cloud ? "from the cloud" : "from this recorder");
+    r.queued = true;
+    r.status = 200;
+    return r;
+}
+
+std::string r_system_plugin_host::get_plugin_setup(const std::string& plugin_name) const
+{
+    auto p = _find(plugin_name);
+    if(!p || !p->setup)
+        return {};
+    nlohmann::json j;
+    j["name"] = plugin_name;
+    j["setup_api"] = plugin_api_name(p->setup->api);
+    j["understood"] = p->setup->understood;
+    j["setup"] = nlohmann::json::parse(p->setup->json, nullptr, false);
+    auto state = _states.get(p->guid);
+    j["state"] = state.empty() ? nlohmann::json(nullptr) : nlohmann::json::parse(state, nullptr, false);
+    return j.dump();
+}
+
+void r_system_plugin_host::set_camera_lookup(std::function<bool(const std::string&)> camera_exists)
+{
+    _camera_exists = std::move(camera_exists);
+}
+
+bool r_system_plugin_host::_camera_known(const std::string& camera_id)
+{
+    if(_camera_exists)
+        return _camera_exists(camera_id);
+    std::lock_guard<std::mutex> g(_state_lock);
+    return _camera_states.count(camera_id) > 0;
+}
+
+// At most SETUP_CHANGES_PER_WINDOW changes in any SETUP_CHANGE_WINDOW_MS, refused ones included: a page or a cloud
+// sending changes in a loop can't flood the plugin's UI-thread queue.
+bool r_system_plugin_host::_setup_change_allowed(const std::string& plugin_name)
+{
+    const auto now = _steady_ms();
+    std::lock_guard<std::mutex> g(_setup_lock);
+    auto& times = _setup_changes[plugin_name];
+    while(!times.empty() && now - times.front() >= SETUP_CHANGE_WINDOW_MS)
+        times.pop_front();
+    if(times.size() >= SETUP_CHANGES_PER_WINDOW)
+        return false;
+    times.push_back(now);
+    return true;
 }
 
 std::string r_system_plugin_host::get_plugin_status(const std::string& plugin_name) const

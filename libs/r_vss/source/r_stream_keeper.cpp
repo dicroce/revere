@@ -226,6 +226,8 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         std::lock_guard<std::mutex> lock(_streams_mutex);
         return _streams.find(camera_id) != _streams.end();
     });
+    // A change to a camera's plugin setting names one of revere's cameras (change_plugin_setup).
+    _system_plugin_host.set_camera_lookup([this](const string& camera_id) { return !_devices.get_camera_by_id(camera_id).is_null(); });
     _system_plugin_host.start_all();
 
     // No Revere Cloud running: a computer that has left the cloud manages its own audio policy again, with the same
@@ -1597,6 +1599,16 @@ bool r_stream_keeper::queue_system_plugin_action(const std::string& plugin_name,
 size_t r_stream_keeper::run_queued_system_plugin_actions()
 {
     return _system_plugin_host.run_queued_plugin_actions();
+}
+
+r_plugin_setup_result r_stream_keeper::change_system_plugin_setup(const std::string& plugin_name, const std::string& change_json)
+{
+    return _system_plugin_host.change_plugin_setup(plugin_name, change_json, false);
+}
+
+std::string r_stream_keeper::get_system_plugin_setup(const std::string& plugin_name) const
+{
+    return _system_plugin_host.get_plugin_setup(plugin_name);
 }
 
 bool r_stream_keeper::can_uninstall_system_plugin(const std::string& plugin_name) const

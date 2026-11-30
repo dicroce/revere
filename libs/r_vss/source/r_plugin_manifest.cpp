@@ -374,6 +374,40 @@ r_plugin_check_result r_vss::check_plugin_api(const string& plugin_path, uint32_
     return check_plugin_api_version(plugin_api, host_api);
 }
 
+bool r_vss::read_plugin_setup(const string& plugin_path, shared_ptr<const r_plugin_setup>& setup, string& why)
+{
+    setup.reset();
+    auto manifest_path = plugin_manifest_path(plugin_path);
+    error_code ec;
+    if(!fs::exists(fs::u8path(manifest_path), ec))
+        return true;
+    string json, read_why;
+    if(!_read_small(manifest_path, MAX_MANIFEST_BYTES, json, read_why))
+        return true;
+    nlohmann::json j = nlohmann::json::parse(json, nullptr, false);
+    if(!j.is_object())
+        return true;
+    auto setup_api = j.find("setup_api");
+    auto setup_json = j.find("setup");
+    if(setup_api == j.end() && setup_json == j.end())
+        return true;
+    if(setup_api == j.end() || !setup_api->is_string() || setup_json == j.end())
+    {
+        why = "its manifest has a setup without a setup_api string, or the other way round";
+        return false;
+    }
+    try
+    {
+        setup = make_shared<const r_plugin_setup>(parse_plugin_setup(setup_api->get<string>(), setup_json->dump()));
+    }
+    catch(const exception& e)
+    {
+        why = string("its setup is malformed: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
 string r_vss::plugin_load_error_text(const string& error)
 {
     auto fits = [](const string& name) { return !name.empty() && name.size() <= 255 && name.find_first_of("\r\n") == string::npos; };

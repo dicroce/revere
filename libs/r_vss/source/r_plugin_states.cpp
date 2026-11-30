@@ -39,6 +39,13 @@ void r_plugin_states::remove(const string& guid)
         ++_version;
 }
 
+string r_plugin_states::get(const string& guid) const
+{
+    lock_guard<mutex> g(_lock);
+    auto it = _states.find(guid);
+    return it == _states.end() ? string() : it->second;
+}
+
 string r_plugin_states::json() const
 {
     lock_guard<mutex> g(_lock);
