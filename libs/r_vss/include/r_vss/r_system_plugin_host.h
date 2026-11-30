@@ -9,6 +9,7 @@
 #include "r_utils/r_dynamic_library.h"
 #include "r_utils/r_macro.h"
 
+#include <array>
 #include <deque>
 #include <functional>
 #include <list>
@@ -273,7 +274,8 @@ public:
     // it knows.
     R_API void set_camera_lookup(std::function<bool(const std::string&)> camera_exists);
 
-    // The most changes to one plugin's setup in SETUP_CHANGE_WINDOW_MS; more are refused (429).
+    // The most changes to one plugin's setup in SETUP_CHANGE_WINDOW_MS from the cloud, and the most from this recorder's
+    // own screens; more are refused (429). The two are counted apart, and a change the check refuses counts too.
     static constexpr size_t SETUP_CHANGES_PER_WINDOW = 5;
     static constexpr int64_t SETUP_CHANGE_WINDOW_MS = 1000;
 
@@ -293,10 +295,11 @@ private:
     // Loaded, on (as _note_enabled last heard) and not stopping. Never calls the plugin.
     bool _plugin_on(const std::string& guid);
     bool _camera_known(const std::string& camera_id);
-    bool _setup_change_allowed(const std::string& plugin_name);
+    bool _setup_change_allowed(const std::string& plugin_name, bool from_cloud);
     std::function<bool(const std::string&)> _camera_exists;
     std::mutex _setup_lock;
-    std::map<std::string, std::deque<int64_t>> _setup_changes;   // plugin name -> its recent changes' times (ms)
+    // plugin name -> its recent changes' times (ms): [0] from this recorder, [1] from the cloud
+    std::map<std::string, std::array<std::deque<int64_t>, 2>> _setup_changes;
     // Whether the plugin is on, as the host last knew it (read when it loaded, and kept by set_plugin_enabled), so that a
     // plugin's own set_plugin_state call never calls back into the plugin.
     void _note_enabled(const std::string& guid, bool enabled);
