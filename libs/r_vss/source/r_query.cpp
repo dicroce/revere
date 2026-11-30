@@ -781,6 +781,26 @@ r_nullable<system_clock::time_point> r_vss::query_get_first_ts(const std::string
     return result;
 }
 
+r_nullable<system_clock::time_point> r_vss::query_get_last_ts(const std::string& top_dir, r_devices& devices, const std::string& camera_id)
+{
+    auto maybe_camera = devices.get_camera_by_id(camera_id);
+    if(maybe_camera.is_null())
+        R_STHROW(r_not_found_exception, ("Unknown camera id: %s", camera_id.c_str()));
+
+    if(maybe_camera.value().record_file_path.is_null())
+        R_STHROW(r_not_found_exception, ("Camera has no recording file."));
+
+    r_storage_file_reader sfr(_get_storage_path(maybe_camera.value().record_file_path.value(), top_dir));
+
+    r_nullable<system_clock::time_point> result;
+
+    auto last_ts = sfr.last_ts();
+    if(!last_ts.is_null())
+        result = r_time_utils::epoch_millis_to_tp(last_ts.value());
+
+    return result;
+}
+
 vector<r_camera> r_vss::query_get_cameras(r_devices& devices)
 {
     return devices.get_all_cameras();
