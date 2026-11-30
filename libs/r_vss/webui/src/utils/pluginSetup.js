@@ -149,11 +149,46 @@ export function changedFields(group, before, after) {
   return out
 }
 
+// A pattern that is one set of characters, repeated ("[a-z0-9/]*"), in plain words: "lower-case letters, digits and /".
+// '' for any other pattern. The desktop words it the same way (setup_pattern_words in plugin_setup_pane.h).
+export function patternWords(pattern) {
+  const m = /^\^?\[([^\]\[\\^]+)\](?:[*+]|\{\d+(?:,\d*)?\})?\$?$/.exec(str(pattern))
+  if (!m) return ''
+  let set = m[1]
+  const take = (range) => {
+    if (!set.includes(range)) return false
+    set = set.replace(range, '')
+    return true
+  }
+  const names = []
+  const lower = take('a-z')
+  const upper = take('A-Z')
+  if (lower && upper) names.push('letters')
+  else if (lower) names.push('lower-case letters')
+  else if (upper) names.push('upper-case letters')
+  if (take('0-9')) names.push('digits')
+  // What's left is single characters. A '-' between two of them would be another range: not worded here.
+  if (/.-./.test(set)) return ''
+  for (const c of set) names.push(c === ' ' ? 'spaces' : c)
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0]
+}
+
 // What to add to a refusal of a typed value so the person can fix it: the setting's help says what it wants, so
-// nothing when there is help; otherwise, for one with a pattern, the pattern it has to match.
-export function refusalHint(setting) {
-  if (str(setting.help) || !str(setting.pattern)) return ''
-  return `It has to match ${setting.pattern}.`
+// nothing when there is help; otherwise, for one with a pattern, the characters it may have, in words when the pattern
+// is simple enough to say, else the pattern itself. Only when revere's check refused the value (a 400): a plugin
+// that's off or too many changes at once has nothing to do with what was typed.
+export function refusalHint(setting, status) {
+  if (status !== 400 || str(setting.help) || !str(setting.pattern)) return ''
+  const words = patternWords(setting.pattern)
+  return words ? `Use only ${words}.` : `It has to match ${setting.pattern}.`
+}
+
+// After the plugin's state is read again, a sent setting shows the plugin's value: its draft goes. One typed into again
+// since it was sent is kept, as that's a new change. sent: { "<key>": the draft as it was sent, as JSON text }.
+export function dropSentDrafts(drafts, sent) {
+  for (const [key, was] of Object.entries(sent)) {
+    if (key in drafts && JSON.stringify(drafts[key]) === was) delete drafts[key]
+  }
 }
 
 // What the page says of a refusal: revere's words ({ error }), or the HTTP status's when there are none.
