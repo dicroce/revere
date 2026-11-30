@@ -114,12 +114,16 @@ bool setting_asks_more(const r_setup_setting& was, const r_setup_setting& now)
 
 bool r_vss::setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup& now)
 {
-    // Nothing to set and nothing to do: nothing asked, whatever the version.
-    if(now.settings.empty() && now.actions.empty())
+    // The same declaration, word for word: nothing changed, whatever its version.
+    if(!was.json.empty() && was.json == now.json && was.api == now.api)
         return false;
-    // A declaration this revere doesn't understand, or for another setup_api major, can't be compared.
+    // A declaration this revere doesn't understand, or for another setup_api major, can't be compared: whatever it
+    // holds (an unknown major is kept with no settings or actions), it asks for more. Before the emptiness check below.
     if(!was.understood || !now.understood || (was.api >> 16) != (now.api >> 16))
         return true;
+    // Nothing to set and nothing to do: nothing asked.
+    if(now.settings.empty() && now.actions.empty())
+        return false;
     for(const auto& s : now.settings)
     {
         const auto* old = was.find_setting(s.id);
@@ -130,7 +134,7 @@ bool r_vss::setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup&
     {
         const auto* old = was.find_action(a.id);
         if(!old || old->scope != a.scope || (!old->remote && a.remote) || (!old->confirm.empty() && a.confirm.empty()) ||
-           old->takes_value != a.takes_value || (a.takes_value && !value_limits_same(old->value, a.value)))
+           (a.takes_value && (!old->takes_value || !value_limits_same(old->value, a.value))))
             return true;
     }
     return false;

@@ -691,6 +691,71 @@ void test_r_plugin_store::test_manifest_setup_asks_for_more()
     RTF_ASSERT(manifest_asks_for_more(manifest(sw("")), manifest(R"({"settings":[{"id":"mode","scope":"plugin","type":"switch","name":"Mode"},{"id":"x","scope":"plugin","type":"switch","name":"X"}]})")));
 }
 
+void test_r_plugin_store::test_manifest_setup_asks_for_more_limits()
+{
+    auto manifest = [](const string& setup_api, const string& setup) {
+        return string("{\"format\":1,\"platform\":\"linux\",\"arch\":\"x86_64\",\"revere_version\":\"0.0.41\",\"file\":\"p.so\",\"size\":1,") +
+               "\"sha256\":\"" + string(64, 'a') + "\",\"plugin_api\":\"1.0\",\"setup_api\":\"" + setup_api + "\",\"setup\":" + setup + "}";
+    };
+    auto asks = [&](const string& was, const string& now) { return manifest_asks_for_more(manifest("1.0", was), manifest("1.0", now)); };
+    auto setting = [](const string& type_and_limits) {
+        return "{\"settings\":[{\"id\":\"s\",\"scope\":\"plugin\",\"name\":\"S\"," + type_and_limits + "}]}";
+    };
+    auto action = [](const string& extra) {
+        return "{\"actions\":[{\"id\":\"a\",\"scope\":\"plugin\",\"name\":\"A\"" + extra + "}]}";
+    };
+    auto group_field = [](const string& field) {
+        return "{\"settings\":[{\"id\":\"g\",\"scope\":\"plugin\",\"type\":\"group\",\"name\":\"G\",\"fields\":[{\"id\":\"f\",\"name\":\"F\"," + field + "}]}]}";
+    };
+    // Each limit, changed either way, waits; the same one doesn't.
+    for(const string& pair : vector<string>{
+            R"("type":"text","pattern":"^a+$"|"type":"text","pattern":"^b+$")",
+            R"("type":"text","pattern":"^a+$"|"type":"text")",
+            R"("type":"number","min":0,"max":10,"step":1|"type":"number","min":0,"max":20,"step":1)",
+            R"("type":"number","min":0,"max":10,"step":1|"type":"number","min":1,"max":10,"step":1)",
+            R"("type":"number","min":0,"max":10,"step":1|"type":"number","min":0,"max":10,"step":2)",
+            R"("type":"number","min":0,"max":10|"type":"number","min":0,"max":10,"step":1)",
+            R"("type":"choice","options":[{"value":"a","name":"A"}]|"type":"choice","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}])",
+            R"("type":"choice","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]|"type":"choice","options":[{"value":"a","name":"A"}])",
+            R"("type":"choice","options":[{"value":"a","name":"A"}]|"type":"choice","options":[{"value":"z","name":"A"}])",
+            R"("type":"choice","options":[{"value":"a","name":"A"}]|"type":"choice","options":"state")",
+            R"("type":"choice","options":"state"|"type":"choice","options":"state","multiple":true)",
+        })
+    {
+        auto bar = pair.find('|');
+        string was = pair.substr(0, bar), now = pair.substr(bar + 1);
+        RTF_ASSERT(asks(setting(was), setting(now)));
+        RTF_ASSERT(!asks(setting(was), setting(was)));
+    }
+    // An option's name is only for showing.
+    RTF_ASSERT(!asks(setting(R"("type":"choice","options":[{"value":"a","name":"A"}])"), setting(R"("type":"choice","options":[{"value":"a","name":"Another name"}])")));
+    // An action: its scope, whether it takes a value, and that value's limits.
+    RTF_ASSERT(asks(action(""), R"({"actions":[{"id":"a","scope":"camera","name":"A"}]})"));
+    RTF_ASSERT(asks(action(""), action(R"(,"value":{"type":"text","max":10})")));
+    RTF_ASSERT(asks(action(R"(,"value":{"type":"text","max":10})"), action(R"(,"value":{"type":"text","max":50})")));
+    RTF_ASSERT(!asks(action(R"(,"value":{"type":"text","max":10})"), action(R"(,"value":{"type":"text","max":10})")));
+    RTF_ASSERT(!asks(action(R"(,"value":{"type":"text","max":10})"), action("")));   // asking for nothing now is less
+    RTF_ASSERT(!asks(action(R"(,"danger":true)"), action("")));
+    // A group field's limits, and the field's remote, like a setting's.
+    RTF_ASSERT(asks(group_field(R"("type":"text","max":10)"), group_field(R"("type":"text","max":20)")));
+    RTF_ASSERT(asks(group_field(R"("type":"number","min":0,"max":10)"), group_field(R"("type":"number","min":0,"max":11)")));
+    RTF_ASSERT(asks(group_field(R"("type":"choice","options":[{"value":"a","name":"A"}])"), group_field(R"("type":"choice","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}])")));
+    RTF_ASSERT(asks(group_field(R"("type":"text","remote":false)"), group_field(R"("type":"text")")));
+    RTF_ASSERT(!asks(group_field(R"("type":"text","max":10)"), group_field(R"("type":"text","max":10)")));
+    // The setup_api: another major can't be compared, whichever way it goes, and whatever it holds. A major this
+    // revere doesn't know is kept with no settings or actions, which must not read as "asks nothing".
+    string with_setting = setting(R"("type":"switch")");
+    string later = R"({"settings":[{"id":"x","scope":"plugin","type":"switch","name":"X"}]})";
+    RTF_ASSERT(manifest_asks_for_more(manifest("1.0", with_setting), manifest("2.0", later)));
+    RTF_ASSERT(manifest_asks_for_more(manifest("2.0", later), manifest("1.0", with_setting)));
+    RTF_ASSERT(manifest_asks_for_more(manifest("1.0", with_setting), manifest("2.0", "{}")));
+    RTF_ASSERT(manifest_asks_for_more(manifest("2.0", "{}"), manifest("1.0", with_setting)));
+    // The same declaration of a major this revere doesn't know is not a change.
+    RTF_ASSERT(!manifest_asks_for_more(manifest("2.0", later), manifest("2.0", later)));
+    // A later minor of this major, with the same settings, asks for nothing more.
+    RTF_ASSERT(!manifest_asks_for_more(manifest("1.0", with_setting), manifest("1.0", with_setting)));
+}
+
 void test_r_plugin_store::test_stale_previous_files()
 {
     // A cut-short update leaves .previous copies. One whose original is there is stale and goes; one whose original
