@@ -30,7 +30,7 @@ REGISTER_TEST_FIXTURE(test_r_plugin_setup_routing);
 namespace
 {
 
-const string GUID = "com.revere.test.frames";
+const string PLUGIN_GUID = "com.revere.test.frames";
 
 const string SETUP = R"J({
   "settings": [
@@ -161,15 +161,15 @@ void test_r_plugin_setup_routing::test_a_change_from_the_cloud_says_so_and_keeps
     running r(_top);
 
     // Through the host API's plugin_action: "from" is "remote", whatever the caller said.
-    RTF_ASSERT_EQUAL(r.host.plugin_action(GUID, R"({"set":"prefix","value":"a","from":"local"})"), string("{\"ok\":true}"));
-    RTF_ASSERT_EQUAL(r.host.plugin_action(GUID, R"({"set":"mode","camera":"cam1","value":"live"})"), string("{\"ok\":true}"));
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, R"({"set":"prefix","value":"a","from":"local"})"), string("{\"ok\":true}"));
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, R"({"set":"mode","camera":"cam1","value":"live"})"), string("{\"ok\":true}"));
     // A recorder-only setting isn't changed from the cloud, and its answer says why.
-    RTF_ASSERT_EQUAL(r.host.plugin_action(GUID, R"({"set":"broker","value":"mqtt://evil"})"),
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, R"({"set":"broker","value":"mqtt://evil"})"),
                      string(R"({"error":"Broker address is changed on the recorder only","ok":false})"));
-    RTF_ASSERT_EQUAL(r.host.plugin_action(GUID, R"({"set":"password","value":"x"})"),
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, R"({"set":"password","value":"x"})"),
                      string(R"({"error":"Password is changed on the recorder only","ok":false})"));
     // A camera revere doesn't have.
-    RTF_ASSERT_EQUAL(r.host.plugin_action(GUID, R"({"do":"unpair","camera":"cam9"})"),
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, R"({"do":"unpair","camera":"cam9"})"),
                      string(R"({"error":"revere has no such camera","ok":false})"));
     // The same through change_plugin_setup with from_cloud.
     _next_window();
@@ -211,7 +211,7 @@ void test_r_plugin_setup_routing::test_what_a_change_is_refused_for()
     _next_window();
     r.host.set_plugin_enabled(_name(), false);
     RTF_ASSERT(refused(_name(), R"({"do":"test"})", 409));
-    RTF_ASSERT_EQUAL(r.host.plugin_action(GUID, R"({"do":"test"})"), string(R"({"error":"the plugin is off","ok":false})"));
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, R"({"do":"test"})"), string(R"({"error":"the plugin is off","ok":false})"));
     r.host.set_plugin_enabled(_name(), true);
     RTF_ASSERT(r.host.change_plugin_setup(_name(), R"({"do":"test"})", false).queued);
     RTF_ASSERT_EQUAL(r.host.run_queued_plugin_actions(), (size_t)1);
@@ -223,7 +223,7 @@ void test_r_plugin_setup_routing::test_older_actions_still_pass()
     _with_setup(_top);
     running r(_top);
     // To a plugin that declares a setup, an action that isn't a setup change passes as before (the cloud's older shape).
-    RTF_ASSERT_EQUAL(r.host.plugin_action(GUID, R"({"action":"set_mode","camera":"c1","mode":"live"})"), string("{\"ok\":true}"));
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, R"({"action":"set_mode","camera":"c1","mode":"live"})"), string("{\"ok\":true}"));
     // To one that declares none, a setup change passes as before too: there's nothing to check it against.
     RTF_ASSERT_EQUAL(r.host.plugin_action("com.revere.test.action", R"({"set":"anything","value":"x"})"), string("{\"ok\":true}"));
     RTF_ASSERT_EQUAL(r.host.run_queued_plugin_actions(), (size_t)2);
@@ -246,7 +246,7 @@ void test_r_plugin_setup_routing::test_changes_are_rate_limited()
     RTF_ASSERT(!c.queued);
     RTF_ASSERT_EQUAL(c.status, 429);
     // Refused ones count too, and so do the cloud's: one window for the plugin.
-    RTF_ASSERT_EQUAL(r.host.plugin_action(GUID, change), string(R"({"error":"too many changes at once; try again in a moment","ok":false})"));
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, change), string(R"({"error":"too many changes at once; try again in a moment","ok":false})"));
     RTF_ASSERT_EQUAL(r.host.run_queued_plugin_actions(), r_system_plugin_host::SETUP_CHANGES_PER_WINDOW);
     // Once the window has passed, it takes changes again.
     this_thread::sleep_for(chrono::milliseconds(r_system_plugin_host::SETUP_CHANGE_WINDOW_MS + 50));
@@ -271,7 +271,7 @@ void test_r_plugin_setup_routing::test_no_value_reaches_the_log()
     RTF_ASSERT(r.host.change_plugin_setup(_name(), R"({"set":"password","value":")" + secret + R"("})", false).queued);
     RTF_ASSERT(!r.host.change_plugin_setup(_name(), R"({"set":"password","value":")" + secret + R"("})", true).queued);
     RTF_ASSERT(!r.host.change_plugin_setup(_name(), R"({"set":"prefix","value":")" + secret + R"("})", false).queued);
-    RTF_ASSERT(r.host.plugin_action(GUID, R"({"action":"set_mode","camera":"c1","mode":")" + secret + R"("})") == "{\"ok\":true}");
+    RTF_ASSERT(r.host.plugin_action(PLUGIN_GUID, R"({"action":"set_mode","camera":"c1","mode":")" + secret + R"("})") == "{\"ok\":true}");
     RTF_ASSERT(r.host.plugin_action("com.revere.test.action", R"({"set":"password","value":")" + secret + R"("})") == "{\"ok\":true}");
     RTF_ASSERT_EQUAL(r.host.run_queued_plugin_actions(), (size_t)3);
     RTF_ASSERT_EQUAL(_given(_top).size(), (size_t)2);
@@ -351,7 +351,7 @@ void test_r_plugin_setup_routing::test_another_setup_major_is_kept_but_changes_a
     RTF_ASSERT_EQUAL(c.status, 400);
     RTF_ASSERT(c.error.find("update revere") != string::npos);
     // From the cloud too, even a shape it would once have passed on.
-    RTF_ASSERT(r.host.plugin_action(GUID, R"({"set":"x","value":1})").find("\"ok\":false") != string::npos);
+    RTF_ASSERT(r.host.plugin_action(PLUGIN_GUID, R"({"set":"x","value":1})").find("\"ok\":false") != string::npos);
     RTF_ASSERT_EQUAL(r.host.run_queued_plugin_actions(), (size_t)0);
 }
 
