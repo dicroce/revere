@@ -276,7 +276,7 @@ struct keeper_rig
         camera.do_motion_detection.set_value(true);
         devices.save_camera(camera);
 
-        sk = make_unique<r_stream_keeper>(devices, agent, KEEPER_TOP, 18559);
+        sk = make_unique<r_stream_keeper>(devices, agent, KEEPER_TOP, RTF_NEXT_PORT());   // never bound: the keeper isn't started
     }
 
     ~keeper_rig()
@@ -405,10 +405,11 @@ void test_r_md_writers::test_a_lag_reconnect_keeps_the_writer()
     keeper_rig rig;
     // A camera that takes the connection and never answers: its stream stays up (not dead) for the length of the test,
     // as one that has fallen behind does.
+    const int port = RTF_NEXT_PORT();
     r_socket silent;
-    silent.bind(18561, "127.0.0.1");
+    silent.bind(port, "127.0.0.1");
     silent.listen();
-    rig.camera.rtsp_url.set_value("rtsp://127.0.0.1:18561/main");
+    rig.camera.rtsp_url.set_value("rtsp://127.0.0.1:" + to_string(port) + "/main");
     int asked = 0;
     auto lagging = [&asked](const string& id, const r_recording_context&) { ++asked; return id == CAM_ID; };
     for(int run = 0; run < 3; ++run)
