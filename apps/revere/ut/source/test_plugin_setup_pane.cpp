@@ -166,7 +166,22 @@ void test_plugin_setup_pane::test_group_items_and_typed_values()
     RTF_ASSERT(!setup_value_from_text(_setting(d, "quality"), "", v));
     RTF_ASSERT(setup_value_from_text(_setting(d, "broker"), "45", v) && v == "45");
     // A pattern's hint only when no help says what it wants.
-    RTF_ASSERT_EQUAL(setup_refusal_hint(_setting(d, "prefix"), ""), string("It has to match [a-z/]*."));
+    RTF_ASSERT_EQUAL(setup_refusal_hint(_setting(d, "prefix"), ""), string("Use only lower-case letters and /."));
+    // A pattern that is one set of characters is put in words; any other is shown as it is.
+    RTF_ASSERT_EQUAL(setup_pattern_words("[a-z/]*"), string("lower-case letters and /"));
+    RTF_ASSERT_EQUAL(setup_pattern_words("^[A-Za-z0-9_-]{1,32}$"), string("letters, digits, _ and -"));
+    RTF_ASSERT_EQUAL(setup_pattern_words("[A-Z0-9 ]+"), string("upper-case letters, digits and spaces"));
+    RTF_ASSERT_EQUAL(setup_pattern_words("[0-9]{4}"), string("digits"));
+    RTF_ASSERT_EQUAL(setup_pattern_words("[a-f0-9]+"), string(""));
+    RTF_ASSERT_EQUAL(setup_pattern_words("[^a-z]*"), string(""));
+    RTF_ASSERT_EQUAL(setup_pattern_words("[a-z]+@[a-z]+"), string(""));
+    RTF_ASSERT_EQUAL(setup_pattern_words("[a-z\\d]*"), string(""));
+    RTF_ASSERT_EQUAL(setup_pattern_words("[a-z]{,3}"), string(""));
+    RTF_ASSERT_EQUAL(setup_pattern_words("[]"), string(""));
+    RTF_ASSERT_EQUAL(setup_pattern_words("(a|b)*"), string(""));
+    auto other = _setting(d, "prefix");
+    other.pattern = "[a-z]+/[a-z]+";
+    RTF_ASSERT_EQUAL(setup_refusal_hint(other, ""), string("It has to match [a-z]+/[a-z]+."));
     RTF_ASSERT_EQUAL(setup_refusal_hint(_setting(d, "prefix"), "Letters and /"), string(""));
     RTF_ASSERT_EQUAL(setup_refusal_hint(_setting(d, "broker"), ""), string(""));
 }
@@ -224,7 +239,7 @@ void test_plugin_setup_pane::test_a_refusal_says_why()
     p.frame();
     _type(p, ":prefix|field", "!");
     p.click(":prefix|Save");
-    RTF_ASSERT_EQUAL(p.ui.note[":prefix"], string("Topic prefix doesn't match its pattern. It has to match [a-z/]*."));
+    RTF_ASSERT_EQUAL(p.ui.note[":prefix"], string("Topic prefix doesn't match its pattern. Use only lower-case letters and /."));
     RTF_ASSERT(p.ui.note_bad[":prefix"]);
     // Kept to be corrected, and Save is still there.
     RTF_ASSERT_EQUAL(p.ui.text[":prefix"], string("revere!"));
