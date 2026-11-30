@@ -192,12 +192,12 @@ export function patternHint(pattern) {
 
 // What to add to a refusal of a typed value so the person can fix it: the setting's help says what it wants, so
 // nothing when there is help; otherwise, for one with a pattern, what it may hold, in words when the pattern is simple
-// enough to say, else only that the value isn't in the plugin's format, never the pattern itself. Only when revere's
+// enough to say, else where to look for what it accepts, never the pattern itself. Only when revere's
 // check refused the value (a 400): a plugin that's off or too many changes at once has nothing to do with what was
 // typed.
 export function refusalHint(setting, status) {
   if (status !== 400 || str(setting.help) || !str(setting.pattern)) return ''
-  return patternHint(setting.pattern) || "This value isn't in the format the plugin expects."
+  return patternHint(setting.pattern) || "Check the plugin's instructions for what it accepts."
 }
 
 // After the plugin's state is read again, a sent setting shows the plugin's value: its draft goes. One typed into again

@@ -370,14 +370,14 @@ inline std::string setup_pattern_hint(const std::string& pattern)
 }
 
 // What to add to a refused typed value, when it has a pattern and no help says what it wants: what it may hold, in
-// words when the pattern is simple enough to say, else only that the value isn't in the plugin's format, never the
+// words when the pattern is simple enough to say, else where to look for what it accepts, never the
 // pattern itself.
 inline std::string setup_refusal_hint(const r_vss::r_setup_value& v, const std::string& help)
 {
     if(!help.empty() || v.pattern.empty())
         return std::string();
     const auto hint = setup_pattern_hint(v.pattern);
-    return hint.empty() ? std::string("This value isn't in the format the plugin expects.") : hint;
+    return hint.empty() ? std::string("Check the plugin's instructions for what it accepts.") : hint;
 }
 
 // The plugin's settings: its own, then each camera's. cameras: revere's, [(id, name)].

@@ -138,7 +138,7 @@ test('a refused typed value says what it has to match, when its help doesn\'t al
   // A pattern that can't be put in words is never shown: a regex is nothing to show someone filling in a setting.
   for (const pattern of ['[a-z]+/[a-z]+', '[a-z\u00e9]*', '(a|b)*', '\\d{4}']) {
     const hint = refusalHint({ type: 'text', pattern }, 400)
-    assert.equal(hint, "This value isn't in the format the plugin expects.")
+    assert.equal(hint, "Check the plugin's instructions for what it accepts.")
     assert.ok(!hint.includes(pattern))
   }
   assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*', help: 'Lower-case letters and /' }, 400), '')

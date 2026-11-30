@@ -185,7 +185,7 @@ void test_plugin_setup_pane::test_group_items_and_typed_values()
     for(const char* p : {"[a-z]+/[a-z]+", "[a-z\xc3\xa9]*", "(a|b)*", "\\d{4}"})
     {
         other.pattern = p;
-        RTF_ASSERT_EQUAL(setup_refusal_hint(other, ""), string("This value isn't in the format the plugin expects."));
+        RTF_ASSERT_EQUAL(setup_refusal_hint(other, ""), string("Check the plugin's instructions for what it accepts."));
     }
     RTF_ASSERT_EQUAL(setup_refusal_hint(_setting(d, "prefix"), "Letters and /"), string(""));
     RTF_ASSERT_EQUAL(setup_refusal_hint(_setting(d, "broker"), ""), string(""));
