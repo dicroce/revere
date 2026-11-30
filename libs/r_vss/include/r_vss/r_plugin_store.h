@@ -2,6 +2,7 @@
 #define _r_vss_r_plugin_store_h
 
 #include "r_vss/r_plugin_catalog.h"
+#include "r_vss/r_plugin_setup.h"
 #include "r_utils/r_macro.h"
 #include <condition_variable>
 #include <cstdint>
@@ -73,10 +74,17 @@ struct r_store_status
 };
 
 // Whether a plugin's new manifest asks for more than the one installed: what a manifest declares of what the plugin
-// needs from revere, today the plugin interface it was built for (plugin_api, which packs major and minor). A later
-// one asks for more. A manifest that can't be read, or no installed one to compare with, asks for more too: nothing
-// shows it doesn't. New declarations compare here as they are added.
+// needs from revere or may be told to do. Two things are compared. The plugin interface it was built for (plugin_api):
+// a later one asks for more. And its setup declaration (r_plugin_setup.h): the new one asks for more when it has a
+// setting, a group field or an action the installed one hadn't; when something the cloud couldn't change now can
+// ("remote" went from false to true) or an action that asked first no longer does; when a limit of a setting or an
+// action's value changed at all (a changed limit waits for the person, narrower or not); or when the setup_api is
+// another one. A name, a help line or a status flag never counts, and neither does a setting or action that is gone.
+// A manifest that can't be read, or no installed one to compare with, asks for more too: nothing shows it doesn't.
 R_API bool manifest_asks_for_more(const std::string& installed_manifest_json, const std::string& new_manifest_json);
+
+// The setup half of that, on declarations already read: whether `now` asks for more than `was` (see above).
+R_API bool setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup& now);
 
 class r_plugin_store
 {

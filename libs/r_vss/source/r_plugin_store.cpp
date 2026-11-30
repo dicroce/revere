@@ -61,13 +61,99 @@ static string _entry_path(const string& dir, const r_catalog_entry& e)
     return string(p.begin(), p.end());
 }
 
+namespace
+{
+
+bool value_limits_same(const r_setup_value& a, const r_setup_value& b)
+{
+    if(a.type != b.type || a.type_name != b.type_name)
+        return false;
+    if(a.options_from_state != b.options_from_state || a.multiple != b.multiple || a.max_choices != b.max_choices)
+        return false;
+    if(a.options.size() != b.options.size())
+        return false;
+    // The same options in any order; a name is only for showing.
+    for(const auto& o : b.options)
+    {
+        bool found = false;
+        for(const auto& p : a.options)
+            found = found || p.value == o.value;
+        if(!found)
+            return false;
+    }
+    if(a.max_length != b.max_length || a.pattern != b.pattern || a.format != b.format)
+        return false;
+    return a.has_min == b.has_min && a.has_max == b.has_max && a.has_step == b.has_step &&
+           (!a.has_min || a.min == b.min) && (!a.has_max || a.max == b.max) && (!a.has_step || a.step == b.step);
+}
+
+bool setting_asks_more(const r_setup_setting& was, const r_setup_setting& now)
+{
+    if(was.scope != now.scope || !value_limits_same(was, now))
+        return true;
+    if(!was.remote && now.remote)
+        return true;
+    if(now.type == r_setup_type::group)
+    {
+        if(was.max_items != now.max_items)
+            return true;
+        for(const auto& f : now.fields)
+        {
+            const r_setup_setting* old = nullptr;
+            for(const auto& g : was.fields)
+                if(g.id == f.id)
+                    old = &g;
+            if(!old || setting_asks_more(*old, f))
+                return true;
+        }
+    }
+    return false;
+}
+
+}
+
+bool r_vss::setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup& now)
+{
+    // The same declaration, word for word: nothing changed, whatever its version.
+    if(!was.json.empty() && was.json == now.json && was.api == now.api)
+        return false;
+    // A declaration this revere doesn't understand, or for another setup_api major, can't be compared: whatever it
+    // holds (an unknown major is kept with no settings or actions), it asks for more. Before the emptiness check below.
+    if(!was.understood || !now.understood || (was.api >> 16) != (now.api >> 16))
+        return true;
+    // Nothing to set and nothing to do: nothing asked.
+    if(now.settings.empty() && now.actions.empty())
+        return false;
+    for(const auto& s : now.settings)
+    {
+        const auto* old = was.find_setting(s.id);
+        if(!old || setting_asks_more(*old, s))
+            return true;
+    }
+    for(const auto& a : now.actions)
+    {
+        const auto* old = was.find_action(a.id);
+        if(!old || old->scope != a.scope || (!old->remote && a.remote) || (!old->confirm.empty() && a.confirm.empty()) ||
+           (a.takes_value && (!old->takes_value || !value_limits_same(old->value, a.value))))
+            return true;
+    }
+    return false;
+}
+
 bool r_vss::manifest_asks_for_more(const string& installed_manifest_json, const string& new_manifest_json)
 {
     try
     {
         auto now = parse_plugin_manifest(new_manifest_json);
         auto was = parse_plugin_manifest(installed_manifest_json);
-        return now.plugin_api > was.plugin_api;
+        if(now.plugin_api > was.plugin_api)
+            return true;
+        if(!now.has_setup)
+            return false;   // no declaration: nothing asked
+        // A declaration where there was none asks for all it declares.
+        if(!was.has_setup)
+            return !now.setup.understood || !now.setup.settings.empty() || !now.setup.actions.empty();
+        return setup_asks_for_more(was.setup, now.setup);
     }
     catch(const exception&)
     {

@@ -19,6 +19,8 @@ public:
       TEST(test_r_plugin_store::test_removal_through_a_symlink);
       TEST(test_r_plugin_store::test_removal_stays_in_the_plugins_folder);
       TEST(test_r_plugin_store::test_manifest_asks_for_more);
+      TEST(test_r_plugin_store::test_manifest_setup_asks_for_more);
+      TEST(test_r_plugin_store::test_manifest_setup_asks_for_more_limits);
       TEST(test_r_plugin_store::test_stale_previous_files);
       TEST(test_r_plugin_store::test_data_paths);
       TEST(test_r_plugin_store::test_auto_update);
@@ -47,6 +49,8 @@ public:
     void test_removal_through_a_symlink();
     void test_removal_stays_in_the_plugins_folder();
     void test_manifest_asks_for_more();
+    void test_manifest_setup_asks_for_more();
+    void test_manifest_setup_asks_for_more_limits();
     void test_stale_previous_files();
     void test_data_paths();
     void test_auto_update();
