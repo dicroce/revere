@@ -750,6 +750,8 @@ void test_r_plugin_store::test_manifest_setup_asks_for_more_limits()
     RTF_ASSERT(manifest_asks_for_more(manifest("2.0", later), manifest("1.0", with_setting)));
     RTF_ASSERT(manifest_asks_for_more(manifest("1.0", with_setting), manifest("2.0", "{}")));
     RTF_ASSERT(manifest_asks_for_more(manifest("2.0", "{}"), manifest("1.0", with_setting)));
+    // The same words under another major are not the same declaration: they can't be compared either.
+    RTF_ASSERT(manifest_asks_for_more(manifest("1.0", with_setting), manifest("2.0", with_setting)));
     // The same declaration of a major this revere doesn't know is not a change.
     RTF_ASSERT(!manifest_asks_for_more(manifest("2.0", later), manifest("2.0", later)));
     // A later minor of this major, with the same settings, asks for nothing more.
