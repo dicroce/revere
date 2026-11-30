@@ -11,11 +11,13 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <gst/rtsp-server/rtsp-server.h>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -36,6 +38,18 @@ void test_r_playback_restream::setup()
 
 void test_r_playback_restream::teardown()
 {
+    // Windows refuses to remove a file that is still open, and a test's recording can stay open for a moment after
+    // the test returns. Try for up to 5 seconds, then let the removal throw, so a file that is really stuck still
+    // fails the test with its reason.
+    for(int tries = 0; tries < 50; ++tries)
+    {
+        std::error_code top_ec, nts_ec;
+        std::filesystem::remove_all(PB_TOP, top_ec);
+        std::filesystem::remove(PB_NTS, nts_ec);
+        if(!top_ec && !nts_ec)
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     std::filesystem::remove_all(PB_TOP);
     std::filesystem::remove(PB_NTS);
 }
