@@ -55,6 +55,13 @@ export function setupModel(doc, cameras) {
   }
 }
 
+// What a control shows: what's being typed when there is something, else the plugin's value. A secret never shows the
+// plugin's value: a plugin isn't to keep one in its state, and one that does still has it hidden here.
+export function shownValue(setting, current, draft, hasDraft) {
+  if (hasDraft) return draft
+  return setting.type === 'secret' ? '' : current
+}
+
 // The value a control holds, from what was typed or picked: a number from its text, a multiple choice's array. null
 // when the text isn't one (an empty or unreadable number).
 export function controlValue(setting, raw) {

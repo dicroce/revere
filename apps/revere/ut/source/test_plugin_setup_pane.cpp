@@ -281,3 +281,27 @@ void test_plugin_setup_pane::test_typed_again_after_sending_is_kept()
     RTF_ASSERT_EQUAL(p.ui.text[":prefix"], string("revere/ab"));
     RTF_ASSERT(p.drawn(":prefix|Save"));
 }
+
+void test_plugin_setup_pane::test_a_secret_is_never_shown_from_the_state()
+{
+    // A plugin isn't to keep a secret in its state (r_plugin_setup.h), but one that does still never has it shown.
+    json leaky = STATE;
+    leaky["values"]["password"] = "hunter2-from-state";
+    headless_pane p;
+    p.doc = _doc(leaky);
+    p.frame();
+    // Focused, the field's own edit buffer is what it was given: nothing.
+    p.click(":password|field");
+    const auto& edit = ImGui::GetCurrentContext()->InputTextState;
+    RTF_ASSERT(edit.ID != 0);
+    RTF_ASSERT_EQUAL(edit.CurLenA, 0);
+    RTF_ASSERT(edit.InitialTextA.Size <= 1);
+    // What's typed starts from nothing, and there was nothing to save before it.
+    RTF_ASSERT(p.ui.text.count(":password") == 0);
+    ImGui::GetIO().AddInputCharactersUTF8("n");
+    p.frame();
+    p.frame();
+    RTF_ASSERT_EQUAL(p.ui.text[":password"], string("n"));
+    p.click(":password|Save");
+    RTF_ASSERT(json::parse(p.sent.back()) == (json{{"set", "password"}, {"value", "n"}}));
+}
