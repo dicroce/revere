@@ -184,15 +184,30 @@ inline void mark(plugin_setup_ui& ui, const std::string& key, const std::string&
     ui.where[key + "|" + label] = {(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
 }
 
-// "This recorder only", small and quiet, after a name or a button.
+// "This recorder only", small and quiet in a thin box, after a name or a button: boxed so that it reads as a tag and
+// not as more of the words beside it, and fainter than the buttons' outlines so that it doesn't read as one of them.
 inline void recorder_only_tag()
 {
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Text, r_ui_utils::theme::text_tertiary);
-    ImGui::TextUnformatted("This recorder only");
+    // The spaces are the box's padding: as text, it sits on the line's baseline beside a name or a button alike.
+    ImGui::TextUnformatted("  This recorder only  ");
     ImGui::PopStyleColor();
+    auto a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    ImGui::GetWindowDrawList()->AddRect(ImVec2(a.x, a.y - 1.0f), ImVec2(b.x, b.y + 1.0f), ImGui::GetColorU32(r_ui_utils::theme::border_subtle), ImGui::GetStyle().FrameRounding);
     if(ImGui::IsItemHovered())
         ImGui::SetTooltip("Changed on this recorder only, never from the Revere app");
+}
+
+// A ghost button with a faint outline. In a list where most lines are labels, a bare ghost reads as one more label.
+inline bool outlined_button(main_window_detail::flow_row& row, const char* label, main_window_detail::button_kind kind)
+{
+    using namespace r_ui_utils::theme;
+    const bool pressed = main_window_detail::flow_button(row, label, kind);
+    const bool danger = kind == main_window_detail::button_kind::ghost_destructive;
+    ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                        ImGui::GetColorU32(danger ? with_alpha(status_danger_text, 0.3f) : border_default), ImGui::GetStyle().FrameRounding);
+    return pressed;
 }
 
 inline void name_line(const std::string& name, bool recorder_only, const std::string& help)
@@ -272,12 +287,97 @@ inline bool setup_send(plugin_setup_ui& ui, const setup_change_fn& change, const
     return false;
 }
 
-// What to add to a refused typed value: the pattern it has to match, when it has one and no help says what it wants.
+// A pattern that is one set of characters, repeated ("[a-z0-9/]{1,32}"), as what to type: "Use only lower-case
+// letters, digits and /. It has to be 1 to 32 characters long." Empty for any other pattern, which isn't shown: a
+// regex is nothing to show someone filling in a setting. The web page words it the same way (patternHint in pluginSetup.js).
+inline std::string setup_pattern_hint(const std::string& pattern)
+{
+    std::string p = pattern;
+    if(!p.empty() && p.front() == '^')
+        p.erase(0, 1);
+    if(!p.empty() && p.back() == '$')
+        p.pop_back();
+    const auto close = p.find(']');
+    if(p.empty() || p[0] != '[' || close == std::string::npos || close < 2)
+        return std::string();
+    std::string set = p.substr(1, close - 1);
+    const std::string count = p.substr(close + 1);
+    if(set.find_first_of("\\^[") != std::string::npos)
+        return std::string();
+    // Plain ASCII only: anything else is more than one byte, and isn't one character here.
+    for(unsigned char c : set)
+        if(c < 0x20 || c > 0x7e)
+            return std::string();
+    // How many of them: nothing, "*", "+", or "{n}", "{n,}", "{n,m}".
+    bool counted = false, open_ended = false;
+    unsigned long least = 0, most = 0;
+    if(!count.empty() && count != "*" && count != "+")
+    {
+        if(count.size() < 3 || count.front() != '{' || count.back() != '}')
+            return std::string();
+        const std::string in = count.substr(1, count.size() - 2);
+        const auto comma = in.find(',');
+        const std::string a = in.substr(0, comma), b = comma == std::string::npos ? std::string() : in.substr(comma + 1);
+        auto digits = [](const std::string& t) { return t.size() <= 6 && t.find_first_not_of("0123456789") == std::string::npos; };
+        if(a.empty() || !digits(a) || !digits(b))
+            return std::string();
+        counted = true;
+        least = std::stoul(a);
+        open_ended = comma != std::string::npos && b.empty();
+        most = comma == std::string::npos ? least : open_ended ? 0 : std::stoul(b);
+        if(!open_ended && (most < least || most == 0))
+            return std::string();
+    }
+    std::vector<std::string> names;
+    auto take = [&](const char* range) {
+        const auto at = set.find(range);
+        if(at == std::string::npos)
+            return false;
+        set.erase(at, 3);
+        return true;
+    };
+    const bool lower = take("a-z"), upper = take("A-Z");
+    if(lower && upper)
+        names.push_back("letters");
+    else if(lower)
+        names.push_back("lower-case letters");
+    else if(upper)
+        names.push_back("upper-case letters");
+    if(take("0-9"))
+        names.push_back("digits");
+    // What's left is single characters. A '-' between two of them would be another range: not worded here.
+    for(size_t i = 1; i + 1 < set.size(); ++i)
+        if(set[i] == '-')
+            return std::string();
+    // The ones that would read as the sentence's own punctuation are named.
+    for(char c : set)
+        names.push_back(c == ' ' ? std::string("spaces") : c == '.' ? std::string("dots") : c == ',' ? std::string("commas") : std::string(1, c));
+    std::string hint = "Use only ";
+    for(size_t i = 0; i < names.size(); ++i)
+        hint += (i == 0 ? "" : i + 1 == names.size() ? " and " : ", ") + names[i];
+    hint += ".";
+    // How many, when the pattern counts them: without it "Use only digits." wouldn't help someone who typed three of four.
+    auto chars = [](unsigned long n) { return std::to_string(n) + (n == 1 ? " character" : " characters"); };
+    if(counted && open_ended)
+        hint += least > 0 ? " It has to be at least " + chars(least) + " long." : std::string();
+    else if(counted && most == least)
+        hint += " It has to be " + chars(least) + " long.";
+    else if(counted && least == 0)
+        hint += " It has to be at most " + chars(most) + " long.";
+    else if(counted)
+        hint += " It has to be " + std::to_string(least) + " to " + chars(most) + " long.";
+    return hint;
+}
+
+// What to add to a refused typed value, when it has a pattern and no help says what it wants: what it may hold, in
+// words when the pattern is simple enough to say, else where to look for what it accepts, never the
+// pattern itself.
 inline std::string setup_refusal_hint(const r_vss::r_setup_value& v, const std::string& help)
 {
     if(!help.empty() || v.pattern.empty())
         return std::string();
-    return "It has to match " + v.pattern + ".";
+    const auto hint = setup_pattern_hint(v.pattern);
+    return hint.empty() ? std::string("Check the plugin's instructions for what it accepts.") : hint;
 }
 
 // The plugin's settings: its own, then each camera's. cameras: revere's, [(id, name)].
@@ -431,14 +531,14 @@ inline void plugin_setup_pane(const std::string& plugin, bool enabled, const std
                 ImGui::PushID(i.id.c_str());
                 wrapped_text(text_primary, i.summary.empty() ? i.label : i.label + "  " + i.summary);
                 flow_row row;
-                const bool edit = flow_button(row, "Edit", button_kind::ghost);
+                const bool edit = outlined_button(row, "Edit", button_kind::ghost);
                 mark(ui, key, "Edit:" + i.id);
                 if(edit)
                 {
                     ui.form = key; ui.form_item = i.id;
                     ui.form_text.clear(); ui.form_switch.clear(); ui.form_picks.clear();
                 }
-                const bool remove = flow_button(row, "Remove", button_kind::ghost_destructive);
+                const bool remove = outlined_button(row, "Remove", button_kind::ghost_destructive);
                 mark(ui, key, "Remove:" + i.id);
                 if(remove)
                     ui.asking = key + "|remove:" + i.id;
@@ -534,7 +634,7 @@ inline void plugin_setup_pane(const std::string& plugin, bool enabled, const std
             else if(items.size() < s.max_items)
             {
                 flow_row row;
-                if(flow_button(row, "Add", button_kind::ghost))
+                if(outlined_button(row, "Add", button_kind::ghost))
                 {
                     ui.form = key; ui.form_item.clear();
                     ui.form_text.clear(); ui.form_switch.clear(); ui.form_picks.clear();
@@ -575,7 +675,7 @@ inline void plugin_setup_pane(const std::string& plugin, bool enabled, const std
                     ui.sent_text[key] = shown;
                 }
             }
-            const bool clear = secret && flow_button(row, "Clear", button_kind::ghost);
+            const bool clear = secret && outlined_button(row, "Clear", button_kind::ghost);
             if(secret)
                 mark(ui, key, "Clear");
             if(clear)
@@ -609,13 +709,13 @@ inline void plugin_setup_pane(const std::string& plugin, bool enabled, const std
             name_line(a.name, !a.remote, std::string());
             text_field("##value", ui.text[key], a.value.max_length);
             flow_row row;
-            pressed = flow_button(row, a.name.c_str(), kind);
+            pressed = outlined_button(row, a.name.c_str(), kind);
             mark(ui, key, a.name);
         }
         else
         {
             flow_row row;
-            pressed = flow_button(row, a.name.c_str(), kind);
+            pressed = outlined_button(row, a.name.c_str(), kind);
             mark(ui, key, a.name);
             if(!a.remote)
                 recorder_only_tag();

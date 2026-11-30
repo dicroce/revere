@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   setupModel, currentValue, optionsFor, controlValue, valueProblem, setChange, actionChange, addChange, editChange,
-  removeChange, groupItems, changedFields, refusalText, refusalHint, shownValue,
+  removeChange, groupItems, changedFields, refusalText, refusalHint, shownValue, dropSentDrafts, patternHint,
 } from '../src/utils/pluginSetup.js'
 
 const setup = {
@@ -134,10 +134,55 @@ test('a refusal says revere\'s reason, as a sentence, or what its status means',
 })
 
 test('a refused typed value says what it has to match, when its help doesn\'t already', () => {
-  assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*' }), 'It has to match [a-z/]*.')
-  assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*', help: 'Lower-case letters and /' }), '')
-  assert.equal(refusalHint({ type: 'text' }), '')
-  assert.equal(refusalHint({ type: 'number', min: 1 }), '')
+  assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*' }, 400), 'Use only lower-case letters and /.')
+  // A pattern that can't be put in words is never shown: a regex is nothing to show someone filling in a setting.
+  for (const pattern of ['[a-z]+/[a-z]+', '[a-z\u00e9]*', '(a|b)*', '\\d{4}']) {
+    const hint = refusalHint({ type: 'text', pattern }, 400)
+    assert.equal(hint, "Check the plugin's instructions for what it accepts.")
+    assert.ok(!hint.includes(pattern))
+  }
+  assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*', help: 'Lower-case letters and /' }, 400), '')
+  assert.equal(refusalHint({ type: 'text' }, 400), '')
+  assert.equal(refusalHint({ type: 'number', min: 1 }, 400), '')
+})
+
+test('a pattern that is one set of characters is put in words', () => {
+  assert.equal(patternHint('[a-z/]*'), 'Use only lower-case letters and /.')
+  assert.equal(patternHint('[A-Z0-9 ]+'), 'Use only upper-case letters, digits and spaces.')
+  // Characters that would read as the sentence's own punctuation are named.
+  assert.equal(patternHint('[a-z.,]*'), 'Use only lower-case letters, dots and commas.')
+  // A counted pattern says how many too: "Use only digits." alone wouldn't help someone who typed three of four.
+  assert.equal(patternHint('[0-9]{4}'), 'Use only digits. It has to be 4 characters long.')
+  assert.equal(patternHint('^[A-Za-z0-9_-]{1,32}$'), 'Use only letters, digits, _ and -. It has to be 1 to 32 characters long.')
+  assert.equal(patternHint('[a-z]{2,}'), 'Use only lower-case letters. It has to be at least 2 characters long.')
+  assert.equal(patternHint('[a-z]{0,8}'), 'Use only lower-case letters. It has to be at most 8 characters long.')
+  assert.equal(patternHint('[a-z]{1}'), 'Use only lower-case letters. It has to be 1 character long.')
+  assert.equal(patternHint('[a-z]{0,}'), 'Use only lower-case letters.')
+  // Any other pattern isn't worded: another range, a negated set, more than the one set, an escape, no set at all, a
+  // count that makes no sense, a character outside plain ASCII.
+  for (const p of ['[a-f0-9]+', '[^a-z]*', '[a-z]+@[a-z]+', '[a-z\\d]*', '[a-z]{,3}', '[a-z]{3,1}', '[a-z]{0}', '[a-z\u00e9]*', '[]', '(a|b)*', '', undefined]) {
+    assert.equal(patternHint(p), '', String(p))
+  }
+})
+
+test('the pattern is added only when revere\'s check refused the value', () => {
+  const prefix = { type: 'text', pattern: '[a-z/]*' }
+  // The plugin is off, too many changes at once, a request that never got an answer: none is about what was typed.
+  assert.equal(refusalHint(prefix, 409), '')
+  assert.equal(refusalHint(prefix, 429), '')
+  assert.equal(refusalHint(prefix, 500), '')
+  assert.equal(refusalHint(prefix, undefined), '')
+})
+
+test('a sent setting drops its draft, unless it was typed into again', () => {
+  const sentAs = (v) => JSON.stringify(v)
+  const drafts = { ':prefix': 'revere/ab', ':port': '1884', ':enabled': true, 'cam1:mode': 'off' }
+  // prefix was typed into again after it was sent; port and enabled are as sent; mode wasn't sent at all.
+  dropSentDrafts(drafts, { ':prefix': sentAs('revere/a'), ':port': sentAs('1884'), ':enabled': sentAs(true) })
+  assert.deepEqual(drafts, { ':prefix': 'revere/ab', 'cam1:mode': 'off' })
+  // One sent with nothing typed (a group's change, a secret's Clear) has no draft to drop.
+  dropSentDrafts(drafts, { ':hooks': sentAs(undefined) })
+  assert.deepEqual(drafts, { ':prefix': 'revere/ab', 'cam1:mode': 'off' })
 })
 
 test('a secret never shows the plugin\'s value, even when its state holds one', () => {

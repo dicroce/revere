@@ -61,6 +61,12 @@ namespace r_vss
 // plugin's status only, and every change is refused. One for a later minor may have types and keys this revere
 // doesn't know: an unknown type is kept as unknown (shown by name, never changed) and unknown keys are skipped.
 // For this major and minor or an earlier one, anything unknown makes the declaration malformed.
+//
+// No declaration, no checks: a plugin with no manifest beside it, or one that can't be read or isn't a JSON object,
+// loads with no setup (read_plugin_setup(), r_plugin_manifest.h). It has no settings screens, and what it's sent
+// passes to it as it did before there were declarations, unchecked. A build that requires signed plugins has checked
+// the manifest before loading, so this is only so where unsigned plugins load. A plugin that wants its changes
+// checked has to ship its declaration.
 
 #define R_PLUGIN_SETUP_API_MAJOR 1
 #define R_PLUGIN_SETUP_API_MINOR 0

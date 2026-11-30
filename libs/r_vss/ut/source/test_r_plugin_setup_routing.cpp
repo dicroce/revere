@@ -245,12 +245,33 @@ void test_r_plugin_setup_routing::test_changes_are_rate_limited()
     auto c = r.host.change_plugin_setup(_name(), change, false);
     RTF_ASSERT(!c.queued);
     RTF_ASSERT_EQUAL(c.status, 429);
-    // Refused ones count too, and so do the cloud's: one window for the plugin.
+    // The cloud's are counted apart: this recorder being over its rate doesn't get the cloud's refused, and the cloud
+    // then going over its own doesn't either way.
+    for(size_t i = 0; i < r_system_plugin_host::SETUP_CHANGES_PER_WINDOW; ++i)
+        RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, change), string("{\"ok\":true}"));
     RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, change), string(R"({"error":"too many changes at once; try again in a moment","ok":false})"));
-    RTF_ASSERT_EQUAL(r.host.run_queued_plugin_actions(), r_system_plugin_host::SETUP_CHANGES_PER_WINDOW);
+    RTF_ASSERT_EQUAL(r.host.change_plugin_setup(_name(), change, false).status, 429);
+    RTF_ASSERT_EQUAL(r.host.run_queued_plugin_actions(), 2 * r_system_plugin_host::SETUP_CHANGES_PER_WINDOW);
     // Once the window has passed, it takes changes again.
-    this_thread::sleep_for(chrono::milliseconds(r_system_plugin_host::SETUP_CHANGE_WINDOW_MS + 50));
+    _next_window();
     RTF_ASSERT(r.host.change_plugin_setup(_name(), change, false).queued);
+    RTF_ASSERT_EQUAL(r.host.plugin_action(PLUGIN_GUID, change), string("{\"ok\":true}"));
+}
+
+void test_r_plugin_setup_routing::test_refused_changes_count_toward_the_rate()
+{
+    _with_setup(_top);
+    running r(_top);
+    // A change the check refuses still counts: a loop of bad changes is slowed like any other.
+    const string bad = R"({"set":"volume","value":1})";
+    for(size_t i = 0; i < r_system_plugin_host::SETUP_CHANGES_PER_WINDOW; ++i)
+        RTF_ASSERT_EQUAL(r.host.change_plugin_setup(_name(), bad, false).status, 400);
+    RTF_ASSERT_EQUAL(r.host.change_plugin_setup(_name(), bad, false).status, 429);
+    // And a good one after them waits for the window too.
+    RTF_ASSERT_EQUAL(r.host.change_plugin_setup(_name(), R"({"do":"test"})", false).status, 429);
+    RTF_ASSERT_EQUAL(r.host.run_queued_plugin_actions(), (size_t)0);
+    _next_window();
+    RTF_ASSERT(r.host.change_plugin_setup(_name(), R"({"do":"test"})", false).queued);
 }
 
 void test_r_plugin_setup_routing::test_no_value_reaches_the_log()

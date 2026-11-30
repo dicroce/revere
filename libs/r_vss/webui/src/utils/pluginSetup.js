@@ -149,11 +149,63 @@ export function changedFields(group, before, after) {
   return out
 }
 
+// A pattern that is one set of characters, repeated ("[a-z0-9/]{1,32}"), as what to type: "Use only lower-case
+// letters, digits and /. It has to be 1 to 32 characters long." '' for any other pattern, which isn't shown: a regex
+// is nothing to show someone filling in a setting.
+// The desktop words it the same way (setup_pattern_hint in plugin_setup_pane.h).
+export function patternHint(pattern) {
+  const m = /^\^?\[([^\]\[\\^]+)\](?:[*+]|\{(\d+)(?:(,)(\d*))?\})?\$?$/.exec(str(pattern))
+  if (!m || /[^\x20-\x7e]/.test(m[1])) return ''
+  let set = m[1]
+  const take = (range) => {
+    if (!set.includes(range)) return false
+    set = set.replace(range, '')
+    return true
+  }
+  const names = []
+  const lower = take('a-z')
+  const upper = take('A-Z')
+  if (lower && upper) names.push('letters')
+  else if (lower) names.push('lower-case letters')
+  else if (upper) names.push('upper-case letters')
+  if (take('0-9')) names.push('digits')
+  // What's left is single characters. A '-' between two of them would be another range: not worded here.
+  if (/.-./.test(set)) return ''
+  // The ones that would read as the sentence's own punctuation are named.
+  const named = { ' ': 'spaces', '.': 'dots', ',': 'commas' }
+  for (const c of set) names.push(named[c] || c)
+  const words = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0]
+  // How many, when the pattern counts them: without it "Use only digits." wouldn't help someone who typed three of four.
+  let length = ''
+  if (m[2] !== undefined) {
+    const least = Number(m[2])
+    const most = m[3] ? (m[4] === '' ? Infinity : Number(m[4])) : least
+    if (most < least || most === 0) return ''
+    const count = (n) => `${n} ${n === 1 ? 'character' : 'characters'}`
+    if (most === least) length = ` It has to be ${count(least)} long.`
+    else if (most === Infinity) length = least > 0 ? ` It has to be at least ${count(least)} long.` : ''
+    else if (least === 0) length = ` It has to be at most ${count(most)} long.`
+    else length = ` It has to be ${least} to ${count(most)} long.`
+  }
+  return `Use only ${words}.${length}`
+}
+
 // What to add to a refusal of a typed value so the person can fix it: the setting's help says what it wants, so
-// nothing when there is help; otherwise, for one with a pattern, the pattern it has to match.
-export function refusalHint(setting) {
-  if (str(setting.help) || !str(setting.pattern)) return ''
-  return `It has to match ${setting.pattern}.`
+// nothing when there is help; otherwise, for one with a pattern, what it may hold, in words when the pattern is simple
+// enough to say, else where to look for what it accepts, never the pattern itself. Only when revere's
+// check refused the value (a 400): a plugin that's off or too many changes at once has nothing to do with what was
+// typed.
+export function refusalHint(setting, status) {
+  if (status !== 400 || str(setting.help) || !str(setting.pattern)) return ''
+  return patternHint(setting.pattern) || "Check the plugin's instructions for what it accepts."
+}
+
+// After the plugin's state is read again, a sent setting shows the plugin's value: its draft goes. One typed into again
+// since it was sent is kept, as that's a new change. sent: { "<key>": the draft as it was sent, as JSON text }.
+export function dropSentDrafts(drafts, sent) {
+  for (const [key, was] of Object.entries(sent)) {
+    if (key in drafts && JSON.stringify(drafts[key]) === was) delete drafts[key]
+  }
 }
 
 // What the page says of a refusal: revere's words ({ error }), or the HTTP status's when there are none.

@@ -26,7 +26,7 @@ import { ref, computed, watch, onMounted, onUnmounted, h, defineComponent } from
 import { getSystemPluginSetup, changeSystemPluginSetup, getCameras } from '../api.js'
 import {
   setupModel, currentValue, optionsFor, controlValue, valueProblem, setChange, actionChange, addChange, editChange,
-  removeChange, groupItems, changedFields, refusalText, refusalHint, shownValue,
+  removeChange, groupItems, changedFields, refusalText, refusalHint, shownValue, dropSentDrafts,
 } from '../utils/pluginSetup.js'
 import SetupControl from './SetupControl.vue'
 
@@ -61,32 +61,36 @@ async function load() {
 }
 
 // After a change: the plugin takes it on the recorder's own thread a moment later, then says so in its state. Every
-// setting sent since the last look drops its draft once the state is read again, so what shows is the plugin's.
+// setting sent since the last look drops its draft once the state is read again, so what shows is the plugin's. One
+// typed into again in the meantime keeps what was typed.
 let reloadId = null
-const sentKeys = new Set()
-function reloadSoon(key) {
-  sentKeys.add(key)
+let sent = {}
+function reloadSoon(key, was) {
+  sent[key] = was
   clearTimeout(reloadId)
   reloadId = setTimeout(async () => {
     await load()
-    for (const k of sentKeys) delete drafts.value[k]
-    sentKeys.clear()
+    dropSentDrafts(drafts.value, sent)
+    sent = {}
   }, 1200)
 }
 
 // keepDraft: false for a control that sends as it's picked (a switch, a single choice), so a refused pick goes back to
 // what the plugin has; true for a typed value, which stays to be corrected.
-async function send(key, change, { keepDraft = true, hint = '' } = {}) {
+// setting: the typed setting being saved, whose refusal by revere's check may say what it has to match.
+async function send(key, change, { keepDraft = true, setting = null } = {}) {
   if (sending.value) return
   sending.value = key
   problems.value[key] = ''
   notes.value[key] = ''
+  const was = JSON.stringify(drafts.value[key])
   try {
     await changeSystemPluginSetup(props.pluginName, change)
     notes.value[key] = 'Sent.'
-    reloadSoon(key)
+    reloadSoon(key, was)
   } catch (e) {
-    problems.value[key] = refusalText(0, { error: e.message }) + (hint ? ` ${hint}` : '')
+    const hint = setting ? refusalHint(setting, e.status) : ''
+    problems.value[key] = refusalText(e.status || 0, e.status && !e.said ? null : { error: e.message }) + (hint ? ` ${hint}` : '')
     if (!keepDraft) delete drafts.value[key]
   } finally {
     sending.value = ''
@@ -221,7 +225,7 @@ const SetupItem = defineComponent({
       const local = changed ? valueProblem(it, value, options) : ''
       // Save once something has changed; a secret can also be cleared, as nothing says whether it's set.
       const saveRow = immediate || (!changed && it.type !== 'secret') ? null : h('div', { class: 'actions' }, [
-        changed ? h('button', { class: 'primary small', disabled: busy || !!local, onClick: () => send(key, setChange(it, value, p.camera), { hint: refusalHint(it) }) }, 'Save') : null,
+        changed ? h('button', { class: 'primary small', disabled: busy || !!local, onClick: () => send(key, setChange(it, value, p.camera), { setting: it }) }, 'Save') : null,
         it.type === 'secret' ? h('button', { class: 'ghost small', disabled: busy, onClick: () => ask({
           question: `Clear the ${it.name.toLowerCase()} saved on this recorder?`, label: 'Clear', danger: true, go: () => send(key, setChange(it, null, p.camera)) }) }, 'Clear') : null,
         local ? h('span', { class: 'error' }, local) : null,

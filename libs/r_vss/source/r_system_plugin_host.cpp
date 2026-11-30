@@ -1368,7 +1368,7 @@ r_plugin_setup_result r_system_plugin_host::change_plugin_setup(const std::strin
         return refused(404, "the plugin declares no setup");
     if(!_plugin_on(p->guid))
         return refused(409, "the plugin is off");
-    if(!_setup_change_allowed(plugin_name))
+    if(!_setup_change_allowed(plugin_name, from_cloud))
         return refused(429, "too many changes at once; try again in a moment");
 
     r_setup_context context;
@@ -1421,13 +1421,14 @@ bool r_system_plugin_host::_camera_known(const std::string& camera_id)
     return _camera_states.count(camera_id) > 0;
 }
 
-// At most SETUP_CHANGES_PER_WINDOW changes in any SETUP_CHANGE_WINDOW_MS, refused ones included: a page or a cloud
-// sending changes in a loop can't flood the plugin's UI-thread queue.
-bool r_system_plugin_host::_setup_change_allowed(const std::string& plugin_name)
+// At most SETUP_CHANGES_PER_WINDOW changes in any SETUP_CHANGE_WINDOW_MS from each side, refused ones included: a page
+// or a cloud sending changes in a loop can't flood the plugin's UI-thread queue. The cloud and this recorder's own
+// screens are counted apart, so changes arriving in a loop from one don't get the other's refused.
+bool r_system_plugin_host::_setup_change_allowed(const std::string& plugin_name, bool from_cloud)
 {
     const auto now = _steady_ms();
     std::lock_guard<std::mutex> g(_setup_lock);
-    auto& times = _setup_changes[plugin_name];
+    auto& times = _setup_changes[plugin_name][from_cloud ? 1 : 0];
     while(!times.empty() && now - times.front() >= SETUP_CHANGE_WINDOW_MS)
         times.pop_front();
     if(times.size() >= SETUP_CHANGES_PER_WINDOW)

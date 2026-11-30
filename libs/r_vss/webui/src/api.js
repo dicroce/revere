@@ -43,11 +43,17 @@ export async function apiFetch(path, opts = {}) {
   }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`
+    let said = false
     try {
       const body = await res.json()
-      if (body && body.error) msg = body.error
+      if (body && body.error) { msg = body.error; said = true }
     } catch { /* body wasn't JSON */ }
-    throw new Error(msg)
+    // The status, and whether the message is revere's own words, go with the error for a caller that words each
+    // refusal itself.
+    const err = new Error(msg)
+    err.status = res.status
+    err.said = said
+    throw err
   }
   return res
 }
