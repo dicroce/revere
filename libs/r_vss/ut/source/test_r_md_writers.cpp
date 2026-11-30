@@ -1,5 +1,12 @@
 #include "test_r_md_writers.h"
 #include "r_vss/r_md_writers.h"
+#include "r_vss/r_recording_context.h"
+#include "r_vss/r_stream_keeper.h"
+#include "r_disco/r_devices.h"
+#include "r_disco/r_agent.h"
+#include "r_storage/r_storage_file.h"
+#include <gst/gst.h>
+#include <filesystem>
 #include "r_storage/r_md_storage_file.h"
 #include "r_storage/r_md_storage_file_reader.h"
 #include "r_db/r_sqlite_conn.h"
@@ -169,10 +176,10 @@ void test_r_md_writers::test_a_released_writer_is_open_until_its_last_holder_let
     // A move to another file: the old file's writer is open until its context ends.
     auto old_context = writers.get("cam", REC);
     auto new_context = writers.get("cam", OTHER_REC);
-    old_context.reset();
     new_context.reset();
-    RTF_ASSERT(writers.open("cam"));   // the registry still lends the new one
     writers.release("cam");
+    RTF_ASSERT(writers.open("cam"));   // the old file's context still holds its writer
+    old_context.reset();
     RTF_ASSERT(!writers.open("cam"));
 }
 
@@ -226,12 +233,133 @@ void test_r_md_writers::test_the_keeper_lends_its_writers_and_lets_them_go()
     RTF_ASSERT(src.find("_md_writers.release(camera.id)", removing) != string::npos);
     RTF_ASSERT(src.find("_md_writers.release_except(assigned_ids)") != string::npos);
 
-    // Removing a camera with its files waits for is_recording() to say false: for one no longer assigned it lets the
-    // writer go there and then, and says false only once that writer is closed.
+    // is_recording() is answered by recording_now() (driven below, in
+    // test_removing_a_camera_whose_stream_is_down_closes_its_writer_first).
     auto asked = src.find("cmd.first.cmd == R_SK_IS_RECORDING");
     RTF_ASSERT(asked != string::npos);
     auto answered = src.find("cmd.second.set_value(result)", asked);
-    auto handler = src.substr(asked, answered - asked);
-    RTF_ASSERT(handler.find("_md_writers.release(cmd.first.id)") != string::npos);
-    RTF_ASSERT(handler.find("result.is_recording = _md_writers.open(cmd.first.id)") != string::npos);
+    RTF_ASSERT(src.substr(asked, answered - asked).find("recording_now(cmd.first.id)") != string::npos);
+}
+
+// A real stream keeper (never started: no ports, no plugins, no threads) and real recording contexts, in a directory of
+// their own. The camera's address answers nothing, so its stream never comes up: what is exercised is the contexts'
+// analytics writer, written through as the keeper's metadata writes are.
+static const string KEEPER_TOP = "md_writers_keeper";
+static const string CAM_ID = "cam-md-writers";
+
+namespace
+{
+struct keeper_rig
+{
+    r_disco::r_devices devices;
+    r_disco::r_agent agent;
+    unique_ptr<r_stream_keeper> sk;
+    r_disco::r_camera camera;
+    string rec;
+
+    keeper_rig() :
+        devices((std::filesystem::remove_all(KEEPER_TOP), std::filesystem::create_directories(KEEPER_TOP), KEEPER_TOP)),
+        agent(KEEPER_TOP)
+    {
+        gst_init(nullptr, nullptr);
+        devices.start();
+        rec = KEEPER_TOP + PATH_SLASH + "video" + PATH_SLASH + "cam.nts";
+        std::filesystem::create_directories(KEEPER_TOP + PATH_SLASH + "video");
+        r_storage_file::allocate(rec, 65536, 10);
+        r_md_storage_file::allocate(rec, 65536, N_BLOCKS);
+
+        camera.id = CAM_ID;
+        camera.state = "assigned";
+        camera.rtsp_url.set_value("rtsp://127.0.0.1:1/none");
+        camera.record_file_path.set_value(rec);
+        camera.do_motion_detection.set_value(true);
+        devices.save_camera(camera);
+
+        sk = make_unique<r_stream_keeper>(devices, agent, KEEPER_TOP, 18559);
+    }
+
+    ~keeper_rig()
+    {
+        ws.reset();   // it refers to the keeper
+        sk.reset();
+        devices.stop();
+        std::filesystem::remove_all(KEEPER_TOP);
+    }
+
+    // What _add_recording_contexts makes for the camera.
+    shared_ptr<r_recording_context> context()
+    {
+        return make_shared<r_recording_context>(sk.get(), camera, KEEPER_TOP, sk_ws(), 0, "TCP", &sk->md_writers());
+    }
+
+    r_ws& sk_ws()
+    {
+        if(!ws)
+            ws = make_unique<r_ws>(KEEPER_TOP, devices, agent, *sk);
+        return *ws;
+    }
+
+    unique_ptr<r_ws> ws;
+};
+
+// The context ends as a reconnect ends it: stopped and destroyed, its writer kept by the keeper.
+void _end(shared_ptr<r_recording_context>& rc)
+{
+    rc->stop();
+    rc.reset();
+}
+}
+
+// A camera's stream reconnecting: the context after it writes on in the same segment and block.
+void test_r_md_writers::test_two_recording_contexts_in_a_row_share_one_segment()
+{
+    int64_t ts = 1764400000000;
+    {
+        keeper_rig rig;
+        for(int run = 0; run < 3; ++run)
+        {
+            auto rc = rig.context();
+            for(int i = 0; i < 5; ++i)
+                rc->write_metadata("yolox_motion_plugin", R"({"n":1})", ts += 1000);
+            _end(rc);
+        }
+        rig.ws.reset();
+        rig.sk.reset();   // the keeper going: its writers close, the segment is finalized
+
+        RTF_ASSERT_EQUAL(_segments(rig.rec), 1);
+        RTF_ASSERT_EQUAL(_blocks_used(rig.rec), 1);
+        RTF_ASSERT_EQUAL(r_md_storage_file_reader(rig.rec).query_all(0, ts + 1).size(), (size_t)15);
+    }
+}
+
+// Removing a camera with its files: unassigned, then is_recording() (recording_now()) asked until it says false, then
+// the files deleted. Its stream is down, so the keeper has no context for it, only its writer.
+void test_r_md_writers::test_removing_a_camera_whose_stream_is_down_closes_its_writer_first()
+{
+    keeper_rig rig;
+    auto rc = rig.context();
+    rc->write_metadata("yolox_motion_plugin", R"({"n":1})", 1764400000000);
+    auto held = rc;            // a context still being torn down holds the writer a while
+    _end(rc);
+
+    // Still assigned with its stream down: not recording, and its writer is kept for the reconnect.
+    RTF_ASSERT(!rig.sk->recording_now(CAM_ID));
+    RTF_ASSERT(rig.sk->md_writers().open(CAM_ID));
+
+    rig.devices.unassign_camera(rig.camera);
+
+    // Unassigned: let go of, but still open in the context being torn down, so still recording.
+    RTF_ASSERT(rig.sk->recording_now(CAM_ID));
+    held->stop();
+    held.reset();
+
+    // Now closed: not recording, and its files may go.
+    RTF_ASSERT(!rig.sk->recording_now(CAM_ID));
+    RTF_ASSERT(!rig.sk->md_writers().open(CAM_ID));
+    _remove(rig.rec);
+
+    // Nothing writes them again: no index comes back once the keeper is gone.
+    rig.ws.reset();
+    rig.sk.reset();
+    RTF_ASSERT(!r_fs::file_exists(_index(rig.rec)));
 }

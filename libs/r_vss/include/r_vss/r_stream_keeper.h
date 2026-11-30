@@ -261,6 +261,11 @@ public:
 
 
     R_API bool is_recording(const std::string& id);
+    // What is_recording() answers, on the caller's thread: a stream up, or (for a camera no longer assigned) its analytics
+    // writer still open, which this lets go of. is_recording() asks it on the keeper's thread.
+    R_API bool recording_now(const std::string& id);
+    // Each camera's analytics writer (r_md_writers): what its recording contexts write through.
+    R_API r_md_writers& md_writers() { return _md_writers; }
 
     // Camera-reported event spans since since_ms (ONVIF, shadow mode); empty
     // for a camera that isn't recording or has no subscription.

@@ -11,6 +11,8 @@ public:
       TEST(test_r_md_writers::test_a_released_writer_is_open_until_its_last_holder_lets_go);
       TEST(test_r_md_writers::test_writes_from_many_threads_are_all_kept);
       TEST(test_r_md_writers::test_the_keeper_lends_its_writers_and_lets_them_go);
+      TEST(test_r_md_writers::test_two_recording_contexts_in_a_row_share_one_segment);
+      TEST(test_r_md_writers::test_removing_a_camera_whose_stream_is_down_closes_its_writer_first);
     RTF_FIXTURE_END();
 
     virtual ~test_r_md_writers() throw() {}
@@ -25,4 +27,6 @@ public:
     void test_a_released_writer_is_open_until_its_last_holder_lets_go();
     void test_writes_from_many_threads_are_all_kept();
     void test_the_keeper_lends_its_writers_and_lets_them_go();
+    void test_two_recording_contexts_in_a_row_share_one_segment();
+    void test_removing_a_camera_whose_stream_is_down_closes_its_writer_first();
 };

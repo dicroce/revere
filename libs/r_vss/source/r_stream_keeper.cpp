@@ -1277,6 +1277,30 @@ bool r_stream_keeper::is_recording(const string& id)
     return _cmd_q.post(cmd).get().is_recording;
 }
 
+bool r_stream_keeper::recording_now(const string& id)
+{
+    bool recording;
+    {
+        std::lock_guard<std::mutex> lock(_streams_mutex);
+        recording = _streams.find(id) != _streams.end();
+    }
+    // A camera no longer assigned, whose stream was down, may still have its analytics writer: this can be answered
+    // before the pass that lets it go (release_except). Its files are deleted once this says false (removing a camera
+    // with its files), so it is let go here, and until the last holder (a context still being torn down) closes it, the
+    // camera still counts as recording.
+    if(!recording && _md_writers.open(id))
+    {
+        auto camera = _devices.get_camera_by_id(id);
+        const bool assigned = !camera.is_null() && camera.value().state == "assigned";
+        if(!assigned)
+        {
+            _md_writers.release(id);
+            recording = _md_writers.open(id);
+        }
+    }
+    return recording;
+}
+
 std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_nullable<r_pipeline::r_encoding> video_encoding, r_nullable<r_pipeline::r_encoding> audio_encoding)
 {
     auto factory = gst_rtsp_media_factory_new();
@@ -1997,24 +2021,7 @@ void r_stream_keeper::_entry_point()
                 if(cmd.first.cmd == R_SK_IS_RECORDING)
                 {
                     r_stream_keeper_result result;
-                    {
-                        std::lock_guard<std::mutex> lock(_streams_mutex);
-                        result.is_recording = _streams.find(cmd.first.id) != _streams.end();
-                    }
-                    // A camera no longer assigned, whose stream was down, may still have its analytics writer: this can
-                    // be answered before the pass that lets it go (release_except). Its files are deleted once this
-                    // says false (removing a camera with its files), so it is let go here, and until the last holder
-                    // (a context still being torn down) closes it, the camera still counts as recording.
-                    if(!result.is_recording && _md_writers.open(cmd.first.id))
-                    {
-                        auto camera = _devices.get_camera_by_id(cmd.first.id);
-                        const bool assigned = !camera.is_null() && camera.value().state == "assigned";
-                        if(!assigned)
-                        {
-                            _md_writers.release(cmd.first.id);
-                            result.is_recording = _md_writers.open(cmd.first.id);
-                        }
-                    }
+                    result.is_recording = recording_now(cmd.first.id);
                     cmd.second.set_value(result);
                 }
                 else if(cmd.first.cmd == R_SK_STOP)
