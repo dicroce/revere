@@ -245,6 +245,8 @@ struct revere_ui_state
     // marked, restart_requested has the main loop restart revere, which deletes it.
     std::string plugin_to_uninstall;
     std::string plugin_to_uninstall_label;
+    // The Plugins window's Settings: the plugin whose settings to open in its pane, taken by the main loop.
+    std::string open_plugin_settings;
     bool restart_requested {false};
     std::string uninstall_error;
 
@@ -1692,7 +1694,7 @@ void configure_camera_setup_wizard(
                 GImGui,
                 "Plugins",
                 stream_keeper.plugin_store().status(),
-                false,   // a plugin's settings open from here once that view exists
+                true,    // Settings opens the plugin's settings in its pane
                 stream_keeper.can_restart(),
                 last_error,
                 [&](const r_vss::r_store_entry& e, revere::store_action action){
@@ -1714,7 +1716,14 @@ void configure_camera_setup_wizard(
                             break;
                         case revere::store_action::open_site: revere::open_url_in_browser(e.entry.url); break;
                         case revere::store_action::view_terms: revere::open_url_in_browser(e.entry.terms_url); break;
-                        case revere::store_action::settings: break;
+                        case revere::store_action::settings:
+                        {
+                            // The loaded plugin is named by its file without the extension (r_plugin_store.cpp).
+                            auto stem = std::filesystem::u8path(e.entry.file).stem().u8string();
+                            ui_state.open_plugin_settings = std::string(stem.begin(), stem.end());
+                            camera_setup_wizard.cancel();
+                            break;
+                        }
                     }
                     if(!ok)
                     {
@@ -3363,6 +3372,10 @@ int main(int argc, char** argv)
     main_window_actions.select_plugin = [&](){
         ui_state.reset_selection();
     };
+    // A plugin's settings changed in its pane: from this recorder, so its recorder-only settings may be changed.
+    main_window_actions.change_plugin_setup = [&](const std::string& name, const std::string& change){
+        return streamKeeper.change_system_plugin_setup(name, change);
+    };
     main_window_actions.record = [&](int i){
         ui_state.discovered_selected_item = i;
         ui_state.recording_selected_item = -1;
@@ -4399,6 +4412,12 @@ int main(int argc, char** argv)
                 main_status.set_value(string("Revere running"));
         }
 
+        if(!ui_state.open_plugin_settings.empty())
+        {
+            main_window_actions.select_plugin();
+            revere::open_plugin_settings(main_window_state, ui_state.open_plugin_settings);
+            ui_state.open_plugin_settings.clear();
+        }
         std::vector<revere::plugin_view> plugin_views;
         for(const auto& plugin_name : ui_state.loaded_system_plugins)
         {
@@ -4408,6 +4427,9 @@ int main(int argc, char** argv)
             pv.can_uninstall = streamKeeper.can_uninstall_system_plugin(plugin_name);
             revere::parse_plugin_status(streamKeeper.get_system_plugin_status(plugin_name), pv);
             pv.status_message = streamKeeper.get_system_plugin_status_message(plugin_name);
+            // Its settings only while its pane shows them: they're read again each frame, as its status is.
+            if(main_window_state.selected_plugin == plugin_name)
+                pv.setup = streamKeeper.get_system_plugin_setup(plugin_name);
             plugin_views.push_back(std::move(pv));
         }
 

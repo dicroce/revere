@@ -15,6 +15,8 @@
 #include "r_ui_utils/text_selection.h"
 #include "r_utils/r_qr_code.h"
 #include "r_utils/3rdparty/json/json.h"
+#include "r_vss/r_system_plugin_host.h"
+#include "plugin_setup_ui.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -44,6 +46,7 @@ struct plugin_view
     std::string status_label;
     ImVec4 status_color {r_ui_utils::theme::status_neutral_dot};
     std::string status_message; // JSON from system_plugin_get_status_message, may be empty
+    std::string setup;          // its setup and state (get_plugin_setup), for its settings; empty if it has none, or isn't shown
 };
 
 // A plugin's status colour as one of revere's status colours, so a plugin's
@@ -127,6 +130,7 @@ struct main_window_state
     r_ui_utils::text_selection log_selection;
     bool log_dragging {false};
     std::string selected_plugin;    // empty unless a plugin row is selected
+    plugin_setup_ui setup_ui;       // the selected plugin's settings: what's being typed, and what each change came to
     // The selected camera's detail pane shows its properties for editing (actions.draw_properties) instead of its
     // summary.
     bool properties_open {false};
@@ -172,6 +176,8 @@ struct main_window_actions
     std::function<void(const std::string&, bool)> set_plugin_enabled;
     std::function<void(const std::string&, const std::string&)> uninstall_plugin;   // plugin name, display name; asks first, then revere restarts
     std::function<void(const std::string&, const std::string&)> run_plugin_action;   // plugin name, action id
+    // A change to a plugin's setup from this recorder (r_system_plugin_host::change_plugin_setup): plugin name, change.
+    std::function<r_vss::r_plugin_setup_result(const std::string&, const std::string&)> change_plugin_setup;
     std::function<void(const std::string&)> open_url;
     std::function<void()> add_rtsp_camera;
     std::function<void(const std::string&)> dismiss_notice;  // "Don't show again" on a toast
@@ -1700,6 +1706,11 @@ inline void main_window_view_menu(main_window_state& state)
     pop_menu_bar_style();
 }
 
+} // namespace revere
+#include "plugin_setup_pane.h"
+namespace revere
+{
+
 inline void main_window(
     uint16_t client_top,
     uint16_t window_width,
@@ -2060,6 +2071,15 @@ inline void main_window(
             plugin_status_lines(p.status_message, actions.open_url,
                                 [&](const std::string& action) { if(actions.run_plugin_action) actions.run_plugin_action(p.name, action); },
                                 fonts);
+            // Its settings, from its setup declaration, for each of revere's cameras where they're a camera's.
+            if(!p.setup.empty())
+            {
+                std::vector<std::pair<std::string, std::string>> cameras;
+                for(const auto& c : recording)
+                    if(!c.camera_id.empty())
+                        cameras.emplace_back(c.camera_id, c.label);
+                plugin_setup_pane(p.name, p.enabled, p.setup, cameras, state.setup_ui, actions.change_plugin_setup, fonts);
+            }
             ImGui::PopID();
             ImGui::PopFont();
         }
