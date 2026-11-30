@@ -2,6 +2,7 @@
 #ifndef __r_vss_r_stream_keeper_h
 #define __r_vss_r_stream_keeper_h
 
+#include "r_vss/r_md_writers.h"
 #include "r_vss/r_restream_track.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_vss/r_motion_event_plugin_host.h"
@@ -579,6 +580,9 @@ private:
     std::map<std::string, r_rtsp_transport> _rtsp_transports;
     // Per camera: how soon a stream that died may start again (r_restart_backoff).
     std::map<std::string, r_restart_backoff> _restart_backoffs;
+    // Each camera's analytics writer, kept across its stream's reconnects so a reconnect doesn't take a fresh block of
+    // the analytics ring (r_md_writers). Released whenever a camera stops for anything else.
+    r_md_writers _md_writers;
     // Set as stop() begins: the cameras are stopped first, and none is reaped or started again after.
     std::atomic<bool> _stopping {false};
     reconnect_log _reconnects;

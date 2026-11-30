@@ -142,7 +142,7 @@ string r_vss::recording_source_name_prefix(const r_camera& camera)
     return name + "_";
 }
 
-r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& camera, const string& top_dir, r_ws& ws, uint32_t sim_mttf_seconds, const string& rtsp_protocols) :
+r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& camera, const string& top_dir, r_ws& ws, uint32_t sim_mttf_seconds, const string& rtsp_protocols, r_md_writers* md_writers) :
     _sk(sk),
     _camera(camera),
     _top_dir(top_dir),
@@ -174,12 +174,12 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
     // of a typical stream; past that, writes wait for the disk as before.
     _storage_file.start_async_writes(STORAGE_WRITE_QUEUE_BYTES);
 
-    // Only create metadata storage if motion detection is enabled
+    // Only create metadata storage if motion detection is enabled. The camera's one writer when the keeper keeps it, so
+    // a reconnect goes on in the segment it had open instead of taking a fresh block of the ring (r_md_writers).
     if(!_camera.do_motion_detection.is_null() && _camera.do_motion_detection.value())
     {
-        _md_storage_file = make_unique<r_md_storage_file>(
-            _get_storage_path(camera.record_file_path.value(), top_dir)
-        );
+        auto path = _get_storage_path(camera.record_file_path.value(), top_dir);
+        _md_storage_file = md_writers ? md_writers->get(camera.id, path) : make_shared<r_md_storage_file>(path);
     }
 
     vector<r_arg> arguments;

@@ -6,6 +6,7 @@
 #include <string>
 #include <memory>
 #include <map>
+#include <mutex>
 
 namespace r_storage
 {
@@ -30,6 +31,8 @@ public:
     // stream_tag: identifies the metadata stream (e.g., "person_metadata", "vehicle_metadata")
     // json_data: JSON-formatted metadata
     // timestamp_ms: milliseconds since epoch
+    // Safe from any thread: a camera's one writer outlives its stream's reconnects (r_vss::r_md_writers), so the
+    // plugins, the detection pass and the camera's own events may all write through it at once.
     R_API void write_metadata(const std::string& stream_tag, const std::string& json_data, int64_t timestamp_ms);
 
     // Pre-allocate storage space
@@ -43,6 +46,7 @@ private:
     std::unique_ptr<nanots_writer> _writer;
     std::map<std::string, std::unique_ptr<write_context>> _write_contexts;
     std::map<std::string, int64_t> _last_ts; // per-stream monotonicity clamp
+    std::mutex _lock; // the writer, its contexts and _last_ts
 };
 
 }

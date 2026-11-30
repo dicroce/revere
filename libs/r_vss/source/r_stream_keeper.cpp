@@ -267,6 +267,7 @@ r_stream_keeper::~r_stream_keeper() noexcept
     {
         std::lock_guard<std::mutex> lock(_streams_mutex);
         _streams.clear();
+        _md_writers.clear();
     }
     // Every subscription ends, and is waited for, while what its transitions reach is still here.
     _camera_events.clear();
@@ -511,6 +512,7 @@ bool r_stream_keeper::stop()
         for(auto& s : _streams)
             _teardowns.push(s.first, _display_name(s.second->camera()), s.second);
         _streams.clear();
+        _md_writers.clear();
     }
     R_LOG_INFO("Waiting for camera teardowns...");
     if(!_teardowns.finish(std::chrono::seconds(TEARDOWN_FINISH_S)))
@@ -1971,6 +1973,9 @@ void r_stream_keeper::_entry_point()
                     assigned_ids.insert(c.id);
                 // A camera no longer assigned has no subscription, whether or not its stream was up.
                 _reap_events(_camera_events.drop_except(assigned_ids));
+                // Nor an analytics writer: one whose stream was down when it was forgotten would otherwise hold its
+                // .mdnts open (r_md_writers).
+                _md_writers.release_except(assigned_ids);
                 // Doorbells that send rings by email: the mail listener runs while there are any.
                 if(!_stopping)
                     _tend_mail_rings(assigned);
@@ -2054,6 +2059,10 @@ void r_stream_keeper::_entry_point()
                     _substreams.erase(cmd.first.id);
                     _frame_feeds.substream_fresh(cmd.first.id, false);
                     _forget_substream_key_frame(cmd.first.id);
+
+                    // Its analytics writer goes with the context below, before the ack, like the context's own files:
+                    // the caller may move or delete the .mdnts next.
+                    _md_writers.release(cmd.first.id);
 
                     if(rc)
                     {
@@ -2298,7 +2307,7 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
             // stand in for main's, and main is not opened.
             const bool sub_away = _sub_record_governor.away(camera.id, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
             const bool from_sub = recording_from_sub(camera, substreams_enabled(), sub_away);
-            _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, substreams_enabled(), sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols);
+            _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, substreams_enabled(), sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols, &_md_writers);
             _recording_from_sub[camera.id] = from_sub;
             if(from_sub)
                 R_LOG_INFO("Camera %s records from its smaller stream", camera.id.c_str());
@@ -2548,6 +2557,8 @@ vector<shared_ptr<r_recording_context>> r_stream_keeper::_remove_recording_conte
             removed.push_back(_streams[camera.id]);
             _streams.erase(camera.id);
             _frame_feeds.close_camera(camera.id);
+            // Changed or gone, not a reconnect: a new writer when it starts again, maybe for a different file.
+            _md_writers.release(camera.id);
         }
     }
     return removed;
