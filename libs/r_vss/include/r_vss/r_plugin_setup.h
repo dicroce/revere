@@ -142,8 +142,8 @@ struct r_plugin_setup
     bool status_summary {false};
     std::string json;               // the "setup" object as the manifest has it, compact, for screens to draw
 
-    const r_setup_setting* find_setting(const std::string& id) const;
-    const r_setup_action* find_action(const std::string& id) const;
+    R_API const r_setup_setting* find_setting(const std::string& id) const;
+    R_API const r_setup_action* find_action(const std::string& id) const;
 };
 
 // The manifest's "setup_api" (a "<major>.<minor>" string) and "setup" (an object). Throws
@@ -176,7 +176,7 @@ struct r_setup_change
     std::string message;    // when ok: what the plugin's system_plugin_action is given, the change written again
                             // with only the keys above
     // What a log may say of it: the kind, the id, the camera, the item and the fields' ids. Never a value.
-    std::string log_text() const;
+    R_API std::string log_text() const;
 };
 
 // Whether a change may go to the plugin: it parses, is under R_SETUP_MAX_CHANGE_BYTES, has only the keys
