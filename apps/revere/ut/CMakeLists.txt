@@ -16,6 +16,8 @@ add_executable(
     ../source/tray_fetch.cpp
     include/test_plugin_status_line.h
     source/test_plugin_status_line.cpp
+    include/test_plugin_setup_pane.h
+    source/test_plugin_setup_pane.cpp
     ../source/tray_status.cpp
     ../source/browser_url.cpp
     include/test_cloud_download.h
