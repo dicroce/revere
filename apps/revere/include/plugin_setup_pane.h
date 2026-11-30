@@ -185,7 +185,7 @@ inline void mark(plugin_setup_ui& ui, const std::string& key, const std::string&
 }
 
 // "This recorder only", small and quiet in a thin box, after a name or a button: boxed so that it reads as a tag and
-// not as more of the words beside it.
+// not as more of the words beside it, and fainter than the buttons' outlines so that it doesn't read as one of them.
 inline void recorder_only_tag()
 {
     ImGui::SameLine();
@@ -194,7 +194,7 @@ inline void recorder_only_tag()
     ImGui::TextUnformatted("  This recorder only  ");
     ImGui::PopStyleColor();
     auto a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-    ImGui::GetWindowDrawList()->AddRect(ImVec2(a.x, a.y - 1.0f), ImVec2(b.x, b.y + 1.0f), ImGui::GetColorU32(r_ui_utils::theme::border_default), 3.0f);
+    ImGui::GetWindowDrawList()->AddRect(ImVec2(a.x, a.y - 1.0f), ImVec2(b.x, b.y + 1.0f), ImGui::GetColorU32(r_ui_utils::theme::border_subtle), ImGui::GetStyle().FrameRounding);
     if(ImGui::IsItemHovered())
         ImGui::SetTooltip("Changed on this recorder only, never from the Revere app");
 }
@@ -206,7 +206,7 @@ inline bool outlined_button(main_window_detail::flow_row& row, const char* label
     const bool pressed = main_window_detail::flow_button(row, label, kind);
     const bool danger = kind == main_window_detail::button_kind::ghost_destructive;
     ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
-                                        ImGui::GetColorU32(danger ? with_alpha(status_danger_text, 0.45f) : border_default), ImGui::GetStyle().FrameRounding);
+                                        ImGui::GetColorU32(danger ? with_alpha(status_danger_text, 0.3f) : border_default), ImGui::GetStyle().FrameRounding);
     return pressed;
 }
 
@@ -287,9 +287,10 @@ inline bool setup_send(plugin_setup_ui& ui, const setup_change_fn& change, const
     return false;
 }
 
-// A pattern that is one set of characters, repeated ("[a-z0-9/]*"), in plain words: "lower-case letters, digits and /".
-// Empty for any other pattern. The web page words it the same way (patternWords in pluginSetup.js).
-inline std::string setup_pattern_words(const std::string& pattern)
+// A pattern that is one set of characters, repeated ("[a-z0-9/]{1,32}"), as what to type: "Use only lower-case
+// letters, digits and /. It has to be 1 to 32 characters long." Empty for any other pattern, which is then shown as it
+// is. The web page words it the same way (patternHint in pluginSetup.js).
+inline std::string setup_pattern_hint(const std::string& pattern)
 {
     std::string p = pattern;
     if(!p.empty() && p.front() == '^')
@@ -303,22 +304,28 @@ inline std::string setup_pattern_words(const std::string& pattern)
     const std::string count = p.substr(close + 1);
     if(set.find_first_of("\\^[") != std::string::npos)
         return std::string();
+    // Plain ASCII only: anything else is more than one byte, and isn't one character here.
+    for(unsigned char c : set)
+        if(c < 0x20 || c > 0x7e)
+            return std::string();
     // How many of them: nothing, "*", "+", or "{n}", "{n,}", "{n,m}".
+    bool counted = false, open_ended = false;
+    unsigned long least = 0, most = 0;
     if(!count.empty() && count != "*" && count != "+")
     {
         if(count.size() < 3 || count.front() != '{' || count.back() != '}')
             return std::string();
-        bool digits = false, comma = false;
-        for(size_t i = 1; i + 1 < count.size(); ++i)
-        {
-            if(isdigit((unsigned char)count[i]))
-                digits = digits || !comma;
-            else if(count[i] == ',' && digits && !comma)
-                comma = true;
-            else
-                return std::string();
-        }
-        if(!digits)
+        const std::string in = count.substr(1, count.size() - 2);
+        const auto comma = in.find(',');
+        const std::string a = in.substr(0, comma), b = comma == std::string::npos ? std::string() : in.substr(comma + 1);
+        auto digits = [](const std::string& t) { return t.size() <= 6 && t.find_first_not_of("0123456789") == std::string::npos; };
+        if(a.empty() || !digits(a) || !digits(b))
+            return std::string();
+        counted = true;
+        least = std::stoul(a);
+        open_ended = comma != std::string::npos && b.empty();
+        most = comma == std::string::npos ? least : open_ended ? 0 : std::stoul(b);
+        if(!open_ended && (most < least || most == 0))
             return std::string();
     }
     std::vector<std::string> names;
@@ -342,22 +349,34 @@ inline std::string setup_pattern_words(const std::string& pattern)
     for(size_t i = 1; i + 1 < set.size(); ++i)
         if(set[i] == '-')
             return std::string();
+    // The ones that would read as the sentence's own punctuation are named.
     for(char c : set)
-        names.push_back(c == ' ' ? std::string("spaces") : std::string(1, c));
-    std::string words;
+        names.push_back(c == ' ' ? std::string("spaces") : c == '.' ? std::string("dots") : c == ',' ? std::string("commas") : std::string(1, c));
+    std::string hint = "Use only ";
     for(size_t i = 0; i < names.size(); ++i)
-        words += (i == 0 ? "" : i + 1 == names.size() ? " and " : ", ") + names[i];
-    return words;
+        hint += (i == 0 ? "" : i + 1 == names.size() ? " and " : ", ") + names[i];
+    hint += ".";
+    // How many, when the pattern counts them: without it "Use only digits." wouldn't help someone who typed three of four.
+    auto chars = [](unsigned long n) { return std::to_string(n) + (n == 1 ? " character" : " characters"); };
+    if(counted && open_ended)
+        hint += least > 0 ? " It has to be at least " + chars(least) + " long." : std::string();
+    else if(counted && most == least)
+        hint += " It has to be " + chars(least) + " long.";
+    else if(counted && least == 0)
+        hint += " It has to be at most " + chars(most) + " long.";
+    else if(counted)
+        hint += " It has to be " + std::to_string(least) + " to " + chars(most) + " long.";
+    return hint;
 }
 
-// What to add to a refused typed value, when it has a pattern and no help says what it wants: the characters it may
-// have, in words when the pattern is simple enough to say, else the pattern itself.
+// What to add to a refused typed value, when it has a pattern and no help says what it wants: what it may hold, in
+// words when the pattern is simple enough to say, else the pattern itself.
 inline std::string setup_refusal_hint(const r_vss::r_setup_value& v, const std::string& help)
 {
     if(!help.empty() || v.pattern.empty())
         return std::string();
-    const auto words = setup_pattern_words(v.pattern);
-    return words.empty() ? "It has to match " + v.pattern + "." : "Use only " + words + ".";
+    const auto hint = setup_pattern_hint(v.pattern);
+    return hint.empty() ? "It has to match " + v.pattern + "." : hint;
 }
 
 // The plugin's settings: its own, then each camera's. cameras: revere's, [(id, name)].

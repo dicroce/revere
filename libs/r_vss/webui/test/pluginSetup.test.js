@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   setupModel, currentValue, optionsFor, controlValue, valueProblem, setChange, actionChange, addChange, editChange,
-  removeChange, groupItems, changedFields, refusalText, refusalHint, shownValue, dropSentDrafts, patternWords,
+  removeChange, groupItems, changedFields, refusalText, refusalHint, shownValue, dropSentDrafts, patternHint,
 } from '../src/utils/pluginSetup.js'
 
 const setup = {
@@ -142,13 +142,21 @@ test('a refused typed value says what it has to match, when its help doesn\'t al
 })
 
 test('a pattern that is one set of characters is put in words', () => {
-  assert.equal(patternWords('[a-z/]*'), 'lower-case letters and /')
-  assert.equal(patternWords('^[A-Za-z0-9_-]{1,32}$'), 'letters, digits, _ and -')
-  assert.equal(patternWords('[A-Z0-9 ]+'), 'upper-case letters, digits and spaces')
-  assert.equal(patternWords('[0-9]{4}'), 'digits')
-  // Any other pattern isn't worded: another range, a negated set, more than the one set, an escape, no set at all.
-  for (const p of ['[a-f0-9]+', '[^a-z]*', '[a-z]+@[a-z]+', '[a-z\\d]*', '[a-z]{,3}', '[]', '(a|b)*', '', undefined]) {
-    assert.equal(patternWords(p), '', String(p))
+  assert.equal(patternHint('[a-z/]*'), 'Use only lower-case letters and /.')
+  assert.equal(patternHint('[A-Z0-9 ]+'), 'Use only upper-case letters, digits and spaces.')
+  // Characters that would read as the sentence's own punctuation are named.
+  assert.equal(patternHint('[a-z.,]*'), 'Use only lower-case letters, dots and commas.')
+  // A counted pattern says how many too: "Use only digits." alone wouldn't help someone who typed three of four.
+  assert.equal(patternHint('[0-9]{4}'), 'Use only digits. It has to be 4 characters long.')
+  assert.equal(patternHint('^[A-Za-z0-9_-]{1,32}$'), 'Use only letters, digits, _ and -. It has to be 1 to 32 characters long.')
+  assert.equal(patternHint('[a-z]{2,}'), 'Use only lower-case letters. It has to be at least 2 characters long.')
+  assert.equal(patternHint('[a-z]{0,8}'), 'Use only lower-case letters. It has to be at most 8 characters long.')
+  assert.equal(patternHint('[a-z]{1}'), 'Use only lower-case letters. It has to be 1 character long.')
+  assert.equal(patternHint('[a-z]{0,}'), 'Use only lower-case letters.')
+  // Any other pattern isn't worded: another range, a negated set, more than the one set, an escape, no set at all, a
+  // count that makes no sense, a character outside plain ASCII.
+  for (const p of ['[a-f0-9]+', '[^a-z]*', '[a-z]+@[a-z]+', '[a-z\\d]*', '[a-z]{,3}', '[a-z]{3,1}', '[a-z]{0}', '[a-z\u00e9]*', '[]', '(a|b)*', '', undefined]) {
+    assert.equal(patternHint(p), '', String(p))
   }
 })
 
