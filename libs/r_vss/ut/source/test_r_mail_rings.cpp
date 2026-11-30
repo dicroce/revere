@@ -807,7 +807,7 @@ void test_r_mail_rings::test_the_login_is_made_once_when_asked_at_once()
 {
     // Setup and the listener asking for the login at the same moment, on a fresh box: one login, the same for all.
     auto dir = (filesystem::temp_directory_path() / ("mail_login_race_" + to_string((long long)chrono::steady_clock::now().time_since_epoch().count()))).string();
-    auto path = dir + "/login";
+    auto path = (filesystem::path(dir) / "login").string();
     for (int round = 0; round < 20; ++round)
     {
         filesystem::remove_all(dir);
