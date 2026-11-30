@@ -266,6 +266,12 @@ public:
     R_API bool recording_now(const std::string& id);
     // Each camera's analytics writer (r_md_writers): what its recording contexts write through.
     R_API r_md_writers& md_writers() { return _md_writers; }
+    // The reconnect step of the keeper's pass, over `streams` (its own, with _streams_mutex held): each stream that died,
+    // or fell too far behind live, is taken out into `doomed`, to be started again on a later pass. A reconnect keeps the
+    // camera's analytics writer (r_md_writers). Cameras whose substream should be given up go in substreams_to_give_up.
+    R_API void reap_reconnects(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, int64_t now_steady_ms,
+                               std::vector<std::shared_ptr<r_recording_context>>& doomed,
+                               std::vector<std::string>& substreams_to_give_up);
 
     // Camera-reported event spans since since_ms (ONVIF, shadow mode); empty
     // for a camera that isn't recording or has no subscription.

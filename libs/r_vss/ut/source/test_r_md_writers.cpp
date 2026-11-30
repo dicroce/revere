@@ -363,3 +363,34 @@ void test_r_md_writers::test_removing_a_camera_whose_stream_is_down_closes_its_w
     rig.sk.reset();
     RTF_ASSERT(!r_fs::file_exists(_index(rig.rec)));
 }
+
+// The restart this is for: the keeper's pass finds the camera's stream dead and takes it out to start again
+// (reap_reconnects). The camera's writer stays, and the next context writes on in the same segment and block.
+void test_r_md_writers::test_a_dead_stream_reconnect_keeps_the_writer()
+{
+    int64_t ts = 1764400000000;
+    keeper_rig rig;
+    for(int run = 0; run < 3; ++run)
+    {
+        std::map<std::string, shared_ptr<r_recording_context>> streams;
+        streams[CAM_ID] = rig.context();
+        for(int i = 0; i < 5; ++i)
+            streams[CAM_ID]->write_metadata("yolox_motion_plugin", R"({"n":1})", ts += 1000);
+
+        streams[CAM_ID]->drop();   // dead: the pass reaps it
+        vector<shared_ptr<r_recording_context>> doomed;
+        vector<string> give_up;
+        rig.sk->reap_reconnects(streams, 0, doomed, give_up);
+        RTF_ASSERT(streams.empty());
+        RTF_ASSERT_EQUAL(doomed.size(), (size_t)1);
+        RTF_ASSERT(rig.sk->md_writers().open(CAM_ID));
+        for(auto& rc : doomed)
+            _end(rc);
+    }
+    rig.ws.reset();
+    rig.sk.reset();
+
+    RTF_ASSERT_EQUAL(_segments(rig.rec), 1);
+    RTF_ASSERT_EQUAL(_blocks_used(rig.rec), 1);
+    RTF_ASSERT_EQUAL(r_md_storage_file_reader(rig.rec).query_all(0, ts + 1).size(), (size_t)15);
+}
