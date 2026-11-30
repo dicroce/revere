@@ -27,7 +27,8 @@ void r_md_storage_file::write_metadata(const string& stream_tag, const string& j
     
     if(json_data.empty())
         R_THROW(("JSON data cannot be empty"));
-    
+
+    lock_guard<mutex> g(_lock);
     auto& ctx = _get_or_create_context(stream_tag);
 
     // nanots requires strictly increasing ts per stream. Motion events can

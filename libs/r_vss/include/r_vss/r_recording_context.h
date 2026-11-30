@@ -17,6 +17,7 @@
 #include "r_pipeline/r_stream_info.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_md_storage_file.h"
+#include "r_vss/r_md_writers.h"
 #include "r_utils/r_blocking_q.h"
 #include "r_utils/r_macro.h"
 #include <atomic>
@@ -245,7 +246,9 @@ R_API void live_restream_configure_video_only(r_live_restream_host* sk, GstRTSPM
 class r_recording_context
 {
 public:
-    R_API r_recording_context(r_stream_keeper* sk, const r_disco::r_camera& camera, const std::string& top_dir, r_ws& ws, uint32_t sim_mttf_seconds = 0, const std::string& rtsp_protocols = "TCP");
+    // `md_writers`: where the camera's analytics writer is kept across its reconnects (the stream keeper's); without
+    // one, this context makes its own.
+    R_API r_recording_context(r_stream_keeper* sk, const r_disco::r_camera& camera, const std::string& top_dir, r_ws& ws, uint32_t sim_mttf_seconds = 0, const std::string& rtsp_protocols = "TCP", r_md_writers* md_writers = nullptr);
     R_API r_recording_context(const r_recording_context&) = delete;
     R_API r_recording_context(r_recording_context&&) = delete;
     R_API ~r_recording_context() noexcept;
@@ -344,7 +347,7 @@ private:
     std::string _top_dir;
     r_pipeline::r_gst_source _source;
     r_storage::r_storage_file _storage_file;
-    std::unique_ptr<r_storage::r_md_storage_file> _md_storage_file;
+    std::shared_ptr<r_storage::r_md_storage_file> _md_storage_file;
     r_utils::r_nullable<r_storage::r_storage_write_context> _maybe_video_storage_write_context;
     r_utils::r_nullable<r_storage::r_storage_write_context> _maybe_audio_storage_write_context;
     std::chrono::system_clock::time_point _last_v_time;

@@ -2,6 +2,7 @@
 #ifndef __r_vss_r_stream_keeper_h
 #define __r_vss_r_stream_keeper_h
 
+#include "r_vss/r_md_writers.h"
 #include "r_vss/r_restream_track.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_vss/r_motion_event_plugin_host.h"
@@ -260,6 +261,17 @@ public:
 
 
     R_API bool is_recording(const std::string& id);
+    // What is_recording() answers, on the caller's thread: a stream up, or (for a camera no longer assigned) its analytics
+    // writer still open, which this lets go of. is_recording() asks it on the keeper's thread.
+    R_API bool recording_now(const std::string& id);
+    // Each camera's analytics writer (r_md_writers): what its recording contexts write through.
+    R_API r_md_writers& md_writers() { return _md_writers; }
+    // The reconnect step of the keeper's pass, over `streams` (its own, with _streams_mutex held): each stream that died,
+    // or fell too far behind live, is taken out into `doomed`, to be started again on a later pass. A reconnect keeps the
+    // camera's analytics writer (r_md_writers). Cameras whose substream should be given up go in substreams_to_give_up.
+    R_API void reap_reconnects(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, int64_t now_steady_ms,
+                               std::vector<std::shared_ptr<r_recording_context>>& doomed,
+                               std::vector<std::string>& substreams_to_give_up);
 
     // Camera-reported event spans since since_ms (ONVIF, shadow mode); empty
     // for a camera that isn't recording or has no subscription.
@@ -579,6 +591,9 @@ private:
     std::map<std::string, r_rtsp_transport> _rtsp_transports;
     // Per camera: how soon a stream that died may start again (r_restart_backoff).
     std::map<std::string, r_restart_backoff> _restart_backoffs;
+    // Each camera's analytics writer, kept across its stream's reconnects so a reconnect doesn't take a fresh block of
+    // the analytics ring (r_md_writers). Released whenever a camera stops for anything else.
+    r_md_writers _md_writers;
     // Set as stop() begins: the cameras are stopped first, and none is reaped or started again after.
     std::atomic<bool> _stopping {false};
     reconnect_log _reconnects;

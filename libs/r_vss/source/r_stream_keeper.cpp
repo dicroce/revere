@@ -267,6 +267,7 @@ r_stream_keeper::~r_stream_keeper() noexcept
     {
         std::lock_guard<std::mutex> lock(_streams_mutex);
         _streams.clear();
+        _md_writers.clear();
     }
     // Every subscription ends, and is waited for, while what its transitions reach is still here.
     _camera_events.clear();
@@ -511,6 +512,7 @@ bool r_stream_keeper::stop()
         for(auto& s : _streams)
             _teardowns.push(s.first, _display_name(s.second->camera()), s.second);
         _streams.clear();
+        _md_writers.clear();
     }
     R_LOG_INFO("Waiting for camera teardowns...");
     if(!_teardowns.finish(std::chrono::seconds(TEARDOWN_FINISH_S)))
@@ -1275,6 +1277,84 @@ bool r_stream_keeper::is_recording(const string& id)
     return _cmd_q.post(cmd).get().is_recording;
 }
 
+void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, int64_t now_steady_ms,
+                                      std::vector<std::shared_ptr<r_recording_context>>& doomed,
+                                      std::vector<std::string>& substreams_to_give_up)
+{
+    for(auto it = streams.begin(); !_stopping && it != streams.end();)
+    {
+        if(it->second->dead())
+        {
+            R_LOG_WARNING("Dead stream detected, removing: %s", it->first.c_str());
+            // Only an attempt over the transport the fallback
+            // chose counts: a camera set to UDP never uses it,
+            // and one bounced after a settings change starts over.
+            auto& transport = _rtsp_transports[it->first];
+            auto was = transport.protocols();
+            if(it->second->rtsp_protocols() == was &&
+               transport.attempt_ended(it->second->answered(), it->second->receiving_video()))
+                R_LOG_WARNING("Camera %s answered but sent no video over RTSP/%s; retrying over %s",
+                              it->first.c_str(), was.c_str(), transport.protocols().c_str());
+            // One that never sent a frame, or keeps streaming for only seconds, waits before the
+            // next try, longer each time.
+            auto& backoff = _restart_backoffs[it->first];
+            auto streamed_for = it->second->streamed_for();
+            backoff.ended(it->second->receiving_video(), it->second->answered(), streamed_for, std::chrono::steady_clock::now(), it->second->camera().stream_config_hash);
+            if(backoff.wait().count() > 0 && it->second->receiving_video())
+                R_LOG_WARNING("Camera %s streamed for only %d s (%d short sessions in a row); trying again in %d s",
+                              it->first.c_str(), (int)(streamed_for.count() / 1000), backoff.short_sessions(),
+                              (int)backoff.wait().count());
+            else if(backoff.wait().count() > 0)
+                R_LOG_WARNING("Camera %s sent no video (%d in a row, %s); trying again in %d s",
+                              it->first.c_str(), backoff.failures(),
+                              it->second->answered() ? "it answered" : "it didn't answer",
+                              (int)backoff.wait().count());
+            // The next pass starts it again: a reconnect.
+            _reconnects.record(it->first);
+            _frame_feeds.camera_restarted(it->first);
+            if(_substream_governor.main_dropped(it->first, now_steady_ms, it->second->video_age_ms()))
+                substreams_to_give_up.push_back(it->first);
+            doomed.push_back(it->second);
+            it = streams.erase(it);
+        }
+        else if(_lag_reconnect(it->first, *it->second))
+        {
+            _reconnects.record(it->first);
+            _frame_feeds.camera_restarted(it->first);
+            if(_substream_governor.main_dropped(it->first, now_steady_ms, it->second->video_age_ms()))
+                substreams_to_give_up.push_back(it->first);
+            doomed.push_back(it->second);
+            it = streams.erase(it);
+        }
+        else
+            ++it;
+    }
+}
+
+bool r_stream_keeper::recording_now(const string& id)
+{
+    bool recording;
+    {
+        std::lock_guard<std::mutex> lock(_streams_mutex);
+        recording = _streams.find(id) != _streams.end();
+    }
+    // A camera no longer assigned, whose stream was down, may still have its analytics writer: this can be answered
+    // before the pass that lets it go (release_except). Its files are deleted once this says false (removing a camera
+    // with its files), so it is let go here, and until the last holder (a context still being torn down) closes it, the
+    // camera still counts as recording.
+    if(!recording && _md_writers.open(id))
+    {
+        auto camera = _devices.get_camera_by_id(id);
+        const bool assigned = !camera.is_null() && camera.value().state == "assigned";
+        if(!assigned)
+        {
+            _md_writers.release(id);
+            recording = _md_writers.open(id);
+        }
+    }
+    return recording;
+}
+
 std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_nullable<r_pipeline::r_encoding> video_encoding, r_nullable<r_pipeline::r_encoding> audio_encoding)
 {
     auto factory = gst_rtsp_media_factory_new();
@@ -1848,54 +1928,7 @@ void r_stream_keeper::_entry_point()
                 {
                     std::lock_guard<std::mutex> lock(_streams_mutex);
 
-                    for(auto it = _streams.begin(); !_stopping && it != _streams.end();)
-                    {
-                        if(it->second->dead())
-                        {
-                            R_LOG_WARNING("Dead stream detected, removing: %s", it->first.c_str());
-                            // Only an attempt over the transport the fallback
-                            // chose counts: a camera set to UDP never uses it,
-                            // and one bounced after a settings change starts over.
-                            auto& transport = _rtsp_transports[it->first];
-                            auto was = transport.protocols();
-                            if(it->second->rtsp_protocols() == was &&
-                               transport.attempt_ended(it->second->answered(), it->second->receiving_video()))
-                                R_LOG_WARNING("Camera %s answered but sent no video over RTSP/%s; retrying over %s",
-                                              it->first.c_str(), was.c_str(), transport.protocols().c_str());
-                            // One that never sent a frame, or keeps streaming for only seconds, waits before the
-                            // next try, longer each time.
-                            auto& backoff = _restart_backoffs[it->first];
-                            auto streamed_for = it->second->streamed_for();
-                            backoff.ended(it->second->receiving_video(), it->second->answered(), streamed_for, std::chrono::steady_clock::now(), it->second->camera().stream_config_hash);
-                            if(backoff.wait().count() > 0 && it->second->receiving_video())
-                                R_LOG_WARNING("Camera %s streamed for only %d s (%d short sessions in a row); trying again in %d s",
-                                              it->first.c_str(), (int)(streamed_for.count() / 1000), backoff.short_sessions(),
-                                              (int)backoff.wait().count());
-                            else if(backoff.wait().count() > 0)
-                                R_LOG_WARNING("Camera %s sent no video (%d in a row, %s); trying again in %d s",
-                                              it->first.c_str(), backoff.failures(),
-                                              it->second->answered() ? "it answered" : "it didn't answer",
-                                              (int)backoff.wait().count());
-                            // The next pass starts it again: a reconnect.
-                            _reconnects.record(it->first);
-                            _frame_feeds.camera_restarted(it->first);
-                            if(_substream_governor.main_dropped(it->first, now_steady_ms, it->second->video_age_ms()))
-                                substreams_to_give_up.push_back(it->first);
-                            doomed.push_back(it->second);
-                            it = _streams.erase(it);
-                        }
-                        else if(_lag_reconnect(it->first, *it->second))
-                        {
-                            _reconnects.record(it->first);
-                            _frame_feeds.camera_restarted(it->first);
-                            if(_substream_governor.main_dropped(it->first, now_steady_ms, it->second->video_age_ms()))
-                                substreams_to_give_up.push_back(it->first);
-                            doomed.push_back(it->second);
-                            it = _streams.erase(it);
-                        }
-                        else
-                            ++it;
-                    }
+                    reap_reconnects(_streams, now_steady_ms, doomed, substreams_to_give_up);
 
                     if(!_streams.empty())
                     {
@@ -1971,6 +2004,9 @@ void r_stream_keeper::_entry_point()
                     assigned_ids.insert(c.id);
                 // A camera no longer assigned has no subscription, whether or not its stream was up.
                 _reap_events(_camera_events.drop_except(assigned_ids));
+                // Nor an analytics writer: one whose stream was down when it was forgotten would otherwise hold its
+                // .mdnts open (r_md_writers).
+                _md_writers.release_except(assigned_ids);
                 // Doorbells that send rings by email: the mail listener runs while there are any.
                 if(!_stopping)
                     _tend_mail_rings(assigned);
@@ -1992,10 +2028,7 @@ void r_stream_keeper::_entry_point()
                 if(cmd.first.cmd == R_SK_IS_RECORDING)
                 {
                     r_stream_keeper_result result;
-                    {
-                        std::lock_guard<std::mutex> lock(_streams_mutex);
-                        result.is_recording = _streams.find(cmd.first.id) != _streams.end();
-                    }
+                    result.is_recording = recording_now(cmd.first.id);
                     cmd.second.set_value(result);
                 }
                 else if(cmd.first.cmd == R_SK_STOP)
@@ -2054,6 +2087,10 @@ void r_stream_keeper::_entry_point()
                     _substreams.erase(cmd.first.id);
                     _frame_feeds.substream_fresh(cmd.first.id, false);
                     _forget_substream_key_frame(cmd.first.id);
+
+                    // Its analytics writer goes with the context below, before the ack, like the context's own files:
+                    // the caller may move or delete the .mdnts next.
+                    _md_writers.release(cmd.first.id);
 
                     if(rc)
                     {
@@ -2298,7 +2335,7 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
             // stand in for main's, and main is not opened.
             const bool sub_away = _sub_record_governor.away(camera.id, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
             const bool from_sub = recording_from_sub(camera, substreams_enabled(), sub_away);
-            _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, substreams_enabled(), sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols);
+            _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, substreams_enabled(), sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols, &_md_writers);
             _recording_from_sub[camera.id] = from_sub;
             if(from_sub)
                 R_LOG_INFO("Camera %s records from its smaller stream", camera.id.c_str());
@@ -2548,6 +2585,8 @@ vector<shared_ptr<r_recording_context>> r_stream_keeper::_remove_recording_conte
             removed.push_back(_streams[camera.id]);
             _streams.erase(camera.id);
             _frame_feeds.close_camera(camera.id);
+            // Changed or gone, not a reconnect: a new writer when it starts again, maybe for a different file.
+            _md_writers.release(camera.id);
         }
     }
     return removed;
