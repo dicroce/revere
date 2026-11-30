@@ -3,6 +3,7 @@
 
 #include "r_utils/r_macro.h"
 #include "r_vss/r_plugin_setup.h"
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -135,6 +136,13 @@ R_API r_plugin_check_result check_plugin_api_version(uint32_t plugin_api, uint32
 // Done in every build, signed or not: the manifest's signature isn't checked, since this
 // only ever refuses a plugin.
 R_API r_plugin_check_result check_plugin_api(const std::string& plugin_path, uint32_t host_api);
+
+// The setup declaration in the manifest of the plugin at plugin_path, for the host to check changes against. setup is
+// null when there's no manifest, it can't be read or isn't a JSON object, or it has neither "setup_api" nor "setup":
+// a manifest that's otherwise wrong is check_system_plugin()'s to report. False, with why, when it has one without
+// the other, or a setup parse_plugin_setup() refuses: such a plugin isn't loaded. Like check_plugin_api() the
+// signature isn't checked here; a build that requires signed plugins has checked it before loading.
+R_API bool read_plugin_setup(const std::string& plugin_path, std::shared_ptr<const r_plugin_setup>& setup, std::string& why);
 
 // Why a plugin couldn't be opened, from the loader's error (r_dynamic_library's), for the
 // user: the library it needs that this revere doesn't have, when the error names one

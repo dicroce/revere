@@ -3,6 +3,7 @@
 #include "r_disco/r_substream.h"
 #include "r_vss/r_ws.h"
 #include "r_vss/r_plugin_action_request.h"
+#include "r_vss/r_plugin_setup_request.h"
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
 #include "r_vss/r_storage_summary.h"
@@ -213,6 +214,8 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_GET, "/system_plugins", &r_ws::_get_system_plugins);
     route(METHOD_POST, "/system_plugin_enabled", &r_ws::_post_system_plugin_enabled);
     route(METHOD_POST, "/system_plugin_action", &r_ws::_post_system_plugin_action);
+    route(METHOD_GET, "/system_plugin_setup", &r_ws::_get_system_plugin_setup);
+    route(METHOD_POST, "/system_plugin_setup", &r_ws::_post_system_plugin_setup);
     route(METHOD_GET, "/revere_cloud_install", &r_ws::_get_revere_cloud_install);
     route(METHOD_POST, "/revere_cloud_install", &r_ws::_post_revere_cloud_install);
     route(METHOD_GET, "/plugin_store", &r_ws::_get_plugin_store);
@@ -4889,6 +4892,40 @@ r_http::r_server_response r_ws::_post_system_plugin_enabled(r_utils::r_socket_ba
         R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
     }
     R_STHROW(r_http_500_exception, ("Failed to set the plugin's enabled state."));
+}
+
+// A plugin's setup and state, for its settings screen (r_plugin_setup_request.h).
+r_http::r_server_response r_ws::_get_system_plugin_setup(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    try
+    {
+        plugin_setup_host host;
+        host.setup = [&](const string& name) { return _stream_keeper.get_system_plugin_setup(name); };
+        return get_system_plugin_setup(request, _auth, host);
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+    R_STHROW(r_http_500_exception, ("Failed to read the plugin's setup."));
+}
+
+// A change to a plugin's setup from this recorder's web UI: one of its own screens (r_plugin_setup_request.h).
+r_http::r_server_response r_ws::_post_system_plugin_setup(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    try
+    {
+        plugin_setup_host host;
+        host.change = [&](const string& name, const string& change) { return _stream_keeper.change_system_plugin_setup(name, change); };
+        return post_system_plugin_setup(request, _auth, host);
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+    R_STHROW(r_http_500_exception, ("Failed to change the plugin's setup."));
 }
 
 // A plugin's action, as pressing its button or radio row in the desktop's panel does (r_plugin_action_request.h).

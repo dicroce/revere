@@ -427,6 +427,10 @@ public:
     // From a thread other than the UI's: queued for the UI thread, which calls run_queued_system_plugin_actions.
     R_API bool queue_system_plugin_action(const std::string& plugin_name, const std::string& action);
     R_API size_t run_queued_system_plugin_actions();
+    // A change to a plugin's setup from this recorder's own screens (r_system_plugin_host::change_plugin_setup), and
+    // the plugin's setup and state for them to draw (get_plugin_setup).
+    R_API r_plugin_setup_result change_system_plugin_setup(const std::string& plugin_name, const std::string& change_json);
+    R_API std::string get_system_plugin_setup(const std::string& plugin_name) const;
     // Uninstalling a plugin the user installed in revere (r_system_plugin_host::can_uninstall):
     // marked now, deleted at the next start, so the caller restarts revere.
     R_API bool can_uninstall_system_plugin(const std::string& plugin_name) const;

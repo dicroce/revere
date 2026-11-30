@@ -9,6 +9,7 @@
 #include "r_utils/r_dynamic_library.h"
 #include "r_utils/r_macro.h"
 
+#include <deque>
 #include <functional>
 #include <list>
 #include <map>
@@ -124,6 +125,16 @@ R_API r_uninstall_mark read_uninstall_mark(const std::string& plugin_path);
 // signature and file, then the data its mark lists (under top_dir, when given), then the mark. False, with why,
 // if the plugin file is still there, in which case the mark stays, the plugin isn't loaded, and the next start tries again.
 R_API bool remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why, const std::string& top_dir = std::string());
+
+// What change_plugin_setup() did with a change: queued for the plugin, or refused with an HTTP-like status and why
+// (r_setup_change::error's words: never a value).
+struct r_plugin_setup_result
+{
+    bool queued {false};
+    int status {0};       // 200 queued; 400 refused by the check; 404 no such plugin, or it declares no setup;
+                          // 409 the plugin is off; 429 too many changes too quickly
+    std::string error;
+};
 
 class r_system_plugin_host
 {
@@ -246,6 +257,26 @@ public:
     // (the host API's plugin_action).
     R_API std::string plugin_action(const std::string& plugin_guid, const std::string& action_json);
 
+    // A change to a plugin's setup ({"set"|"do"|"add"|"edit"|"remove": ...}, r_plugin_setup.h), checked against the
+    // setup its manifest declares, its current state and revere's cameras, then queued for system_plugin_action as
+    // queue_plugin_action does, written again with "from": "remote" when it came through the cloud (from_cloud) or
+    // "local" from the recorder's own screens. A setting or action that says "remote": false is refused from the cloud.
+    // Safe from any thread. Only the change's kind and ids are logged, never a value.
+    R_API r_plugin_setup_result change_plugin_setup(const std::string& plugin_name, const std::string& change_json, bool from_cloud);
+
+    // A plugin's setup for its screens: {"name", "setup_api", "understood", "setup": <the manifest's setup object>,
+    // "state": <its state, or null>}. Empty if it isn't loaded or declares no setup.
+    R_API std::string get_plugin_setup(const std::string& plugin_name) const;
+
+    // Whether revere has a camera, for a change to a camera's setting (change_plugin_setup). Call after construction,
+    // before start_all(). Without it, the cameras whose state the host was given (notify_camera_state) are the ones
+    // it knows.
+    R_API void set_camera_lookup(std::function<bool(const std::string&)> camera_exists);
+
+    // The most changes to one plugin's setup in SETUP_CHANGE_WINDOW_MS; more are refused (429).
+    static constexpr size_t SETUP_CHANGES_PER_WINDOW = 5;
+    static constexpr int64_t SETUP_CHANGE_WINDOW_MS = 1000;
+
 private:
     struct plugin_info;
     std::string _uninstallable_path(const std::string& plugin_name) const;
@@ -259,6 +290,13 @@ private:
 
     void _dispatch_detection(const r_detection& det, int64_t posted_at_ms);
     bool _may_publish_state(const std::string& guid);
+    // Loaded, on (as _note_enabled last heard) and not stopping. Never calls the plugin.
+    bool _plugin_on(const std::string& guid);
+    bool _camera_known(const std::string& camera_id);
+    bool _setup_change_allowed(const std::string& plugin_name);
+    std::function<bool(const std::string&)> _camera_exists;
+    std::mutex _setup_lock;
+    std::map<std::string, std::deque<int64_t>> _setup_changes;   // plugin name -> its recent changes' times (ms)
     // Whether the plugin is on, as the host last knew it (read when it loaded, and kept by set_plugin_enabled), so that a
     // plugin's own set_plugin_state call never calls back into the plugin.
     void _note_enabled(const std::string& guid, bool enabled);
@@ -294,6 +332,7 @@ private:
         std::shared_ptr<r_plugin_notifier> notifier {};
         std::shared_ptr<frame_api> frames;   // its live-frame functions, once set_frame_source() gave them
         std::string path;   // the file it was loaded from
+        std::shared_ptr<const r_plugin_setup> setup;   // its manifest's setup declaration; null if it has none
     };
 
     std::mutex _action_lock;

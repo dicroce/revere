@@ -33,6 +33,9 @@ public:
     // what it said is no longer true.
     R_API void remove(const std::string& guid);
 
+    // The plugin's state as set() keeps it (compact JSON), or empty if it has none.
+    R_API std::string get(const std::string& guid) const;
+
     // {"version": N, "plugins": {"<guid>": <state>, ...}}. N starts at 0 and rises by one with each change.
     R_API std::string json() const;
 
