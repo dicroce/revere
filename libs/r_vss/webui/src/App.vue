@@ -32,7 +32,7 @@
 
     <main class="content">
       <ManageTab v-if="tab === 'manage'" />
-      <StoreTab v-else-if="tab === 'plugins'" @badge="pluginBadge = $event" @settings="goTab('manage')" />
+      <StoreTab v-else-if="tab === 'plugins'" can-open-settings @badge="pluginBadge = $event" @settings="openSettings" />
 
       <template v-else>
         <div v-if="error" class="error">{{ error }}</div>
@@ -79,6 +79,7 @@ import { badgeCount } from './utils/pluginStore.js'
 import CameraCard from './components/CameraCard.vue'
 import CameraView from './components/CameraView.vue'
 import StoreTab from './components/StoreTab.vue'
+import { openPluginSettings } from './pluginSettingsNav.js'
 import ManageTab from './components/ManageTab.vue'
 import TimelineView from './components/TimelineView.vue'
 import LoginView from './components/LoginView.vue'
@@ -103,6 +104,11 @@ const pendingLeave = ref(null)
 function goTab(t) {
   if (t === tab.value) return
   leaveOrAsk(() => { tab.value = t }, pendingLeave)
+}
+// The Plugins tab's Settings for an installed plugin: the Manage tab, with that plugin's settings open.
+function openSettings(name) {
+  goTab('manage')
+  openPluginSettings(name)
 }
 function discardAndLeave() {
   const go = pendingLeave.value

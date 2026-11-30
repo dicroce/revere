@@ -1,0 +1,141 @@
+// Run with: npm test (node's built-in test runner; no extra dependencies).
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  setupModel, currentValue, optionsFor, controlValue, valueProblem, setChange, actionChange, addChange, editChange,
+  removeChange, groupItems, changedFields, refusalText, refusalHint,
+} from '../src/utils/pluginSetup.js'
+
+const setup = {
+  settings: [
+    { id: 'broker', scope: 'plugin', type: 'text', format: 'url', name: 'Broker address', max: 30, remote: false },
+    { id: 'password', scope: 'plugin', type: 'secret', name: 'Password', max: 8 },
+    { id: 'quality', scope: 'plugin', type: 'number', name: 'Quality', min: 10, max: 90, step: 5 },
+    { id: 'events', scope: 'plugin', type: 'choice', name: 'Events', multiple: true, max: 2,
+      options: [{ value: 'all', name: 'Everything' }, { value: 'person', name: 'People' }, { value: 'car', name: 'Cars' }] },
+    { id: 'mode', scope: 'camera', type: 'choice', name: 'Apple Home', options: 'state' },
+    { id: 'hooks', scope: 'plugin', type: 'group', name: 'Webhooks', fields: [
+      { id: 'url', type: 'text', name: 'Address' }, { id: 'events', type: 'choice', name: 'Events', multiple: true, options: 'state' },
+      { id: 'secret', type: 'secret', name: 'Signing secret' }] },
+    { id: 'future', scope: 'plugin', type: 'colour', name: 'Colour' },
+  ],
+  actions: [
+    { id: 'test', scope: 'plugin', name: 'Send a test message' },
+    { id: 'unpair', scope: 'camera', name: 'Remove from Apple Home', danger: true, confirm: 'Sure?' },
+  ],
+}
+const state = {
+  v: 1,
+  values: { broker: 'mqtt://10.0.0.2', quality: 40, events: ['person'], hooks: [{ id: 'h1', label: 'Home', summary: '10.0.0.9' }, { label: 'no id' }] },
+  options: { 'hooks.events': [{ value: 'ring', name: 'Rings' }] },
+  cameras: { cam1: { values: { mode: 'live' }, options: { mode: [{ value: 'live', name: 'Live', cost: 'A little CPU', warn: true }, { value: 'off', name: 'Off' }, { name: 'no value' }] } } },
+}
+const doc = { name: 'p', setup_api: '1.0', understood: true, setup, state }
+const byId = (list, id) => list.find((x) => x.id === id)
+
+test('the model: plugin settings then actions, and each of revere\'s cameras with the camera ones', () => {
+  const m = setupModel(doc, [{ id: 'cam1', name: 'Porch' }, { id: 'cam2' }])
+  assert.equal(m.understood, true)
+  assert.deepEqual(m.plugin.map((x) => x.id), ['broker', 'password', 'quality', 'events', 'hooks', 'future', 'test'])
+  assert.deepEqual(m.cameras.map((c) => [c.id, c.name, c.items.map((x) => x.id)]), [['cam1', 'Porch', ['mode', 'unpair']], ['cam2', 'cam2', ['mode', 'unpair']]])
+  // A type this page doesn't know is kept, marked, and never offered as a control.
+  assert.equal(byId(m.plugin, 'future').known, false)
+  assert.equal(byId(m.plugin, 'broker').known, true)
+  assert.equal(byId(m.plugin, 'test').kind, 'action')
+})
+
+test('nothing is drawn for a declaration revere doesn\'t understand, or none', () => {
+  for (const d of [{ ...doc, understood: false }, null, {}, { understood: true }]) {
+    const m = setupModel(d, [{ id: 'cam1' }])
+    assert.deepEqual(m, { understood: false, plugin: [], cameras: [] })
+  }
+  // No camera settings: no camera sections, whatever cameras revere has.
+  assert.deepEqual(setupModel({ ...doc, setup: { settings: [setup.settings[0]] } }, [{ id: 'cam1' }]).cameras, [])
+})
+
+test('values and options come from the plugin\'s state, or its camera\'s', () => {
+  const mode = byId(setup.settings, 'mode')
+  assert.equal(currentValue(byId(setup.settings, 'broker'), state), 'mqtt://10.0.0.2')
+  assert.equal(currentValue(mode, state, 'cam1'), 'live')
+  assert.equal(currentValue(mode, state, 'cam2'), undefined)
+  assert.equal(currentValue(mode, null, 'cam1'), undefined)
+  // From the state, only options with a value and a name; the words kept, warn only when true.
+  assert.deepEqual(optionsFor(mode, state, 'cam1'), [
+    { value: 'live', name: 'Live', subtitle: '', cost: 'A little CPU', warn: true }, { value: 'off', name: 'Off', subtitle: '', cost: '', warn: false }])
+  assert.deepEqual(optionsFor(mode, state, 'cam2'), [])
+  // Declared ones, and a group's field's from "<group>.<field>".
+  assert.deepEqual(optionsFor(byId(setup.settings, 'events'), state).map((o) => o.value), ['all', 'person', 'car'])
+  assert.deepEqual(optionsFor(byId(setup.settings, 'hooks').fields[1], state, null, 'hooks').map((o) => o.value), ['ring'])
+})
+
+test('what a control holds, and what the page says before sending it', () => {
+  const quality = byId(setup.settings, 'quality')
+  assert.equal(controlValue(quality, ' 45 '), 45)
+  assert.equal(controlValue(quality, ''), null)
+  assert.equal(controlValue(quality, 'abc'), null)
+  assert.equal(valueProblem(quality, null), 'Enter a number.')
+  assert.equal(valueProblem(quality, 5), 'At least 10.')
+  assert.equal(valueProblem(quality, 95), 'At most 90.')
+  assert.equal(valueProblem(quality, 45), '')
+
+  const broker = byId(setup.settings, 'broker')
+  assert.equal(valueProblem(broker, 'x'.repeat(30)), '')
+  assert.equal(valueProblem(broker, 'x'.repeat(31)), 'At most 30 characters.')
+  // Characters, not bytes or UTF-16 units.
+  assert.equal(valueProblem(broker, '🙂'.repeat(30)), '')
+  assert.equal(valueProblem({ type: 'text' }, 'x'.repeat(257)), 'At most 256 characters.')
+
+  const events = byId(setup.settings, 'events')
+  const opts = optionsFor(events, state)
+  assert.deepEqual(controlValue(events, ['all', 3, 'car']), ['all', 'car'])
+  assert.equal(valueProblem(events, ['all', 'car'], opts), '')
+  assert.equal(valueProblem(events, ['all', 'person', 'car'], opts), 'Pick at most 2.')
+  assert.equal(valueProblem(events, ['boat'], opts), 'Pick one of the options.')
+  const mode = byId(setup.settings, 'mode')
+  assert.equal(valueProblem(mode, 'off', optionsFor(mode, state, 'cam1')), '')
+  assert.equal(valueProblem(mode, 'record', optionsFor(mode, state, 'cam1')), 'Pick one of the options.')
+  assert.equal(controlValue({ type: 'switch' }, true), true)
+  assert.equal(controlValue({ type: 'switch' }, 'true'), false)
+})
+
+test('the changes, as revere takes them', () => {
+  assert.deepEqual(setChange(byId(setup.settings, 'broker'), 'mqtt://h'), { set: 'broker', value: 'mqtt://h' })
+  assert.deepEqual(setChange(byId(setup.settings, 'mode'), 'off', 'cam1'), { set: 'mode', camera: 'cam1', value: 'off' })
+  assert.deepEqual(actionChange(byId(setup.actions, 'test')), { do: 'test' })
+  assert.deepEqual(actionChange(byId(setup.actions, 'unpair'), 'cam1'), { do: 'unpair', camera: 'cam1' })
+  assert.deepEqual(actionChange({ id: 'forget' }, null, 'x'), { do: 'forget', value: 'x' })
+  const hooks = byId(setup.settings, 'hooks')
+  assert.deepEqual(addChange(hooks, { url: 'https://a' }), { add: 'hooks', value: { url: 'https://a' } })
+  assert.deepEqual(editChange(hooks, 'h1', { url: 'https://b' }), { edit: 'hooks', item: 'h1', value: { url: 'https://b' } })
+  assert.deepEqual(removeChange(hooks, 'h1', 'cam1'), { remove: 'hooks', camera: 'cam1', item: 'h1' })
+})
+
+test('a group\'s items, and an edit sends only what changed (a secret left empty is left as it was)', () => {
+  const hooks = byId(setup.settings, 'hooks')
+  assert.deepEqual(groupItems(hooks, state), [{ id: 'h1', label: 'Home', summary: '10.0.0.9' }])
+  assert.deepEqual(groupItems(hooks, {}), [])
+  const before = { url: 'https://a', events: ['ring'], secret: '' }
+  assert.deepEqual(changedFields(hooks, before, { url: 'https://a', events: ['ring'], secret: '' }), {})
+  assert.deepEqual(changedFields(hooks, before, { url: 'https://b', events: ['ring'], secret: '' }), { url: 'https://b' })
+  assert.deepEqual(changedFields(hooks, before, { url: 'https://a', events: [], secret: 'new' }), { events: [], secret: 'new' })
+  assert.deepEqual(changedFields(hooks, before, { other: 1 }), {})
+  // As the page opens an edit: from nothing, so a secret left empty must not count as a change.
+  assert.deepEqual(changedFields(hooks, {}, { secret: '' }), {})
+  assert.deepEqual(changedFields(hooks, {}, { url: 'https://c', secret: '' }), { url: 'https://c' })
+})
+
+test('a refusal says revere\'s reason, as a sentence, or what its status means', () => {
+  assert.equal(refusalText(400, { error: 'broker address is changed on the recorder only' }), 'Broker address is changed on the recorder only.')
+  assert.equal(refusalText(400, { error: 'Done.' }), 'Done.')
+  assert.equal(refusalText(429, {}), 'Too many changes at once. Try again in a moment.')
+  assert.equal(refusalText(409, null), 'Turn the plugin on first.')
+  assert.equal(refusalText(404, { error: 7 }), 'This plugin has no settings here.')
+  assert.equal(refusalText(500, {}), "That couldn't be changed.")
+})
+
+test('a refused typed value says what it has to match, when its help doesn\'t already', () => {
+  assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*' }), 'It has to match [a-z/]*.')
+  assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*', help: 'Lower-case letters and /' }), '')
+  assert.equal(refusalHint({ type: 'text' }), '')
+  assert.equal(refusalHint({ type: 'number', min: 1 }), '')
+})

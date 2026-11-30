@@ -50,6 +50,8 @@
           <span class="track"><span class="knob"></span></span>
           <span class="switch-label">Enabled</span>
         </label>
+        <button v-if="p.has_setup" class="ghost small settings-toggle" :aria-expanded="settingsOpen.has(p.name) ? 'true' : 'false'"
+                @click="toggleSettings(p.name)">Settings</button>
       </div>
 
       <div v-if="p.lines.length" class="lines">
@@ -57,6 +59,7 @@
                      @pick="(line, option) => pick(p, line, option)" @run="(action) => runAction(p, action)" />
       </div>
       <p v-if="toggleError && toggleError.name === p.name" class="error">{{ toggleError.message }}</p>
+      <PluginSettings v-if="p.has_setup && settingsOpen.has(p.name)" :plugin-name="p.name" :enabled="p.enabled" />
     </div>
   </section>
 </template>
@@ -66,6 +69,9 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { getSystemPlugins, setSystemPluginEnabled, runSystemPluginAction, getRevereCloudInstall, startRevereCloudInstall } from '../api.js'
 import { pickChoice, runAndSettle } from '../utils/pluginChoice.js'
 import PluginLines from './PluginLines.vue'
+import PluginSettings from './PluginSettings.vue'
+import { settingsTarget } from '../pluginSettingsNav.js'
+import { nextTick } from 'vue'
 
 const props = defineProps({ authed: { type: Boolean, default: false } })
 
@@ -226,6 +232,24 @@ async function toggle(p, enabled) {
   await refresh()
 }
 
+// Which plugins' settings are open. One opened from elsewhere (openPluginSettings) opens here and is scrolled to.
+const settingsOpen = ref(new Set())
+function toggleSettings(name) {
+  const next = new Set(settingsOpen.value)
+  if (next.has(name)) next.delete(name)
+  else next.add(name)
+  settingsOpen.value = next
+}
+async function openFromTarget() {
+  const t = settingsTarget.value
+  if (!t || !plugins.value.some((p) => p.name === t.name && p.has_setup)) return
+  settingsOpen.value = new Set([...settingsOpen.value, t.name])
+  settingsTarget.value = null
+  await nextTick()
+  document.getElementById(`plugin-settings-${t.name}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+watch([settingsTarget, plugins], openFromTarget)
+
 let pollId = null
 watch(() => props.authed, refresh)
 onMounted(() => {
@@ -322,6 +346,8 @@ button.primary {
 }
 button.primary:disabled { opacity: 0.5; cursor: default; }
 .actions { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+.settings-toggle { margin-left: 0.25rem; }
+button.ghost:focus-visible { outline: 2px solid #4a9eff; outline-offset: 2px; }
 .actions a, .terms a { color: #4a9eff; }
 .terms { display: flex; flex-direction: column; gap: 0.45rem; }
 </style>
