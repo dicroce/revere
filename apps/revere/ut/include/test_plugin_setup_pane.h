@@ -13,6 +13,7 @@ public:
       TEST(test_plugin_setup_pane::test_a_refusal_says_why);
       TEST(test_plugin_setup_pane::test_an_action_that_asks_first);
       TEST(test_plugin_setup_pane::test_typed_again_after_sending_is_kept);
+      TEST(test_plugin_setup_pane::test_a_secret_is_never_shown_from_the_state);
     RTF_FIXTURE_END();
 
     virtual ~test_plugin_setup_pane() throw() {}
@@ -29,4 +30,5 @@ public:
     void test_a_refusal_says_why();
     void test_an_action_that_asks_first();
     void test_typed_again_after_sending_is_kept();
+    void test_a_secret_is_never_shown_from_the_state();
 };

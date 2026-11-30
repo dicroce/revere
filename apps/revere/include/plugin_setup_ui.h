@@ -34,7 +34,8 @@ struct plugin_setup_ui
     std::map<std::string, std::vector<std::string>> form_picks;
     bool scroll_to {false};
     // Where each control was drawn in the last frame, "<key>|<label>" -> its centre, so a test can drive the pane
-    // headless (ImGui 1.88 can't press an item by its id).
+    // headless (ImGui 1.88 can't press an item by its id). It's filled every frame in the app too: a few dozen entries
+    // for the selected plugin, starting afresh when another is selected.
     std::map<std::string, std::pair<float, float>> where;                            // open_plugin_settings: scroll the pane into view once
 };
 
