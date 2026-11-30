@@ -8,6 +8,7 @@ public:
       TEST(test_r_md_writers::test_a_released_camera_starts_a_new_segment);
       TEST(test_r_md_writers::test_a_different_file_gets_its_own_writer);
       TEST(test_r_md_writers::test_a_forgotten_camera_lets_its_writer_go);
+      TEST(test_r_md_writers::test_a_released_writer_is_open_until_its_last_holder_lets_go);
       TEST(test_r_md_writers::test_writes_from_many_threads_are_all_kept);
       TEST(test_r_md_writers::test_the_keeper_lends_its_writers_and_lets_them_go);
     RTF_FIXTURE_END();
@@ -21,6 +22,7 @@ public:
     void test_a_released_camera_starts_a_new_segment();
     void test_a_different_file_gets_its_own_writer();
     void test_a_forgotten_camera_lets_its_writer_go();
+    void test_a_released_writer_is_open_until_its_last_holder_lets_go();
     void test_writes_from_many_threads_are_all_kept();
     void test_the_keeper_lends_its_writers_and_lets_them_go();
 };

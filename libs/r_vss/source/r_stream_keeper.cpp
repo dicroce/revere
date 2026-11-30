@@ -2001,6 +2001,20 @@ void r_stream_keeper::_entry_point()
                         std::lock_guard<std::mutex> lock(_streams_mutex);
                         result.is_recording = _streams.find(cmd.first.id) != _streams.end();
                     }
+                    // A camera no longer assigned, whose stream was down, may still have its analytics writer: this can
+                    // be answered before the pass that lets it go (release_except). Its files are deleted once this
+                    // says false (removing a camera with its files), so it is let go here, and until the last holder
+                    // (a context still being torn down) closes it, the camera still counts as recording.
+                    if(!result.is_recording && _md_writers.open(cmd.first.id))
+                    {
+                        auto camera = _devices.get_camera_by_id(cmd.first.id);
+                        const bool assigned = !camera.is_null() && camera.value().state == "assigned";
+                        if(!assigned)
+                        {
+                            _md_writers.release(cmd.first.id);
+                            result.is_recording = _md_writers.open(cmd.first.id);
+                        }
+                    }
                     cmd.second.set_value(result);
                 }
                 else if(cmd.first.cmd == R_SK_STOP)

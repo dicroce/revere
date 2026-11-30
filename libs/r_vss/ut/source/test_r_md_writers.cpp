@@ -144,6 +144,38 @@ void test_r_md_writers::test_a_forgotten_camera_lets_its_writer_go()
     RTF_ASSERT(writers.get("gone", OTHER_REC) != gone);
 }
 
+// A camera removed with its files: they are deleted once the keeper says it isn't recording, which it answers from
+// open(). A writer let go of (released, or for a camera no longer assigned) stays open while a recording context still
+// being torn down holds it, and only then is closed.
+void test_r_md_writers::test_a_released_writer_is_open_until_its_last_holder_lets_go()
+{
+    r_md_writers writers;
+    RTF_ASSERT(!writers.open("cam"));
+
+    auto context = writers.get("cam", REC);
+    RTF_ASSERT(writers.open("cam"));
+    writers.release("cam");
+    RTF_ASSERT_EQUAL(writers.size(), (size_t)0);
+    RTF_ASSERT(writers.open("cam"));
+    context.reset();
+    RTF_ASSERT(!writers.open("cam"));
+
+    // Forgotten while its stream was down: nothing else holds it, so it is closed as soon as it is let go.
+    writers.get("cam", REC);
+    RTF_ASSERT(writers.open("cam"));
+    writers.release_except({});
+    RTF_ASSERT(!writers.open("cam"));
+
+    // A move to another file: the old file's writer is open until its context ends.
+    auto old_context = writers.get("cam", REC);
+    auto new_context = writers.get("cam", OTHER_REC);
+    old_context.reset();
+    new_context.reset();
+    RTF_ASSERT(writers.open("cam"));   // the registry still lends the new one
+    writers.release("cam");
+    RTF_ASSERT(!writers.open("cam"));
+}
+
 // One writer is shared by whoever writes a camera's analytics (its plugins, the detection pass, its own events), and
 // by an ending context and the one after it: writes at once from several threads all land.
 void test_r_md_writers::test_writes_from_many_threads_are_all_kept()
@@ -193,4 +225,13 @@ void test_r_md_writers::test_the_keeper_lends_its_writers_and_lets_them_go()
     RTF_ASSERT(removing != string::npos);
     RTF_ASSERT(src.find("_md_writers.release(camera.id)", removing) != string::npos);
     RTF_ASSERT(src.find("_md_writers.release_except(assigned_ids)") != string::npos);
+
+    // Removing a camera with its files waits for is_recording() to say false: for one no longer assigned it lets the
+    // writer go there and then, and says false only once that writer is closed.
+    auto asked = src.find("cmd.first.cmd == R_SK_IS_RECORDING");
+    RTF_ASSERT(asked != string::npos);
+    auto answered = src.find("cmd.second.set_value(result)", asked);
+    auto handler = src.substr(asked, answered - asked);
+    RTF_ASSERT(handler.find("_md_writers.release(cmd.first.id)") != string::npos);
+    RTF_ASSERT(handler.find("result.is_recording = _md_writers.open(cmd.first.id)") != string::npos);
 }

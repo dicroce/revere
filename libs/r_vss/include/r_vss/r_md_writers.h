@@ -34,12 +34,16 @@ public:
     R_API std::shared_ptr<r_storage::r_md_storage_file> get(const std::string& camera_id, const std::string& record_file_path);
 
     // The camera is stopping for something other than a reconnect: the next get() makes a new writer. A recording
-    // context still holding this one keeps it until it is destroyed.
+    // context still holding this one keeps it until it is destroyed (open() says so meanwhile).
     R_API void release(const std::string& camera_id);
 
     // Lets go of every camera's writer but these (the cameras still assigned): a camera forgotten while its stream was
     // down never passes through release().
     R_API void release_except(const std::set<std::string>& camera_ids);
+
+    // Whether the camera's writer, or one let go of, is still open anywhere (a recording context still being torn down
+    // may hold one). Its files may be deleted only once this is false.
+    R_API bool open(const std::string& camera_id);
 
     R_API void clear();
 
@@ -52,8 +56,12 @@ private:
         std::shared_ptr<r_storage::r_md_storage_file> writer;
     };
 
+    // Keeps a released writer's weak reference, so open() sees it until the last holder lets go.
+    void _forget(const std::string& camera_id, const std::shared_ptr<r_storage::r_md_storage_file>& writer);
+
     mutable std::mutex _lock;
     std::map<std::string, entry> _writers;
+    std::multimap<std::string, std::weak_ptr<r_storage::r_md_storage_file>> _released;
 };
 
 }
