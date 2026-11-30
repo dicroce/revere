@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   setupModel, currentValue, optionsFor, controlValue, valueProblem, setChange, actionChange, addChange, editChange,
-  removeChange, groupItems, changedFields, refusalText, refusalHint,
+  removeChange, groupItems, changedFields, refusalText, refusalHint, shownValue,
 } from '../src/utils/pluginSetup.js'
 
 const setup = {
@@ -138,4 +138,16 @@ test('a refused typed value says what it has to match, when its help doesn\'t al
   assert.equal(refusalHint({ type: 'text', pattern: '[a-z/]*', help: 'Lower-case letters and /' }), '')
   assert.equal(refusalHint({ type: 'text' }), '')
   assert.equal(refusalHint({ type: 'number', min: 1 }), '')
+})
+
+test('a secret never shows the plugin\'s value, even when its state holds one', () => {
+  const password = byId(setup.settings, 'password')
+  const leaky = { ...state, values: { ...state.values, password: 'hunter2-from-state' } }
+  const now = currentValue(password, leaky)
+  assert.equal(now, 'hunter2-from-state')
+  assert.equal(shownValue(password, now, undefined, false), '')
+  // What's typed shows; other settings show the plugin's value.
+  assert.equal(shownValue(password, now, 'n', true), 'n')
+  const broker = byId(setup.settings, 'broker')
+  assert.equal(shownValue(broker, currentValue(broker, leaky), undefined, false), 'mqtt://10.0.0.2')
 })

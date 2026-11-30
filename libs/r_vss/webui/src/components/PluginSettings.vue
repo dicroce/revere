@@ -26,7 +26,7 @@ import { ref, computed, watch, onMounted, onUnmounted, h, defineComponent } from
 import { getSystemPluginSetup, changeSystemPluginSetup, getCameras } from '../api.js'
 import {
   setupModel, currentValue, optionsFor, controlValue, valueProblem, setChange, actionChange, addChange, editChange,
-  removeChange, groupItems, changedFields, refusalText, refusalHint,
+  removeChange, groupItems, changedFields, refusalText, refusalHint, shownValue,
 } from '../utils/pluginSetup.js'
 import SetupControl from './SetupControl.vue'
 
@@ -207,7 +207,7 @@ const SetupItem = defineComponent({
       // A switch or a single choice is sent as it's picked; anything typed waits for Save.
       const now = currentValue(it, state.value, p.camera)
       const immediate = it.type === 'switch' || (it.type === 'choice' && !it.multiple)
-      const shown = key in drafts.value ? drafts.value[key] : (it.type === 'secret' ? '' : now)
+      const shown = shownValue(it, now, drafts.value[key], key in drafts.value)
       const update = (raw) => {
         const v = controlValue(it, raw)
         if (immediate) {
