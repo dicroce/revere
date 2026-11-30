@@ -150,7 +150,8 @@ export function changedFields(group, before, after) {
 }
 
 // A pattern that is one set of characters, repeated ("[a-z0-9/]{1,32}"), as what to type: "Use only lower-case
-// letters, digits and /. It has to be 1 to 32 characters long." '' for any other pattern, which is then shown as it is.
+// letters, digits and /. It has to be 1 to 32 characters long." '' for any other pattern, which isn't shown: a regex
+// is nothing to show someone filling in a setting.
 // The desktop words it the same way (setup_pattern_hint in plugin_setup_pane.h).
 export function patternHint(pattern) {
   const m = /^\^?\[([^\]\[\\^]+)\](?:[*+]|\{(\d+)(?:(,)(\d*))?\})?\$?$/.exec(str(pattern))
@@ -191,11 +192,12 @@ export function patternHint(pattern) {
 
 // What to add to a refusal of a typed value so the person can fix it: the setting's help says what it wants, so
 // nothing when there is help; otherwise, for one with a pattern, what it may hold, in words when the pattern is simple
-// enough to say, else the pattern itself. Only when revere's check refused the value (a 400): a plugin that's off or
-// too many changes at once has nothing to do with what was typed.
+// enough to say, else only that the value isn't in the plugin's format, never the pattern itself. Only when revere's
+// check refused the value (a 400): a plugin that's off or too many changes at once has nothing to do with what was
+// typed.
 export function refusalHint(setting, status) {
   if (status !== 400 || str(setting.help) || !str(setting.pattern)) return ''
-  return patternHint(setting.pattern) || `It has to match ${setting.pattern}.`
+  return patternHint(setting.pattern) || "This value isn't in the format the plugin expects."
 }
 
 // After the plugin's state is read again, a sent setting shows the plugin's value: its draft goes. One typed into again

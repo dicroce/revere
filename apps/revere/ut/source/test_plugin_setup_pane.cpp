@@ -180,9 +180,13 @@ void test_plugin_setup_pane::test_group_items_and_typed_values()
     RTF_ASSERT_EQUAL(setup_pattern_hint("[a-z]{0,}"), string("Use only lower-case letters."));
     for(const char* p : {"[a-f0-9]+", "[^a-z]*", "[a-z]+@[a-z]+", "[a-z\\d]*", "[a-z]{,3}", "[a-z]{3,1}", "[a-z]{0}", "[a-z\xc3\xa9]*", "[]", "(a|b)*", ""})
         RTF_ASSERT_EQUAL(setup_pattern_hint(p), string(""));
+    // A pattern that can't be put in words is never shown: a regex is nothing to show someone filling in a setting.
     auto other = _setting(d, "prefix");
-    other.pattern = "[a-z]+/[a-z]+";
-    RTF_ASSERT_EQUAL(setup_refusal_hint(other, ""), string("It has to match [a-z]+/[a-z]+."));
+    for(const char* p : {"[a-z]+/[a-z]+", "[a-z\xc3\xa9]*", "(a|b)*", "\\d{4}"})
+    {
+        other.pattern = p;
+        RTF_ASSERT_EQUAL(setup_refusal_hint(other, ""), string("This value isn't in the format the plugin expects."));
+    }
     RTF_ASSERT_EQUAL(setup_refusal_hint(_setting(d, "prefix"), "Letters and /"), string(""));
     RTF_ASSERT_EQUAL(setup_refusal_hint(_setting(d, "broker"), ""), string(""));
 }

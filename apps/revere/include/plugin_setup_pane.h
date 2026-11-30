@@ -288,8 +288,8 @@ inline bool setup_send(plugin_setup_ui& ui, const setup_change_fn& change, const
 }
 
 // A pattern that is one set of characters, repeated ("[a-z0-9/]{1,32}"), as what to type: "Use only lower-case
-// letters, digits and /. It has to be 1 to 32 characters long." Empty for any other pattern, which is then shown as it
-// is. The web page words it the same way (patternHint in pluginSetup.js).
+// letters, digits and /. It has to be 1 to 32 characters long." Empty for any other pattern, which isn't shown: a
+// regex is nothing to show someone filling in a setting. The web page words it the same way (patternHint in pluginSetup.js).
 inline std::string setup_pattern_hint(const std::string& pattern)
 {
     std::string p = pattern;
@@ -370,13 +370,14 @@ inline std::string setup_pattern_hint(const std::string& pattern)
 }
 
 // What to add to a refused typed value, when it has a pattern and no help says what it wants: what it may hold, in
-// words when the pattern is simple enough to say, else the pattern itself.
+// words when the pattern is simple enough to say, else only that the value isn't in the plugin's format, never the
+// pattern itself.
 inline std::string setup_refusal_hint(const r_vss::r_setup_value& v, const std::string& help)
 {
     if(!help.empty() || v.pattern.empty())
         return std::string();
     const auto hint = setup_pattern_hint(v.pattern);
-    return hint.empty() ? "It has to match " + v.pattern + "." : hint;
+    return hint.empty() ? std::string("This value isn't in the format the plugin expects.") : hint;
 }
 
 // The plugin's settings: its own, then each camera's. cameras: revere's, [(id, name)].
