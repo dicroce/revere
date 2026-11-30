@@ -4823,6 +4823,8 @@ r_http::r_server_response r_ws::_get_system_plugins(r_utils::r_socket_base&, con
             p["display_name"] = "";
             p["version"] = _stream_keeper.get_system_plugin_version(name);
             p["enabled"] = _stream_keeper.is_system_plugin_enabled(name);
+            // Whether it declares settings (GET /system_plugin_setup has them): the page offers its Settings.
+            p["has_setup"] = !_stream_keeper.get_system_plugin_setup(name).empty();
             p["status"] = nullptr;
             p["lines"] = json::array();
 

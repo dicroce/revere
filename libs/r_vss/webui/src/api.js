@@ -309,6 +309,29 @@ export async function runSystemPluginAction(name, action) {
   return res.json()
 }
 
+// A plugin's settings, from its setup declaration (utils/pluginSetup.js):
+// { name, setup_api, understood, setup: { settings, actions, status }, state }. null when it declares none.
+export async function getSystemPluginSetup(name) {
+  try {
+    const res = await apiFetch(`/system_plugin_setup?name=${encodeURIComponent(name)}`)
+    return await res.json()
+  } catch (e) {
+    if (/\(404\)|No plugin with a setup/.test(e.message)) return null
+    throw e
+  }
+}
+
+// A change to a plugin's settings from this page ({ set | do | add | edit | remove, camera?, item?, value? }). revere
+// checks it and queues it for the plugin: { queued: true }, or throws with revere's reason.
+export async function changeSystemPluginSetup(name, change) {
+  const res = await apiFetch('/system_plugin_setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, change }),
+  })
+  return res.json()
+}
+
 // Revere Cloud's in-app install:
 // { state: 'not_installed'|'installing'|'installed'|'needs_update'|'failed_check',
 //   detail, can_install, terms_accepted, terms_url, terms_version,
