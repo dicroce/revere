@@ -1,14 +1,17 @@
 cmake_minimum_required(VERSION 3.14)
 
-# Version and build number from git, fixed when CMake configures:
+# Version and build number from git, read when CMake configures, for packaging
+# only (the macOS bundle's version and the DMG's name), which release builds
+# configure fresh for:
 #   REVERE_VERSION_STRING  git describe without the leading v: "0.0.31" on a
 #                          release tag, "0.0.31-4-gabc1234" four commits after
 #                          it, the short hash when there are no tags
 #   REVERE_BUILD_NUMBER    commits up to HEAD (git rev-list --count)
 #   REVERE_GIT_REVISION    short hash
-# The build time and whether the tree has uncommitted changes ("-dirty") are
-# stamped on every build instead (libs/r_vss/build_info.cmake), so rebuilding
-# the same source still shows a different build.
+# What the program reports (r_vss/r_build_info.h) is stamped on every build
+# instead (libs/r_vss/build_info.cmake), with the build time and "-dirty", so an
+# incremental build after a pull, commit or new tag reports what it built
+# without configuring again: nothing here makes CMake watch git's files.
 find_package(Git QUIET)
 set(REVERE_GIT_REVISION "unknown")
 set(REVERE_GIT_DESCRIBE "unknown")
@@ -44,53 +47,6 @@ if(GIT_FOUND)
         )
         if(_git_count MATCHES "^[0-9]+$")
             set(REVERE_BUILD_NUMBER ${_git_count})
-        endif()
-
-        # Configure again when HEAD moves (a commit, checkout or new tag), so
-        # the values above never describe an older commit than the one built.
-        # Only regular files that exist now: the Visual Studio generator's
-        # ZERO_CHECK takes each as a file, and a directory (refs/tags) reads as
-        # missing there (MSB8064). Tags are watched through packed-refs, each
-        # loose tag file there is now, and FETCH_HEAD, which every fetch
-        # rewrites, so a fetched tag configures again.
-        foreach(_git_path HEAD packed-refs FETCH_HEAD refs/tags)
-            execute_process(
-                COMMAND ${GIT_EXECUTABLE} rev-parse --path-format=absolute --git-path ${_git_path}
-                WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-                OUTPUT_VARIABLE _git_file
-                OUTPUT_STRIP_TRAILING_WHITESPACE
-                ERROR_QUIET
-            )
-            if(NOT _git_file OR NOT EXISTS "${_git_file}")
-                continue()
-            endif()
-            if(IS_DIRECTORY "${_git_file}")
-                file(GLOB_RECURSE _git_loose_tags LIST_DIRECTORIES false "${_git_file}/*")
-                foreach(_git_tag_file ${_git_loose_tags})
-                    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_git_tag_file}")
-                endforeach()
-            else()
-                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_git_file}")
-            endif()
-        endforeach()
-        execute_process(
-            COMMAND ${GIT_EXECUTABLE} symbolic-ref -q HEAD
-            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-            OUTPUT_VARIABLE _git_branch_ref
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET
-        )
-        if(_git_branch_ref)
-            execute_process(
-                COMMAND ${GIT_EXECUTABLE} rev-parse --path-format=absolute --git-path ${_git_branch_ref}
-                WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-                OUTPUT_VARIABLE _git_file
-                OUTPUT_STRIP_TRAILING_WHITESPACE
-                ERROR_QUIET
-            )
-            if(_git_file AND EXISTS "${_git_file}")
-                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_git_file}")
-            endif()
         endif()
     endif()
 endif()
