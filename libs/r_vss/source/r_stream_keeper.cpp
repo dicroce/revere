@@ -220,7 +220,8 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
     // Plugins may talk to doorbells (r_system_plugin.h's talk functions).
     _talk = std::make_unique<r_talk_manager>(
         [this](const string& camera_id) { return _devices.get_camera_by_id(camera_id); },
-        [this]() { return _devices.get_all_cameras(); });
+        // Only the cameras assigned here are asked: a discovered one nobody added isn't streaming, and may not answer.
+        [this]() { return _devices.get_assigned_cameras(); });
     _system_plugin_host.set_talk_manager(_talk.get());
     // Plugins may read cameras' frames (r_system_plugin.h): from the cameras recording here.
     _system_plugin_host.set_frame_source(&_frame_feeds, [this](const string& camera_id) {
