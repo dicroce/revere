@@ -3448,6 +3448,7 @@ int main(int argc, char** argv)
     revere::camera_properties_session properties_session;
     // Leaves the properties without saving: what they were opened from is gone.
     auto close_properties = [&](){
+        ImGui::ClearActiveID();
         ui_state.tapo.wipe();
         ui_state.do_motion_detection = false;
         ui_state.do_motion_pruning = false;
@@ -3805,10 +3806,17 @@ int main(int argc, char** argv)
             }
             if(ui_state.tapo.password[0] != 0)
             {
-                auto h = r_tapo::tapo_hashes(string(ui_state.tapo.password));
+                string typed(ui_state.tapo.password);
+                auto h = r_tapo::tapo_hashes(typed);
                 camera.tapo_hash_sha256.set_value(h.sha256);
                 camera.tapo_hash_md5.set_value(h.md5);
+                // The copy is wiped too, before it's freed.
+                volatile char* p = &typed[0];
+                for(size_t i = 0; i < typed.size(); ++i)
+                    p[i] = 0;
             }
+            // ImGui keeps its own copy of a field being edited: let go of it, then wipe ours.
+            ImGui::ClearActiveID();
             ui_state.tapo.wipe();
             {
                 // The Streams section's choice, when it was changed.

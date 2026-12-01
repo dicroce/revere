@@ -1,8 +1,11 @@
 // tapo_probe: what a Tapo camera says on its own protocol (port 8800), for settling how it talks before revere uses it.
 // Log only: it prints the camera's answers, never the login or the hashes, and sends nothing but silence.
 //
-//   tapo_probe <revere's data dir> <camera id> [seconds sending silence, default 5] [seconds idle, default 15]
+//   tapo_probe [--secret-dir <dir>] <revere's data dir> <camera id> [seconds sending silence, default 5]
+//              [seconds idle, default 15]
 //
+// --secret-dir: where revere's credential key (encryption.key) is, as revere's own --secret-dir; without it, the
+// platform's default (~/.config/revere, %LOCALAPPDATA%\Revere), as revere without it.
 // The camera's address and its Tapo password hashes are read from revere's cameras.db (entered in the camera's
 // properties). It asks for the camera's challenge, logs in, opens a talk, sends silence for a while (20 ms of A-law at
 // a time), then sends nothing for a while: whether the camera closes the connection, and when, says whether it wants
@@ -10,11 +13,14 @@
 
 #include "r_tapo/r_tapo_talk.h"
 #include "r_disco/r_devices.h"
+#include "r_utils/r_file.h"
+#include "r_utils/r_secure_store.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace std;
 using namespace r_tapo;
@@ -37,14 +43,25 @@ void print_new_parts(const r_tapo_talk& t, size_t& printed, chrono::steady_clock
 
 int main(int argc, char** argv)
 {
-    if(argc < 3)
+    vector<string> args;
+    string secret_dir;
+    for(int i = 1; i < argc; ++i)
     {
-        fprintf(stderr, "usage: %s <revere data dir> <camera id> [seconds sending silence] [seconds idle]\n", argv[0]);
+        string a = argv[i];
+        if(a == "--secret-dir" && i + 1 < argc)
+            secret_dir = argv[++i];
+        else args.push_back(a);
+    }
+    if(args.size() < 2)
+    {
+        fprintf(stderr, "usage: %s [--secret-dir <dir>] <revere data dir> <camera id> [seconds sending silence] [seconds idle]\n", argv[0]);
         return 2;
     }
-    string top_dir = argv[1], camera_id = argv[2];
-    int send_s = argc > 3 ? atoi(argv[3]) : 5;
-    int idle_s = argc > 4 ? atoi(argv[4]) : 15;
+    if(!secret_dir.empty())
+        r_utils::r_secure_store::set_key_dir(r_utils::r_fs::platform_path(secret_dir));   // as revere does
+    string top_dir = args[0], camera_id = args[1];
+    int send_s = args.size() > 2 ? atoi(args[2].c_str()) : 5;
+    int idle_s = args.size() > 3 ? atoi(args[3].c_str()) : 15;
 
     string host, manufacturer, model, firmware;
     r_tapo_hashes hashes;
