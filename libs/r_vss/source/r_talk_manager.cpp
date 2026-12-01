@@ -327,7 +327,7 @@ void r_talk_manager::talk::run()
         const uint64_t idle_close = heard ? opts.idle_close_ms : min(opts.first_idle_close_ms, opts.idle_close_ms);
         if(bc && now - last_audio >= idle_close)
         {
-            R_LOG_INFO("talk[%s]: no audio for %llu s, backchannel closed", camera_id.c_str(), (unsigned long long)(opts.idle_close_ms / 1000));
+            R_LOG_INFO("talk[%s]: no audio for %llu s, backchannel closed", camera_id.c_str(), (unsigned long long)(idle_close / 1000));
             close_backchannel();
         }
         else if(bc && now - last_keep_alive >= (uint64_t)bc->session_timeout_s() * 1000 / 2)
