@@ -26,9 +26,10 @@ class r_backchannel;
 //     (probe_backchannel), when it's first seen and again whenever its kind, stream address or login changes. Not
 //     stored: a restart asks again. A camera that didn't answer is asked again after probe_retry_ms. Other cameras
 //     can't.
-//   - A talk: one per camera; a second open is refused (busy). Its backchannel (r_backchannel) opens on its first
-//     audio and closes idle_close_ms after its last, so a doorbell isn't held in talk mode (Reolink's keep their chime
-//     quiet while one is open) between a person's words; the next audio opens it again. A talk ends at max_talk_ms
+//   - A talk: one per camera; a second open is refused (busy). Its backchannel (r_backchannel) opens as the talk
+//     opens, so the first words go out at once, and closes idle_close_ms after its last audio (or after the open, with
+//     none), so a doorbell isn't held in talk mode (Reolink's keep their chime quiet while one is open) between a
+//     person's words; the next audio opens it again. What it sends goes at the pace it plays (r_talk_pacer). A talk ends at max_talk_ms
 //     (the cap), when the camera can't be reached, or when it's closed. Each backchannel open looks the camera up
 //     again: one that's been removed, or moved or given another login, ends the talk instead of being sent audio at
 //     its old address. Closing a talk, or stopping, cuts a backchannel that's still opening short at once, and lets
@@ -39,6 +40,10 @@ public:
     struct options
     {
         uint64_t idle_close_ms {10000};
+        // Before any audio in the talk: the backchannel, opened as the talk opened, closes this soon if nobody speaks
+        // (never later than idle_close_ms), so a talk nobody speaks in doesn't hold the doorbell in talk mode (its
+        // chime quiet, a second press muted) for long.
+        uint64_t first_idle_close_ms {4000};
         uint64_t max_talk_ms {300000};
         uint64_t io_timeout_ms {5000};
         uint64_t probe_every_ms {60000};

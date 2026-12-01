@@ -2,6 +2,10 @@
 #include "r_utils/r_exception.h"
 #include "r_utils/r_md5.h"
 #include "r_utils/r_string_utils.h"
+#include "r_utils/r_logger.h"
+#ifndef IS_WINDOWS
+#include <netinet/tcp.h>
+#endif
 #include <chrono>
 #include <cstring>
 #include <random>
@@ -151,6 +155,11 @@ void r_backchannel::_connect()
     _sock.set_io_timeout(_io_timeout_ms);
     _sock.connect(_host, _port);
     _connected = true;
+    // Each payload goes out as it's sent: with Nagle's algorithm the system held a small one back until the last was
+    // acknowledged, and a camera that acknowledges late (delayed ACKs) then got the audio in bursts.
+    int one = 1;
+    if(::setsockopt((sock_t)_sock.get_sok_id(), IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one)) < 0)
+        R_LOG_WARNING("r_backchannel: couldn't turn off Nagle's algorithm; payloads may go out in bursts");
     // An interrupt() while connecting found no socket to shut yet.
     if(_interrupted)
         R_STHROW(r_socket_exception, ("r_backchannel: stopped"));
@@ -451,6 +460,21 @@ void r_backchannel::send(const uint8_t* payload, size_t size, uint32_t samples, 
     _send_all(pkt.data(), pkt.size());
     ++_rtp_seq;
     _rtp_ts += samples;
+}
+
+bool r_backchannel::sends_at_once() const
+{
+    if(!_connected)
+        return false;
+    int on = 0;
+#ifdef IS_WINDOWS
+    int len = sizeof(on);
+#else
+    socklen_t len = sizeof(on);
+#endif
+    if(::getsockopt((sock_t)_sock.get_sok_id(), IPPROTO_TCP, TCP_NODELAY, (char*)&on, &len) < 0)
+        return false;
+    return on != 0;
 }
 
 void r_backchannel::keep_alive()

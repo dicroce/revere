@@ -2,9 +2,11 @@
 #include "r_vss/r_backchannel.h"
 #include "r_vss/r_talk_audio.h"
 #include "r_vss/r_talk_stats.h"
+#include "r_vss/r_talk_pacer.h"
 #include "r_vss/r_system_plugin.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_md5.h"
+#include <algorithm>
 #include <chrono>
 #include <deque>
 
@@ -93,6 +95,7 @@ void r_talk_manager::talk::run()
 {
     const uint64_t started = now_ms();
     uint64_t last_audio = 0, last_keep_alive = 0, last_sent = 0, last_stats = 0;
+    bool heard = false;     // any audio in this talk yet
     auto log_stats = [&](bool of_total) {
         string line;
         {
@@ -103,6 +106,8 @@ void r_talk_manager::talk::run()
     };
     unique_ptr<r_backchannel> bc;
     unique_ptr<r_talk_encoder> enc;
+    // Paces what goes to the camera: one payload every packet time (r_talk_pacer).
+    unique_ptr<r_talk_pacer> pacer;
     uint32_t rate = 8000;
     // close() interrupts the backchannel: what that throws isn't the camera's doing.
     auto is_closing = [&]() {
@@ -123,16 +128,126 @@ void r_talk_manager::talk::run()
             }
             bc.reset();
             enc.reset();
+            pacer.reset();
         }
     };
+
+    // Opens the backchannel, to the camera as it is now: false when the talk is over (the camera can't be reached, has
+    // no backchannel, or is gone, moved or given another login since the talk opened: what's at the old address may be
+    // another device; or the talk was closed meanwhile). At the talk's start, so the first words go out at once
+    // rather than waiting on DESCRIBE, SETUP and PLAY (about 0.7 s, more than the pacer holds); and again on audio
+    // after it closed idle.
+    auto open_backchannel = [&]() -> bool {
+        r_nullable<r_disco::r_camera> current;
+        try { current = lookup(camera_id); } catch(...) {}
+        if(current.is_null() || capability_key(current.value()) != key)
+        {
+            R_LOG_INFO("talk[%s]: the camera was removed or changed, so the talk ended", camera_id.c_str());
+            end(R_TALK_ENDED_CAMERA_UNREACHABLE);
+            return false;
+        }
+        try
+        {
+            bc = make_unique<r_backchannel>(url, user, password, opts.io_timeout_ms);
+            bool closed = false;
+            {
+                lock_guard<mutex> g(lock);
+                active = bc.get();
+                opening = true;
+                closed = closing;   // close() came before there was anything to interrupt
+            }
+            if(closed)
+                return false;
+            auto track = bc->describe();
+            if(track.is_null())
+            {
+                R_LOG_ERROR("talk[%s]: the camera offers no backchannel we can send", camera_id.c_str());
+                {
+                    lock_guard<mutex> g(lock);
+                    no_backchannel = true;
+                    if(!ended)
+                        ended = R_TALK_ENDED_ERROR;
+                }
+                return false;
+            }
+            bc->start(track.value());
+            enc = make_unique<r_talk_encoder>(track.value().codec, track.value().rate, track.value().ptime_ms);
+            pacer = make_unique<r_talk_pacer>(track.value().ptime_ms);
+            rate = (uint32_t)track.value().rate;
+            last_keep_alive = now_ms();
+            last_sent = 0;
+            last_stats = last_keep_alive;
+            lock_guard<mutex> g(lock);
+            opening = false;
+            open = true;
+            ++sessions;
+        }
+        catch(const std::exception& e)
+        {
+            if(!is_closing())
+                R_LOG_ERROR("talk[%s]: couldn't open the backchannel: %s", camera_id.c_str(), e.what());
+            close_backchannel();
+            end(R_TALK_ENDED_CAMERA_UNREACHABLE);
+            return false;
+        }
+        R_LOG_INFO("talk[%s]: backchannel open", camera_id.c_str());
+        return true;
+    };
+
+    // At the talk's end: what was still waiting, so its stats add up (in, and the payloads made).
+    auto note_left = [&]() {
+        lock_guard<mutex> g(lock);
+        stats.left(queue.size(), pacer ? pacer->waiting() : 0);
+    };
+
+    // Sends what the pacer says is due now. Throws when the camera's connection fails.
+    auto send_due = [&]() {
+        while(true)
+        {
+            const auto t = now_ms();
+            auto o = pacer->next((int64_t)t);
+            if(o.is_null())
+                break;
+            // A talk spurt's first payload: the RTP clock moves on by the silence since the last one (it has already
+            // moved one payload's worth past it), and the marker says a spurt starts.
+            if(o.value().spurt_start && last_sent != 0 && t - last_sent > (uint64_t)pacer->ptime_ms())
+                bc->skip((uint32_t)((t - last_sent - pacer->ptime_ms()) * rate / 1000));
+            const bool marker = o.value().spurt_start || last_sent == 0;
+            bc->send(o.value().payload.data(), o.value().payload.size(), (uint32_t)o.value().payload.size(), marker);
+            last_sent = t;
+            lock_guard<mutex> g(lock);
+            stats.sent(now_ms() - t);
+        }
+    };
+
+    if(!open_backchannel())
+    {
+        note_left();
+        close_backchannel();
+        log_stats(true);
+        {
+            lock_guard<mutex> g(lock);
+            finished = true;
+        }
+        done.notify_all();
+        return;
+    }
+    last_audio = now_ms();
 
     while(true)
     {
         deque<packet> batch;
         {
             unique_lock<mutex> g(lock);
-            auto wake = chrono::milliseconds(200);
-            cond.wait_for(g, wake, [&]() { return closing || !queue.empty(); });
+            // Awake for the next payload that's due, at most 200 ms apart.
+            int64_t wake_ms = 200;
+            if(pacer)
+            {
+                auto due = pacer->ms_until_due((int64_t)now_ms());
+                if(due >= 0)
+                    wake_ms = min<int64_t>(wake_ms, due);
+            }
+            cond.wait_for(g, chrono::milliseconds(wake_ms), [&]() { return closing || !queue.empty(); });
             if(closing || ended)
                 break;
             batch.swap(queue);
@@ -152,64 +267,10 @@ void r_talk_manager::talk::run()
         if(!batch.empty())
         {
             last_audio = now;
-            if(!bc)
-            {
-                // The first audio since the backchannel closed (or ever): open it, to the camera as it is now. One
-                // that's gone, or moved or given another login since the talk opened, ends the talk: what's at the old
-                // address may be another device.
-                r_nullable<r_disco::r_camera> current;
-                try { current = lookup(camera_id); } catch(...) {}
-                if(current.is_null() || capability_key(current.value()) != key)
-                {
-                    R_LOG_INFO("talk[%s]: the camera was removed or changed, so the talk ended", camera_id.c_str());
-                    end(R_TALK_ENDED_CAMERA_UNREACHABLE);
-                    break;
-                }
-                try
-                {
-                    bc = make_unique<r_backchannel>(url, user, password, opts.io_timeout_ms);
-                    bool closed = false;
-                    {
-                        lock_guard<mutex> g(lock);
-                        active = bc.get();
-                        opening = true;
-                        closed = closing;   // close() came before there was anything to interrupt
-                    }
-                    if(closed)
-                        break;
-                    auto track = bc->describe();
-                    if(track.is_null())
-                    {
-                        R_LOG_ERROR("talk[%s]: the camera offers no backchannel we can send", camera_id.c_str());
-                        {
-                            lock_guard<mutex> g(lock);
-                            no_backchannel = true;
-                            if(!ended)
-                                ended = R_TALK_ENDED_ERROR;
-                        }
-                        break;
-                    }
-                    bc->start(track.value());
-                    enc = make_unique<r_talk_encoder>(track.value().codec, track.value().rate);
-                    rate = (uint32_t)track.value().rate;
-                    last_keep_alive = now_ms();
-                    last_sent = 0;
-                    last_stats = last_keep_alive;
-                    lock_guard<mutex> g(lock);
-                    opening = false;
-                    open = true;
-                    ++sessions;
-                }
-                catch(const std::exception& e)
-                {
-                    if(!is_closing())
-                        R_LOG_ERROR("talk[%s]: couldn't open the backchannel: %s", camera_id.c_str(), e.what());
-                    close_backchannel();
-                    end(R_TALK_ENDED_CAMERA_UNREACHABLE);
-                    break;
-                }
-                R_LOG_INFO("talk[%s]: backchannel open", camera_id.c_str());
-            }
+            heard = true;
+            // The first audio since the backchannel closed: open it again.
+            if(!bc && !open_backchannel())
+                break;
 
             try
             {
@@ -222,23 +283,30 @@ void r_talk_manager::talk::run()
                     }
                     for(auto& payload : enc->take())
                     {
-                        auto t = now_ms();
-                        // After a gap (more than 200 ms with nothing sent), the RTP clock moves on by the time that
-                        // passed, and the packet starts a new talk spurt.
-                        bool marker = last_sent == 0;
-                        if(last_sent != 0 && t - last_sent > 200)
-                        {
-                            bc->skip((uint32_t)((t - last_sent) * rate / 1000));
-                            marker = true;
-                        }
-                        bc->send(payload.data(), payload.size(), (uint32_t)payload.size(), marker);
-                        last_sent = t;
-                        {
-                            lock_guard<mutex> g(lock);
-                            stats.sent(now_ms() - t);
-                        }
+                        auto trimmed = pacer->push(std::move(payload), (int64_t)now_ms());
+                        lock_guard<mutex> g(lock);
+                        stats.made(1);
+                        if(trimmed)
+                            stats.trimmed(trimmed);
                     }
                 }
+            }
+            catch(const std::exception& e)
+            {
+                if(!is_closing())
+                    R_LOG_ERROR("talk[%s]: lost the backchannel: %s", camera_id.c_str(), e.what());
+                close_backchannel();
+                end(R_TALK_ENDED_CAMERA_UNREACHABLE);
+                break;
+            }
+        }
+
+        // What is due goes out on the pacer's clock, whether audio came this time or not.
+        if(bc && pacer)
+        {
+            try
+            {
+                send_due();
             }
             catch(const std::exception& e)
             {
@@ -256,9 +324,10 @@ void r_talk_manager::talk::run()
             log_stats(false);
             last_stats = now;
         }
-        if(bc && now - last_audio >= opts.idle_close_ms)
+        const uint64_t idle_close = heard ? opts.idle_close_ms : min(opts.first_idle_close_ms, opts.idle_close_ms);
+        if(bc && now - last_audio >= idle_close)
         {
-            R_LOG_INFO("talk[%s]: no audio for %llu s, backchannel closed", camera_id.c_str(), (unsigned long long)(opts.idle_close_ms / 1000));
+            R_LOG_INFO("talk[%s]: no audio for %llu s, backchannel closed", camera_id.c_str(), (unsigned long long)(idle_close / 1000));
             close_backchannel();
         }
         else if(bc && now - last_keep_alive >= (uint64_t)bc->session_timeout_s() * 1000 / 2)
@@ -278,6 +347,7 @@ void r_talk_manager::talk::run()
             }
         }
     }
+    note_left();
     close_backchannel();
     log_stats(true);
     {
