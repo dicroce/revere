@@ -1,6 +1,7 @@
 #include "r_vss/r_talk_manager.h"
 #include "r_vss/r_backchannel.h"
 #include "r_vss/r_talk_audio.h"
+#include "r_vss/r_talk_stats.h"
 #include "r_vss/r_system_plugin.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_md5.h"
@@ -18,6 +19,9 @@ uint64_t now_ms()
 {
     return (uint64_t)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+// How often a talk's stats are logged while its backchannel is open (and once more when it ends).
+const uint64_t STATS_EVERY_MS = 5000;
 
 // How long close() and stop() let a talk tear its backchannel down before interrupting it: a little over
 // r_backchannel::stop()'s 1 s wait for the TEARDOWN's answer.
@@ -44,6 +48,7 @@ struct packet
     string codec;
     int rate {0};
     vector<uint8_t> data;
+    uint64_t queued_ms {0};     // when it was pushed: how long it waited shows how far the talk is behind
 };
 
 }
@@ -73,6 +78,8 @@ struct r_talk_manager::talk
     // Set when the camera answered without a backchannel: the manager marks it unable.
     bool no_backchannel {false};
 
+    r_talk_stats stats;         // under lock
+
     void run();
     void end(int reason)
     {
@@ -85,7 +92,15 @@ struct r_talk_manager::talk
 void r_talk_manager::talk::run()
 {
     const uint64_t started = now_ms();
-    uint64_t last_audio = 0, last_keep_alive = 0, last_sent = 0;
+    uint64_t last_audio = 0, last_keep_alive = 0, last_sent = 0, last_stats = 0;
+    auto log_stats = [&](bool of_total) {
+        string line;
+        {
+            lock_guard<mutex> g(lock);
+            line = stats.line(of_total);
+        }
+        R_LOG_INFO("talk[%s]: talk %llu %s: %s", camera_id.c_str(), (unsigned long long)id, of_total ? "in all" : "last 5 s", line.c_str());
+    };
     unique_ptr<r_backchannel> bc;
     unique_ptr<r_talk_encoder> enc;
     uint32_t rate = 8000;
@@ -121,6 +136,9 @@ void r_talk_manager::talk::run()
             if(closing || ended)
                 break;
             batch.swap(queue);
+            const auto taken_at = now_ms();
+            for(auto& p : batch)
+                stats.taken(taken_at - p.queued_ms);
         }
 
         auto now = now_ms();
@@ -176,6 +194,7 @@ void r_talk_manager::talk::run()
                     rate = (uint32_t)track.value().rate;
                     last_keep_alive = now_ms();
                     last_sent = 0;
+                    last_stats = last_keep_alive;
                     lock_guard<mutex> g(lock);
                     opening = false;
                     open = true;
@@ -196,7 +215,11 @@ void r_talk_manager::talk::run()
             {
                 for(auto& p : batch)
                 {
-                    enc->push(p.codec, p.rate, p.data.data(), p.data.size());
+                    if(!enc->push(p.codec, p.rate, p.data.data(), p.data.size()))
+                    {
+                        lock_guard<mutex> g(lock);
+                        stats.undecodable();
+                    }
                     for(auto& payload : enc->take())
                     {
                         auto t = now_ms();
@@ -210,6 +233,10 @@ void r_talk_manager::talk::run()
                         }
                         bc->send(payload.data(), payload.size(), (uint32_t)payload.size(), marker);
                         last_sent = t;
+                        {
+                            lock_guard<mutex> g(lock);
+                            stats.sent(now_ms() - t);
+                        }
                     }
                 }
             }
@@ -224,6 +251,11 @@ void r_talk_manager::talk::run()
         }
 
         now = now_ms();
+        if(bc && now - last_stats >= STATS_EVERY_MS)
+        {
+            log_stats(false);
+            last_stats = now;
+        }
         if(bc && now - last_audio >= opts.idle_close_ms)
         {
             R_LOG_INFO("talk[%s]: no audio for %llu s, backchannel closed", camera_id.c_str(), (unsigned long long)(opts.idle_close_ms / 1000));
@@ -247,6 +279,7 @@ void r_talk_manager::talk::run()
         }
     }
     close_backchannel();
+    log_stats(true);
     {
         lock_guard<mutex> g(lock);
         finished = true;
@@ -539,9 +572,14 @@ int r_talk_manager::push(uint64_t id, const string& codec, int rate, const uint8
             p.codec = codec;
             p.rate = rate;
             p.data.assign(data, data + size);
+            p.queued_ms = now_ms();
             t->queue.push_back(std::move(p));
+            t->stats.queued(t->queue.size());
             while(t->queue.size() > _opts.max_queued_packets)
+            {
                 t->queue.pop_front();
+                t->stats.dropped();
+            }
         }
     }
     if(unable)
