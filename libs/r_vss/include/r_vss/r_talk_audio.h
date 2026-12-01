@@ -26,6 +26,9 @@ struct r_backchannel_track
     int payload_type {0};
     std::string codec;      // "PCMU" or "PCMA"
     int rate {8000};
+    // The packet time the camera asks for (its a=ptime, within a=maxptime), in ms: 20 when it names none. A whole number
+    // of 10 ms, from 10 to 60.
+    int ptime_ms {20};
 };
 
 // The backchannel track in a DESCRIBE answer, base_url the answer's Content-Base (or the address described) for a
@@ -34,12 +37,12 @@ struct r_backchannel_track
 R_API r_utils::r_nullable<r_backchannel_track> pick_backchannel_track(const std::string& sdp, const std::string& base_url);
 
 // A person's audio as backchannel payloads: decoded, resampled to the track's rate, mono, and G.711-encoded, in
-// 20 ms payloads. One thread at a time.
+// payloads of ptime_ms (20 unless the track asks otherwise). One thread at a time.
 class r_talk_encoder final
 {
 public:
     // codec and rate as the track names them ("PCMU" or "PCMA"). Throws for any other codec.
-    R_API r_talk_encoder(const std::string& codec, int rate);
+    R_API r_talk_encoder(const std::string& codec, int rate, int ptime_ms = 20);
     r_talk_encoder(const r_talk_encoder&) = delete;
     r_talk_encoder& operator=(const r_talk_encoder&) = delete;
     R_API ~r_talk_encoder() noexcept;
@@ -50,10 +53,10 @@ public:
     // Returns false (and keeps nothing) for another codec, a bad rate, or data the decoder refuses.
     R_API bool push(const std::string& input_codec, int rate, const uint8_t* data, size_t size);
 
-    // The whole 20 ms payloads made so far, oldest first.
+    // The whole payloads made so far, oldest first.
     R_API std::vector<std::vector<uint8_t>> take();
 
-    // Samples in one payload: 20 ms at the track's rate.
+    // Samples in one payload: ptime_ms at the track's rate.
     size_t samples_per_payload() const { return _samples_per_payload; }
 
     // Whether we can send codec on a backchannel.

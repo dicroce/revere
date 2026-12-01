@@ -62,6 +62,9 @@ public:
     // the connection is gone.
     R_API void keep_alive();
 
+    // Whether each payload goes out as it's sent (Nagle's algorithm off on the connection). For tests.
+    R_API bool sends_at_once() const;
+
     // TEARDOWN (if started, without waiting long for the answer) and close.
     R_API void stop() noexcept;
 

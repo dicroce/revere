@@ -3,6 +3,7 @@
 #include "r_utils/r_exception.h"
 #include "r_utils/r_string_utils.h"
 #include <cstring>
+#include <algorithm>
 #include <map>
 
 using namespace std;
@@ -63,7 +64,20 @@ struct sdp_media
     string direction;
     map<int, string> rtpmap;    // payload type -> "PCMU/8000"
     string control;
+    int ptime {0};              // a=ptime, ms (0: none)
+    int maxptime {0};           // a=maxptime, ms (0: none)
 };
+
+// The packet time to send in: the camera's ptime, no longer than its maxptime, rounded down to 10 ms, from 10 to 60;
+// 20 when it names neither.
+int packet_time(const sdp_media& m)
+{
+    int p = m.ptime > 0 ? m.ptime : 20;
+    if(m.maxptime > 0)
+        p = min(p, m.maxptime);
+    p = (p / 10) * 10;
+    return max(10, min(60, p));
+}
 
 string resolve_control(const string& control, const string& base_url)
 {
@@ -135,6 +149,14 @@ r_nullable<r_backchannel_track> r_vss::pick_backchannel_track(const string& sdp,
         }
         else if(r_string_utils::starts_with(line, "a=control:") && !media.empty())
             media.back().control = line.substr(10);
+        else if(r_string_utils::starts_with(line, "a=ptime:") && !media.empty())
+        {
+            try { media.back().ptime = stoi(line.substr(8)); } catch(...) {}
+        }
+        else if(r_string_utils::starts_with(line, "a=maxptime:") && !media.empty())
+        {
+            try { media.back().maxptime = stoi(line.substr(11)); } catch(...) {}
+        }
     }
 
     // PCMU first, then PCMA: whichever sendonly audio track offers it.
@@ -156,6 +178,7 @@ r_nullable<r_backchannel_track> r_vss::pick_backchannel_track(const string& sdp,
                     t.payload_type = pt;
                     t.codec = codec;
                     t.rate = rate;
+                    t.ptime_ms = packet_time(m);
                     return r_nullable<r_backchannel_track>(t);
                 }
             }
@@ -180,14 +203,16 @@ bool r_talk_encoder::can_send(const string& codec)
     return codec == "PCMU" || codec == "PCMA";
 }
 
-r_talk_encoder::r_talk_encoder(const string& codec, int rate) :
+r_talk_encoder::r_talk_encoder(const string& codec, int rate, int ptime_ms) :
     _impl(make_unique<impl>())
 {
     if(!can_send(codec) || rate < 8000 || rate > 48000)
         R_THROW(("r_talk_encoder: can't send %s at %d", codec.c_str(), rate));
     _impl->codec = codec;
     _impl->rate = rate;
-    _samples_per_payload = (size_t)rate / 50;
+    if(ptime_ms < 10 || ptime_ms > 60)
+        R_THROW(("r_talk_encoder: a %d ms packet time", ptime_ms));
+    _samples_per_payload = (size_t)rate * ptime_ms / 1000;
 }
 
 r_talk_encoder::~r_talk_encoder() noexcept

@@ -41,14 +41,20 @@ void r_talk_stats::sent(uint64_t took_ms)
     total.send_total_ms += took_ms;
 }
 
+void r_talk_stats::trimmed(uint64_t n)
+{
+    window.trimmed += n;
+    total.trimmed += n;
+}
+
 string r_talk_stats::line(bool of_total)
 {
     const counts& c = of_total ? total : window;
     auto s = r_utils::r_string_utils::format(
-        "in %llu, sent %llu, dropped %llu, undecodable %llu, queue max %llu, wait max %llu ms, send max %llu ms, send total %llu ms",
+        "in %llu, sent %llu, dropped %llu, undecodable %llu, queue max %llu, wait max %llu ms, send max %llu ms, send total %llu ms, trimmed %llu",
         (unsigned long long)c.in, (unsigned long long)c.sent, (unsigned long long)c.dropped, (unsigned long long)c.undecodable,
         (unsigned long long)c.queue_max, (unsigned long long)c.wait_max_ms, (unsigned long long)c.send_max_ms,
-        (unsigned long long)c.send_total_ms);
+        (unsigned long long)c.send_total_ms, (unsigned long long)c.trimmed);
     if(!of_total)
         window = counts();
     return s;

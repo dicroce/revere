@@ -25,6 +25,11 @@ public:
       TEST(test_r_talk::test_talk_stats);
       TEST(test_r_talk::test_talk_logs_its_stats);
       TEST(test_r_talk::test_talk_stats_count_what_it_dropped);
+      TEST(test_r_talk::test_pacer_paces);
+      TEST(test_r_talk::test_pacer_bounds_the_delay);
+      TEST(test_r_talk::test_pacer_spurts);
+      TEST(test_r_talk::test_backchannel_packet_time);
+      TEST(test_r_talk::test_talk_sends_at_the_pace_it_plays);
     RTF_FIXTURE_END();
 
     virtual ~test_r_talk() throw() {}
@@ -52,4 +57,9 @@ public:
     void test_talk_stats();
     void test_talk_logs_its_stats();
     void test_talk_stats_count_what_it_dropped();
+    void test_pacer_paces();
+    void test_pacer_bounds_the_delay();
+    void test_pacer_spurts();
+    void test_backchannel_packet_time();
+    void test_talk_sends_at_the_pace_it_plays();
 };
