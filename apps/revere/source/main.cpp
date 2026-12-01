@@ -3447,9 +3447,25 @@ int main(int argc, char** argv)
     // The camera's properties, edited in its pane (see camera_properties_pane.h) while main_window_state.properties_open.
     revere::camera_properties_session properties_session;
     // Leaves the properties without saving: what they were opened from is gone.
-    auto close_properties = [&](){
+    // The Tapo password field's every copy wiped: ImGui's own (the field being edited keeps its text in ImGui's state
+    // until another field is edited: let go of it, zero it, free it), then ours.
+    auto wipe_tapo_password = [&](){
         ImGui::ClearActiveID();
+        auto& st = GImGui->InputTextState;
+        volatile ImWchar* w = st.TextW.Data;
+        for(int i = 0; i < st.TextW.Capacity; ++i)
+            w[i] = 0;
+        volatile char* a = st.TextA.Data;
+        for(int i = 0; i < st.TextA.Capacity; ++i)
+            a[i] = 0;
+        volatile char* b = st.InitialTextA.Data;
+        for(int i = 0; i < st.InitialTextA.Capacity; ++i)
+            b[i] = 0;
+        st.ClearFreeMemory();
         ui_state.tapo.wipe();
+    };
+    auto close_properties = [&](){
+        wipe_tapo_password();
         ui_state.do_motion_detection = false;
         ui_state.do_motion_pruning = false;
         ui_state.min_continuous_recording_hours = "24";
@@ -3815,9 +3831,7 @@ int main(int argc, char** argv)
                 for(size_t i = 0; i < typed.size(); ++i)
                     p[i] = 0;
             }
-            // ImGui keeps its own copy of a field being edited: let go of it, then wipe ours.
-            ImGui::ClearActiveID();
-            ui_state.tapo.wipe();
+            wipe_tapo_password();
             {
                 // The Streams section's choice, when it was changed.
                 std::lock_guard<std::mutex> g(streams.m);

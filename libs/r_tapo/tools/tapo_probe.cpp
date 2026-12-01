@@ -60,6 +60,13 @@ int main(int argc, char** argv)
     if(!secret_dir.empty())
         r_utils::r_secure_store::set_key_dir(r_utils::r_fs::platform_path(secret_dir));   // as revere does
     string top_dir = args[0], camera_id = args[1];
+    // revere's cameras.db must be there: r_devices on a missing one makes a new one, or waits on one it can't open.
+    auto db = top_dir + PATH_SLASH + "db" + PATH_SLASH + "cameras.db";
+    if(!r_utils::r_fs::file_exists(top_dir) || !r_utils::r_fs::file_exists(db))
+    {
+        fprintf(stderr, "no revere data in %s (no %s): give revere's data dir, as its --data-dir\n", top_dir.c_str(), db.c_str());
+        return 2;
+    }
     int send_s = args.size() > 2 ? atoi(args[2].c_str()) : 5;
     int idle_s = args.size() > 3 ? atoi(args[3].c_str()) : 15;
 
