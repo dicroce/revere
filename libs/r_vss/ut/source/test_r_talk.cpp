@@ -133,7 +133,7 @@ struct fake_camera
 {
     string user {"admin"}, password {"secret"}, realm {"cam"}, nonce {"n0nce"};
     bool offer_backchannel {true};
-    int describe_status {200};
+    std::atomic<int> describe_status {200};   // 551: refuses the backchannel; 503: not ready (still starting)
 
     struct rtp_packet
     {
@@ -325,6 +325,8 @@ struct fake_camera
                     {
                         if(require && describe_status == 551)
                             reply(c, cseq, "551 Option not supported", {"Unsupported: www.onvif.org/ver20/backchannel"});
+                        else if(describe_status == 503)
+                            reply(c, cseq, "503 Service Unavailable", {});
                         else reply(c, cseq, "200 OK", {"Content-Base: " + base() + "/"}, (require && offer_backchannel) ? REOLINK_SDP : REOLINK_SDP_PLAIN);
                     }
                     else if(method == "SETUP")
@@ -1711,4 +1713,62 @@ void test_r_talk::test_talk_stats_count_what_was_left()
     RTF_ASSERT(left >= 1);
     RTF_ASSERT_EQUAL(count("made"), count("sent") + count("trimmed") + left);
     RTF_ASSERT_EQUAL(count("in"), 10ULL);
+}
+
+void test_r_talk::test_camera_that_didnt_answer_is_asked_again()
+{
+    // A camera (not a doorbell) still starting after a power cut: it doesn't answer at first, then does.
+    fake_camera booting;
+    booting.describe_status = 503;
+    booting.start();
+    auto c = doorbell(booting, "cats");
+    c.kind.set_value("camera");
+    r_talk_manager::options o;
+    o.io_timeout_ms = 1000;
+    o.camera_retry_ms = {300, 600};
+    r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                      [&]() { return vector<r_disco::r_camera>{c}; }, o);
+    auto asked = [&]() { lock_guard<mutex> g(booting.lock); return booting.requests.size(); };
+
+    tm.probe_now();
+    RTF_ASSERT(tm.talk_capable("cats") == 0);
+    auto first = asked();
+    RTF_ASSERT(first > 0);
+    tm.probe_now();
+    RTF_ASSERT(asked() == first);                   // not before its first wait
+    this_thread::sleep_for(chrono::milliseconds(400));
+    tm.probe_now();
+    auto second = asked();
+    RTF_ASSERT(second > first);                     // asked again after it
+    RTF_ASSERT(tm.talk_capable("cats") == 0);
+    this_thread::sleep_for(chrono::milliseconds(400));
+    tm.probe_now();
+    RTF_ASSERT(asked() == second);                  // the next wait is longer
+    booting.describe_status = 200;                  // it's up
+    this_thread::sleep_for(chrono::milliseconds(300));
+    tm.probe_now();
+    RTF_ASSERT(tm.talk_capable("cats") == 1);
+}
+
+void test_r_talk::test_camera_is_asked_within_the_probe_timeout()
+{
+    // A camera (not a doorbell) that takes the connection and never answers: asked within probe_timeout_ms, not the
+    // 5 s io_timeout_ms a doorbell gets.
+    scripted_camera silent;
+    silent.handle = [](scripted_camera& cam, r_socket& c) { cam.hold(c); };
+    silent.start();
+    r_disco::r_camera c;
+    c.id = "garage";
+    c.kind.set_value("camera");
+    c.rtsp_url.set_value(silent.base());
+    r_talk_manager::options o;
+    o.io_timeout_ms = 5000;
+    o.probe_timeout_ms = 300;
+    r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                      [&]() { return vector<r_disco::r_camera>{c}; }, o);
+    auto start = chrono::steady_clock::now();
+    tm.probe_now();
+    auto took = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start).count();
+    RTF_ASSERT(took < 2500);
+    RTF_ASSERT(tm.talk_capable("garage") == 0);
 }

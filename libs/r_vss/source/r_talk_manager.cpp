@@ -466,7 +466,8 @@ void r_talk_manager::_probe_once()
             _capable[c.id] = {key, 0, 0};
             continue;
         }
-        bool known = cap.key == key && (cap.can >= 0 || now_ms() < cap.retry_at_ms);
+        // Known: a clean answer, or one that didn't answer and isn't due to be asked again yet.
+        bool known = cap.key == key && (cap.retry_at_ms != 0 ? now_ms() < cap.retry_at_ms : cap.can >= 0);
         if(known)
             continue;
 
@@ -503,9 +504,15 @@ void r_talk_manager::_probe_once()
             }
             else
             {
-                // A camera that doesn't answer, or refuses, isn't asked again (until it changes, or a restart).
+                // Can't talk for now; asked again later, less often each time (it may be starting after a power cut).
                 next.can = 0;
-                R_LOG_INFO("talk[%s]: didn't say whether it can talk (%s), so it can't", c.id.c_str(), e.what());
+                next.failures = (cap.key == key ? cap.failures : 0) + 1;
+                uint64_t wait = 1800000;
+                if(!_opts.camera_retry_ms.empty())
+                    wait = _opts.camera_retry_ms[(std::min)(next.failures, _opts.camera_retry_ms.size()) - 1];
+                next.retry_at_ms = now_ms() + wait;
+                R_LOG_INFO("talk[%s]: didn't say whether it can talk (%s), so it can't for now; asking again in %llu s",
+                           c.id.c_str(), e.what(), (unsigned long long)(wait / 1000));
             }
         }
         lock_guard<mutex> g(_lock);

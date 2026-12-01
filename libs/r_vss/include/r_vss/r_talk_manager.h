@@ -26,8 +26,9 @@ class r_backchannel;
 //   - Which can: every camera with a stream address is asked once, with one DESCRIBE for the ONVIF backchannel
 //     (probe_backchannel), when it's first seen and again whenever its kind, stream address or login changes. Not
 //     stored: a restart asks again. A doorbell (r_disco::camera_kind) that didn't answer is asked again after
-//     probe_retry_ms. Any other camera is asked within probe_timeout_ms, and one that doesn't answer, or refuses, can't
-//     talk and isn't asked again; until it has said it can, a talk on it is refused.
+//     probe_retry_ms. Any other camera is asked within probe_timeout_ms: one that says it has no backchannel can't talk
+//     (final); one that doesn't answer can't talk for now, and is asked again after camera_retry_ms (1 min, 5 min, then
+//     every 30). Until it has said it can, a talk on it is refused.
 //   - A talk: one per camera; a second open is refused (busy). Its backchannel (r_backchannel) opens as the talk
 //     opens, so the first words go out at once, and closes idle_close_ms after its last audio (or after the open, with
 //     none), so a doorbell isn't held in talk mode (Reolink's keep their chime quiet while one is open) between a
@@ -53,6 +54,9 @@ public:
         // A camera that isn't a doorbell is asked within this (never longer than io_timeout_ms): most have no
         // backchannel, so their asking stays short.
         uint64_t probe_timeout_ms {2000};
+        // A camera that isn't a doorbell and didn't answer (it may still be starting, after a power cut) is asked again
+        // after these waits in turn, the last repeating. A clean answer, backchannel or not, is final.
+        std::vector<uint64_t> camera_retry_ms {60000, 300000, 1800000};
         // Input packets kept while the backchannel opens; older ones are dropped. 50 is a second of 20 ms packets.
         size_t max_queued_packets {50};
     };
@@ -114,7 +118,8 @@ private:
     {
         std::string key;        // kind, address and login it was found for
         int can {-1};
-        uint64_t retry_at_ms {0};
+        uint64_t retry_at_ms {0};   // set: asked again then (a doorbell or camera that didn't answer)
+        size_t failures {0};        // a camera's unanswered asks in a row, for its next wait (camera_retry_ms)
     };
     std::map<std::string, capability> _capable;
 
