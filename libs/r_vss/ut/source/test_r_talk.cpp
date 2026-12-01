@@ -5,11 +5,15 @@
 #include "r_vss/r_system_plugin.h"
 #include "r_vss/r_talk_audio.h"
 #include "r_vss/r_talk_manager.h"
+#include "r_vss/r_talk_stats.h"
 #include "r_av/r_audio_decoder.h"
+#include "r_utils/r_logger.h"
 #include "r_utils/r_md5.h"
 #include "r_utils/r_socket.h"
 #include "r_utils/r_string_utils.h"
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -1278,4 +1282,104 @@ void test_r_talk::test_close_and_stop_dont_wait_on_the_camera()
         // Interrupted isn't an answer: still not known.
         RTF_ASSERT(tm.talk_capable("door") == -1);
     }
+}
+
+void test_r_talk::test_talk_stats()
+{
+    r_talk_stats s;
+    // Nothing yet.
+    RTF_ASSERT_EQUAL(s.line(), string("in 0, sent 0, dropped 0, undecodable 0, queue max 0, wait max 0 ms, send max 0 ms, send total 0 ms"));
+
+    s.queued(1); s.queued(2); s.queued(3);
+    s.dropped();
+    s.taken(12); s.taken(40); s.taken(7);
+    s.undecodable();
+    s.sent(2); s.sent(9); s.sent(1);
+    RTF_ASSERT_EQUAL(s.line(), string("in 3, sent 3, dropped 1, undecodable 1, queue max 3, wait max 40 ms, send max 9 ms, send total 12 ms"));
+
+    // The window starts again after each line; the total goes on.
+    s.queued(1);
+    s.taken(5);
+    s.sent(4);
+    RTF_ASSERT_EQUAL(s.line(), string("in 1, sent 1, dropped 0, undecodable 0, queue max 1, wait max 5 ms, send max 4 ms, send total 4 ms"));
+    RTF_ASSERT_EQUAL(s.line(true), string("in 4, sent 4, dropped 1, undecodable 1, queue max 3, wait max 40 ms, send max 9 ms, send total 16 ms"));
+    // Reading the total leaves both as they were.
+    RTF_ASSERT_EQUAL(s.total.in, (uint64_t)4);
+    RTF_ASSERT_EQUAL(s.line(), string("in 0, sent 0, dropped 0, undecodable 0, queue max 0, wait max 0 ms, send max 0 ms, send total 0 ms"));
+}
+
+void test_r_talk::test_talk_logs_its_stats()
+{
+    // What the talk logs as it ends: what came in and was sent, as the camera got it.
+    mutex m;
+    vector<string> lines;
+    r_utils::r_logger::set_log_callback([&](r_utils::r_logger::LOG_LEVEL, const string& line) {
+        lock_guard<mutex> g(m);
+        lines.push_back(line);
+    });
+    {
+        fake_camera cam;
+        cam.start();
+        auto c = doorbell(cam);
+        r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                          [&]() { return vector<r_disco::r_camera>{c}; });
+        int error = 0;
+        auto t = tm.open("door", error);
+        RTF_ASSERT(t != 0);
+        // 200 ms of audio in 20 ms packets: 10 in, 10 payloads sent.
+        auto tone = s16_tone(8000, 500, 200);
+        for(size_t at = 0; at < tone.size(); at += 320)
+        {
+            RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data() + at, 320) == 0);
+            this_thread::sleep_for(chrono::milliseconds(20));
+        }
+        RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 10; }, 2000));
+        tm.close(t);
+    }
+    r_utils::r_logger::clear_log_callback();
+
+    lock_guard<mutex> g(m);
+    auto all = find_if(lines.begin(), lines.end(), [](const string& l) { return l.find("talk[door]: talk ") != string::npos && l.find(" in all: ") != string::npos; });
+    RTF_ASSERT(all != lines.end());
+    RTF_ASSERT(all->find("in all: in 10, sent 10, dropped 0, undecodable 0, ") != string::npos);
+}
+
+void test_r_talk::test_talk_stats_count_what_it_dropped()
+{
+    // A burst that comes while the backchannel is still opening, into a queue of 3: what didn't fit is dropped, and the
+    // talk's stats say how much.
+    mutex m;
+    vector<string> lines;
+    r_utils::r_logger::set_log_callback([&](r_utils::r_logger::LOG_LEVEL, const string& line) {
+        lock_guard<mutex> g(m);
+        lines.push_back(line);
+    });
+    {
+        fake_camera cam;
+        cam.start();
+        auto c = doorbell(cam);
+        r_talk_manager::options o;
+        o.max_queued_packets = 3;
+        r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                          [&]() { return vector<r_disco::r_camera>{c}; }, o);
+        int error = 0;
+        auto t = tm.open("door", error);
+        RTF_ASSERT(t != 0);
+        auto tone = s16_tone(8000, 500, 200);
+        for(size_t at = 0; at < tone.size(); at += 320)
+            RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data() + at, 320) == 0);
+        RTF_ASSERT(wait_for([&]() { return tm.backchannel_open(t) && cam.rtp_count() >= 1; }, 2000));
+        this_thread::sleep_for(chrono::milliseconds(200));
+        tm.close(t);
+    }
+    r_utils::r_logger::clear_log_callback();
+
+    lock_guard<mutex> g(m);
+    auto all = find_if(lines.begin(), lines.end(), [](const string& l) { return l.find("talk[door]: talk ") != string::npos && l.find(" in all: ") != string::npos; });
+    RTF_ASSERT(all != lines.end());
+    unsigned long long in = 0, sent = 0, dropped = 0;
+    RTF_ASSERT(sscanf(all->c_str() + all->find("in all: "), "in all: in %llu, sent %llu, dropped %llu", &in, &sent, &dropped) == 3);
+    RTF_ASSERT_EQUAL(in, 10ULL);
+    RTF_ASSERT(dropped >= 1);
+    RTF_ASSERT_EQUAL(sent + dropped, 10ULL);
 }

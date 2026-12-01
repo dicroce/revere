@@ -22,6 +22,9 @@ public:
       TEST(test_r_talk::test_talk_camera_unreachable);
       TEST(test_r_talk::test_talk_ends_when_the_camera_changes);
       TEST(test_r_talk::test_close_and_stop_dont_wait_on_the_camera);
+      TEST(test_r_talk::test_talk_stats);
+      TEST(test_r_talk::test_talk_logs_its_stats);
+      TEST(test_r_talk::test_talk_stats_count_what_it_dropped);
     RTF_FIXTURE_END();
 
     virtual ~test_r_talk() throw() {}
@@ -46,4 +49,7 @@ public:
     void test_talk_camera_unreachable();
     void test_talk_ends_when_the_camera_changes();
     void test_close_and_stop_dont_wait_on_the_camera();
+    void test_talk_stats();
+    void test_talk_logs_its_stats();
+    void test_talk_stats_count_what_it_dropped();
 };
