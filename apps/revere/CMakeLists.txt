@@ -104,6 +104,7 @@ target_link_libraries(
     r_onvif
     r_storage
     r_fakey
+    r_tapo
     r_vss
     r_motion
     r_av

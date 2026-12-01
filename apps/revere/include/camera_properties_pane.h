@@ -49,7 +49,8 @@ inline const tier_choice* tier_choices(size_t& n)
 // dialogs for those. On Save with a valid form, min_continuous_retention_hours holds the hours field.
 // press_source is the doorbell's ("onvif" or "reolink_email"); door is what the app last read about its presses and its
 // email setup (doorbell_view), press_test_cb() starts the press test ("Start test"), and new_password_cb() makes a new
-// email password once "New password" is confirmed.
+// email password once "New password" is confirmed. tapo is a TP-Link camera's Tapo password (tapo_login): typed or
+// removed, it's an unsaved change.
 template<typename STREAMS_CB, typename SYNC_TIME_CB, typename MOVE_STORAGE_CB, typename CHANGE_RETENTION_CB, typename PRESS_TEST_CB,
          typename NEW_PASSWORD_CB>
 camera_properties_result camera_properties_pane(
@@ -57,6 +58,7 @@ camera_properties_result camera_properties_pane(
     bool& is_doorbell,
     std::string& press_source,
     doorbell_view& door,
+    tapo_login& tapo,
     bool& do_motion_detection,
     bool& do_motion_pruning,
     std::string& min_continuous_retention_hours,
@@ -88,7 +90,8 @@ camera_properties_result camera_properties_pane(
     // Pruning needs motion detection.
     if(!do_motion_detection)
         do_motion_pruning = false;
-    const bool dirty = session.dirty(is_doorbell, do_motion_detection, do_motion_pruning, motion_tier, rtsp_transport, record_from, streams_changed, press_source);
+    const bool dirty = session.dirty(is_doorbell, do_motion_detection, do_motion_pruning, motion_tier, rtsp_transport, record_from, streams_changed, press_source) ||
+                       tapo.changed();
 
     // The row of tabs, one per section, above the sections and so fixed while they scroll: a click scrolls to that
     // section and marks it until the user scrolls, and the one in view is marked. The sections report where they start as they're drawn (properties_nav),
@@ -343,6 +346,22 @@ camera_properties_result camera_properties_pane(
             ImGui::EndDisabled();
             if(sync)
                 sync_time_cb();
+
+            if(tapo.shown)
+            {
+                divider(d);
+                d.label("Tapo password");
+                const bool kept = tapo.set && !tapo.clear;
+                d.body(kept ? "Set. Revere uses it to talk through this camera's speaker. Type a new one to change it."
+                            : "To talk through this camera's speaker, enter the password of the TP-Link account (the Tapo app's) it's on.");
+                d.input("##tapo_password", tapo.password, sizeof(tapo.password), ImGuiInputTextFlags_Password, 280.0f, "Tapo account password");
+                if(kept && main_window_detail::styled_button("Remove"))
+                    tapo.clear = true;
+                if(tapo.clear)
+                    d.body("The password will be removed when you save.", status_warning_text);
+                d.body("Revere keeps only two hashes of it, encrypted, never the password itself. They sign in to this camera as your TP-Link "
+                       "account can, so keep this computer secure.", text_secondary);
+            }
         };
 
         auto doorbell = [&](dialog_frame& d) {

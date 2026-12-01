@@ -177,6 +177,34 @@ struct camera_properties_session
     }
 };
 
+// A TP-Link Tapo camera's password for its own protocol, for talking through its speaker when it has no ONVIF
+// backchannel (r_tapo). Shown only for a TP-Link camera. What's typed is kept here only until Save or Cancel (wipe());
+// revere keeps two hashes of it (r_camera::tapo_hash_*), encrypted, never the password.
+struct tapo_login
+{
+    bool shown {false};         // a TP-Link camera
+    bool set {false};           // its hashes are kept
+    char password[128] {0};     // typed, not yet saved
+    bool clear {false};         // Remove was clicked
+    bool changed() const { return password[0] != 0 || clear; }
+    void wipe()
+    {
+        volatile char* p = password;
+        for(size_t i = 0; i < sizeof(password); ++i)
+            p[i] = 0;
+        clear = false;
+    }
+};
+
+// Whether a camera is a TP-Link one (its ONVIF manufacturer or model says so): its properties offer the Tapo password.
+inline bool is_tp_link_camera(const std::string& manufacturer, const std::string& model)
+{
+    auto lower = [](std::string s) { for(auto& c : s) c = (char)std::tolower((unsigned char)c); return s; };
+    auto m = lower(manufacturer), mo = lower(model);
+    return m.find("tp-link") != std::string::npos || m.find("tplink") != std::string::npos || m.find("tapo") != std::string::npos ||
+           mo.find("tapo") != std::string::npos;
+}
+
 // A doorbell's press setup as the Doorbell section shows it: filled by the app about once a second while the pane is
 // open (r_stream_keeper::doorbell_presses and doorbell_mail_setup). Reading it changes nothing on the camera, so it's
 // never an unsaved change.

@@ -95,6 +95,12 @@ struct r_camera
     // "reolink_email" (its email alerts, to revere's mail listener). Null until chosen: onvif (camera_press_source()).
     r_utils::r_nullable<std::string> press_source;
 
+    // A TP-Link Tapo camera's login for its own protocol (r_tapo): the two hashes of the person's Tapo cloud password
+    // (r_tapo_auth.h), never the password. They sign in to the camera as the account can, so cameras.db keeps them
+    // encrypted, as it keeps rtsp_password. Null until the person enters the password.
+    r_utils::r_nullable<std::string> tapo_hash_sha256;
+    r_utils::r_nullable<std::string> tapo_hash_md5;
+
     std::string stream_config_hash;
 };
 

@@ -969,7 +969,7 @@ void test_r_disco::test_db_upgrade_from_mac_at_version_8()
     RTF_ASSERT(camera.value().firmware_version.value() == "1.3.7");
     RTF_ASSERT(camera.value().mac.value() == "aa:bb:cc:dd:ee:ff");
 
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     auto columns = db_columns();
     for(auto c : {"manufacturer", "model", "firmware_version", "mac"})
         RTF_ASSERT(columns.count(c) == 1);
@@ -981,7 +981,7 @@ void test_r_disco::test_db_upgrade_from_device_info_at_version_8()
     make_cameras_db(8, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT"});
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().model.value() == "C500");
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     RTF_ASSERT(db_columns().count("mac") == 1);
 }
 
@@ -993,16 +993,16 @@ void test_r_disco::test_db_upgrade_repairs_a_missing_column()
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().model.value() == "C500");
     RTF_ASSERT(db_columns().count("model") == 1);
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
 }
 
 void test_r_disco::test_db_upgrade_keeps_a_newer_version()
 {
     // A database a newer build has used keeps its version.
-    make_cameras_db(15, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT"});
+    make_cameras_db(16, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT"});
     auto camera = start_and_save_device_info();
     RTF_ASSERT(!camera.is_null());
-    RTF_ASSERT_EQUAL(db_version(), 15);
+    RTF_ASSERT_EQUAL(db_version(), 16);
 }
 
 void test_r_disco::test_db_upgrade_twice()
@@ -1010,12 +1010,12 @@ void test_r_disco::test_db_upgrade_twice()
     // A new database, then a second start on it: nothing to add, nothing fails.
     auto first = start_and_save_device_info();
     RTF_ASSERT(first.value().manufacturer.value() == "TP-Link");
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     auto columns = db_columns();
     auto second = start_and_save_device_info();
     RTF_ASSERT(second.value().manufacturer.value() == "TP-Link");
     RTF_ASSERT(db_columns() == columns);
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
 }
 
 void test_r_disco::test_db_upgrade_from_version_7()
@@ -1030,7 +1030,7 @@ void test_r_disco::test_db_upgrade_from_version_7()
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().manufacturer.value() == "TP-Link");
     RTF_ASSERT(camera.value().firmware_version.value() == "1.3.7");
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     auto after = db_columns();
     for(auto c : {"manufacturer", "model", "firmware_version", "mac"})
         RTF_ASSERT(after.count(c) == 1);
@@ -1070,7 +1070,7 @@ void test_r_disco::test_startup_logs_the_database()
     auto lines = log.lines();
     RTF_ASSERT_EQUAL(lines.size(), (size_t)1);
     RTF_ASSERT(lines[0].find(string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "cameras.db") != string::npos);
-    RTF_ASSERT(lines[0].find("(schema version 14, was 0)") != string::npos);
+    RTF_ASSERT(lines[0].find("(schema version 15, was 0)") != string::npos);
 }
 
 void test_r_disco::test_failed_writes_are_logged()
@@ -1366,7 +1366,7 @@ void test_r_disco::test_db_upgrade_existing_camera_has_no_substream()
     RTF_ASSERT(c.sub_rtsp_url.is_null());
     RTF_ASSERT(c.sub_analysis.is_null() || c.sub_analysis.value() == 0);   // an existing camera finds motion where it did
     devices.stop();
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     auto columns = db_columns();
     for(auto col : {"sub_mode", "sub_status", "sub_onvif_profile_token", "sub_rtsp_url", "sub_video_codec",
                     "sub_video_codec_parameters", "sub_video_timebase", "sub_width", "sub_height", "sub_key_interval_ms", "sub_analysis"})
@@ -1485,6 +1485,53 @@ void test_r_disco::test_talk_capability_saved_and_loaded()
     }
 }
 
+void test_r_disco::test_tapo_hashes_saved_encrypted()
+{
+    const string sha(64, 'A'), md5(32, 'B');
+    {
+        r_devices devices("top_dir");
+        devices.start();
+        auto c = substream_camera(devices);
+        RTF_ASSERT(c.tapo_hash_sha256.is_null() && c.tapo_hash_md5.is_null());
+        c.tapo_hash_sha256 = sha;
+        c.tapo_hash_md5 = md5;
+        devices.save_camera(c);
+        auto back = devices.get_camera_by_id("cam-1").value();
+        RTF_ASSERT(back.tapo_hash_sha256.value() == sha && back.tapo_hash_md5.value() == md5);
+
+        // Rediscovery keeps them.
+        r_stream_config sc;
+        sc.id = "cam-1";
+        sc.ipv4 = "10.0.0.7";
+        sc.rtsp_url = "rtsp://10.0.0.7/stream1";
+        devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+        RTF_ASSERT(devices.get_camera_by_id("cam-1").value().tapo_hash_sha256.value() == sha);
+        devices.stop();
+    }
+    {
+        // cameras.db holds them only encrypted.
+        r_db::r_sqlite_conn raw(cameras_db_path(), false);
+        auto rows = raw.exec("SELECT tapo_hash_sha256, tapo_hash_md5 FROM cameras WHERE id='cam-1';");
+        RTF_ASSERT(rows.size() == 1);
+        auto stored_sha = rows.front()["tapo_hash_sha256"].value(), stored_md5 = rows.front()["tapo_hash_md5"].value();
+        RTF_ASSERT(!stored_sha.empty() && stored_sha.find(sha) == string::npos);
+        RTF_ASSERT(!stored_md5.empty() && stored_md5.find(md5) == string::npos);
+    }
+    {
+        // A restart reads them; clearing them clears them.
+        r_devices devices("top_dir");
+        devices.start();
+        auto c = devices.get_camera_by_id("cam-1").value();
+        RTF_ASSERT(c.tapo_hash_md5.value() == md5);
+        c.tapo_hash_sha256.clear();
+        c.tapo_hash_md5.clear();
+        devices.save_camera(c);
+        auto cleared = devices.get_camera_by_id("cam-1").value();
+        RTF_ASSERT(cleared.tapo_hash_sha256.is_null() && cleared.tapo_hash_md5.is_null());
+        devices.stop();
+    }
+}
+
 void test_r_disco::test_press_source_saved_and_loaded()
 {
     r_devices devices("top_dir");
@@ -1527,7 +1574,7 @@ void test_r_disco::test_db_upgrade_adds_press_source()
     RTF_ASSERT(camera_press_source(c) == "onvif");
     devices.stop();
     RTF_ASSERT(db_columns().count("press_source") == 1);
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
 }
 
 void test_r_disco::test_db_upgrade_from_13_adds_record_from()
@@ -1542,9 +1589,24 @@ void test_r_disco::test_db_upgrade_from_13_adds_record_from()
     RTF_ASSERT(c.record_from.is_null());
     RTF_ASSERT(!record_from_sub(c));
     devices.stop();
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     RTF_ASSERT(db_columns().count("record_from") == 1);
     RTF_ASSERT(db_columns().count("press_source") == 1);
+}
+
+void test_r_disco::test_db_upgrade_from_14_adds_tapo_hashes()
+{
+    // A database at version 14 gets version 15's Tapo login hashes, null: nobody has entered a Tapo password.
+    make_cameras_db(14, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "press_source TEXT", "record_from TEXT"});
+    RTF_ASSERT(db_columns().count("tapo_hash_sha256") == 0);
+    r_devices devices("top_dir");
+    devices.start();
+    auto c = devices.get_camera_by_id("cam-1").value();
+    RTF_ASSERT(c.tapo_hash_sha256.is_null() && c.tapo_hash_md5.is_null());
+    devices.stop();
+    RTF_ASSERT_EQUAL(db_version(), 15);
+    RTF_ASSERT(db_columns().count("tapo_hash_sha256") == 1);
+    RTF_ASSERT(db_columns().count("tapo_hash_md5") == 1);
 }
 
 void test_r_disco::test_db_upgrade_existing_camera_has_no_kind()
@@ -1558,7 +1620,7 @@ void test_r_disco::test_db_upgrade_existing_camera_has_no_kind()
     RTF_ASSERT(c.kind.is_null());
     RTF_ASSERT(camera_kind(c) == "camera");
     devices.stop();
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     RTF_ASSERT(db_columns().count("kind") == 1);
 }
 

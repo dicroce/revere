@@ -1,5 +1,6 @@
 #include "test_camera_properties_state.h"
 #include "camera_properties_state.h"
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -387,4 +388,27 @@ void test_camera_properties_state::test_a_clicked_tab_stays_marked_until_the_use
     n.pin(0);
     n.reset();
     RTF_ASSERT(n.pinned == -1 && n.jump == -1);
+}
+
+// Which cameras offer the Tapo password, and what typing or removing it counts as.
+void test_camera_properties_state::test_tapo_login()
+{
+    RTF_ASSERT(is_tp_link_camera("tp-link", "C500"));
+    RTF_ASSERT(is_tp_link_camera("TP-LINK", ""));
+    RTF_ASSERT(is_tp_link_camera("", "Tapo C200"));
+    RTF_ASSERT(!is_tp_link_camera("Reolink", "Reolink Video Doorbell PoE"));
+    RTF_ASSERT(!is_tp_link_camera("", ""));
+
+    tapo_login t;
+    RTF_ASSERT(!t.changed());
+    snprintf(t.password, sizeof(t.password), "%s", "typed");
+    RTF_ASSERT(t.changed());
+    t.wipe();
+    RTF_ASSERT(!t.changed());
+    for(auto c : t.password)
+        RTF_ASSERT(c == 0);
+    t.clear = true;
+    RTF_ASSERT(t.changed());
+    t.wipe();
+    RTF_ASSERT(!t.changed());
 }

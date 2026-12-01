@@ -51,6 +51,7 @@
 #include "r_disco/r_agent.h"
 #include "r_disco/r_devices.h"
 #include "r_disco/r_camera.h"
+#include "r_tapo/r_tapo_auth.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_disk_benchmark.h"
 #include "r_vss/r_build_info.h"
@@ -227,6 +228,8 @@ struct revere_ui_state
     std::string press_source {"onvif"};
     revere::doorbell_view door_view;
     std::chrono::steady_clock::time_point door_view_read;
+    // A TP-Link camera's Tapo password, as typed (wiped on Save or Cancel).
+    revere::tapo_login tapo;
     bool do_motion_detection {false};
     bool do_motion_pruning {false};
     std::string min_continuous_recording_hours {"24"};
@@ -3445,6 +3448,7 @@ int main(int argc, char** argv)
     revere::camera_properties_session properties_session;
     // Leaves the properties without saving: what they were opened from is gone.
     auto close_properties = [&](){
+        ui_state.tapo.wipe();
         ui_state.do_motion_detection = false;
         ui_state.do_motion_pruning = false;
         ui_state.min_continuous_recording_hours = "24";
@@ -3728,6 +3732,7 @@ int main(int argc, char** argv)
             ui_state.is_doorbell,
             ui_state.press_source,
             ui_state.door_view,
+            ui_state.tapo,
             ui_state.do_motion_detection,
             ui_state.do_motion_pruning,
             ui_state.min_continuous_recording_hours,
@@ -3791,6 +3796,20 @@ int main(int argc, char** argv)
             // A doorbell's press source, kept once it's chosen (onvif is what an unset one means).
             if(ui_state.is_doorbell && (!camera.press_source.is_null() || ui_state.press_source != "onvif"))
                 camera.press_source.set_value(ui_state.press_source);
+            // A TP-Link camera's Tapo password: only its two hashes are kept (encrypted by save_camera), and what was
+            // typed is wiped at once.
+            if(ui_state.tapo.clear)
+            {
+                camera.tapo_hash_sha256.clear();
+                camera.tapo_hash_md5.clear();
+            }
+            if(ui_state.tapo.password[0] != 0)
+            {
+                auto h = r_tapo::tapo_hashes(string(ui_state.tapo.password));
+                camera.tapo_hash_sha256.set_value(h.sha256);
+                camera.tapo_hash_md5.set_value(h.md5);
+            }
+            ui_state.tapo.wipe();
             {
                 // The Streams section's choice, when it was changed.
                 std::lock_guard<std::mutex> g(streams.m);
@@ -3818,6 +3837,10 @@ int main(int argc, char** argv)
         ui_state.is_doorbell = r_disco::camera_kind(camera) == "doorbell";
         ui_state.press_source = r_disco::camera_press_source(camera);
         ui_state.door_view = revere::doorbell_view();
+        ui_state.tapo.wipe();
+        ui_state.tapo.shown = revere::is_tp_link_camera(camera.manufacturer.is_null() ? string() : camera.manufacturer.value(),
+                                                        camera.model.is_null() ? string() : camera.model.value());
+        ui_state.tapo.set = !camera.tapo_hash_sha256.is_null() || !camera.tapo_hash_md5.is_null();
         ui_state.record_from = r_disco::record_from_sub(camera) ? "sub" : "main";
         ui_state.do_motion_detection = camera.do_motion_detection.value();
         ui_state.do_motion_pruning = camera.do_motion_pruning.value();

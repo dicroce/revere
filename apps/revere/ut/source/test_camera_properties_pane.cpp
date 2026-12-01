@@ -26,6 +26,7 @@ struct pane_ui
     bool available {false};
     string press_source {"onvif"};
     doorbell_view door;
+    tapo_login tapo;
 
     pane_ui(const string& record_from_now, bool available_now) : ctx(ImGui::CreateContext()), record_from(record_from_now), available(available_now)
     {
@@ -49,7 +50,7 @@ struct pane_ui
         ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
         ImGui::SetNextWindowSize(ImVec2(1100.0f, 700.0f));
         ImGui::Begin("pane", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
-        camera_properties_pane(session, doorbell, press_source, door, motion, prune, hours, tier, tier_status, transport, transport_status, record_from, available,
+        camera_properties_pane(session, doorbell, press_source, door, tapo, motion, prune, hours, tier, tier_status, transport, transport_status, record_from, available,
                                "/tmp/cam.nts", streams, false, [](const string&, const string&) {}, []() {}, []() {}, []() {}, []() {}, []() {});
         ImGui::End();
         ImGui::Render();
@@ -80,8 +81,46 @@ struct pane_ui
             }
         return false;
     }
+
+    // Clicks on a grid across the pane, the row of section tabs too, until done(); whether it was.
+    template<typename F>
+    bool click_anywhere_until(F done)
+    {
+        for(float y = 4.0f; y < 690.0f; y += 6.0f)
+            for(float x = 10.0f; x < 1090.0f; x += 12.0f)
+            {
+                click(x, y);
+                if(done())
+                    return true;
+            }
+        return false;
+    }
 };
 
+}
+
+// A TP-Link camera's Tapo password: a kept one can be removed, and that (like a typed one) is a change to save. Another
+// camera has no such field.
+void test_camera_properties_pane::test_the_tapo_password_is_offered_for_a_tp_link_camera()
+{
+    {
+        pane_ui ui("main", false);
+        ui.tapo.shown = true;
+        ui.tapo.set = true;
+        ui.frame();
+        RTF_ASSERT(!ui.tapo.changed());
+        RTF_ASSERT(ui.click_anywhere_until([&]() { return ui.tapo.clear; }));
+        RTF_ASSERT(ui.tapo.changed());
+        ui.tapo.wipe();
+        RTF_ASSERT(!ui.tapo.changed());
+    }
+    {
+        pane_ui ui("main", false);
+        ui.tapo.shown = false;
+        ui.tapo.set = true;
+        ui.frame();
+        RTF_ASSERT(!ui.click_anywhere_until([&]() { return ui.tapo.clear; }));
+    }
 }
 
 // "Smaller stream" is chosen with a click when the camera's smaller stream works, and can't be when it doesn't.

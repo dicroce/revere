@@ -635,10 +635,13 @@ const camera_column CAMERA_COLUMNS[] = {
     // A doorbell's press source (r_camera::press_source); null on existing rows: onvif.
     {13, "press_source", "TEXT"},
     // Which stream the camera records from (r_camera::record_from); null on existing rows, which record from main.
-    {14, "record_from", "TEXT"}
+    {14, "record_from", "TEXT"},
+    // A Tapo camera's login hashes (r_camera::tapo_hash_*), encrypted; null on existing rows.
+    {15, "tapo_hash_sha256", "TEXT"},
+    {15, "tapo_hash_md5", "TEXT"}
 };
 
-const int CAMERA_DB_VERSION = 14;
+const int CAMERA_DB_VERSION = 15;
 }
 
 void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
@@ -950,6 +953,19 @@ r_camera r_devices::_create_camera(const map<string, r_nullable<string>>& row) c
     text("kind", camera.kind);
     text("press_source", camera.press_source);
     text("record_from", camera.record_from);
+    // Kept encrypted (as rtsp_password is). One that won't decrypt is left null, so the person is asked again: a
+    // ciphertext is no use as a login.
+    auto secret = [&](const char* col, r_nullable<string>& out){
+        if(!row.count(col) || row.at(col).is_null())
+            return;
+        try {
+            out = _decrypt_credential(row.at(col).value());
+        } catch (const r_exception& e) {
+            R_LOG_WARNING("Failed to decrypt %s for camera %s: %s", col, camera.id.c_str(), e.what());
+        }
+    };
+    secret("tapo_hash_sha256", camera.tapo_hash_sha256);
+    secret("tapo_hash_md5", camera.tapo_hash_md5);
 
     camera.stream_config_hash = row.at("stream_config_hash").value();
     return camera;
@@ -1053,6 +1069,11 @@ r_devices_cmd_result r_devices::_save_camera(const r_sqlite_conn& conn, const r_
             throw;
         }
     }
+    for(auto* h : {&encrypted_camera.tapo_hash_sha256, &encrypted_camera.tapo_hash_md5})
+    {
+        if(!h->is_null())
+            *h = _encrypt_credential(h->value());
+    }
 
     r_bound_columns cols;
     cols.add("id", camera.id);
@@ -1091,6 +1112,8 @@ r_devices_cmd_result r_devices::_save_camera(const r_sqlite_conn& conn, const r_
     cols.add("kind", camera.kind);
     cols.add("press_source", camera.press_source);
     cols.add("record_from", camera.record_from);
+    cols.add("tapo_hash_sha256", encrypted_camera.tapo_hash_sha256);
+    cols.add("tapo_hash_md5", encrypted_camera.tapo_hash_md5);
     cols.add("stream_config_hash", hash);
 
     r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
