@@ -1,10 +1,12 @@
 #ifndef r_storage_r_storage_file_h__
 #define r_storage_r_storage_file_h__
 
+// First: on Windows it defines _WINSOCKAPI_ before <windows.h>, so nanots.h's <Windows.h> brings no winsock.h to clash
+// with winsock2.h (r_socket.h) wherever this header comes first.
+#include "r_utils/r_macro.h"
 #include "r_storage/r_storage_file.h"
 #include "nanots.h"
 #include "r_utils/r_nullable.h"
-#include "r_utils/r_macro.h"
 #include <string>
 #include <memory>
 #include <vector>

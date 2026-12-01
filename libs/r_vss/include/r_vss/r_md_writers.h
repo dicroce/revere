@@ -1,8 +1,8 @@
 #ifndef r_vss_r_md_writers_h__
 #define r_vss_r_md_writers_h__
 
-#include "r_storage/r_md_storage_file.h"
 #include "r_utils/r_macro.h"
+#include "r_storage/r_md_storage_file.h"
 #include <map>
 #include <memory>
 #include <mutex>

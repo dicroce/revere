@@ -1,4 +1,6 @@
 
+// winsock2.h before anything that reaches <windows.h> (see r_storage/r_storage_file.h).
+#include "r_utils/r_socket.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_rtsp_auth.h"
 #include "r_vss/r_early_alerts.h"
@@ -11,7 +13,6 @@
 #include "r_disco/r_substream.h"
 #include "r_vss/r_query.h"
 #include "r_utils/r_exception.h"
-#include "r_utils/r_socket.h"
 #include "r_utils/r_std_utils.h"
 #include "r_utils/r_functional.h"
 #include "r_vss/r_build_info.h"
