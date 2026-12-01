@@ -1302,24 +1302,24 @@ void test_r_talk::test_talk_stats()
 {
     r_talk_stats s;
     // Nothing yet.
-    RTF_ASSERT_EQUAL(s.line(), string("in 0, sent 0, dropped 0, undecodable 0, queue max 0, wait max 0 ms, send max 0 ms, send total 0 ms, trimmed 0"));
+    RTF_ASSERT_EQUAL(s.line(), string("in 0, sent 0, dropped 0, undecodable 0, queue max 0, wait max 0 ms, send max 0 ms, send total 0 ms, trimmed 0, made 0, left in queue 0, left to send 0"));
 
     s.queued(1); s.queued(2); s.queued(3);
     s.dropped();
     s.taken(12); s.taken(40); s.taken(7);
     s.undecodable();
     s.sent(2); s.sent(9); s.sent(1);
-    RTF_ASSERT_EQUAL(s.line(), string("in 3, sent 3, dropped 1, undecodable 1, queue max 3, wait max 40 ms, send max 9 ms, send total 12 ms, trimmed 0"));
+    RTF_ASSERT_EQUAL(s.line(), string("in 3, sent 3, dropped 1, undecodable 1, queue max 3, wait max 40 ms, send max 9 ms, send total 12 ms, trimmed 0, made 0, left in queue 0, left to send 0"));
 
     // The window starts again after each line; the total goes on.
     s.queued(1);
     s.taken(5);
     s.sent(4);
-    RTF_ASSERT_EQUAL(s.line(), string("in 1, sent 1, dropped 0, undecodable 0, queue max 1, wait max 5 ms, send max 4 ms, send total 4 ms, trimmed 0"));
-    RTF_ASSERT_EQUAL(s.line(true), string("in 4, sent 4, dropped 1, undecodable 1, queue max 3, wait max 40 ms, send max 9 ms, send total 16 ms, trimmed 0"));
+    RTF_ASSERT_EQUAL(s.line(), string("in 1, sent 1, dropped 0, undecodable 0, queue max 1, wait max 5 ms, send max 4 ms, send total 4 ms, trimmed 0, made 0, left in queue 0, left to send 0"));
+    RTF_ASSERT_EQUAL(s.line(true), string("in 4, sent 4, dropped 1, undecodable 1, queue max 3, wait max 40 ms, send max 9 ms, send total 16 ms, trimmed 0, made 0, left in queue 0, left to send 0"));
     // Reading the total leaves both as they were.
     RTF_ASSERT_EQUAL(s.total.in, (uint64_t)4);
-    RTF_ASSERT_EQUAL(s.line(), string("in 0, sent 0, dropped 0, undecodable 0, queue max 0, wait max 0 ms, send max 0 ms, send total 0 ms, trimmed 0"));
+    RTF_ASSERT_EQUAL(s.line(), string("in 0, sent 0, dropped 0, undecodable 0, queue max 0, wait max 0 ms, send max 0 ms, send total 0 ms, trimmed 0, made 0, left in queue 0, left to send 0"));
 }
 
 void test_r_talk::test_talk_logs_its_stats()
@@ -1401,6 +1401,8 @@ void test_r_talk::test_talk_stats_count_what_it_dropped()
     RTF_ASSERT_EQUAL(in, 10ULL);
     RTF_ASSERT(dropped >= 1);
     RTF_ASSERT_EQUAL(sent + dropped, 10ULL);
+    // The counts add up: every payload made was sent, trimmed or left to send.
+    RTF_ASSERT_EQUAL(count("made"), sent + count("trimmed") + count("left to send"));
 }
 
 namespace
@@ -1440,6 +1442,60 @@ void test_r_talk::test_pacer_paces()
     RTF_ASSERT(q.next(100).is_null());
     RTF_ASSERT(q.next(119).is_null());
     RTF_ASSERT(!q.next(120).is_null());
+}
+
+void test_r_talk::test_pacer_keeps_up_with_a_coarse_clock()
+{
+    // A 10 ms packet time, woken only every 16 ms (Windows' timer): it keeps to its schedule, sending two at a wake when
+    // two are due, and drops nothing.
+    r_talk_pacer p(10, 30, 300);
+    size_t dropped = 0, sent = 0, pushed = 0;
+    int64_t last_sent_at = 0;
+    for(int64_t now = 0; now <= 2000; now += 16)
+    {
+        // Audio arrives at the pace it plays: one every 10 ms.
+        for(; (int64_t)pushed * 10 <= now; ++pushed)
+            dropped += p.push(pl((uint8_t)pushed), now);
+        for(auto o = p.next(now); !o.is_null(); o = p.next(now))
+        {
+            ++sent;
+            last_sent_at = now;
+        }
+    }
+    RTF_ASSERT_EQUAL(dropped, (size_t)0);
+    RTF_ASSERT(p.waiting() <= 5);
+    RTF_ASSERT(sent >= 190);
+    RTF_ASSERT(last_sent_at >= 1980);
+}
+
+void test_r_talk::test_talk_closes_soon_when_nobody_speaks()
+{
+    // Opened and nobody speaks: the backchannel goes after first_idle_close_ms, not idle_close_ms. Once audio has come,
+    // idle_close_ms is the wait.
+    fake_camera cam;
+    cam.start();
+    auto c = doorbell(cam);
+    r_talk_manager::options o;
+    o.first_idle_close_ms = 300;
+    o.idle_close_ms = 3000;
+    r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                      [&]() { return vector<r_disco::r_camera>{c}; }, o);
+    int error = 0;
+    auto t = tm.open("door", error);
+    RTF_ASSERT(t != 0);
+    RTF_ASSERT(wait_for([&]() { return tm.backchannel_open(t); }, 2000));
+    const auto opened = chrono::steady_clock::now();
+    RTF_ASSERT(wait_for([&]() { return !tm.backchannel_open(t); }, 2000));
+    RTF_ASSERT(chrono::steady_clock::now() - opened < chrono::milliseconds(1500));
+
+    // Audio: it opens again, and now stays for idle_close_ms after the last.
+    auto tone = s16_tone(8000, 500, 60);
+    for(size_t at = 0; at < tone.size(); at += 320)
+        RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data() + at, 320) == 0);
+    RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 3; }, 2000));
+    this_thread::sleep_for(chrono::milliseconds(1000));
+    RTF_ASSERT(tm.backchannel_open(t));
+    tm.close(t);
 }
 
 void test_r_talk::test_pacer_bounds_the_delay()
@@ -1486,6 +1542,46 @@ void test_r_talk::test_pacer_spurts()
     RTF_ASSERT(!p.next(540).is_null());
     auto e = p.next(560);
     RTF_ASSERT(!e.is_null() && !e.value().spurt_start && e.value().payload[0] == 5);
+    // Run dry, but the last payload's time not over yet: one that comes in time goes on in the same spurt, on time.
+    RTF_ASSERT(p.next(565).is_null());
+    p.push(pl(6), 570);
+    RTF_ASSERT(p.next(575).is_null());
+    auto f = p.next(580);
+    RTF_ASSERT(!f.is_null() && !f.value().spurt_start && f.value().payload[0] == 6);
+}
+
+void test_r_talk::test_talk_rtp_time_across_a_pause()
+{
+    // Two bursts of speech with a pause between: the second starts a new spurt (marked), and its RTP time has moved on
+    // by the pause, no more: the gap in timestamps is about the time between the two (not a payload's worth over it).
+    fake_camera cam;
+    cam.start();
+    auto c = doorbell(cam);
+    r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                      [&]() { return vector<r_disco::r_camera>{c}; });
+    int error = 0;
+    auto t = tm.open("door", error);
+    RTF_ASSERT(t != 0);
+    auto tone = s16_tone(8000, 500, 100);   // 5 payloads
+    for(size_t at = 0; at < tone.size(); at += 320)
+        RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data() + at, 320) == 0);
+    RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 5; }, 3000));
+    this_thread::sleep_for(chrono::milliseconds(500));
+    for(size_t at = 0; at < tone.size(); at += 320)
+        RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data() + at, 320) == 0);
+    RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 10; }, 3000));
+    tm.close(t);
+
+    lock_guard<mutex> g(cam.lock);
+    const auto& r = cam.rtp;
+    RTF_ASSERT(r[0].marker && r[5].marker);
+    for(size_t i = 1; i < 5; ++i)
+        RTF_ASSERT(!r[i].marker && !r[5 + i].marker);
+    // The RTP gap between the spurts, against the time between their sends (8 samples a ms): within a payload.
+    const int64_t rtp_ms = (int64_t)(uint32_t)(r[5].ts - r[4].ts) / 8;
+    const int64_t wall_ms = r[5].at_ms - r[4].at_ms;
+    RTF_ASSERT(wall_ms >= 400);
+    RTF_ASSERT(rtp_ms >= wall_ms - 20 && rtp_ms <= wall_ms + 10);
 }
 
 void test_r_talk::test_backchannel_packet_time()
@@ -1543,4 +1639,45 @@ void test_r_talk::test_talk_sends_at_the_pace_it_plays()
         RTF_ASSERT(!r[i].marker);
     }
     RTF_ASSERT(r.front().marker);
+}
+
+void test_r_talk::test_talk_stats_count_what_was_left()
+{
+    // Closed while payloads are still waiting their turn to go: they count as left to send, and the counts add up.
+    mutex m;
+    vector<string> lines;
+    r_utils::r_logger::set_log_callback([&](r_utils::r_logger::LOG_LEVEL, const string& line) {
+        lock_guard<mutex> g(m);
+        lines.push_back(line);
+    });
+    {
+        fake_camera cam;
+        cam.start();
+        auto c = doorbell(cam);
+        r_talk_manager tm([&](const string&) { return r_nullable<r_disco::r_camera>(c); },
+                          [&]() { return vector<r_disco::r_camera>{c}; });
+        int error = 0;
+        auto t = tm.open("door", error);
+        RTF_ASSERT(t != 0);
+        RTF_ASSERT(wait_for([&]() { return tm.backchannel_open(t); }, 2000));
+        auto tone = s16_tone(8000, 500, 200);   // 10 payloads, paced over 200 ms
+        for(size_t at = 0; at < tone.size(); at += 320)
+            RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data() + at, 320) == 0);
+        RTF_ASSERT(wait_for([&]() { return cam.rtp_count() >= 1; }, 2000));
+        tm.close(t);
+    }
+    r_utils::r_logger::clear_log_callback();
+
+    lock_guard<mutex> g(m);
+    auto all = find_if(lines.begin(), lines.end(), [](const string& l) { return l.find("talk[door]: talk ") != string::npos && l.find(" in all: ") != string::npos; });
+    RTF_ASSERT(all != lines.end());
+    auto count = [&](const string& name) {
+        auto at = all->find(name + " ", all->find(" in all: ") + 9);
+        RTF_ASSERT(at != string::npos);
+        return stoull(all->substr(at + name.size() + 1));
+    };
+    const auto left = count("left to send");
+    RTF_ASSERT(left >= 1);
+    RTF_ASSERT_EQUAL(count("made"), count("sent") + count("trimmed") + left);
+    RTF_ASSERT_EQUAL(count("in"), 10ULL);
 }

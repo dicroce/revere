@@ -95,6 +95,7 @@ void r_talk_manager::talk::run()
 {
     const uint64_t started = now_ms();
     uint64_t last_audio = 0, last_keep_alive = 0, last_sent = 0, last_stats = 0;
+    bool heard = false;     // any audio in this talk yet
     auto log_stats = [&](bool of_total) {
         string line;
         {
@@ -193,6 +194,12 @@ void r_talk_manager::talk::run()
         return true;
     };
 
+    // At the talk's end: what was still waiting, so its stats add up (in, and the payloads made).
+    auto note_left = [&]() {
+        lock_guard<mutex> g(lock);
+        stats.left(queue.size(), pacer ? pacer->waiting() : 0);
+    };
+
     // Sends what the pacer says is due now. Throws when the camera's connection fails.
     auto send_due = [&]() {
         while(true)
@@ -215,6 +222,7 @@ void r_talk_manager::talk::run()
 
     if(!open_backchannel())
     {
+        note_left();
         close_backchannel();
         log_stats(true);
         {
@@ -259,6 +267,7 @@ void r_talk_manager::talk::run()
         if(!batch.empty())
         {
             last_audio = now;
+            heard = true;
             // The first audio since the backchannel closed: open it again.
             if(!bc && !open_backchannel())
                 break;
@@ -275,11 +284,10 @@ void r_talk_manager::talk::run()
                     for(auto& payload : enc->take())
                     {
                         auto trimmed = pacer->push(std::move(payload), (int64_t)now_ms());
+                        lock_guard<mutex> g(lock);
+                        stats.made(1);
                         if(trimmed)
-                        {
-                            lock_guard<mutex> g(lock);
                             stats.trimmed(trimmed);
-                        }
                     }
                 }
             }
@@ -316,7 +324,8 @@ void r_talk_manager::talk::run()
             log_stats(false);
             last_stats = now;
         }
-        if(bc && now - last_audio >= opts.idle_close_ms)
+        const uint64_t idle_close = heard ? opts.idle_close_ms : min(opts.first_idle_close_ms, opts.idle_close_ms);
+        if(bc && now - last_audio >= idle_close)
         {
             R_LOG_INFO("talk[%s]: no audio for %llu s, backchannel closed", camera_id.c_str(), (unsigned long long)(opts.idle_close_ms / 1000));
             close_backchannel();
@@ -338,6 +347,7 @@ void r_talk_manager::talk::run()
             }
         }
     }
+    note_left();
     close_backchannel();
     log_stats(true);
     {

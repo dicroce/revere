@@ -25,9 +25,13 @@ public:
       TEST(test_r_talk::test_talk_stats);
       TEST(test_r_talk::test_talk_logs_its_stats);
       TEST(test_r_talk::test_talk_stats_count_what_it_dropped);
+      TEST(test_r_talk::test_talk_stats_count_what_was_left);
       TEST(test_r_talk::test_pacer_paces);
+      TEST(test_r_talk::test_pacer_keeps_up_with_a_coarse_clock);
       TEST(test_r_talk::test_pacer_bounds_the_delay);
+      TEST(test_r_talk::test_talk_closes_soon_when_nobody_speaks);
       TEST(test_r_talk::test_pacer_spurts);
+      TEST(test_r_talk::test_talk_rtp_time_across_a_pause);
       TEST(test_r_talk::test_backchannel_packet_time);
       TEST(test_r_talk::test_talk_sends_at_the_pace_it_plays);
     RTF_FIXTURE_END();
@@ -57,9 +61,13 @@ public:
     void test_talk_stats();
     void test_talk_logs_its_stats();
     void test_talk_stats_count_what_it_dropped();
+    void test_talk_stats_count_what_was_left();
     void test_pacer_paces();
+    void test_pacer_keeps_up_with_a_coarse_clock();
     void test_pacer_bounds_the_delay();
+    void test_talk_closes_soon_when_nobody_speaks();
     void test_pacer_spurts();
+    void test_talk_rtp_time_across_a_pause();
     void test_backchannel_packet_time();
     void test_talk_sends_at_the_pace_it_plays();
 };

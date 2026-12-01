@@ -47,14 +47,29 @@ void r_talk_stats::trimmed(uint64_t n)
     total.trimmed += n;
 }
 
+void r_talk_stats::made(uint64_t n)
+{
+    window.made += n;
+    total.made += n;
+}
+
+void r_talk_stats::left(uint64_t in_queue, uint64_t to_send)
+{
+    window.left_in_queue += in_queue;
+    total.left_in_queue += in_queue;
+    window.left_to_send += to_send;
+    total.left_to_send += to_send;
+}
+
 string r_talk_stats::line(bool of_total)
 {
     const counts& c = of_total ? total : window;
     auto s = r_utils::r_string_utils::format(
-        "in %llu, sent %llu, dropped %llu, undecodable %llu, queue max %llu, wait max %llu ms, send max %llu ms, send total %llu ms, trimmed %llu",
+        "in %llu, sent %llu, dropped %llu, undecodable %llu, queue max %llu, wait max %llu ms, send max %llu ms, send total %llu ms, trimmed %llu, made %llu, left in queue %llu, left to send %llu",
         (unsigned long long)c.in, (unsigned long long)c.sent, (unsigned long long)c.dropped, (unsigned long long)c.undecodable,
         (unsigned long long)c.queue_max, (unsigned long long)c.wait_max_ms, (unsigned long long)c.send_max_ms,
-        (unsigned long long)c.send_total_ms, (unsigned long long)c.trimmed);
+        (unsigned long long)c.send_total_ms, (unsigned long long)c.trimmed, (unsigned long long)c.made,
+        (unsigned long long)c.left_in_queue, (unsigned long long)c.left_to_send);
     if(!of_total)
         window = counts();
     return s;

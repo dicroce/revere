@@ -4,6 +4,9 @@
 using namespace r_vss;
 using namespace std;
 
+// How far behind its clock the pacer still sends what's due to get back on it.
+static const int64_t CATCH_UP_MS = 50;
+
 r_talk_pacer::r_talk_pacer(int ptime_ms, int target_ms, int max_ms) :
     _ptime(max(1, ptime_ms)),
     _target((size_t)max(1, (target_ms + _ptime - 1) / _ptime)),
@@ -50,9 +53,10 @@ r_utils::r_nullable<r_talk_pacer::out> r_talk_pacer::next(int64_t now_ms)
     }
     if(now_ms < _next_due)
         return result;
-    // Behind by more than a payload (the caller was late): the clock starts again from now, rather than sending a
-    // burst to catch up.
-    if(now_ms - _next_due >= _ptime)
+    // A little behind (a wake that came late: Windows' timer ticks about every 15.6 ms, coarser than a 10 ms packet
+    // time): what's due goes now, back on schedule. Far behind (the loop stalled): the clock starts again from now,
+    // rather than sending a burst to catch up.
+    if(now_ms - _next_due > CATCH_UP_MS)
         _next_due = now_ms;
     out o;
     o.payload = std::move(_q.front());

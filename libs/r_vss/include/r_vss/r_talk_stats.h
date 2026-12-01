@@ -25,6 +25,9 @@ struct R_API r_talk_stats
         uint64_t send_max_ms {0};   // the slowest single send to the camera
         uint64_t send_total_ms {0}; // all the time spent sending to the camera
         uint64_t trimmed {0};       // payloads dropped to keep the send buffer within its limit (the camera end behind)
+        uint64_t made {0};          // payloads made from what came in (sent + trimmed + left to send)
+        uint64_t left_in_queue {0}; // at the end: packets that came in and were never decoded (in = decoded + dropped + this)
+        uint64_t left_to_send {0};  // at the end: payloads made and never sent (made = sent + trimmed + this)
     };
 
     counts window;  // since the last line
@@ -36,9 +39,12 @@ struct R_API r_talk_stats
     void undecodable();
     void sent(uint64_t took_ms);
     void trimmed(uint64_t n);
+    void made(uint64_t n);
+    // What was still waiting when the talk ended: packets not yet decoded, and payloads not yet sent.
+    void left(uint64_t in_queue, uint64_t to_send);
 
     // "in 250, sent 250, dropped 0, undecodable 0, queue max 3, wait max 41 ms, send max 2 ms, send total 30 ms,
-    // trimmed 0":
+    // trimmed 0, made 250, left in queue 0, left to send 0":
     // the window's (or the total's, when of_total) and the window starts again.
     std::string line(bool of_total = false);
 };
