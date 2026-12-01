@@ -48,7 +48,12 @@ if(GIT_FOUND)
 
         # Configure again when HEAD moves (a commit, checkout or new tag), so
         # the values above never describe an older commit than the one built.
-        foreach(_git_path HEAD packed-refs refs/tags)
+        # Only regular files that exist now: the Visual Studio generator's
+        # ZERO_CHECK takes each as a file, and a directory (refs/tags) reads as
+        # missing there (MSB8064). Tags are watched through packed-refs, each
+        # loose tag file there is now, and FETCH_HEAD, which every fetch
+        # rewrites, so a fetched tag configures again.
+        foreach(_git_path HEAD packed-refs FETCH_HEAD refs/tags)
             execute_process(
                 COMMAND ${GIT_EXECUTABLE} rev-parse --path-format=absolute --git-path ${_git_path}
                 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
@@ -56,7 +61,15 @@ if(GIT_FOUND)
                 OUTPUT_STRIP_TRAILING_WHITESPACE
                 ERROR_QUIET
             )
-            if(_git_file AND EXISTS "${_git_file}")
+            if(NOT _git_file OR NOT EXISTS "${_git_file}")
+                continue()
+            endif()
+            if(IS_DIRECTORY "${_git_file}")
+                file(GLOB_RECURSE _git_loose_tags LIST_DIRECTORIES false "${_git_file}/*")
+                foreach(_git_tag_file ${_git_loose_tags})
+                    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_git_tag_file}")
+                endforeach()
+            else()
                 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_git_file}")
             endif()
         endforeach()
