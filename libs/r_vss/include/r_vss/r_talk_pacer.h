@@ -15,8 +15,9 @@ namespace r_vss
 // which played late and broke up, and its firmware could crash. A small jitter buffer: a talk spurt starts once
 // target_ms of audio is in hand (or target_ms after its first payload came, whichever is sooner), and when more than
 // max_ms is waiting the oldest is dropped down to target_ms, so the delay the recorder adds stays bounded. Times are the
-// caller's steady milliseconds. Not thread-safe.
-class R_API r_talk_pacer final
+// caller's steady milliseconds. Not thread-safe. (Its functions are exported one by one, not the class: its members
+// hold the standard library's types, which can't cross a DLL boundary in an exported class's layout.)
+class r_talk_pacer final
 {
 public:
     struct out
@@ -25,16 +26,16 @@ public:
         bool spurt_start {false};   // the first of a talk spurt: the RTP marker, and the timestamp moves on by the gap
     };
 
-    explicit r_talk_pacer(int ptime_ms, int target_ms = 60, int max_ms = 300);
+    R_API explicit r_talk_pacer(int ptime_ms, int target_ms = 60, int max_ms = 300);
 
     // One payload in. Returns how many were dropped to keep the buffer within max_ms.
-    size_t push(std::vector<uint8_t> payload, int64_t now_ms);
+    R_API size_t push(std::vector<uint8_t> payload, int64_t now_ms);
 
     // The next payload when one is due at now_ms, else null. Call until null.
-    r_utils::r_nullable<out> next(int64_t now_ms);
+    R_API r_utils::r_nullable<out> next(int64_t now_ms);
 
     // How long until next() could have one: 0 when one is due, -1 when nothing is waiting.
-    int64_t ms_until_due(int64_t now_ms) const;
+    R_API int64_t ms_until_due(int64_t now_ms) const;
 
     size_t waiting() const { return _q.size(); }
     int ptime_ms() const { return _ptime; }

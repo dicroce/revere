@@ -1391,8 +1391,13 @@ void test_r_talk::test_talk_stats_count_what_it_dropped()
     lock_guard<mutex> g(m);
     auto all = find_if(lines.begin(), lines.end(), [](const string& l) { return l.find("talk[door]: talk ") != string::npos && l.find(" in all: ") != string::npos; });
     RTF_ASSERT(all != lines.end());
-    unsigned long long in = 0, sent = 0, dropped = 0;
-    RTF_ASSERT(sscanf(all->c_str() + all->find("in all: "), "in all: in %llu, sent %llu, dropped %llu", &in, &sent, &dropped) == 3);
+    // The number after each name in the line ("in 10, sent 9, dropped 1, ...").
+    auto count = [&](const string& name) {
+        auto at = all->find(name + " ", all->find(" in all: ") + 9);
+        RTF_ASSERT(at != string::npos);
+        return stoull(all->substr(at + name.size() + 1));
+    };
+    const auto in = count("in"), sent = count("sent"), dropped = count("dropped");
     RTF_ASSERT_EQUAL(in, 10ULL);
     RTF_ASSERT(dropped >= 1);
     RTF_ASSERT_EQUAL(sent + dropped, 10ULL);
