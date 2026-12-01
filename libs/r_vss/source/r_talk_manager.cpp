@@ -459,7 +459,8 @@ void r_talk_manager::_probe_once()
             if(found != _capable.end())
                 cap = found->second;
         }
-        if(r_disco::camera_kind(c) != "doorbell" || c.rtsp_url.is_null() || c.rtsp_url.value().empty())
+        bool doorbell = r_disco::camera_kind(c) == "doorbell";
+        if(c.rtsp_url.is_null() || c.rtsp_url.value().empty())
         {
             lock_guard<mutex> g(_lock);
             _capable[c.id] = {key, 0, 0};
@@ -474,7 +475,8 @@ void r_talk_manager::_probe_once()
         {
             // probe_backchannel(), with the DESCRIBE where stop() can interrupt it.
             r_backchannel b(c.rtsp_url.value(), c.rtsp_username.is_null() ? string() : c.rtsp_username.value(),
-                            c.rtsp_password.is_null() ? string() : c.rtsp_password.value(), _opts.io_timeout_ms);
+                            c.rtsp_password.is_null() ? string() : c.rtsp_password.value(),
+                            doorbell ? _opts.io_timeout_ms : (std::min)(_opts.io_timeout_ms, _opts.probe_timeout_ms));
             {
                 lock_guard<mutex> g(_lock);
                 if(_stopping)
@@ -494,8 +496,17 @@ void r_talk_manager::_probe_once()
         }
         catch(const std::exception& e)
         {
-            next.retry_at_ms = now_ms() + _opts.probe_retry_ms;
-            R_LOG_INFO("talk[%s]: couldn't ask whether it can talk (%s); asking again later", c.id.c_str(), e.what());
+            if(doorbell)
+            {
+                next.retry_at_ms = now_ms() + _opts.probe_retry_ms;
+                R_LOG_INFO("talk[%s]: couldn't ask whether it can talk (%s); asking again later", c.id.c_str(), e.what());
+            }
+            else
+            {
+                // A camera that doesn't answer, or refuses, isn't asked again (until it changes, or a restart).
+                next.can = 0;
+                R_LOG_INFO("talk[%s]: didn't say whether it can talk (%s), so it can't", c.id.c_str(), e.what());
+            }
         }
         lock_guard<mutex> g(_lock);
         _capable[c.id] = next;
@@ -543,7 +554,8 @@ uint64_t r_talk_manager::open(const string& camera_id, int& error)
             error = R_TALK_UNSUPPORTED;
             return 0;
         }
-        if(r_disco::camera_kind(camera.value()) != "doorbell")
+        // A camera that isn't a doorbell talks only once it has said it can.
+        if(r_disco::camera_kind(camera.value()) != "doorbell" && (cap == _capable.end() || cap->second.can != 1))
         {
             error = R_TALK_UNSUPPORTED;
             return 0;

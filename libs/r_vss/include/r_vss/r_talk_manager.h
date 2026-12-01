@@ -20,12 +20,14 @@ namespace r_vss
 
 class r_backchannel;
 
-// Talking to doorbells (r_system_plugin.h's talk_* host functions): which cameras can, and each talk's backchannel.
+// Talking to doorbells and cameras with a speaker (r_system_plugin.h's talk_* host functions): which cameras can, and
+// each talk's backchannel.
 //
-//   - Which can: a doorbell (r_disco::camera_kind) is asked once, with one DESCRIBE for the backchannel
+//   - Which can: every camera with a stream address is asked once, with one DESCRIBE for the ONVIF backchannel
 //     (probe_backchannel), when it's first seen and again whenever its kind, stream address or login changes. Not
-//     stored: a restart asks again. A camera that didn't answer is asked again after probe_retry_ms. Other cameras
-//     can't.
+//     stored: a restart asks again. A doorbell (r_disco::camera_kind) that didn't answer is asked again after
+//     probe_retry_ms. Any other camera is asked within probe_timeout_ms, and one that doesn't answer, or refuses, can't
+//     talk and isn't asked again; until it has said it can, a talk on it is refused.
 //   - A talk: one per camera; a second open is refused (busy). Its backchannel (r_backchannel) opens as the talk
 //     opens, so the first words go out at once, and closes idle_close_ms after its last audio (or after the open, with
 //     none), so a doorbell isn't held in talk mode (Reolink's keep their chime quiet while one is open) between a
@@ -48,6 +50,9 @@ public:
         uint64_t io_timeout_ms {5000};
         uint64_t probe_every_ms {60000};
         uint64_t probe_retry_ms {300000};
+        // A camera that isn't a doorbell is asked within this (never longer than io_timeout_ms): most have no
+        // backchannel, so their asking stays short.
+        uint64_t probe_timeout_ms {2000};
         // Input packets kept while the backchannel opens; older ones are dropped. 50 is a second of 20 ms packets.
         size_t max_queued_packets {50};
     };

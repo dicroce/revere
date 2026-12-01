@@ -954,20 +954,28 @@ void test_r_talk::test_backchannel_basic_only_when_asked()
 
 void test_r_talk::test_capability_probe()
 {
-    fake_camera cam, plain;
+    fake_camera cam, plain, refusing;
     plain.offer_backchannel = false;
+    refusing.describe_status = 551;     // "Option not supported": the backchannel Require refused
     cam.start();
     plain.start();
+    refusing.start();
 
     vector<r_disco::r_camera> cameras;
     cameras.push_back(doorbell(cam, "door"));
     cameras.push_back(doorbell(plain, "plain"));
-    auto not_doorbell = doorbell(cam, "garage");
-    not_doorbell.kind.set_value("camera");
-    cameras.push_back(not_doorbell);
+    // Cameras that aren't doorbells are asked too: one with a speaker (a backchannel), one without, one that refuses
+    // the DESCRIBE, and one that doesn't answer.
+    auto as_camera = [](r_disco::r_camera c) { c.kind.set_value("camera"); return c; };
+    cameras.push_back(as_camera(doorbell(cam, "garage")));
     auto away = doorbell(cam, "away");
     away.rtsp_url.set_value("rtsp://127.0.0.1:1/x");
     cameras.push_back(away);
+    cameras.push_back(as_camera(doorbell(plain, "porch")));
+    cameras.push_back(as_camera(doorbell(refusing, "cats")));
+    auto street = as_camera(doorbell(cam, "street"));
+    street.rtsp_url.set_value("rtsp://127.0.0.1:1/x");
+    cameras.push_back(street);
     mutex m;
 
     r_talk_manager::options o;
@@ -986,23 +994,45 @@ void test_r_talk::test_capability_probe()
     tm.probe_now();
     RTF_ASSERT(tm.talk_capable("door") == 1);
     RTF_ASSERT(tm.talk_capable("plain") == 0);
-    RTF_ASSERT(tm.talk_capable("garage") == 0);     // not a doorbell: not asked
-    RTF_ASSERT(tm.talk_capable("away") == -1);      // didn't answer: not known
+    RTF_ASSERT(tm.talk_capable("garage") == 1);     // a camera with a speaker
+    RTF_ASSERT(tm.talk_capable("porch") == 0);      // a camera without one
+    RTF_ASSERT(tm.talk_capable("cats") == 0);       // a camera that refused: can't
+    RTF_ASSERT(tm.talk_capable("street") == 0);     // a camera that didn't answer: can't
+    RTF_ASSERT(tm.talk_capable("away") == -1);      // a doorbell that didn't answer: not known
     RTF_ASSERT(tm.talk_capable("unknown") == -1);
 
+    // A camera that said it can talks.
+    {
+        int error = 0;
+        auto t = tm.open("garage", error);
+        RTF_ASSERT(t != 0 && error == 0);
+        tm.close(t);
+        RTF_ASSERT(tm.open("porch", error) == 0 && error == R_TALK_UNSUPPORTED);
+        RTF_ASSERT(tm.open("street", error) == 0 && error == R_TALK_UNSUPPORTED);
+    }
+
     // Asked once: a second pass sends nothing while nothing changed.
-    size_t asked = 0;
+    size_t asked = 0, refused = 0;
     {
         lock_guard<mutex> g(cam.lock);
         asked = cam.requests.size();
+    }
+    {
+        lock_guard<mutex> g(refusing.lock);
+        refused = refusing.requests.size();
+        RTF_ASSERT(refused > 0);
     }
     tm.probe_now();
     {
         lock_guard<mutex> g(cam.lock);
         RTF_ASSERT(cam.requests.size() == asked);
-        // The garage, which is a camera, was never asked.
-        RTF_ASSERT(asked == 2);
     }
+    {
+        // A camera that refused isn't asked again.
+        lock_guard<mutex> g(refusing.lock);
+        RTF_ASSERT(refusing.requests.size() == refused);
+    }
+    RTF_ASSERT(tm.talk_capable("street") == 0);
 
     // A changed kind or login is asked again; a camera that's gone is forgotten.
     {
@@ -1094,7 +1124,8 @@ void test_r_talk::test_one_talker_per_camera()
     cam.start();
     plain.start();
     vector<r_disco::r_camera> cameras = {doorbell(cam, "door"), doorbell(plain, "plain")};
-    auto garage = doorbell(cam, "garage");
+    // A camera (not a doorbell) without a speaker.
+    auto garage = doorbell(plain, "garage");
     garage.kind.set_value("camera");
     cameras.push_back(garage);
     r_talk_manager tm(
@@ -1106,7 +1137,7 @@ void test_r_talk::test_one_talker_per_camera()
         },
         [&]() { return cameras; });
 
-    // Before anything is asked, a camera that isn't a doorbell is already refused.
+    // Before it has said it can, a camera that isn't a doorbell is refused.
     int error = 0;
     RTF_ASSERT(tm.open("garage", error) == 0 && error == R_TALK_UNSUPPORTED);
     RTF_ASSERT(tm.talk_capable("garage") == -1);

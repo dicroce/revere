@@ -331,7 +331,7 @@ void r_stream_keeper::start()
 
     _rtsp_server_th = thread(&r_stream_keeper::_rtsp_server_entry_point, this);
 
-    // Which doorbells can talk: asked in the background.
+    // Which cameras can talk (doorbells, and cameras with a speaker): asked in the background.
     _talk->start();
 
     if(_meph.has_object_detector())
