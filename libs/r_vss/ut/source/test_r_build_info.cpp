@@ -3,6 +3,7 @@
 #include "r_vss/r_build_info.h"
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <regex>
 #include <string>
 
@@ -25,6 +26,11 @@ string git(const string& args)
     if (exe.empty())
         return string();
     string cmd = "\"" + exe + "\" -C \"" + string(REVERE_SOURCE_DIR) + "\" " + args;
+#ifdef _WIN32
+    // _popen runs cmd /c, which takes off the first and last quote of a command with more than two: one more pair
+    // around the whole of it keeps the quoted paths whole.
+    cmd = "\"" + cmd + "\"";
+#endif
     FILE* p = popen(cmd.c_str(), "r");
     if (!p)
         return string();
@@ -47,13 +53,16 @@ void test_r_build_info::test_version_and_build_number()
     auto v = revere_version();
     auto release = revere_release_version();
     RTF_ASSERT(v == release || v == release + "-dirty");
+    // A repo checkout with git known: git has to answer, so a command that fails (quoting, a moved git) fails the
+    // test rather than skipping the checks. A source tree without .git (an archive), or no git: only the shapes.
+    const bool checkout = string(REVERE_GIT_EXECUTABLE) != "" && filesystem::exists(filesystem::path(REVERE_SOURCE_DIR) / ".git");
     auto revision = git("rev-parse --short HEAD");
-    if (revision.empty())
+    if (!checkout)
     {
-        // No git here: only the shapes.
         RTF_ASSERT(!release.empty() && revere_build_number() >= 0 && !revere_git_revision().empty());
         return;
     }
+    RTF_ASSERT(!revision.empty());
     RTF_ASSERT(revere_git_revision() == revision);
     RTF_ASSERT(revere_build_number() == stoll(git("rev-list --count HEAD")));
     auto describe = git("describe --tags --match \"v[0-9]*\" --always");
