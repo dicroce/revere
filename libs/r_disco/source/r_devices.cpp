@@ -1162,7 +1162,16 @@ r_devices_cmd_result r_devices::_get_talk_capabilities(const r_sqlite_conn& conn
         };
         r_camera_talk t;
         t.can = s_to_int(get("can_talk"));
-        t.probe_key = get("probe_key");
+        // Kept encrypted, as the cameras' credentials are: it's made of the camera's login. One that won't decrypt
+        // (another machine's key) is left out, so the camera is asked again.
+        try
+        {
+            t.probe_key = _decrypt_credential(get("probe_key"));
+        }
+        catch(const std::exception&)
+        {
+            continue;
+        }
         t.codec = get("codec");
         auto rate = get("rate");
         t.rate = rate.empty() ? 0 : s_to_int(rate);
@@ -1178,7 +1187,7 @@ r_devices_cmd_result r_devices::_set_talk_capability(const r_sqlite_conn& conn, 
                                  "VALUES(?, ?, ?, ?, ?, unixepoch());");
         stmt.bind(1, id);
         stmt.bind(2, talk.can);
-        stmt.bind(3, talk.probe_key);
+        stmt.bind(3, _encrypt_credential(talk.probe_key));
         stmt.bind(4, talk.codec);
         stmt.bind(5, talk.rate);
         stmt.exec_no_result();

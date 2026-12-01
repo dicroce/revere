@@ -37,14 +37,16 @@ string secret_hash(const string& s)
     return h.get_as_string();
 }
 
-// What a camera's talk capability was found for: asked again when any of it changes (another address, login or
-// model: re-interrogated, moved, or swapped). Not its kind: a speaker is the hardware's. The password only as a hash.
+// What a camera's talk capability was found for: asked again when any of it changes (another address, login, model or
+// firmware: re-interrogated, moved, swapped or updated). Not its kind: a speaker is the hardware's. The password only
+// as a hash; stored encrypted all the same (r_devices), as it's made of the login.
 string capability_key(const r_disco::r_camera& c)
 {
     return (c.rtsp_url.is_null() ? string() : c.rtsp_url.value()) + "|" +
            (c.rtsp_username.is_null() ? string() : c.rtsp_username.value()) + "|" +
            (c.rtsp_password.is_null() ? string() : secret_hash(c.rtsp_password.value())) + "|" +
-           (c.model.is_null() ? string() : c.model.value());
+           (c.model.is_null() ? string() : c.model.value()) + "|" +
+           (c.firmware_version.is_null() ? string() : c.firmware_version.value());
 }
 
 struct packet

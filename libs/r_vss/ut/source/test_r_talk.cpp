@@ -1858,5 +1858,16 @@ void test_r_talk::test_capability_is_kept_from_pairing()
         tm->probe_now();
         RTF_ASSERT(tm->talk_capable("door") == 0);
         RTF_ASSERT(store["door"].can == 0);
+        // A firmware update asks again, once.
+        auto before = asked(plain);
+        {
+            lock_guard<mutex> g(m);
+            cameras[1].firmware_version.set_value("v3.1.0");
+        }
+        tm->probe_now();
+        RTF_ASSERT(asked(plain) > before);
+        before = asked(plain);
+        tm->probe_now();
+        RTF_ASSERT(asked(plain) == before);
     }
 }

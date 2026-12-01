@@ -1462,6 +1462,15 @@ void test_r_disco::test_talk_capability_saved_and_loaded()
         RTF_ASSERT(found["cam-1"].probe_key == t.probe_key);
         RTF_ASSERT(found["cam-2"].can == 0 && found["cam-2"].codec.empty());
         devices.stop();
+
+        // The key is made of the login: cameras.db holds it only encrypted.
+        r_db::r_sqlite_conn raw(cameras_db_path(), false);
+        auto rows = raw.exec("SELECT probe_key FROM camera_talk WHERE camera_id='cam-1';");
+        RTF_ASSERT(rows.size() == 1);
+        auto stored = rows.front()["probe_key"].value();
+        RTF_ASSERT(!stored.empty() && stored != t.probe_key);
+        RTF_ASSERT(stored.find("admin") == string::npos);
+        RTF_ASSERT(stored.find("rtsp://") == string::npos);
     }
     {
         // A restart reads it; a removed camera's goes with it.
