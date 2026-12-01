@@ -24,8 +24,9 @@ class r_backchannel;
 // each talk's backchannel.
 //
 //   - Which can: every camera with a stream address is asked once, with one DESCRIBE for the ONVIF backchannel
-//     (probe_backchannel), when it's first seen and again whenever its kind, stream address or login changes. Not
-//     stored: a restart asks again. A doorbell (r_disco::camera_kind) that didn't answer is asked again after
+//     (probe_backchannel), when it's paired (first seen), and again whenever its stream address, login or model
+//     changes. A clean answer is kept with the camera (set_store: cameras.db's camera_talk), so a restart asks nothing
+//     it answers; a camera with nothing kept (one paired before this) is asked once. A doorbell (r_disco::camera_kind) that didn't answer is asked again after
 //     probe_retry_ms. Any other camera is asked within probe_timeout_ms: one that says it has no backchannel can't talk
 //     (final); one that doesn't answer can't talk for now, and is asked again after camera_retry_ms (1 min, 5 min, then
 //     every 30). Until it has said it can, a talk on it is refused.
@@ -63,6 +64,9 @@ public:
 
     using camera_lookup = std::function<r_utils::r_nullable<r_disco::r_camera>(const std::string&)>;
     using camera_list = std::function<std::vector<r_disco::r_camera>()>;
+    // Where each camera's capability is kept (r_devices' camera_talk), so it's asked once, when it's paired.
+    using capability_load = std::function<std::map<std::string, r_disco::r_camera_talk>()>;
+    using capability_save = std::function<void(const std::string&, const r_disco::r_camera_talk&)>;
 
     R_API r_talk_manager(camera_lookup lookup, camera_list list);
     R_API r_talk_manager(camera_lookup lookup, camera_list list, const options& opts);
@@ -71,7 +75,9 @@ public:
     // stop()s.
     R_API ~r_talk_manager() noexcept;
 
-    // Starts asking doorbells whether they can talk.
+    // Keeps capabilities in store (before start): one stored for the camera as it is now is used, not asked again.
+    R_API void set_store(capability_load load, capability_save save);
+    // Starts asking cameras whether they can talk.
     R_API void start();
     // Ends every talk and the asking.
     R_API void stop() noexcept;
@@ -107,6 +113,10 @@ private:
 
     camera_lookup _lookup;
     camera_list _list;
+    capability_load _load;
+    capability_save _save;
+    std::map<std::string, r_disco::r_camera_talk> _stored;
+    bool _stored_loaded {false};
     options _opts;
 
     mutable std::mutex _lock;

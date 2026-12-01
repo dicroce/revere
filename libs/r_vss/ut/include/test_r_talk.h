@@ -16,6 +16,7 @@ public:
       TEST(test_r_talk::test_backchannel_bounds_what_a_camera_sends);
       TEST(test_r_talk::test_backchannel_basic_only_when_asked);
       TEST(test_r_talk::test_capability_probe);
+      TEST(test_r_talk::test_capability_is_kept_from_pairing);
       TEST(test_r_talk::test_camera_that_didnt_answer_is_asked_again);
       TEST(test_r_talk::test_camera_is_asked_within_the_probe_timeout);
       TEST(test_r_talk::test_talk_opens_on_audio_and_closes_idle);
@@ -54,6 +55,7 @@ public:
     void test_backchannel_bounds_what_a_camera_sends();
     void test_backchannel_basic_only_when_asked();
     void test_capability_probe();
+    void test_capability_is_kept_from_pairing();
     void test_camera_that_didnt_answer_is_asked_again();
     void test_camera_is_asked_within_the_probe_timeout();
     void test_talk_opens_on_audio_and_closes_idle();

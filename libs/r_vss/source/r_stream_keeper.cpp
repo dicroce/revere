@@ -222,6 +222,9 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         [this](const string& camera_id) { return _devices.get_camera_by_id(camera_id); },
         // Only the cameras assigned here are asked: a discovered one nobody added isn't streaming, and may not answer.
         [this]() { return _devices.get_assigned_cameras(); });
+    // Whether each camera can talk is asked once, when it's paired, and kept with it (cameras.db's camera_talk).
+    _talk->set_store([this]() { return _devices.get_talk_capabilities(); },
+                     [this](const string& id, const r_disco::r_camera_talk& t) { _devices.set_talk_capability(id, t); });
     _system_plugin_host.set_talk_manager(_talk.get());
     // Plugins may read cameras' frames (r_system_plugin.h): from the cameras recording here.
     _system_plugin_host.set_frame_source(&_frame_feeds, [this](const string& camera_id) {

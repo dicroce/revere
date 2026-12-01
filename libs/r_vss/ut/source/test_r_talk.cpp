@@ -14,6 +14,8 @@
 #include "r_utils/r_string_utils.h"
 #include <algorithm>
 #include <atomic>
+#include <map>
+#include <memory>
 #include <cstdio>
 #include <chrono>
 #include <cmath>
@@ -1771,4 +1773,90 @@ void test_r_talk::test_camera_is_asked_within_the_probe_timeout()
     auto took = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start).count();
     RTF_ASSERT(took < 2500);
     RTF_ASSERT(tm.talk_capable("garage") == 0);
+}
+
+void test_r_talk::test_capability_is_kept_from_pairing()
+{
+    // Whether a camera can talk is asked when it's paired and kept (cameras.db, here a map): a restart asks nothing it
+    // answers; another address, login or model asks again; one that didn't answer is kept as nothing.
+    fake_camera cam, plain;
+    plain.offer_backchannel = false;
+    cam.start();
+    plain.start();
+    vector<r_disco::r_camera> cameras = {doorbell(cam, "door"), doorbell(plain, "porch")};
+    cameras[1].kind.set_value("camera");
+    auto away = doorbell(cam, "away");
+    away.kind.set_value("camera");
+    away.rtsp_url.set_value("rtsp://127.0.0.1:1/x");
+    cameras.push_back(away);
+    mutex m;
+    map<string, r_disco::r_camera_talk> store;
+    int saves = 0;
+    auto make = [&](r_talk_manager::options o) {
+        auto tm = make_unique<r_talk_manager>(
+            [&](const string& id) {
+                lock_guard<mutex> g(m);
+                for(auto& c : cameras)
+                    if(c.id == id)
+                        return r_nullable<r_disco::r_camera>(c);
+                return r_nullable<r_disco::r_camera>();
+            },
+            [&]() { lock_guard<mutex> g(m); return cameras; }, o);
+        tm->set_store([&]() { return store; },
+                      [&](const string& id, const r_disco::r_camera_talk& t) { store[id] = t; ++saves; });
+        return tm;
+    };
+    auto asked = [](fake_camera& f) { lock_guard<mutex> g(f.lock); return f.requests.size(); };
+    r_talk_manager::options o;
+    o.io_timeout_ms = 1000;
+
+    {
+        auto tm = make(o);
+        tm->probe_now();
+        RTF_ASSERT(tm->talk_capable("door") == 1);
+        RTF_ASSERT(tm->talk_capable("porch") == 0);
+        RTF_ASSERT(tm->talk_capable("away") == 0);
+    }
+    RTF_ASSERT(store.size() == 2);
+    RTF_ASSERT(store["door"].can == 1 && store["door"].codec == "PCMU" && store["door"].rate == 8000);
+    RTF_ASSERT(store["porch"].can == 0);
+    RTF_ASSERT(store.count("away") == 0);              // didn't answer: nothing kept
+
+    // A restart: what's kept is used, nothing is asked again but the one that didn't answer.
+    auto porch_asked = asked(plain);
+    saves = 0;
+    {
+        auto tm = make(o);
+        tm->probe_now();
+        RTF_ASSERT(tm->talk_capable("door") == 1);
+        RTF_ASSERT(tm->talk_capable("porch") == 0);
+        RTF_ASSERT(asked(plain) == porch_asked);
+        RTF_ASSERT(saves == 0);
+        int error = 0;
+        auto t = tm->open("door", error);
+        RTF_ASSERT(t != 0);
+        tm->close(t);
+    }
+    RTF_ASSERT(asked(plain) == porch_asked);
+
+    // Its kind changing asks nothing (a speaker is the hardware's); another model or address does.
+    {
+        lock_guard<mutex> g(m);
+        cameras[0].kind.set_value("camera");
+        cameras[1].model.set_value("RLC-510A");
+    }
+    {
+        auto tm = make(o);
+        tm->probe_now();
+        RTF_ASSERT(tm->talk_capable("door") == 1);
+        RTF_ASSERT(asked(plain) > porch_asked);         // the porch's new model: asked again
+        RTF_ASSERT(saves == 1);
+        {
+            lock_guard<mutex> g(m);
+            cameras[0].rtsp_url.set_value(plain.base());  // the door moved to a camera without a backchannel
+        }
+        tm->probe_now();
+        RTF_ASSERT(tm->talk_capable("door") == 0);
+        RTF_ASSERT(store["door"].can == 0);
+    }
 }

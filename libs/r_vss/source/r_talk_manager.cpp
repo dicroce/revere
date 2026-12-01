@@ -37,12 +37,14 @@ string secret_hash(const string& s)
     return h.get_as_string();
 }
 
-// What a camera's talk capability was found for: asked again when any of it changes. The password only as a hash.
+// What a camera's talk capability was found for: asked again when any of it changes (another address, login or
+// model: re-interrogated, moved, or swapped). Not its kind: a speaker is the hardware's. The password only as a hash.
 string capability_key(const r_disco::r_camera& c)
 {
-    return r_disco::camera_kind(c) + "|" + (c.rtsp_url.is_null() ? string() : c.rtsp_url.value()) + "|" +
+    return (c.rtsp_url.is_null() ? string() : c.rtsp_url.value()) + "|" +
            (c.rtsp_username.is_null() ? string() : c.rtsp_username.value()) + "|" +
-           (c.rtsp_password.is_null() ? string() : secret_hash(c.rtsp_password.value()));
+           (c.rtsp_password.is_null() ? string() : secret_hash(c.rtsp_password.value())) + "|" +
+           (c.model.is_null() ? string() : c.model.value());
 }
 
 struct packet
@@ -369,6 +371,14 @@ r_talk_manager::r_talk_manager(camera_lookup lookup, camera_list list, const opt
 {
 }
 
+void r_talk_manager::set_store(capability_load load, capability_save save)
+{
+    lock_guard<mutex> pass(_probe_lock);
+    _load = std::move(load);
+    _save = std::move(save);
+    _stored_loaded = false;
+}
+
 r_talk_manager::~r_talk_manager() noexcept
 {
     stop();
@@ -445,6 +455,20 @@ void r_talk_manager::_probe_once()
         return;
     }
 
+    // What was found when each camera was paired, read once (a restart reads it again, and asks nothing it answers).
+    if(!_stored_loaded && _load)
+    {
+        try
+        {
+            _stored = _load();
+            _stored_loaded = true;
+        }
+        catch(const std::exception& e)
+        {
+            R_LOG_ERROR("talk: couldn't read the cameras' stored capabilities: %s", e.what());
+        }
+    }
+
     map<string, bool> seen;
     for(auto& c : cameras)
     {
@@ -471,6 +495,15 @@ void r_talk_manager::_probe_once()
         if(known)
             continue;
 
+        // Found when it was paired, for the camera as it is now: not asked again.
+        auto stored = _stored.find(c.id);
+        if(stored != _stored.end() && stored->second.probe_key == key)
+        {
+            lock_guard<mutex> g(_lock);
+            _capable[c.id] = {key, stored->second.can ? 1 : 0, 0};
+            continue;
+        }
+
         capability next {key, -1, 0};
         try
         {
@@ -491,6 +524,27 @@ void r_talk_manager::_probe_once()
             } done {this};
             auto track = b.describe();
             next.can = track.is_null() ? 0 : 1;
+            // A clean answer is kept with the camera; one that didn't answer isn't (asked again, as below).
+            r_disco::r_camera_talk found;
+            found.can = next.can;
+            found.probe_key = key;
+            if(!track.is_null())
+            {
+                found.codec = track.value().codec;
+                found.rate = track.value().rate;
+            }
+            _stored[c.id] = found;
+            if(_save)
+            {
+                try
+                {
+                    _save(c.id, found);
+                }
+                catch(const std::exception& e)
+                {
+                    R_LOG_ERROR("talk[%s]: couldn't store whether it can talk: %s", c.id.c_str(), e.what());
+                }
+            }
             if(track.is_null())
                 R_LOG_INFO("talk[%s]: no backchannel, so it can't talk", c.id.c_str());
             else R_LOG_INFO("talk[%s]: it can talk (backchannel %s/%d)", c.id.c_str(), track.value().codec.c_str(), track.value().rate);
