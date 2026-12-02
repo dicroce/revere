@@ -191,3 +191,29 @@ void test_r_restart_backoff::test_the_two_failure_kinds_count_apart()
     b.ended(false, false, STREAMED_NONE, t, "h1");
     RTF_ASSERT(b.wait() == seconds(1));
 }
+
+void test_r_restart_backoff::test_alternating_video_and_no_video()
+{
+    // Short sessions with an attempt that sent nothing between each: video resets both failure counts every time, but
+    // not the short-session count, so its wait keeps climbing.
+    r_restart_backoff b;
+    auto t = r_restart_backoff::clock::now();
+    const seconds short_wait[] = {seconds(0), seconds(2), seconds(4), seconds(8), seconds(16)};
+    int n = 0;
+    for(auto w : short_wait)
+    {
+        b.ended(true, true, seconds(3), t, "h1");
+        RTF_ASSERT(b.wait() == w);
+        RTF_ASSERT_EQUAL(b.short_sessions(), ++n);
+        RTF_ASSERT_EQUAL(b.unanswered(), 0);
+        RTF_ASSERT_EQUAL(b.stuck(), 0);
+
+        // Odd rounds: the next attempt doesn't answer; even rounds: it answers without video. Each starts at the top.
+        bool answered = (n % 2 == 0);
+        b.ended(false, answered, STREAMED_NONE, t, "h1");
+        RTF_ASSERT(b.wait() == (answered ? seconds(5) : seconds(1)));
+        RTF_ASSERT_EQUAL(b.unanswered(), answered ? 0 : 1);
+        RTF_ASSERT_EQUAL(b.stuck(), answered ? 1 : 0);
+        RTF_ASSERT_EQUAL(b.short_sessions(), n);
+    }
+}
