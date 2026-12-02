@@ -7,6 +7,7 @@ changed.
 """
 from __future__ import annotations
 
+import sys
 import threading
 from typing import Callable
 
@@ -40,6 +41,7 @@ class LanePoller:
         self._last: dict[str, tuple[bool, bool]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._warned = False
 
     def add(self, name: str) -> None:
         """Start following a camera that was added after the poller started."""
@@ -73,7 +75,12 @@ class LanePoller:
                     self._last[name] = state
                     changed[name] = {"receiving": state[0], "failed": state[1]}
             if changed:
-                self._report(changed)
+                try:
+                    self._report(changed)
+                except Exception:
+                    for name in changed:
+                        self._last.pop(name, None)  # not written: report it again on the next poll
+                    raise
         return changed
 
     def start(self) -> None:
@@ -89,5 +96,12 @@ class LanePoller:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            self.poll_once()
+            try:
+                self.poll_once()
+            except Exception as exc:
+                # A failed write must not end the poller quietly: say so once, then keep going.
+                if not self._warned:
+                    self._warned = True
+                    print(f"lanes: could not record the cameras' state ({type(exc).__name__}: {exc}); will keep trying",
+                          file=sys.stderr, flush=True)
             self._stop.wait(self._interval)

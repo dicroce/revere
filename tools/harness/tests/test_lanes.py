@@ -256,3 +256,38 @@ def test_a_removal_waits_for_a_poll_in_flight_and_the_camera_is_not_reported_aft
     poll.join(5)
     api.listing = [_cam("cam001", True), _cam("cam002", False)]
     assert poller.poll_once() == {} and [o[0] for o in order] == ["report", "removed"]
+
+
+def test_a_failing_report_is_noted_once_and_the_poller_keeps_going(capsys):
+    api, calls = _Api(), []
+    api.listing = [_cam("cam001", True)]
+
+    def report(changed):
+        calls.append(changed)
+        raise OSError("disk full")
+    poller = LanePoller(api, ["cam001"], report, interval=0.05)
+    poller.start()
+    time.sleep(0.4)
+    api.listing = [_cam("cam001", False)]  # a change, so there is something to write again
+    time.sleep(0.3)
+    poller.stop()
+    err = capsys.readouterr().err
+    assert err.count("could not record") == 1 and "disk full" in err
+    assert len(calls) >= 2 and api.calls > 4  # it went on polling after the failure
+
+
+def test_a_change_that_could_not_be_written_is_reported_again_on_the_next_poll():
+    api, seen, fail = _Api(), [], [True]
+    api.listing = [_cam("cam001", True)]
+
+    def report(changed):
+        if fail[0]:
+            raise OSError("disk full")
+        seen.append(changed)
+    poller = LanePoller(api, ["cam001"], report)
+    try:
+        poller.poll_once()
+    except OSError:
+        pass
+    fail[0] = False
+    assert poller.poll_once() == {"cam001": {"receiving": True, "failed": False}} and len(seen) == 1
