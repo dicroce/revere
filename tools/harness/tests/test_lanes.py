@@ -234,3 +234,25 @@ def test_api_cameras_passes_the_short_timeout_to_the_request():
     api.request = lambda method, path, query=None, body=None, timeout=60.0: seen.append(timeout) or (200, b'{"cameras": []}')
     assert api.cameras(timeout=3.0) == [] and api.cameras() == []
     assert seen[0] == 3.0
+
+
+def test_a_removal_waits_for_a_poll_in_flight_and_the_camera_is_not_reported_after_it():
+    import threading
+    api = _Api()
+    api.listing = [_cam("cam001", True), _cam("cam002", True)]
+    order = []
+    in_report = threading.Event()
+
+    def report(changed):
+        in_report.set()
+        time.sleep(0.2)
+        order.append(("report", sorted(changed)))
+    poller = LanePoller(api, ["cam001", "cam002"], report)
+    poll = threading.Thread(target=poller.poll_once)
+    poll.start()
+    assert in_report.wait(2)
+    poller.remove("cam002")               # called while the report is being written: it must wait
+    order.append(("removed", None))
+    poll.join(5)
+    api.listing = [_cam("cam001", True), _cam("cam002", False)]
+    assert poller.poll_once() == {} and [o[0] for o in order] == ["report", "removed"]

@@ -63,16 +63,17 @@ class LanePoller:
         if self._stop.is_set():
             return {}  # the run is over: an answer that arrived late is not written
         changed: dict[str, dict] = {}
+        # The names, the comparison and the report are one step under the lock: remove() waits for a poll in
+        # flight, so once it returns the camera is never reported again (its removed event comes after).
         with self._names_lock:
-            names = list(self._names)
-        for name in names:
-            cam = listed.get(name) or {}
-            state = (bool(cam.get("receiving_video")), bool(cam.get("stream_failed")))
-            if self._last.get(name) != state:
-                self._last[name] = state
-                changed[name] = {"receiving": state[0], "failed": state[1]}
-        if changed:
-            self._report(changed)
+            for name in self._names:
+                cam = listed.get(name) or {}
+                state = (bool(cam.get("receiving_video")), bool(cam.get("stream_failed")))
+                if self._last.get(name) != state:
+                    self._last[name] = state
+                    changed[name] = {"receiving": state[0], "failed": state[1]}
+            if changed:
+                self._report(changed)
         return changed
 
     def start(self) -> None:
