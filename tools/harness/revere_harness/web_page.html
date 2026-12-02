@@ -223,18 +223,26 @@ function buildParams(suite) {
   refreshAll();
 }
 
+// The values to send: settings hidden for the chosen scenario are left out, so the server uses their defaults.
+function collectParams(root) {
+  const out = {};
+  root.querySelectorAll('[data-name]').forEach(inp => {
+    const row = inp.closest('.param');
+    if(row && row.style.display === 'none') return;
+    let val = inp.value;
+    if(inp.type === 'checkbox') val = inp.checked;
+    else if(inp.type === 'number') val = parseFloat(val);
+    out[inp.dataset.name] = val;
+  });
+  return out;
+}
+
 // Start/Stop
 document.getElementById('btn-start').onclick = async () => {
   if(!selectedSuite) return;
   const pCont = document.getElementById('params');
   const keep = document.getElementById('keep').checked;
-  const paramsObj = {};
-  pCont.querySelectorAll('[data-name]').forEach(inp => {
-    let val = inp.value;
-    if(inp.type === 'checkbox') val = inp.checked;
-    else if(inp.type === 'number') val = parseFloat(val);
-    paramsObj[inp.dataset.name] = val;
-  });
+  const paramsObj = collectParams(pCont);
 
   try {
     const res = await api('/api/run', 'POST', { suite: selectedSuite.name, keep, params: paramsObj });

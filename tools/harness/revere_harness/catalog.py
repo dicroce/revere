@@ -178,6 +178,10 @@ def _convert_value(raw: Any, param_def: dict) -> Any:
         )
 
     if ptype == "int":
+        if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+            raise ValueError(
+                f"Parameter '{param_def['name']}' expects a whole number, got {raw!r}"
+            )
         try:
             val = int(raw)
         except (ValueError, TypeError):

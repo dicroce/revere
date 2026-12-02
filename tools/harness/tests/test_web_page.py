@@ -90,3 +90,17 @@ def test_start_stays_disabled_while_the_status_has_not_answered():
     """Right after openRun, with a run live and the status request still pending."""
     out = _open_run(True, None)
     assert out == {"startDisabled": True, "stop": "inline-block"}
+
+
+@needs_node
+def test_settings_hidden_for_the_chosen_scenario_are_not_sent():
+    html = PAGE.read_text()
+    func = re.search(r"function collectParams\(.*?\n\}\n", html, re.S).group(0)
+    script = func + """
+const row = hidden => ({ style: { display: hidden ? 'none' : '' } });
+const field = (name, value, hidden, type = 'number') => ({ dataset: { name }, value, type, closest: () => row(hidden) });
+const root = { querySelectorAll: () => [field('minutes', '3', false), field('cameras', '8', true), field('clients', '8', true)] };
+console.log(JSON.stringify(collectParams(root)));
+"""
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == {"minutes": 3}

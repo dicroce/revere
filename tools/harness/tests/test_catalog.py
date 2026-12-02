@@ -82,3 +82,11 @@ def test_every_parameter_has_a_default_and_the_form_hints_are_sound():
                 assert set(p["labels"]) == set(p["choices"])
             if "choice_help" in p:
                 assert set(p["choice_help"]) == set(p["choices"])
+
+
+def test_a_whole_number_setting_refuses_a_fraction():
+    for bad in (8.5, "8.5", float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            catalog.validate("stress", {"cameras": bad})
+    assert catalog.validate("stress", {"cameras": 8.0})["cameras"] == 8
+    assert catalog.validate("stress", {"cameras": "9"})["cameras"] == 9
