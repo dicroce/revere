@@ -41,6 +41,15 @@ input[type="number"] { width: 5.5rem; }
 .multi label { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.85rem; }
 .multi .minutes { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
 .card.full-check { border-width: 2px; }
+.release-box { margin: 0 0 1rem; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: 4px; background: var(--card); }
+.release-box h3 { margin: 0 0 0.25rem; }
+.release-box table { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin: 0.5rem 0; }
+.release-box th, .release-box td { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+.release-box .num { text-align: right; }
+.release-box .worse, .release-box .newly-failing { color: #d33; font-weight: 600; }
+.release-box .better, .release-box .fixed { color: #2a9d4b; }
+.release-box .dim { color: var(--dim); font-size: 0.85rem; }
+.release-box .tag-row { margin: 0.4rem 0; display: flex; gap: 0.5rem; align-items: center; }
 .tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 80px; text-align: center; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
 .tile .label { font-size: 0.75rem; color: var(--dim); margin-bottom: 2px; }
 .sparkline { width: 120px; height: 28px; display: block; margin-top: 4px; }

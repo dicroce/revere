@@ -119,3 +119,9 @@ def test_a_first_release_run_has_rows_for_its_parts_and_nothing_to_compare():
     rows = _rows({"release": {"parts": [{"title": "Smoke", "status": "passed"}]}, "comparison": None})
     assert rows["parts"] == [{"title": "Smoke", "now": "passed", "before": "", "change": "", "cls": "none", "steps": []}]
     assert rows["numbers"] == []
+
+
+def test_the_styles_the_release_panel_relies_on_exist():
+    html = PAGE.read_text()
+    for rule in (".release-box {", ".release-box table {", ".release-box .worse", ".release-box .tag-row {"):
+        assert rule in html
