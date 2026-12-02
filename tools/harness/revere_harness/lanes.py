@@ -1,0 +1,70 @@
+"""What the cameras and the recorder are doing over time, written to the run's events for the page's lanes.
+
+Two kinds of event feed the picture. A "fault" is something the harness did to a camera on purpose (unplug,
+stall, ...), so a camera that is down by design is told apart from one that fell over. A "streams" event is
+the recorder's own view of its cameras, sampled every couple of seconds and written only when something
+changed.
+"""
+from __future__ import annotations
+
+import threading
+from typing import Callable
+
+# What each fault action does to the picture: True = the camera is down by design, False = back, None = degraded
+# or restored (a slow link is not "down").
+FAULTS: dict[str, bool | None] = {
+    "unplug": True, "plug": False,
+    "rtsp off": True, "rtsp on": False,
+    "stall on": True, "stall off": False,
+    "slow": None, "normal": None,
+}
+
+
+def fault_down(action: str) -> bool | None:
+    return FAULTS.get(action)
+
+
+class LanePoller:
+    """Polls the recorder's camera list and reports each camera's stream state whenever it changes."""
+
+    def __init__(self, api, names: list[str], report: Callable[[dict], None], interval: float = 2.0) -> None:
+        self._api = api
+        self._names = list(names)
+        self._report = report
+        self._interval = interval
+        self._last: dict[str, tuple[bool, bool]] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def poll_once(self) -> dict[str, dict]:
+        """Read the camera list once; returns (and reports) only the cameras whose state changed."""
+        try:
+            listed = {c.get("camera_name"): c for c in self._api.cameras()}
+        except Exception:
+            return {}  # the recorder not answering is not a camera state; try again next time
+        changed: dict[str, dict] = {}
+        for name in self._names:
+            cam = listed.get(name) or {}
+            state = (bool(cam.get("receiving_video")), bool(cam.get("stream_failed")))
+            if self._last.get(name) != state:
+                self._last[name] = state
+                changed[name] = {"receiving": state[0], "failed": state[1]}
+        if changed:
+            self._report(changed)
+        return changed
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.poll_once()
+            self._stop.wait(self._interval)

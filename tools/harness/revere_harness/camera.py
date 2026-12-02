@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Callable
 from dataclasses import dataclass, field
 from queue import Queue, Empty
 from typing import Any
@@ -75,6 +76,8 @@ class FakeCamera:
         self.ip = spec.ip
         self.mac = spec.mac
         self.proc: subprocess.Popen[str] | None = None
+        # Told, by name, whenever the harness does something to this camera on purpose: (camera, action).
+        self.on_fault: Callable[[str, str], None] | None = None
         self._log_path = log_dir / f"{spec.name}.log"
         log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -243,26 +246,36 @@ class FakeCamera:
         net.flush_neighbours()
         self.mac = mac
 
+    def _fault(self, action: str) -> None:
+        if self.on_fault is not None:
+            self.on_fault(self.spec.name, action)
+
     def unplug(self) -> None:
         net.set_link(self.spec.index, False)
+        self._fault("unplug")
 
     def plug(self) -> None:
         net.set_link(self.spec.index, True)
+        self._fault("plug")
 
     def slow(self, delay_ms: int = 0, loss_percent: float = 0.0, rate_kbit: int = 0) -> None:
         net.set_slow(self.spec.index, delay_ms, loss_percent, rate_kbit)
+        self._fault("slow")
 
     def normal(self) -> None:
         net.set_slow(self.spec.index)
+        self._fault("normal")
 
     def rtsp(self, on: bool) -> None:
         self.command("rtsp", on=on)
+        self._fault("rtsp on" if on else "rtsp off")
 
     def onvif(self, on: bool) -> None:
         self.command("onvif", on=on)
 
     def stall(self, on: bool) -> None:
         self.command("stall", on=on)
+        self._fault("stall on" if on else "stall off")
 
     def scene(self, name: str) -> None:
         """Switch the picture: "moving" (motion in the scene) or "static" (no motion)."""

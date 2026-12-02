@@ -130,7 +130,7 @@ def test_stress_watches_every_camera_in_the_fake_cameras_group(tmp_path, monkeyp
     monkeypatch.setattr(stress, "FakeCamera", FakeCam)
     sampler = SimpleNamespace(watch=lambda label, pid, group=None: watched.append((label, pid, group)))
     params = {"resolution": "640x360", "fps": 10, "bitrate_kbps": 800}
-    ctx = SimpleNamespace(params=params, out_dir=tmp_path, sampler=sampler)
+    ctx = SimpleNamespace(params=params, out_dir=tmp_path, sampler=sampler, reporter=SimpleNamespace(fault=lambda *a: None))
     run = SimpleNamespace(step=lambda name: __import__("contextlib").nullcontext(), check=lambda ok, msg: None)
     stress._Rig(run, ctx).start_cameras(3)
     assert watched == [("cam001", 4001, "Fake cameras"), ("cam002", 4002, "Fake cameras"), ("cam003", 4003, "Fake cameras")]
