@@ -17,9 +17,14 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 @media (max-width: 768px) { .grid { grid-template-columns: 1fr; } }
 .card { background: var(--card); padding: 1rem; border-radius: 4px; border: 1px solid var(--border); cursor: pointer; margin-bottom: 0.5rem; transition: background 0.2s; }
 .card.selected { border-color: var(--fg); font-weight: bold; }
-.form-group { margin-bottom: 0.5rem; display: flex; align-items: center; gap: 0.5rem; }
+.card.selected > div { font-weight: normal; }
+.param { margin-bottom: 0.75rem; }
+.param-line { display: flex; align-items: center; gap: 0.5rem; }
 label { flex: 1; }
-input[type="number"], input[type="text"] { padding: 0.25rem; width: 60px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); }
+input[type="number"], select { padding: 0.25rem; background: var(--bg); color: var(--fg); border: 1px solid var(--border); }
+input[type="number"] { width: 5.5rem; }
+.unit { color: var(--dim); font-size: 0.85rem; min-width: 3.5rem; }
+.reset-link { display: inline-block; margin: 0 0 0.75rem; font-size: 0.85rem; }
 .status-pill { padding: 0.25rem 0.75rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.875rem; white-space: nowrap; }
 .summary { display: flex; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
 .tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 80px; text-align: center; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
@@ -60,7 +65,7 @@ a { color: var(--fg); text-decoration: underline; cursor: pointer; margin-right:
 <div id="err" class="error-msg"></div>
 </div>
 <div id="suites" style="margin-top:1rem;"></div>
-<div id="params" style="display:none; margin-top:1rem;"></div>
+<div id="params" style="display:none; margin: 0 0 1rem;"></div>
 </aside>
 <main>
 <h2>Live run</h2>
@@ -138,54 +143,84 @@ function selectSuite(suite, card) {
   card.classList.add('selected');
   selectedSuite = suite;
   updateButtons();
+  card.after(document.getElementById('params'));  // the settings sit right under the chosen suite
+  buildParams(suite);
+}
+
+// One row per setting: name, input, unit; a line of help; cautions under it. The scenario's own description
+// shows under the scenario choice, and settings that do not apply to the chosen scenario are hidden.
+function buildParams(suite) {
   const pCont = document.getElementById('params');
   pCont.innerHTML = '';
-  if(suite.params && suite.params.length > 0) {
-    pCont.style.display = 'block';
-    suite.params.forEach(p => {
-      const g = el('div', 'form-group');
-      const lbl = el('label', '', p.label);
-      let inp;
-      if(p.type === 'int' || p.type === 'float') {
-        inp = el('input', '', p.default);
-        inp.type = p.type;
-        if(p.min !== undefined) inp.min = p.min;
-        if(p.max !== undefined) inp.max = p.max;
-      } else if(p.type === 'bool') {
-        inp = el('input', '', '');
-        inp.type = 'checkbox';
-        if(p.default) inp.checked = true;
-      } else if(p.type === 'choice') {
-        inp = el('select', '');
-        p.choices.forEach(c => {
-          const o = el('option', '', c);
-          if(c == p.default) o.selected = true;
-          inp.appendChild(o);
-        });
-      }
-      inp.dataset.name = p.name;
-      g.appendChild(lbl);
-      g.appendChild(inp);
-      if(p.help) {
-        const h = el('span', 'help-text', p.help);
-        g.appendChild(h);
-      }
-      if(p.recommended) {
-        g.appendChild(el('span', 'help-text', 'Recommended: ' + p.recommended.value + ', ' + p.recommended.why));
-      }
-      // Cautions about the value as it is typed (the same rules the command line prints).
-      const warnBox = el('span', 'warn-text', '');
-      warnBox.setAttribute('role', 'status');
-      g.appendChild(warnBox);
-      const refresh = () => { warnBox.textContent = paramWarnings(p, inp).join(' '); };
-      inp.addEventListener('input', refresh);
-      inp.addEventListener('change', refresh);
-      refresh();
-      pCont.appendChild(g);
-    });
-  } else {
-    pCont.style.display = 'none';
-  }
+  if(!suite.params || suite.params.length === 0) { pCont.style.display = 'none'; return; }
+  pCont.style.display = 'block';
+  const rows = [];
+  const inputs = {};
+  const applies = p => Object.entries(p.only_for || {}).every(([name, vals]) => !inputs[name] || vals.includes(inputs[name].value));
+  const refreshAll = () => rows.forEach(r => { const on = applies(r.p); r.group.style.display = on ? '' : 'none'; if(on) r.refresh(); });
+
+  const reset = el('a', 'reset-link', 'Reset to defaults');
+  reset.href = '#';
+  reset.onclick = ev => {
+    ev.preventDefault();
+    suite.params.forEach(p => { const inp = inputs[p.name]; if(p.type === 'bool') inp.checked = !!p.default; else inp.value = p.default; });
+    refreshAll();
+  };
+  pCont.appendChild(reset);
+
+  suite.params.forEach(p => {
+    const group = el('div', 'param');
+    const line = el('div', 'param-line');
+    const lbl = el('label', '', p.label);
+    let inp;
+    if(p.type === 'int' || p.type === 'float') {
+      inp = document.createElement('input');
+      inp.type = 'number';
+      inp.value = p.default;
+      if(p.min !== undefined) inp.min = p.min;
+      if(p.max !== undefined) inp.max = p.max;
+      inp.step = p.step || (p.type === 'int' ? 1 : 'any');
+    } else if(p.type === 'bool') {
+      inp = document.createElement('input');
+      inp.type = 'checkbox';
+      inp.checked = !!p.default;
+    } else {
+      inp = document.createElement('select');
+      p.choices.forEach(c => {
+        const o = el('option', '', (p.labels && p.labels[c]) || c);
+        o.value = c;
+        if(c == p.default) o.selected = true;
+        inp.appendChild(o);
+      });
+    }
+    inp.dataset.name = p.name;
+    inp.id = 'param-' + p.name;
+    lbl.htmlFor = inp.id;
+    inputs[p.name] = inp;
+    line.appendChild(lbl);
+    line.appendChild(inp);
+    if(p.unit) line.appendChild(el('span', 'unit', p.unit));
+    group.appendChild(line);
+    const help = el('div', 'help-text', '');
+    group.appendChild(help);
+    const warnBox = el('div', 'warn-text', '');
+    warnBox.setAttribute('role', 'status');
+    group.appendChild(warnBox);
+    const refresh = () => {
+      const bits = [];
+      if(p.choice_help && p.choice_help[inp.value]) bits.push(p.choice_help[inp.value]);
+      if(p.help) bits.push(p.help);
+      help.textContent = bits.join(' ');
+      help.title = p.recommended ? `Recommended: ${p.recommended.value}, ${p.recommended.why}` : '';
+      if(p.recommended && String(inp.value) !== String(p.recommended.value)) help.textContent += ` (Recommended: ${p.recommended.value})`;
+      warnBox.textContent = paramWarnings(p, inp).join(' ');
+    };
+    inp.addEventListener('input', refreshAll);
+    inp.addEventListener('change', refreshAll);
+    rows.push({ p, group, refresh });
+    pCont.appendChild(group);
+  });
+  refreshAll();
 }
 
 // Start/Stop
