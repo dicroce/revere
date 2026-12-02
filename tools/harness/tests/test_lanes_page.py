@@ -90,3 +90,17 @@ def test_the_page_draws_the_lanes_from_the_events_it_receives():
     handler = html[html.index("src.onmessage"):html.index("// The stream is over")]
     assert "renderLanes(lanesBox, laneEvents)" in handler
     assert "'fault'" in handler and "'streams'" in handler
+
+
+@needs_node
+def test_a_removed_camera_ends_its_lane_instead_of_showing_down():
+    model = _lanes(_run(_streams(1, cam005=True), _fault(10, "cam005", "removed", None), {"type": "tick", "t": 30}))
+    assert _segments(model, "cam005") == [(1, 10, "up"), (10, 30, "removed")]
+    assert model["ticker"][-1]["text"] == "cam005 removed from the recorder by the harness"
+
+
+@needs_node
+def test_a_camera_added_back_after_removal_gets_its_lane_again():
+    model = _lanes(_run(_streams(1, cam005=True), _fault(10, "cam005", "removed", None), _streams(20, cam005=True),
+                        {"type": "tick", "t": 30}))
+    assert _segments(model, "cam005") == [(1, 10, "up"), (10, 20, "removed"), (20, 30, "up")]

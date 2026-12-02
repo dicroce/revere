@@ -288,14 +288,14 @@ async function showRunSettings(id, box) {
 // A camera is grey while the harness has it cut off on purpose, green while the recorder is receiving it, and
 // red when it is not receiving although it was not cut off (including the time it takes to recover).
 const FAULT_WORDS = { 'unplug': 'cut off', 'plug': 'plugged back in', 'stall on': 'stalled', 'stall off': 'unstalled',
-                      'rtsp off': 'stream switched off', 'rtsp on': 'stream switched on', 'slow': 'slowed', 'normal': 'back to normal speed' };
+                      'rtsp off': 'stream switched off', 'rtsp on': 'stream switched on', 'slow': 'slowed', 'normal': 'back to normal speed', 'removed': 'removed from the recorder' };
 function buildLanes(events) {
   const cams = {};
   const ticker = [];
   let t0 = null, tEnd = 0, recorderFrom = null;
   const lane = name => cams[name] || (cams[name] = { cut: false, recv: null, lostAt: null, from: null, state: null,
                                                       segments: [], recoveries: [], faults: [] });
-  const stateOf = c => c.cut ? 'down' : (c.recv === true ? 'up' : (c.recv === false ? 'lost' : 'unknown'));
+  const stateOf = c => c.removed ? 'removed' : c.cut ? 'down' : (c.recv === true ? 'up' : (c.recv === false ? 'lost' : 'unknown'));
   const move = (c, t) => {
     const next = stateOf(c);
     if(c.state === next) return;
@@ -310,6 +310,7 @@ function buildLanes(events) {
     if(ev.type === 'sample' && ev.label === 'recorder' && recorderFrom === null) recorderFrom = t;
     if(ev.type === 'fault') {
       const c = lane(ev.camera);
+      if(ev.action === 'removed') { c.removed = true; c.cut = false; c.lostAt = null; }
       if(ev.down === true) c.cut = true;
       if(ev.down === false) {
         c.cut = false;
@@ -321,6 +322,7 @@ function buildLanes(events) {
     } else if(ev.type === 'streams') {
       Object.entries(ev.cameras || {}).forEach(([name, st]) => {
         const c = lane(name);
+        c.removed = false;  // seen again: it was added back
         const was = c.recv;
         c.recv = !!st.receiving;
         if(was === true && !c.recv && !c.cut) c.lostAt = t;
@@ -364,7 +366,7 @@ function renderLanes(box, events) {
     const c = model.cams[name], y = top + rowH * (i + 1);
     add('text', { x: 2, y: y + 12, 'font-size': 10, fill: 'currentColor' }, name);
     c.segments.forEach(seg => {
-      if(seg.state === 'unknown') return;
+      if(seg.state === 'unknown' || seg.state === 'removed') return;
       add('rect', { x: x(seg.from), y: y + 3, width: Math.max(1, x(seg.to) - x(seg.from)), height: rowH - 8, fill: LANE_COLORS[seg.state] }).appendChild(
         Object.assign(document.createElementNS('http://www.w3.org/2000/svg', 'title'), { textContent: `${name}: ${{ up: 'receiving', down: 'cut off by the harness', lost: 'not receiving' }[seg.state]}, ${seg.from.toFixed(0)} to ${seg.to.toFixed(0)} s` }));
     });
