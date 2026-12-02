@@ -143,13 +143,17 @@ def _merge(segments, minimum):
     return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True).stdout)
 
 
+def _plain(merged):
+    return [{k: v for k, v in m.items() if k != "share"} for m in merged]
+
+
 def _seg(a, b, state):
     return {"from": a, "to": b, "state": state}
 
 
 @needs_node
 def test_neighbours_in_the_same_state_are_one_bar():
-    merged = _merge([_seg(0, 10, "up"), _seg(10, 20, "up"), _seg(20, 30, "down")], 0.5)
+    merged = _plain(_merge([_seg(0, 10, "up"), _seg(10, 20, "up"), _seg(20, 30, "down")], 0.5))
     assert merged == [_seg(0, 20, "up"), _seg(20, 30, "down")]
 
 
@@ -239,7 +243,7 @@ def test_the_end_of_the_run_draws_the_last_picture_and_drops_the_pending_timer()
 def _render(segments_by_camera):
     """Run renderLanes() under node with a tiny DOM stub; returns the paths it made, per camera."""
     html = PAGE.read_text()
-    consts = "".join(m.group(0) for m in re.finditer(r"const (?:FAULT_CAUSE|FAULT_WORDS|LANE_SEVERITY|LANE_COLORS) = \{.*?\};\n", html, re.S))
+    consts = "".join(m.group(0) for m in re.finditer(r"const (?:FAULT_CAUSE|FAULT_WORDS|LANE_SEVERITY|LANE_COLORS|LOSS_LEVELS) = [\[{{].*?[\]}}];\n", html, re.S))
     funcs = "\n".join(re.search(rf"function {n}\(.*?\n\}}\n", html, re.S).group(0) for n in ("buildLanes", "mergeSegments", "renderLanes"))
     script = f"""{consts}
 {funcs}
@@ -251,7 +255,7 @@ const box = node('div'); box.innerHTML = '';
 const events = {json.dumps(segments_by_camera)};
 renderLanes(box, events);
 const svg = box.kids[0];
-console.log(JSON.stringify(svg.kids.filter(k => k.tag === 'path').map(k => ({{ fill: k.attrs.fill, d: k.attrs.d }}))));
+console.log(JSON.stringify(svg.kids.filter(k => k.tag === 'path' && k.attrs.fill !== 'none').map(k => ({{ fill: k.attrs.fill, d: k.attrs.d, opacity: k.attrs['fill-opacity'] }}))));
 """
     return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True).stdout)
 
@@ -277,3 +281,67 @@ def test_rendering_keeps_a_short_outage_visible_in_a_long_run():
     assert len(red) == 1 and red[0]["d"].count("M") == 1
     width = float(red[0]["d"].split("h")[1].split("v")[0])
     assert width >= 1
+
+
+def test_the_page_draws_only_through_the_scheduler_and_flushes_it_when_the_run_ends():
+    html = PAGE.read_text()
+    connect = html[html.index("function connectEvents("):html.index("function openRun") if "function openRun" in html[html.index("function connectEvents("):] else len(html)]
+    assert connect.count("renderLanes(") == 1                       # one call, inside the scheduler's draw function
+    assert "makeLaneScheduler(() => renderLanes(lanesBox, laneEvents)" in connect
+    assert "laneDraws.schedule()" in connect
+    finish = connect[connect.index("function finish()"):]
+    assert "laneDraws.flush()" in finish[:finish.index("loadPastRuns()")]
+
+
+@needs_node
+def test_recovery_ticks_are_one_path_per_lane_with_at_most_one_per_pixel_column():
+    events = [{"type": "run_started", "t": 0}, {"type": "streams", "t": 1, "cameras": {"cam001": {"receiving": True, "failed": False}}}]
+    for i in range(0, 600):  # 600 recoveries an hour, many inside one pixel column (6.7 s each)
+        t = 10 + i * 5.5
+        events.append({"type": "fault", "t": t, "camera": "cam001", "action": "unplug", "down": True})
+        events.append({"type": "streams", "t": t + 1, "cameras": {"cam001": {"receiving": False, "failed": False}}})
+        events.append({"type": "fault", "t": t + 2, "camera": "cam001", "action": "plug", "down": False})
+        events.append({"type": "streams", "t": t + 3, "cameras": {"cam001": {"receiving": True, "failed": False}}})
+    events.append({"type": "tick", "t": 3600})
+    html = PAGE.read_text()
+    consts = "".join(m.group(0) for m in re.finditer(r"const (?:FAULT_CAUSE|FAULT_WORDS|LANE_SEVERITY|LANE_COLORS|LOSS_LEVELS) = [\[{].*?[\]}];\n", html, re.S))
+    funcs = "\n".join(re.search(rf"function {n}\(.*?\n\}}\n", html, re.S).group(0) for n in ("buildLanes", "mergeSegments", "renderLanes"))
+    script = f"""{consts}
+{funcs}
+const node = tag => ({{ tag, attrs: {{}}, kids: [], style: {{}}, setAttribute(k, v) {{ this.attrs[k] = v; }}, appendChild(k) {{ this.kids.push(k); return k; }} }});
+const document = {{ createElementNS: (ns, tag) => node(tag) }};
+const el = (tag, cls, text) => ({{ tag, cls, text, kids: [], attrs: {{}}, appendChild(k) {{ this.kids.push(k); return k; }} }});
+const box = node('div');
+renderLanes(box, {json.dumps(events)});
+const kids = box.kids[0].kids;
+console.log(JSON.stringify({{ lines: kids.filter(k => k.tag === 'line').length,
+  ticks: kids.filter(k => k.tag === 'path' && k.attrs.stroke).map(k => (k.attrs.d.match(/M/g) || []).length) }}));
+"""
+    out = json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True).stdout)
+    assert out["lines"] == 0
+    assert len(out["ticks"]) == 2 and max(out["ticks"]) <= 560  # the lane's and the recorder's, each a pixel column at most
+
+
+@needs_node
+def test_a_pixel_that_is_mostly_up_is_a_faint_red_and_a_mostly_lost_one_is_strong():
+    # in a 6.7 s pixel: 1 s lost then up, versus 6 s lost
+    faint = _merge([_seg(0, 1, "lost"), _seg(1, 6, "up")], 6.7)
+    strong = _merge([_seg(0, 6, "lost"), _seg(6, 6.5, "up")], 6.7)
+    assert faint[0]["state"] == "lost" and round(faint[0]["share"], 2) == round(1 / 6.7, 2)
+    assert strong[0]["state"] == "lost" and strong[0]["share"] > 0.85
+
+
+@needs_node
+def test_a_real_stretch_of_loss_is_full_strength():
+    assert _merge([_seg(0, 100, "lost")], 6.7)[0]["share"] == 1
+
+
+@needs_node
+def test_rendering_floors_the_shade_of_a_short_loss_and_shades_by_share():
+    # a pixel is 7.8 s here: 5 s lost is a share of 0.64 -> level 0.7; 1 s lost -> share 0.13 -> the floor, 0.5
+    def red_levels(loss):
+        events = [{"type": "run_started", "t": 0}, {"type": "streams", "t": 1, "cameras": {"cam001": {"receiving": True, "failed": False}}},
+                  {"type": "streams", "t": 1000, "cameras": {"cam001": {"receiving": False, "failed": False}}},
+                  {"type": "streams", "t": 1000 + loss, "cameras": {"cam001": {"receiving": True, "failed": False}}}, {"type": "tick", "t": 3600}]
+        return sorted(float(p["opacity"]) for p in _render(events) if p["fill"] == "var(--err)")
+    assert red_levels(5) == [0.7] and red_levels(1) == [0.5]

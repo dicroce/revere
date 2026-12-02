@@ -350,26 +350,39 @@ function buildLanes(events) {
 // Drawing: one bar per stretch of the same state, and stretches too short to see (under minSeconds, one pixel)
 // are gathered into a single pixel-wide bar that keeps the most serious state among them, so a short outage in a
 // long run is still a red pixel rather than vanishing into the green around it.
+const LOSS_LEVELS = [0.5, 0.7, 0.85, 1];
 const LANE_SEVERITY = { removed: -2, unknown: -1, up: 0, down: 1, starting: 2, lost: 3 };
 function mergeSegments(segments, minSeconds) {
   const out = [];
   let pending = null;
   const severity = state => (state in LANE_SEVERITY ? LANE_SEVERITY[state] : -1);
+  // `share` is the fraction of a bar's time that was spent in its state: 1 for a real stretch, less for a gathered
+  // pixel (a pixel with a 5 s loss in 7 s is mostly lost, one with 1 s in 7 s barely), so a long flapping run is
+  // shaded rather than solid.
   const append = seg => {
     const last = out[out.length - 1];
-    if(last && last.state === seg.state) { last.to = Math.max(last.to, seg.to); return; }
-    out.push({ from: last ? Math.max(seg.from, Math.min(last.to, seg.to)) : seg.from, to: seg.to, state: seg.state });
+    const share = seg.share === undefined ? 1 : seg.share;
+    if(last && last.state === seg.state) {
+      const before = last.to - last.from, add = Math.max(0, seg.to - Math.max(seg.from, last.to));
+      last.share = before + add > 0 ? (last.share * before + share * add) / (before + add) : last.share;
+      last.to = Math.max(last.to, seg.to);
+      return;
+    }
+    out.push({ from: last ? Math.max(seg.from, Math.min(last.to, seg.to)) : seg.from, to: seg.to, state: seg.state, share });
   };
   const flush = () => {
     if(!pending) return;
-    append({ from: pending.from, to: Math.max(pending.to, pending.from + minSeconds), state: pending.state });
+    const to = Math.max(pending.to, pending.from + minSeconds);
+    append({ from: pending.from, to, state: pending.state, share: pending.state === 'lost' ? Math.min(1, pending.lost / (to - pending.from)) : 1 });
     pending = null;
   };
   segments.forEach(seg => {
     if(seg.to - seg.from >= minSeconds) { flush(); append(seg); return; }
-    if(!pending) pending = { from: seg.from, to: seg.to, state: seg.state };
+    const lost = seg.state === 'lost' ? seg.to - seg.from : 0;
+    if(!pending) pending = { from: seg.from, to: seg.to, state: seg.state, lost };
     else {
       pending.to = seg.to;
+      pending.lost += lost;
       if(severity(seg.state) > severity(pending.state)) pending.state = seg.state;
     }
     if(pending.to - pending.from >= minSeconds) flush();
@@ -411,29 +424,42 @@ function renderLanes(box, events) {
   // The recorder's lane on top: running from its first sample, with a tick wherever a camera came back.
   add('text', { x: 2, y: top + 12, 'font-size': 10, fill: 'currentColor' }, 'recorder');
   if(model.recorderFrom !== null) add('rect', { x: x(model.recorderFrom), y: top + 3, width: Math.max(1, x(span) - x(model.recorderFrom)), height: rowH - 8, fill: 'var(--ok)', opacity: 0.55 });
+  let laneTicks = '';
+  const recorderTicks = new Set();
   names.forEach((name, i) => {
     const c = model.cams[name], y = top + rowH * (i + 1);
     add('text', { x: 2, y: y + 12, 'font-size': 10, fill: 'currentColor' }, name);
     // One path per state per lane, however many stretches there are.
+    // Not-receiving bars are shaded by the share of their time lost (in a few levels, so a lane is a few paths);
+    // the floor keeps a single short loss clearly visible.
     const paths = {};
     mergeSegments(c.segments, span / (W - left - right)).forEach(seg => {
       if(seg.state === 'unknown' || seg.state === 'removed') return;
       const x0 = x(seg.from), w = Math.max(1, x(seg.to) - x0);
-      paths[seg.state] = (paths[seg.state] || '') + `M${x0.toFixed(1)} ${y + 3}h${w.toFixed(1)}v${rowH - 8}h-${w.toFixed(1)}z`;
+      const level = seg.state === 'lost' ? (LOSS_LEVELS.find(l => l >= seg.share) || 1) : 1;
+      const key = `${seg.state}|${level}`;
+      paths[key] = (paths[key] || '') + `M${x0.toFixed(1)} ${y + 3}h${w.toFixed(1)}v${rowH - 8}h-${w.toFixed(1)}z`;
     });
-    Object.entries(paths).forEach(([state, d]) => {
-      const path = add('path', { d, fill: LANE_COLORS[state] });
+    Object.entries(paths).forEach(([key, d]) => {
+      const [state, level] = key.split('|');
+      const path = add('path', { d, fill: LANE_COLORS[state], 'fill-opacity': level });
       path.appendChild(Object.assign(document.createElementNS('http://www.w3.org/2000/svg', 'title'),
         { textContent: `${name}: ${{ up: 'receiving', down: 'cut off by the harness', lost: 'not receiving', starting: 'starting' }[state]}` }));
     });
-    c.recoveries.forEach(r => {
-      add('line', { x1: x(r.at), x2: x(r.at), y1: y + 1, y2: y + rowH - 3, stroke: 'currentColor', 'stroke-width': 1.5 });
-      add('line', { x1: x(r.at), x2: x(r.at), y1: top + 3, y2: top + rowH - 5, stroke: 'currentColor', 'stroke-width': 1 });
+    // Ticks where the camera came back: one path per lane, at most one per pixel column.
+    const columns = new Set(c.recoveries.map(r => Math.round(x(r.at))));
+    columns.forEach(col => {
+      laneTicks += `M${col} ${y + 1}V${y + rowH - 3}`;
+      recorderTicks.add(col);
     });
+    if(columns.size) add('path', { d: laneTicks, stroke: 'currentColor', 'stroke-width': 1.5, fill: 'none' });
+    laneTicks = '';
     const worst = c.recoveries.reduce((m, r) => Math.max(m, r.seconds), 0);
     add('text', { x: W - right + 6, y: y + 12, 'font-size': 10, fill: 'currentColor' },
         c.recoveries.length ? `${c.recoveries.length} back, slowest ${worst.toFixed(1)} s` : 'no reconnects');
   });
+  // The same moments on the recorder's lane, one path in all.
+  if(recorderTicks.size) add('path', { d: [...recorderTicks].map(col => `M${col} ${top + 3}V${top + rowH - 5}`).join(''), stroke: 'currentColor', 'stroke-width': 1, fill: 'none' });
   box.appendChild(svg);
   const legend = el('div', 'lane-legend', 'green: receiving   grey: cut off by the harness   red: not receiving   blue-grey: starting   tick: came back');
   box.appendChild(legend);
