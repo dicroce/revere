@@ -339,6 +339,71 @@ async function showRunSettings(id, box) {
   describeSettings(rec, suiteCatalog).forEach(c => box.appendChild(el('span', 'chip', c)));
 }
 
+// ---- Release runs: a finished full check against the release run before it ----
+const CHANGE_WORDS = { 'same': 'same', 'new': 'new', 'fixed': 'fixed', 'newly failing': 'newly failing' };
+function releaseRows(data) {
+  const cmp = data.comparison;
+  const parts = (cmp ? cmp.parts : data.release.parts.map(p => ({ title: p.title, now: p.status, before: null, change: 'none', steps: [] }))).map(p => ({
+    title: p.title, now: p.now, before: p.before || '', change: p.change === 'none' ? '' : (CHANGE_WORDS[p.change] || p.change),
+    cls: p.change.replace(' ', '-'),
+    steps: (p.steps || []).map(s => `${s.name}: ${s.before || 'not run'} \u2192 ${s.now || 'not run'}`),
+  }));
+  const fmt = (v, unit) => (v === null || v === undefined) ? '\u2014' : `${Number(v).toFixed(unit === '' ? 0 : 1)}${unit ? ' ' + unit : ''}`;
+  const numbers = (cmp ? cmp.numbers : []).map(n => ({
+    title: n.title, label: n.label, before: fmt(n.before, n.unit), now: fmt(n.now, n.unit),
+    change: n.delta === null ? (n.verdict === 'new' ? 'new' : 'gone') : `${n.delta > 0 ? '+' : ''}${Number(n.delta).toFixed(n.unit === '' ? 0 : 1)}${n.unit ? ' ' + n.unit : ''}`,
+    cls: n.verdict,
+  }));
+  const durations = (cmp ? cmp.durations : []).map(d => ({ text: `${d.title}: ${d.name} took ${fmt(d.now, 's')}, was ${fmt(d.before, 's')}`, cls: d.verdict }));
+  return { parts, numbers, durations, left_out: cmp ? cmp.left_out : [] };
+}
+
+async function showRelease(id, box) {
+  let data = null;
+  try { const r = await fetch(`/api/runs/${id}/release`); if(r.ok) data = await r.json(); } catch(e) {}
+  if(currentRunId !== id) return;
+  box.innerHTML = '';
+  if(!data) { box.style.display = 'none'; return; }
+  box.style.display = '';
+  const cmp = data.comparison;
+  const rows = releaseRows(data);
+  const rel = data.release;
+  box.appendChild(el('h3', '', `Full check: ${rel.label}${rel.pre_release ? ' (pre-release)' : ''}${rel.release_name ? ' ' + rel.release_name : ''}`));
+  box.appendChild(el('div', 'dim', cmp ? `Compared with the last pre-release run: ${cmp.before_label}${cmp.before_name ? ' ' + cmp.before_name : ''} (${cmp.before})`
+    : 'No earlier pre-release run on this kind of machine to compare with.'));
+  if(data.kept) {
+    // Mark it afterwards: later runs are compared with the last pre-release run.
+    const tagRow = el('div', 'tag-row', '');
+    const box1 = document.createElement('input'); box1.type = 'checkbox'; box1.checked = !!rel.pre_release;
+    const name = document.createElement('input'); name.type = 'text'; name.maxLength = 80; name.value = rel.release_name || ''; name.placeholder = 'release name';
+    const save = el('button', '', 'Save');
+    save.onclick = async () => {
+      try { await api(`/api/runs/${id}/tag`, 'POST', { pre_release: box1.checked, release_name: name.value }); showRelease(id, box); }
+      catch(e) { document.getElementById('err').textContent = e.message; }
+    };
+    const lab = el('label', '', ' Pre-release run '); lab.insertBefore(box1, lab.firstChild);
+    [lab, name, save].forEach(x => tagRow.appendChild(x));
+    box.appendChild(tagRow);
+  }
+  const table = (heads, bodyRows) => {
+    const t = el('table', '');
+    const hr = el('tr', '');
+    heads.forEach((h, i) => hr.appendChild(el('th', i > 1 ? 'num' : '', h)));
+    t.appendChild(hr);
+    bodyRows.forEach(r => {
+      const tr = el('tr', '');
+      r.cells.forEach((c, i) => { const td = el('td', (i > 1 ? 'num ' : '') + (i === r.cells.length - 1 ? r.cls : ''), c); tr.appendChild(td); });
+      t.appendChild(tr);
+      (r.extra || []).forEach(x => { const xr = el('tr', ''); const td = el('td', 'dim', x); td.colSpan = r.cells.length; xr.appendChild(td); t.appendChild(xr); });
+    });
+    return t;
+  };
+  box.appendChild(table(['Check', 'Result now', 'Before', 'Change'], rows.parts.map(p => ({ cells: [p.title, p.now, p.before || '\u2014', p.change], cls: p.cls, extra: p.steps }))));
+  if(rows.numbers.length) box.appendChild(table(['Check', 'Measure', 'Before', 'Now', 'Change'], rows.numbers.map(n => ({ cells: [n.title, n.label, n.before, n.now, n.change], cls: n.cls }))));
+  rows.durations.forEach(d => box.appendChild(el('div', d.cls, d.text)));
+  if(rows.left_out.length) box.appendChild(el('div', 'dim', `Not run this time: ${rows.left_out.join(', ')}`));
+}
+
 // ---- Lanes: what each camera and the recorder were doing, from the run's events ----
 // A camera is grey while the harness has it cut off on purpose, green while the recorder is receiving it, and
 // red when it is not receiving although it was not cut off (including the time it takes to recover).
@@ -566,6 +631,10 @@ function connectEvents(id) {
   const settingsLine = el('div', 'run-settings', '');
   liveCont.appendChild(settingsLine);
   showRunSettings(id, settingsLine);
+  const releaseBox = el('div', 'release-box'); // a finished full check against the one before it
+  releaseBox.style.display = 'none';
+  liveCont.appendChild(releaseBox);
+  showRelease(id, releaseBox);
 
   const src = new EventSource(`/api/runs/${id}/events?from=0`);
   eventSource = src;
@@ -612,7 +681,7 @@ function connectEvents(id) {
     if(ev.type === 'run_started') startT = ev.t;
     if(ev.type === 'step_started') stepName = ev.name;
     if(ev.type === 'step_finished') stepName = '';
-    if(ev.type === 'run_finished') { isFinished = true; finalCounts = `${ev.passed} passed, ${ev.failed} failed`; }
+    if(ev.type === 'run_finished') { setTimeout(() => showRelease(id, releaseBox), 500); isFinished = true; finalCounts = `${ev.passed} passed, ${ev.failed} failed`; }
     setTimeout(() => {
       const secs = Math.max(0, Math.floor((ev.t || startT) - startT));
       const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
@@ -814,7 +883,7 @@ async function loadPastRuns() {
     tdId.style.cursor = 'pointer';
     tr.appendChild(tdId);
     
-    tr.appendChild(el('td', '', r.suite));
+    tr.appendChild(el('td', '', r.label ? `${r.suite} (${r.label})` : r.suite));
     
     // Result
     if(r.finished) {
