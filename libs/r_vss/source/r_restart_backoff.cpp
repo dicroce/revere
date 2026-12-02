@@ -9,14 +9,16 @@ void r_restart_backoff::ended(bool received_video, bool answered, milliseconds s
     // New settings: what failed before says nothing about these.
     if(config != _config)
     {
-        _failures = 0;
+        _unanswered = 0;
+        _stuck = 0;
         _short_sessions = 0;
     }
     _config = config;
 
     if(received_video)
     {
-        _failures = 0;
+        _unanswered = 0;
+        _stuck = 0;
         if(streamed_for >= LONG_SESSION)
             _short_sessions = 0;
         else
@@ -27,11 +29,21 @@ void r_restart_backoff::ended(bool received_video, bool answered, milliseconds s
         return;
     }
 
-    if(++_failures == 1)
-        _first_failure = now;
-    if(!answered && now - _first_failure < minutes(2))
-        _wait = _failures == 1 ? seconds(1) : _failures == 2 ? seconds(2) : _failures == 3 ? seconds(4) : seconds(5);
+    // Each kind of failure counts on its own: a camera that was unreachable and then answers without video
+    // starts its "answered" ladder from the top, not from where the unreachable stretch left off.
+    if(!answered)
+    {
+        if(++_unanswered == 1)
+            _first_unanswered = now;
+        if(now - _first_unanswered < UNANSWERED_QUICK_WINDOW)
+            _wait = _unanswered == 1 ? seconds(1) : _unanswered == 2 ? seconds(2) : _unanswered == 3 ? seconds(4) : seconds(5);
+        else
+            _wait = seconds(120);
+    }
     else
-        _wait = _failures == 1 ? seconds(20) : _failures == 2 ? seconds(60) : seconds(120);
+    {
+        ++_stuck;
+        _wait = _stuck == 1 ? seconds(5) : _stuck == 2 ? seconds(20) : _stuck == 3 ? seconds(60) : seconds(120);
+    }
     _next_start = now + _wait;
 }

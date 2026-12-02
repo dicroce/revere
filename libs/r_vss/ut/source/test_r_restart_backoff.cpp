@@ -32,11 +32,11 @@ void test_r_restart_backoff::test_stream_that_had_video_restarts_at_once()
 
 void test_r_restart_backoff::test_no_video_waits_longer_each_time()
 {
-    // TCP connects but nothing comes (a camera holding sessions it was never told to end): 20 s, 60 s, then every
-    // 2 minutes, rather than a new connection every 20 seconds.
+    // TCP connects but nothing comes (a camera holding sessions it was never told to end): 5 s, 20 s, 60 s, then every
+    // 2 minutes, rather than a new connection every few seconds.
     r_restart_backoff b;
     auto t = r_restart_backoff::clock::now();
-    const seconds expected[] = {seconds(20), seconds(60), seconds(120), seconds(120), seconds(120)};
+    const seconds expected[] = {seconds(5), seconds(20), seconds(60), seconds(120), seconds(120)};
     for(auto w : expected)
     {
         b.ended(false, true, STREAMED_NONE, t, "h1");
@@ -55,11 +55,11 @@ void test_r_restart_backoff::test_first_frame_resets_the_wait()
     auto t = r_restart_backoff::clock::now();
     b.ended(false, true, STREAMED_NONE, t, "h1");
     b.ended(false, true, STREAMED_NONE, t, "h1");
-    RTF_ASSERT(b.wait() == seconds(60));
+    RTF_ASSERT(b.wait() == seconds(20));
     b.ended(true, true, STREAMED_LONG, t, "h1");
     RTF_ASSERT(b.may_start(t, "h1") && b.failures() == 0);
     b.ended(false, true, STREAMED_NONE, t, "h1");
-    RTF_ASSERT(b.wait() == seconds(20));
+    RTF_ASSERT(b.wait() == seconds(5));
 }
 
 void test_r_restart_backoff::test_new_settings_start_at_once()
@@ -72,7 +72,7 @@ void test_r_restart_backoff::test_new_settings_start_at_once()
     RTF_ASSERT(!b.may_start(t, "h1"));
     RTF_ASSERT(b.may_start(t, "h2"));
     b.ended(false, true, STREAMED_NONE, t, "h2");
-    RTF_ASSERT(b.failures() == 1 && b.wait() == seconds(20));
+    RTF_ASSERT(b.failures() == 1 && b.wait() == seconds(5));
     RTF_ASSERT(!b.may_start(t, "h2"));
 }
 
@@ -106,10 +106,10 @@ void test_r_restart_backoff::test_no_answer_retries_quickly_at_first()
     b.ended(false, false, STREAMED_NONE, t, "h1");
     RTF_ASSERT(b.wait() == seconds(1));
 
-    // Answered but no video (a stuck session) keeps the long waits.
+    // Answered but no video (a stuck session) has its own, longer ladder.
     r_restart_backoff s;
     s.ended(false, true, STREAMED_NONE, t, "h1");
-    RTF_ASSERT(s.wait() == seconds(20));
+    RTF_ASSERT(s.wait() == seconds(5));
 }
 
 void test_r_restart_backoff::test_short_sessions_wait_longer_each_time()
@@ -155,11 +155,39 @@ void test_r_restart_backoff::test_short_sessions_and_failures_mix()
     b.ended(true, true, seconds(3), t, "h1");
     RTF_ASSERT(b.wait() == seconds(2));
     b.ended(false, true, STREAMED_NONE, t, "h1");
-    RTF_ASSERT(b.wait() == seconds(20) && b.failures() == 1 && b.short_sessions() == 2);
+    RTF_ASSERT(b.wait() == seconds(5) && b.failures() == 1 && b.short_sessions() == 2);
     b.ended(true, true, seconds(3), t, "h1");
     RTF_ASSERT(b.wait() == seconds(4) && b.failures() == 0 && b.short_sessions() == 3);
 
     // New stream settings start the count over.
     b.ended(true, true, seconds(3), t, "h2");
     RTF_ASSERT(b.wait() == seconds(0) && b.short_sessions() == 1);
+}
+
+void test_r_restart_backoff::test_the_two_failure_kinds_count_apart()
+{
+    // A camera that was unreachable for a while and then answers without video starts its "answered" waits from the
+    // top, and the other way round: neither count carries into the other.
+    r_restart_backoff b;
+    auto t = r_restart_backoff::clock::now();
+    for(int i = 0; i < 5; ++i)
+        b.ended(false, false, STREAMED_NONE, t, "h1");
+    RTF_ASSERT_EQUAL(b.unanswered(), 5);
+    RTF_ASSERT_EQUAL(b.stuck(), 0);
+    b.ended(false, true, STREAMED_NONE, t, "h1");
+    RTF_ASSERT(b.wait() == seconds(5));
+    b.ended(false, true, STREAMED_NONE, t, "h1");
+    RTF_ASSERT(b.wait() == seconds(20));
+    // Back to unanswered: its own count carries on (6th), still in the quick stretch.
+    b.ended(false, false, STREAMED_NONE, t, "h1");
+    RTF_ASSERT(b.wait() == seconds(5));
+    RTF_ASSERT_EQUAL(b.unanswered(), 6);
+    RTF_ASSERT_EQUAL(b.stuck(), 2);
+
+    // Video resets both.
+    b.ended(true, true, STREAMED_LONG, t, "h1");
+    RTF_ASSERT_EQUAL(b.unanswered(), 0);
+    RTF_ASSERT_EQUAL(b.stuck(), 0);
+    b.ended(false, false, STREAMED_NONE, t, "h1");
+    RTF_ASSERT(b.wait() == seconds(1));
 }
