@@ -265,7 +265,7 @@ def test_rendering_merges_a_flapping_camera_into_one_path_per_state():
     paths = _render(events)
     assert len(paths) <= 2  # green and red, however many flaps there were
     assert sum(p["d"].count("M") for p in paths) <= 600  # a pixel column at most, not one rectangle per flap (1800)
-    assert any(p["d"].count("M") > 1 for p in paths)       # and they share one path
+    assert len({p["fill"] for p in paths}) == len(paths)   # one path per state
 
 
 @needs_node
