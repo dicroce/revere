@@ -72,9 +72,7 @@ SUITES: list[dict] = [
 SUITES.append({
     "name": "stress",
     "title": "Stress",
-    "description": "One stress scenario per run: many cameras, a reconnect storm, rapid add and remove, "
-                   "API hammering, a long soak, or a nearly full disk. Checks the recorder keeps working "
-                   "and flags growth in its memory, threads and file descriptors.",
+    "description": "Pushes the recorder hard, one scenario per run. Pick the scenario below.",
     "params": [
         {"name": "scenario", "label": "Scenario", "type": "choice", "default": "many_cameras",
          "choices": ["many_cameras", "reconnect_storm", "add_remove", "api_hammer", "soak", "disk_full"],
