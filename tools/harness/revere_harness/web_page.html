@@ -23,6 +23,9 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 label { flex: 1; }
 input[type="number"], select { padding: 0.25rem; background: var(--bg); color: var(--fg); border: 1px solid var(--border); }
 input[type="number"] { width: 5.5rem; }
+.run-settings { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; }
+.chip { padding: 0.15rem 0.6rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.8rem; }
+.chip.dim { color: var(--dim); }
 .unit { color: var(--dim); font-size: 0.85rem; min-width: 3.5rem; }
 .reset-link { display: inline-block; margin: 0 0 0.75rem; font-size: 0.85rem; }
 .status-pill { padding: 0.25rem 0.75rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.875rem; white-space: nowrap; }
@@ -98,8 +101,10 @@ async function api(path, method='GET', body=null) {
 }
 
 // Status & Suites
+let suiteCatalog = [];
 async function loadSuites() {
   const data = await api('/api/suites');
+  suiteCatalog = data.suites;
   const cont = document.getElementById('suites');
   cont.innerHTML = '';
   data.suites.forEach(s => {
@@ -243,6 +248,39 @@ function collectParams(root) {
   return out;
 }
 
+// The settings a run had, as short chips: suite, then each setting that applied (with its unit), then Keep files.
+function describeSettings(rec, suites) {
+  const suite = suites.find(s => s.name === rec.suite);
+  const chips = [suite ? suite.title : rec.suite];
+  const params = rec.params || {};
+  (suite ? suite.params : []).forEach(p => {
+    if(!(p.name in params)) return;
+    if(!Object.entries(p.only_for || {}).every(([n, vals]) => !(n in params) || vals.includes(params[n]))) return;
+    const v = params[p.name];
+    const text = p.type === 'choice' ? ((p.labels && p.labels[v]) || v) : (p.type === 'bool' ? (v ? 'yes' : 'no') : v);
+    chips.push(p.type === 'choice' && p.name === 'scenario' ? text : `${p.label}: ${text}${p.unit && p.type !== 'choice' ? ' ' + p.unit : ''}`);
+  });
+  chips.push(rec.keep ? 'Keep files' : 'Files not kept');
+  return chips;
+}
+
+// Read the run's saved record, not the form: runs from before settings were saved fall back to the report's
+// own copy of them, and otherwise say they were not recorded.
+async function showRunSettings(id, box) {
+  let rec = null;
+  try { rec = await (await fetch(`/api/runs/${id}/file/settings.json`)).json(); } catch(e) {}
+  if(!rec || rec.error) {
+    try {
+      const meta = (await (await fetch(`/api/runs/${id}/file/results.json`)).json()).meta;
+      if(meta && meta.suite) rec = { suite: meta.suite, keep: meta.keep, params: meta.params };
+    } catch(e) {}
+  }
+  if(currentRunId !== id) return;
+  box.innerHTML = '';
+  if(!rec || !rec.suite) { box.appendChild(el('span', 'chip dim', 'settings not recorded')); return; }
+  describeSettings(rec, suiteCatalog).forEach(c => box.appendChild(el('span', 'chip', c)));
+}
+
 // Start/Stop
 document.getElementById('btn-start').onclick = async () => {
   if(!selectedSuite) return;
@@ -280,6 +318,9 @@ function connectEvents(id) {
   // Clear live area
   const liveCont = document.getElementById('live-content');
   liveCont.innerHTML = '';
+  const settingsLine = el('div', 'run-settings', '');
+  liveCont.appendChild(settingsLine);
+  showRunSettings(id, settingsLine);
 
   const src = new EventSource(`/api/runs/${id}/events?from=0`);
   eventSource = src;

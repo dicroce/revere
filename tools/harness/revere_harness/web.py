@@ -71,6 +71,8 @@ class _State:
             run_id = f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{suite}"
             out_dir = self.runs_dir / run_id
             out_dir.mkdir(parents=True, exist_ok=False)
+            # What this run was asked to do, saved first so the page can show it while the run is still going.
+            (out_dir / "settings.json").write_text(json.dumps({"suite": suite, "keep": keep, "params": params}, indent=2))
             command = [sys.executable, "-m", "revere_harness", suite, "--out", str(out_dir)]
             if self.revere_dir:
                 command += ["--revere-dir", str(self.revere_dir)]
