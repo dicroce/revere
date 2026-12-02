@@ -12,7 +12,12 @@ class _Api:
         self.listing = []
         self.fail = False
 
-    def cameras(self):
+    def cameras(self, timeout=None):
+        self.calls = getattr(self, "calls", 0) + 1
+        self.timeouts = getattr(self, "timeouts", []) + [timeout]
+        if getattr(self, "gate", None) is not None:
+            self.entered.set()
+            self.gate.wait(5)
         if self.fail:
             raise RuntimeError("down")
         return self.listing
@@ -119,3 +124,113 @@ def test_the_stress_rig_starts_the_lane_poller_once_cameras_are_added_and_stops_
     rig.stop_everything()
     assert rig.lanes._thread.is_alive() is False
     assert events and events[0] == {"cam001": {"receiving": True, "failed": False}}
+
+
+def test_the_poller_waits_between_polls_instead_of_spinning():
+    api = _Api()
+    api.listing = [_cam("cam001", True)]
+    poller = LanePoller(api, ["cam001"], lambda c: None, interval=0.2)
+    poller.start()
+    time.sleep(0.5)
+    poller.stop()
+    assert 2 <= api.calls <= 4  # one at once, then one per 0.2 s
+
+
+def test_a_poll_uses_a_short_timeout():
+    api = _Api()
+    api.listing = [_cam("cam001", True)]
+    LanePoller(api, ["cam001"], lambda c: None).poll_once()
+    assert api.timeouts[0] is not None and api.timeouts[0] <= 5
+
+
+def test_an_answer_that_arrives_after_stop_is_not_written():
+    import threading
+    api, seen = _Api(), []
+    api.listing = [_cam("cam001", True)]
+    api.gate, api.entered = threading.Event(), threading.Event()
+    poller = LanePoller(api, ["cam001"], seen.append, interval=0.05)
+    poller.start()
+    assert api.entered.wait(2)           # the poll is waiting on the recorder
+    stopper = threading.Thread(target=poller.stop)
+    stopper.start()
+    time.sleep(0.2)                       # stop has been asked for
+    api.gate.set()                        # the late answer arrives
+    stopper.join(5)
+    assert seen == []
+
+
+def test_cameras_added_or_removed_while_it_runs_are_followed_or_dropped():
+    api, seen = _Api(), []
+    poller = LanePoller(api, ["cam001"], seen.append)
+    api.listing = [_cam("cam001", True), _cam("cam002", True)]
+    poller.add("cam002")
+    poller.add("cam002")  # twice is the same camera
+    assert sorted(poller.poll_once()) == ["cam001", "cam002"]
+    poller.remove("cam002")
+    api.listing = [_cam("cam001", True), _cam("cam002", False)]
+    assert poller.poll_once() == {}
+    poller.add("cam002")  # added again later: reported afresh
+    assert list(poller.poll_once()) == ["cam002"]
+
+
+def test_the_removed_action_is_neither_down_nor_up():
+    assert fault_down("removed") is None
+
+
+def test_stress_gives_each_camera_the_reporters_fault_hook(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from revere_harness.suites import stress
+
+    class FakeCam:
+        def __init__(self, spec, log_dir):
+            self.spec, self.pid, self.on_fault = spec, 4000 + spec.index, None
+
+        def start(self):
+            pass
+
+    made = []
+    monkeypatch.setattr(stress, "FakeCamera", lambda spec, d: made.append(FakeCam(spec, d)) or made[-1])
+    told = []
+    reporter = SimpleNamespace(fault=lambda camera, action: told.append((camera, action)))
+    ctx = SimpleNamespace(params={"resolution": "640x360", "fps": 10, "bitrate_kbps": 800}, out_dir=tmp_path,
+                          sampler=SimpleNamespace(watch=lambda *a, **k: None), reporter=reporter)
+    run = SimpleNamespace(step=lambda n: __import__("contextlib").nullcontext(), check=lambda ok, msg: None)
+    stress._Rig(run, ctx).start_cameras(2)
+    for cam in made:
+        cam.on_fault(cam.spec.name, "unplug")
+    assert told == [("cam001", "unplug"), ("cam002", "unplug")]
+
+
+def test_add_remove_follows_each_added_camera_and_marks_each_removal(tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from revere_harness.suites import stress
+
+    api = _Api()
+    api.listing = []
+    api.add_camera = lambda name, *a, **k: {"camera_id": f"id-{name}"}
+    api.remove_camera = lambda camera_id, delete_files=True: {}
+    faults, notes = [], []
+    ctx = SimpleNamespace(reporter=SimpleNamespace(streams=lambda c: None, fault=lambda cam, action: faults.append((cam, action)),
+                                                   note=notes.append),
+                          sampler=SimpleNamespace(elapsed=lambda: 0.0))
+    run = SimpleNamespace(step=lambda n: nullcontext(), check=lambda ok, msg: None)
+    rig = stress._Rig(run, ctx)
+    rig.api = api
+    rig.need_recorder = lambda: None
+    rig.cams = [SimpleNamespace(spec=SimpleNamespace(name=f"cam00{i}", username="u", password="p")) for i in (1, 2)]
+    try:
+        stress._add_remove(rig, 0.01)
+    finally:
+        rig.stop_everything()
+    assert rig.lanes is not None and sorted(rig.lanes._names) == []
+    assert ("cam001", "removed") in faults and ("cam002", "removed") in faults
+
+
+def test_api_cameras_passes_the_short_timeout_to_the_request():
+    from revere_harness.api import Api
+    seen = []
+    api = Api("http://127.0.0.1:1", "t")
+    api.request = lambda method, path, query=None, body=None, timeout=60.0: seen.append(timeout) or (200, b'{"cameras": []}')
+    assert api.cameras(timeout=3.0) == [] and api.cameras() == []
+    assert seen[0] == 3.0

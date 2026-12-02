@@ -7,10 +7,9 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable
 from dataclasses import dataclass, field
 from queue import Queue, Empty
-from typing import Any
+from typing import Any, Callable
 
 from revere_harness import net
 

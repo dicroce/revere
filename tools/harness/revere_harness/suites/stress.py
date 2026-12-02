@@ -107,9 +107,8 @@ class _Rig:
                     failed.append(f"{spec.name}: {exc}")
             self.run.check(not failed, f"{len(self.ids)} of {len(self.cams)} cameras added; failures: {failed[:5]}")
             # From here on the recorder's view of each camera goes to the events, for the page's lanes.
-            if self.ids and self.lanes is None:
-                self.lanes = LanePoller(self.api, list(self.ids), self.ctx.reporter.streams)
-                self.lanes.start()
+            if self.ids:
+                self.follow_cameras(list(self.ids))
 
     def wait_receiving(self, names: list[str], timeout: float) -> tuple[list[str], float]:
         """Returns (cameras still not receiving, seconds waited)."""
@@ -184,6 +183,15 @@ class _Rig:
             self.need_recorder()
             code = self.recorder.stop()
             self.run.check(code == 0, f"the recorder exited with code {code}")
+
+    def follow_cameras(self, names: list[str]) -> None:
+        """Write the recorder's view of these cameras to the events (and of any added later with lanes.add)."""
+        if self.lanes is None:
+            self.lanes = LanePoller(self.api, names, self.ctx.reporter.streams)
+            self.lanes.start()
+        else:
+            for name in names:
+                self.lanes.add(name)
 
     def stop_everything(self) -> None:
         if self.lanes is not None:
@@ -347,12 +355,16 @@ def _add_remove(rig: _Rig, seconds: float) -> None:
                     ids[spec.name] = rig.api.add_camera(spec.name, spec.username, spec.password,
                                                         retention_days=0.02)["camera_id"]
                     adds += 1
+                    rig.follow_cameras([spec.name])
                 except ApiError as exc:
                     errors.append(f"cycle {cycles} add {spec.name}: {exc}")
             for name, camera_id in ids.items():
                 try:
                     rig.api.remove_camera(camera_id, delete_files=True)
                     removes += 1
+                    if rig.lanes is not None:
+                        rig.lanes.remove(name)
+                    ctx.reporter.fault(name, "removed")
                 except ApiError as exc:
                     errors.append(f"cycle {cycles} remove {name}: {exc}")
         ctx.reporter.note(f"{cycles} cycles, {adds} adds, {removes} removes, {len(errors)} errors")

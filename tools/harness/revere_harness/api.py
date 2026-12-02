@@ -99,9 +99,16 @@ class Api:
             return None
         return body if status == 200 and body[:2] == b"\xff\xd8" else None
 
-    def cameras(self) -> list[dict]:
-        """GET /cameras -> the 'cameras' list."""
-        data = self.get_json("/cameras")
+    def cameras(self, timeout: float | None = None) -> list[dict]:
+        """GET /cameras -> the 'cameras' list. `timeout` (seconds) replaces the usual long one for a caller that
+        must not be kept waiting."""
+        if timeout is None:
+            data = self.get_json("/cameras")
+        else:
+            status, body = self.request("GET", "/cameras", timeout=timeout)
+            if status != 200:
+                raise ApiError(status, body.decode("utf-8", errors="replace"))
+            data = json.loads(body)
         return data.get("cameras", [])
 
     def camera(self, name: str) -> dict | None:
