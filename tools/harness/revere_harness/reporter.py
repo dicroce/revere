@@ -115,6 +115,15 @@ class Reporter:
         self._event("sample", label=row.get("label"), cpu_percent=row.get("cpu_percent"), rss_mb=row.get("rss_mb"), threads=row.get("threads"), fds=row.get("fds"),
                     busiest=row.get("busiest"), busiest_cpu=row.get("busiest_cpu"), count=row.get("count"))
 
+    def fault(self, camera: str, action: str) -> None:
+        """The harness did something to a camera on purpose; down is True while it is cut off, None for a slow link."""
+        from revere_harness.lanes import fault_down
+        self._event("fault", camera=camera, action=action, down=fault_down(action))
+
+    def streams(self, changed: dict) -> None:
+        """The recorder's view of the cameras whose state just changed: {camera: {receiving, failed}}."""
+        self._event("streams", cameras=changed)
+
     def snapshot(self, file: str, caption: str) -> None:
         redacted_caption = redact(caption)
         self._event("snapshot", file=file, caption=redacted_caption)

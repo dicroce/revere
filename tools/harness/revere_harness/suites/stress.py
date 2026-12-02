@@ -14,6 +14,7 @@ from datetime import timedelta
 from revere_harness import growth, net, sandbox
 from revere_harness.api import Api, ApiError, utcnow
 from revere_harness.camera import CameraSpec, FakeCamera
+from revere_harness.lanes import LanePoller
 from revere_harness.recorder import Recorder
 from revere_harness.steps import Run
 
@@ -35,6 +36,7 @@ class _Rig:
         # When the scenario's load began, on the sampler's clock; growth is judged from here, not from the set-up.
         self.load_started: float | None = None
         self.growth_min_seconds = 75.0
+        self.lanes: LanePoller | None = None
 
     @property
     def names(self) -> list[str]:
@@ -60,6 +62,7 @@ class _Rig:
                                   width=width, height=height, fps=params["fps"],
                                   bitrate_kbps=params["bitrate_kbps"])
                 cam = FakeCamera(spec, self.ctx.out_dir / "cameras")
+                cam.on_fault = self.ctx.reporter.fault
                 try:
                     cam.start()
                     self.cams.append(cam)
@@ -103,6 +106,9 @@ class _Rig:
                 except ApiError as exc:
                     failed.append(f"{spec.name}: {exc}")
             self.run.check(not failed, f"{len(self.ids)} of {len(self.cams)} cameras added; failures: {failed[:5]}")
+            # From here on the recorder's view of each camera goes to the events, for the page's lanes.
+            if self.ids:
+                self.follow_cameras(list(self.ids))
 
     def wait_receiving(self, names: list[str], timeout: float) -> tuple[list[str], float]:
         """Returns (cameras still not receiving, seconds waited)."""
@@ -178,7 +184,18 @@ class _Rig:
             code = self.recorder.stop()
             self.run.check(code == 0, f"the recorder exited with code {code}")
 
+    def follow_cameras(self, names: list[str]) -> None:
+        """Write the recorder's view of these cameras to the events (and of any added later with lanes.add)."""
+        if self.lanes is None:
+            self.lanes = LanePoller(self.api, names, self.ctx.reporter.streams)
+            self.lanes.start()
+        else:
+            for name in names:
+                self.lanes.add(name)
+
     def stop_everything(self) -> None:
+        if self.lanes is not None:
+            self.lanes.stop()
         if self.recorder is not None:
             try:
                 self.recorder.stop()
@@ -338,12 +355,16 @@ def _add_remove(rig: _Rig, seconds: float) -> None:
                     ids[spec.name] = rig.api.add_camera(spec.name, spec.username, spec.password,
                                                         retention_days=0.02)["camera_id"]
                     adds += 1
+                    rig.follow_cameras([spec.name])
                 except ApiError as exc:
                     errors.append(f"cycle {cycles} add {spec.name}: {exc}")
             for name, camera_id in ids.items():
                 try:
                     rig.api.remove_camera(camera_id, delete_files=True)
                     removes += 1
+                    if rig.lanes is not None:
+                        rig.lanes.remove(name)
+                    ctx.reporter.fault(name, "removed")
                 except ApiError as exc:
                     errors.append(f"cycle {cycles} remove {name}: {exc}")
         ctx.reporter.note(f"{cycles} cycles, {adds} adds, {removes} removes, {len(errors)} errors")
