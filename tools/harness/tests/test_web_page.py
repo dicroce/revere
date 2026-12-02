@@ -213,3 +213,34 @@ def test_the_status_pill_decides_a_run_is_over_with_runIsOver():
     html = PAGE.read_text()
     timer = re.search(r"function updateStatusTimer\(.*?\n\}\n", html, re.S).group(0)
     assert "runIsOver(" in timer and "EventSource.OPEN" not in timer
+
+
+@needs_node
+def test_the_full_check_sends_the_ticked_checks_and_refuses_none():
+    html = PAGE.read_text()
+    func = re.search(r"function collectParams\(.*?\n\}\n", html, re.S).group(0)
+    script = func + """
+const boxes = values => ({ querySelectorAll: () => values.map(v => ({ value: v })) });
+const field = values => ({ dataset: { name: 'parts', multi: '1' }, closest: () => ({ style: { display: '' } }), ...boxes(values) });
+console.log(JSON.stringify(collectParams({ querySelectorAll: () => [field(['smoke', 'soak'])] })));
+try { collectParams({ querySelectorAll: () => [field([])] }); console.log('no error'); } catch(e) { console.log(e.message); }
+"""
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout.splitlines()
+    assert json.loads(out[0]) == {"parts": "smoke,soak"}
+    assert out[1] == "Pick at least one check"
+
+
+def test_a_full_check_run_is_described_by_its_checks():
+    from revere_harness import catalog
+    defaults = ",".join(p["name"] for p in catalog.FULL_PARTS if p["default"])
+    assert _describe({"suite": "full", "keep": False, "params": {"parts": defaults}})[:2] == ["Full check", "All checks"]
+    assert _describe({"suite": "full", "keep": False, "params": {"parts": "smoke,soak"}})[1] == "Smoke, Load: short soak"
+    chips = _describe({"suite": "full", "keep": False, "params": {"parts": "smoke", "pre_release": True, "release_name": "0.0.32-rc1"}})
+    assert "Pre-release run: yes" in chips and "Release name: 0.0.32-rc1" in chips
+
+
+def test_the_page_shows_a_heading_for_each_part_and_leads_with_the_full_check():
+    html = PAGE.read_text()
+    assert "ev.type === 'part_started'" in html and "ev.type === 'part_finished'" in html
+    assert "(b.name === 'full') - (a.name === 'full')" in html
+    assert "p.type === 'multi'" in html
