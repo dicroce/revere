@@ -294,3 +294,22 @@ def test_a_card_keeps_the_runs_peak_cpu_and_memory_with_the_time_they_were_reach
     ])
     assert got["cpu"] == "CPU peak 680.4 % at 23:01:00, low 2 %"
     assert got["mem"] == "Memory peak 900 MB at 23:01:00"
+
+
+def test_resource_numbers_have_one_decimal_so_digits_stay_put():
+    html = PAGE.read_text()
+    match = re.search(r"function oneDecimal\(.*?\n\}\n", html, re.S)
+    assert match, "oneDecimal() is missing from the page"
+    script = match.group(0) + "\nconsole.log(JSON.stringify([5, 5.04, 1600, 99999.94, '7.25', null].map(oneDecimal)));"
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == ["5.0", "5.0", "1600.0", "99999.9", "7.3", "0.0"]
+
+
+def test_resource_tiles_have_one_fixed_width_with_tabular_digits():
+    html = PAGE.read_text()
+    rule = re.search(r"^\.tile \{([^}]*)\}", html, re.M).group(1)
+    assert re.search(r"(?<!-)width:\s*24ch", rule) and re.search(r"min-width:\s*24ch", rule)
+    assert "tabular-nums" in rule
+    # Every number a tile shows goes through oneDecimal().
+    for field in ("cpu_percent", "rss_mb", "busiest_cpu"):
+        assert f"oneDecimal(sample.{field})" in html
