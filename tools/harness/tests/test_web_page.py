@@ -122,3 +122,94 @@ const root = { querySelectorAll: () => [{ dataset: { name: 'cameras' }, value: '
 try { collectParams(root); console.log('no error'); } catch(e) { console.log(e.message); }
 """
     assert subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout.strip() == "Cameras is required"
+
+
+def _describe(rec):
+    html = PAGE.read_text()
+    func = re.search(r"function describeSettings\(.*?\n\}\n", html, re.S).group(0)
+    from revere_harness import catalog
+    script = f"const suites = {json.dumps(catalog.SUITES)};\n{func}\nconsole.log(JSON.stringify(describeSettings({json.dumps(rec)}, suites)));"
+    return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+
+@needs_node
+def test_run_settings_show_the_scenario_by_name_and_each_setting_with_its_unit():
+    chips = _describe({"suite": "stress", "keep": True, "params": {
+        "scenario": "reconnect_storm", "cameras": 6, "minutes": 4.5, "resolution": "640x360", "fps": 10,
+        "bitrate_kbps": 800, "clients": 8}})
+    assert chips[:2] == ["Stress", "Reconnect storm"]
+    assert "Cameras: 6 cameras" in chips and "Duration: 4.5 min" in chips and "Frame rate: 10 fps" in chips
+    assert "Bitrate: 800 kbps" in chips and chips[-1] == "Keep files"
+    assert not any(c.startswith("API clients") for c in chips)  # does not apply to this scenario
+
+
+@needs_node
+def test_run_settings_for_a_suite_without_settings_is_just_the_suite_and_keep():
+    assert _describe({"suite": "smoke", "keep": False, "params": {}}) == ["Smoke", "Files not kept"]
+
+
+def test_a_run_saves_its_settings_first_and_the_page_reads_the_saved_record():
+    web_py = (PAGE.parent / "web.py").read_text()
+    assert 'out_dir / "settings.json"' in web_py
+    html = PAGE.read_text()
+    assert "file/settings.json" in html and "settings not recorded" in html
+
+
+def _node_page_functions(*names):
+    html = PAGE.read_text()
+    return "\n".join(re.search(rf"(?:async )?function {n}\(.*?\n\}}\n", html, re.S).group(0) for n in names)
+
+
+@needs_node
+def test_a_stream_that_is_only_reconnecting_is_still_a_live_run():
+    script = _node_page_functions("runIsOver") + """
+console.log(JSON.stringify([runIsOver(false, 0), runIsOver(false, 1), runIsOver(false, 2), runIsOver(true, 1)]));
+"""
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == [False, False, True, True]
+
+
+def _show_run_settings(files):
+    """Run showRunSettings() under node with a fetch that serves only the given run files."""
+    script = _node_page_functions("describeSettings", "showRunSettings") + f"""
+const files = {json.dumps(files)};
+const fetch = async url => {{
+  const name = url.split('/').pop();
+  return {{ json: async () => (name in files ? files[name] : {{ error: 'not found' }}) }};
+}};
+const el = (tag, cls, text) => ({{ cls, text }});
+let currentRunId = 'r1';
+const suiteCatalog = [{{ name: 'stress', title: 'Stress', params: [{{ name: 'minutes', label: 'Duration', type: 'float', unit: 'min' }}] }}];
+const box = {{ kids: [], innerHTML: 'x', appendChild(k) {{ this.kids.push(k.text); }} }};
+showRunSettings('r1', box).then(() => console.log(JSON.stringify(box.kids)));
+"""
+    return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+
+@needs_node
+def test_settings_come_from_the_saved_record_when_there_is_one():
+    saved = {"suite": "stress", "keep": False, "params": {"minutes": 3}}
+    assert _show_run_settings({"settings.json": saved}) == ["Stress", "Duration: 3 min", "Files not kept"]
+
+
+@needs_node
+def test_an_older_run_falls_back_to_its_reports_copy_of_the_settings():
+    results = {"meta": {"suite": "stress", "keep": True, "params": {"minutes": 5}}}
+    assert _show_run_settings({"results.json": results}) == ["Stress", "Duration: 5 min", "Keep files"]
+
+
+@needs_node
+def test_a_run_with_no_record_at_all_says_settings_not_recorded():
+    assert _show_run_settings({}) == ["settings not recorded"]
+
+
+def test_the_stress_run_notes_its_settings_in_words_and_shows_a_card_per_camera():
+    text = (PAGE.parent / "suites" / "stress.py").read_text()
+    assert 'note(f"scenario {scenario}: {params}")' not in text
+    assert 'watch("camera"' not in text and "watch(cam.spec.name" in text
+
+
+def test_the_status_pill_decides_a_run_is_over_with_runIsOver():
+    html = PAGE.read_text()
+    timer = re.search(r"function updateStatusTimer\(.*?\n\}\n", html, re.S).group(0)
+    assert "runIsOver(" in timer and "EventSource.OPEN" not in timer

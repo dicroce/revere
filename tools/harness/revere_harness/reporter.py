@@ -112,7 +112,8 @@ class Reporter:
         self._event("run_finished", passed=self.passed_count, failed=self.failed_count, skipped=self.skipped_count, exit_code=exit_code)
 
     def sample(self, row: dict) -> None:
-        self._event("sample", label=row.get("label"), cpu_percent=row.get("cpu_percent"), rss_mb=row.get("rss_mb"), threads=row.get("threads"), fds=row.get("fds"))
+        self._event("sample", label=row.get("label"), cpu_percent=row.get("cpu_percent"), rss_mb=row.get("rss_mb"), threads=row.get("threads"), fds=row.get("fds"),
+                    busiest=row.get("busiest"), busiest_cpu=row.get("busiest_cpu"), count=row.get("count"))
 
     def snapshot(self, file: str, caption: str) -> None:
         redacted_caption = redact(caption)
