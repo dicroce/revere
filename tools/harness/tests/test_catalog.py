@@ -90,3 +90,9 @@ def test_a_whole_number_setting_refuses_a_fraction():
             catalog.validate("stress", {"cameras": bad})
     assert catalog.validate("stress", {"cameras": 8.0})["cameras"] == 8
     assert catalog.validate("stress", {"cameras": "9"})["cameras"] == 9
+
+
+def test_a_missing_value_is_reported_as_required_not_as_none():
+    for empty in (None, ""):
+        with pytest.raises(ValueError, match="'cameras' is required"):
+            catalog.validate("stress", {"cameras": empty})

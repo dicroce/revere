@@ -231,7 +231,13 @@ function collectParams(root) {
     if(row && row.style.display === 'none') return;
     let val = inp.value;
     if(inp.type === 'checkbox') val = inp.checked;
-    else if(inp.type === 'number') val = parseFloat(val);
+    else if(inp.type === 'number') {
+      val = parseFloat(val);
+      if(Number.isNaN(val)) {
+        const label = row && row.querySelector('label');
+        throw new Error(`${label ? label.textContent : inp.dataset.name} is required`);
+      }
+    }
     out[inp.dataset.name] = val;
   });
   return out;
@@ -242,9 +248,8 @@ document.getElementById('btn-start').onclick = async () => {
   if(!selectedSuite) return;
   const pCont = document.getElementById('params');
   const keep = document.getElementById('keep').checked;
-  const paramsObj = collectParams(pCont);
-
   try {
+    const paramsObj = collectParams(pCont);
     const res = await api('/api/run', 'POST', { suite: selectedSuite.name, keep, params: paramsObj });
     currentRunId = res.id;
     location.hash = `run=${currentRunId}`;

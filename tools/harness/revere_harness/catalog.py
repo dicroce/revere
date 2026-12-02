@@ -164,6 +164,9 @@ def _convert_value(raw: Any, param_def: dict) -> Any:
     """Convert a raw value (usually str) to the type specified in param_def."""
     ptype = param_def["type"]
 
+    if raw is None or raw == "":
+        raise ValueError(f"Parameter '{param_def['name']}' is required")
+
     if ptype == "bool":
         if isinstance(raw, bool):
             return raw

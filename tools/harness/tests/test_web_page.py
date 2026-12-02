@@ -104,3 +104,21 @@ console.log(JSON.stringify(collectParams(root)));
 """
     out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
     assert json.loads(out) == {"minutes": 3}
+
+
+def test_start_collects_its_values_through_collectParams():
+    html = PAGE.read_text()
+    start = html[html.index("btn-start').onclick"):html.index("btn-stop').onclick")]
+    assert "collectParams(" in start and "querySelectorAll('[data-name]')" not in start
+
+
+@needs_node
+def test_an_empty_visible_number_field_is_refused_by_name():
+    html = PAGE.read_text()
+    func = re.search(r"function collectParams\(.*?\n\}\n", html, re.S).group(0)
+    script = func + """
+const row = { style: { display: '' }, querySelector: () => ({ textContent: 'Cameras' }) };
+const root = { querySelectorAll: () => [{ dataset: { name: 'cameras' }, value: '', type: 'number', closest: () => row }] };
+try { collectParams(root); console.log('no error'); } catch(e) { console.log(e.message); }
+"""
+    assert subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout.strip() == "Cameras is required"
