@@ -1,8 +1,8 @@
 name: Build & Release Linux
 
 # Two triggers (mirrors Windows):
-#   - push of a v* tag  -> build AND attach the AppImage + cloud .run to the
-#                          PUBLIC GitHub Release for that tag
+#   - push of a v* tag  -> build AND attach the AppImage, the .deb + cloud .run
+#                          to the PUBLIC GitHub Release for that tag
 #   - workflow_dispatch -> build only (assets named with the short git hash)
 on:
   push:
@@ -132,12 +132,14 @@ jobs:
             xvfb libgl1-mesa-dri
 
       # NCNN: build from source (apt has no suitable package), cached by version.
+      # Static, linked into the yolox plugin: the .deb has no linuxdeploy step to
+      # bundle a shared libncnn, and the one build makes both it and the AppImage.
       - name: Restore cached NCNN
         id: cache-ncnn
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ncnn-install
-          key: ncnn-${{ runner.os }}-2404-${{ env.NCNN_VERSION }}
+          key: ncnn-${{ runner.os }}-2404-static-${{ env.NCNN_VERSION }}
 
       - name: Build NCNN (cache miss only)
         if: steps.cache-ncnn.outputs.cache-hit != 'true'
@@ -149,7 +151,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="${GITHUB_WORKSPACE}/ncnn-install" \
             -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF \
             -DNCNN_BUILD_TESTS=OFF -DNCNN_BUILD_BENCHMARK=OFF \
-            -DNCNN_SHARED_LIB=ON -DNCNN_VULKAN=OFF
+            -DNCNN_SHARED_LIB=OFF -DNCNN_VULKAN=OFF
           cmake --build ncnn-build --parallel "$(nproc)"
           cmake --install ncnn-build
 
@@ -287,13 +289,12 @@ jobs:
         run: |
           set -euo pipefail
           export OUTPUT="Revere-x86_64.AppImage"
-          # linuxdeploy must find (a) our own libs, which the install put next to
-          # the executables in usr/bin, and (b) libncnn from the NCNN build, which
-          # only the dlopen'd yolox plugin needs.
-          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/AppDir/usr/bin:${GITHUB_WORKSPACE}/ncnn-install/lib:${LD_LIBRARY_PATH:-}"
+          # linuxdeploy must find our own libs, which the install put next to the
+          # executables in usr/bin. (NCNN is static, inside the yolox plugin.)
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/AppDir/usr/bin:${LD_LIBRARY_PATH:-}"
           # The motion plugins are dlopen'd at runtime, so they are NOT dependencies
           # of revere/vision and linuxdeploy won't process them by default — meaning
-          # libncnn (+ libgomp) would be missing. --deploy-deps-only makes linuxdeploy
+          # what only they need (libgomp) would be missing. --deploy-deps-only makes linuxdeploy
           # bundle each plugin's transitive deps into usr/lib without relocating the
           # plugin itself (it stays in usr/bin/motion_plugins for the app's lookup).
           deps_only=()
@@ -452,6 +453,36 @@ jobs:
           mkdir -p dist
           cp Revere-x86_64.AppImage "dist/revere-${ver}-linux-app.AppImage"
           echo "=== dist/ ==="; ls -la dist
+
+      # The .deb (project-planning#444), from the same build as the AppImage:
+      # build_deb.sh installs the tree again under its own prefix, so the AppDir
+      # prefix it was configured with doesn't matter. Its Depends come from this
+      # machine's packages (dpkg-shlibdeps), which is why it's built on 24.04,
+      # the oldest Ubuntu it installs on.
+      - name: Build the .deb
+        run: |
+          set -euo pipefail
+          ver="${{ steps.ver.outputs.ver }}"
+          VERSION="$ver" \
+          REVERE_BUILD_DIR="${GITHUB_WORKSPACE}/build" \
+          REVERE_RELEASES_DIR="${GITHUB_WORKSPACE}/dist" \
+          bash revere/scripts/linux/build_deb.sh
+          echo "=== dist/ ==="; ls -la dist
+        env:
+          NCNN_TOP_DIR: ${{ github.workspace }}/ncnn-install
+
+      # In a clean ubuntu:24.04 container, not on this machine: with the -dev
+      # packages installed here, a dependency missing from the .deb's Depends
+      # wouldn't show. Installs it the way a user would, runs it headless, and
+      # checks its FFmpeg is the LGPL build.
+      - name: Smoke test the .deb on a clean Ubuntu 24.04
+        run: |
+          set -euo pipefail
+          deb="$(basename "$(ls dist/revere-*-linux-amd64.deb)")"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/dist:/dist:ro" \
+            -v "${GITHUB_WORKSPACE}/revere/scripts/linux:/scripts:ro" \
+            ubuntu:24.04 bash /scripts/smoke_test_deb.sh "/dist/${deb}"
 
       # The cloud plugin .so was built (EXTERNAL_PLUGIN_REPOS set) and CMake copied
       # it to build/system_plugins/; the AppDir prune removed only the AppImage's
@@ -635,7 +666,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Only runs for tag pushes. Attaches the AppImage, the cloud .run and the cloud
+  # Only runs for tag pushes. Attaches the AppImage, the .deb, the cloud .run and the cloud
   # plugin's assets to the PUBLIC GitHub Release for this tag (shared with the
   # other platforms' release jobs).
   release:
@@ -663,18 +694,18 @@ jobs:
           set -euo pipefail
           # The cloud .run name must contain the tag's version, or the in-app
           # "Download Revere Cloud" URL (built from the binary's baked-in version)
-          # would 404. Guard both assets.
+          # would 404. Guard the assets.
           tag="${GITHUB_REF_NAME}"; version="${tag#v}"
           echo "Tag: $tag  -> expected version: $version"
           echo "Built assets:"; ls -1 dist
-          for expected in "revere-v${version}-linux-app.AppImage" "revere-v${version}-linux-cloud.run"; do
+          for expected in "revere-v${version}-linux-app.AppImage" "revere-v${version}-linux-amd64.deb" "revere-v${version}-linux-cloud.run"; do
             if [ ! -f "dist/${expected}" ]; then
               echo "::error::Expected asset '${expected}' not found — refusing to release"
               echo "::error::(would leave dead in-app download links)."
               exit 1
             fi
           done
-          echo "Version guard passed: both Linux assets match $tag."
+          echo "Version guard passed: the Linux assets match $tag."
           # The in-app install's assets (libs/r_vss/r_plugin_installer.h), signed.
           for suffix in "" .json .json.sig; do
             expected="revere-v${version}-linux-cloud-plugin.so${suffix}"
