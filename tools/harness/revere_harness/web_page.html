@@ -26,6 +26,9 @@ input[type="number"] { width: 5.5rem; }
 .run-settings { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; }
 .chip { padding: 0.15rem 0.6rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.8rem; }
 .chip.dim { color: var(--dim); }
+.lanes { width: 100%; height: auto; max-height: 360px; }
+.lane-legend { font-size: 0.75rem; color: var(--dim); margin: 2px 0 4px; }
+.lane-ticker { font-size: 0.8rem; font-variant-numeric: tabular-nums; margin-bottom: 0.75rem; }
 .unit { color: var(--dim); font-size: 0.85rem; min-width: 3.5rem; }
 .reset-link { display: inline-block; margin: 0 0 0.75rem; font-size: 0.85rem; }
 .status-pill { padding: 0.25rem 0.75rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.875rem; white-space: nowrap; }
@@ -281,6 +284,193 @@ async function showRunSettings(id, box) {
   describeSettings(rec, suiteCatalog).forEach(c => box.appendChild(el('span', 'chip', c)));
 }
 
+// ---- Lanes: what each camera and the recorder were doing, from the run's events ----
+// A camera is grey while the harness has it cut off on purpose, green while the recorder is receiving it, and
+// red when it is not receiving although it was not cut off (including the time it takes to recover).
+const FAULT_CAUSE = { 'unplug': 'link', 'plug': 'link', 'stall on': 'stall', 'stall off': 'stall', 'rtsp off': 'rtsp', 'rtsp on': 'rtsp' };
+const FAULT_WORDS = { 'unplug': 'cut off', 'plug': 'plugged back in', 'stall on': 'stalled', 'stall off': 'unstalled',
+                      'rtsp off': 'stream switched off', 'rtsp on': 'stream switched on', 'slow': 'slowed', 'normal': 'back to normal speed', 'removed': 'removed from the recorder' };
+function buildLanes(events) {
+  const cams = {};
+  const ticker = [];
+  let t0 = null, tEnd = 0, recorderFrom = null;
+  const lane = name => cams[name] || (cams[name] = { active: new Set(), recv: null, started: false, lostAt: null, from: null,
+                                                      state: null, segments: [], recoveries: [], faults: [] });
+  // Which "cut" each action starts or ends: faults overlap, and the camera stays cut until the last one ends.
+  const cause = action => FAULT_CAUSE[action] || action;
+  // A camera that has not yet received anything since it was added is "starting", not lost.
+  const stateOf = c => c.removed ? 'removed' : c.active.size ? 'down'
+    : (c.recv === true ? 'up' : (!c.started ? (c.recv === null ? 'unknown' : 'starting') : 'lost'));
+  const move = (c, t) => {
+    const next = stateOf(c);
+    if(c.state === next) return;
+    if(c.state !== null && t > c.from) c.segments.push({ from: c.from, to: t, state: c.state });
+    c.state = next; c.from = t;
+  };
+  events.forEach(ev => {
+    if(ev.type === 'run_started') t0 = ev.t;
+    if(t0 === null) return;
+    const t = Math.max(0, ev.t - t0);
+    tEnd = Math.max(tEnd, t);
+    if(ev.type === 'sample' && ev.label === 'recorder' && recorderFrom === null) recorderFrom = t;
+    if(ev.type === 'fault') {
+      const c = lane(ev.camera);
+      if(ev.action === 'removed') { c.removed = true; c.active.clear(); c.recv = null; c.started = false; c.lostAt = null; }
+      if(ev.down === true) c.active.add(cause(ev.action));
+      if(ev.down === false) {
+        c.active.delete(cause(ev.action));
+        // From the last fault's end it is the recorder's turn to bring the camera back.
+        if(c.active.size === 0 && c.started && c.recv !== true) c.lostAt = t;
+      }
+      c.faults.push({ t, action: ev.action });
+      ticker.push({ t, text: `${ev.camera} ${FAULT_WORDS[ev.action] || ev.action} by the harness` });
+      move(c, t);
+    } else if(ev.type === 'streams') {
+      Object.entries(ev.cameras || {}).forEach(([name, st]) => {
+        const c = lane(name);
+        c.removed = false;  // seen again: it was added back
+        const was = c.recv;
+        c.recv = !!st.receiving;
+        if(was === true && !c.recv && c.active.size === 0) c.lostAt = t;
+        if(c.recv) c.started = true;
+        if(c.recv && c.lostAt !== null && c.active.size === 0) {
+          const seconds = t - c.lostAt;
+          c.recoveries.push({ at: t, seconds });
+          ticker.push({ t, text: `${name} receiving again, ${seconds.toFixed(1)} s after it could be reached` });
+          c.lostAt = null;
+        }
+        move(c, t);
+      });
+    }
+  });
+  Object.values(cams).forEach(c => { if(c.state !== null && tEnd > c.from) c.segments.push({ from: c.from, to: tEnd, state: c.state }); });
+  return { cams, ticker, tEnd, recorderFrom };
+}
+
+// Drawing: one bar per stretch of the same state, and stretches too short to see (under minSeconds, one pixel)
+// are gathered into a single pixel-wide bar that keeps the most serious state among them, so a short outage in a
+// long run is still a red pixel rather than vanishing into the green around it.
+const LOSS_LEVELS = [0.5, 0.7, 0.85, 1];
+const LANE_SEVERITY = { removed: -2, unknown: -1, up: 0, down: 1, starting: 2, lost: 3 };
+function mergeSegments(segments, minSeconds) {
+  const out = [];
+  let pending = null;
+  const severity = state => (state in LANE_SEVERITY ? LANE_SEVERITY[state] : -1);
+  // `share` is the fraction of a bar's time that was spent in its state: 1 for a real stretch, less for a gathered
+  // pixel (a pixel with a 5 s loss in 7 s is mostly lost, one with 1 s in 7 s barely), so a long flapping run is
+  // shaded rather than solid.
+  const append = seg => {
+    const last = out[out.length - 1];
+    const share = seg.share === undefined ? 1 : seg.share;
+    if(last && last.state === seg.state) {
+      const before = last.to - last.from, add = Math.max(0, seg.to - Math.max(seg.from, last.to));
+      last.share = before + add > 0 ? (last.share * before + share * add) / (before + add) : last.share;
+      last.to = Math.max(last.to, seg.to);
+      return;
+    }
+    out.push({ from: last ? Math.max(seg.from, Math.min(last.to, seg.to)) : seg.from, to: seg.to, state: seg.state, share });
+  };
+  const flush = () => {
+    if(!pending) return;
+    const to = Math.max(pending.to, pending.from + minSeconds);
+    append({ from: pending.from, to, state: pending.state, share: pending.state === 'lost' ? Math.min(1, pending.lost / (to - pending.from)) : 1 });
+    pending = null;
+  };
+  segments.forEach(seg => {
+    if(seg.to - seg.from >= minSeconds) { flush(); append(seg); return; }
+    const lost = seg.state === 'lost' ? seg.to - seg.from : 0;
+    if(!pending) pending = { from: seg.from, to: seg.to, state: seg.state, lost };
+    else {
+      pending.to = seg.to;
+      pending.lost += lost;
+      if(severity(seg.state) > severity(pending.state)) pending.state = seg.state;
+    }
+    if(pending.to - pending.from >= minSeconds) flush();
+  });
+  flush();
+  return out;
+}
+
+// Redraws are coalesced: however fast events arrive, at most one draw per `delay`, and flush() draws the last
+// picture at the end. `timers` lets a test drive the clock.
+function makeLaneScheduler(draw, delay, timers) {
+  const t = timers || { set: (f, ms) => setTimeout(f, ms), clear: id => clearTimeout(id) };
+  let timer = null;
+  return {
+    schedule() { if(timer === null) timer = t.set(() => { timer = null; draw(); }, delay); },
+    flush() { if(timer !== null) { t.clear(timer); timer = null; } draw(); },
+  };
+}
+
+const LANE_COLORS = { up: 'var(--ok)', down: '#888', lost: 'var(--err)', starting: '#9ab', unknown: 'transparent' };
+function renderLanes(box, events) {
+  const model = buildLanes(events);
+  const names = Object.keys(model.cams).sort();
+  if(names.length === 0) { box.style.display = 'none'; return; }
+  box.style.display = '';
+  box.innerHTML = '';
+  const W = 640, left = 70, right = 110, rowH = 18, top = 4, span = Math.max(model.tEnd, 1);
+  const x = t => left + (W - left - right) * Math.min(t, span) / span;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${top + rowH * (names.length + 1) + 16}`);
+  svg.setAttribute('class', 'lanes');
+  const add = (tag, attrs, text) => {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    Object.entries(attrs).forEach(([k, v]) => n.setAttribute(k, v));
+    if(text !== undefined) n.textContent = text;
+    svg.appendChild(n);
+    return n;
+  };
+  // The recorder's lane on top: running from its first sample, with a tick wherever a camera came back.
+  add('text', { x: 2, y: top + 12, 'font-size': 10, fill: 'currentColor' }, 'recorder');
+  if(model.recorderFrom !== null) add('rect', { x: x(model.recorderFrom), y: top + 3, width: Math.max(1, x(span) - x(model.recorderFrom)), height: rowH - 8, fill: 'var(--ok)', opacity: 0.55 });
+  let laneTicks = '';
+  const recorderTicks = new Set();
+  names.forEach((name, i) => {
+    const c = model.cams[name], y = top + rowH * (i + 1);
+    add('text', { x: 2, y: y + 12, 'font-size': 10, fill: 'currentColor' }, name);
+    // One path per state per lane, however many stretches there are.
+    // Not-receiving bars are shaded by the share of their time lost (in a few levels, so a lane is a few paths);
+    // the floor keeps a single short loss clearly visible.
+    const paths = {};
+    mergeSegments(c.segments, span / (W - left - right)).forEach(seg => {
+      if(seg.state === 'unknown' || seg.state === 'removed') return;
+      const x0 = x(seg.from), w = Math.max(1, x(seg.to) - x0);
+      const level = seg.state === 'lost' ? (LOSS_LEVELS.find(l => l >= seg.share) || 1) : 1;
+      const key = `${seg.state}|${level}`;
+      paths[key] = (paths[key] || '') + `M${x0.toFixed(1)} ${y + 3}h${w.toFixed(1)}v${rowH - 8}h-${w.toFixed(1)}z`;
+    });
+    Object.entries(paths).forEach(([key, d]) => {
+      const [state, level] = key.split('|');
+      const path = add('path', { d, fill: LANE_COLORS[state], 'fill-opacity': level });
+      path.appendChild(Object.assign(document.createElementNS('http://www.w3.org/2000/svg', 'title'),
+        { textContent: `${name}: ${{ up: 'receiving', down: 'cut off by the harness', lost: 'not receiving', starting: 'starting' }[state]}` }));
+    });
+    // Ticks where the camera came back: one path per lane, at most one per pixel column.
+    const columns = new Set(c.recoveries.map(r => Math.round(x(r.at))));
+    columns.forEach(col => {
+      laneTicks += `M${col} ${y + 1}V${y + rowH - 3}`;
+      recorderTicks.add(col);
+    });
+    if(columns.size) add('path', { d: laneTicks, stroke: 'currentColor', 'stroke-width': 1.5, fill: 'none' });
+    laneTicks = '';
+    const worst = c.recoveries.reduce((m, r) => Math.max(m, r.seconds), 0);
+    add('text', { x: W - right + 6, y: y + 12, 'font-size': 10, fill: 'currentColor' },
+        c.recoveries.length ? `${c.recoveries.length} back, slowest ${worst.toFixed(1)} s` : 'no reconnects');
+  });
+  // The same moments on the recorder's lane, one path in all.
+  if(recorderTicks.size) add('path', { d: [...recorderTicks].map(col => `M${col} ${top + 3}V${top + rowH - 5}`).join(''), stroke: 'currentColor', 'stroke-width': 1, fill: 'none' });
+  box.appendChild(svg);
+  const legend = el('div', 'lane-legend', 'green: receiving   grey: cut off by the harness   red: not receiving   blue-grey: starting   tick: came back');
+  box.appendChild(legend);
+  const list = el('div', 'lane-ticker', '');
+  model.ticker.slice(-8).reverse().forEach(item => {
+    const clock = `${Math.floor(item.t / 60)}:${String(Math.floor(item.t % 60)).padStart(2, '0')}`;
+    list.appendChild(el('div', '', `${clock}  ${item.text}`));
+  });
+  box.appendChild(list);
+}
+
 // Start/Stop
 document.getElementById('btn-start').onclick = async () => {
   if(!selectedSuite) return;
@@ -329,6 +519,13 @@ function connectEvents(id) {
   let runStartedTime = null;
   let isFinished = false;
 
+  const lanesBox = el('div', 'lanes-box'); // Lanes: cameras and recorder over time (only when the run has any)
+  lanesBox.style.display = 'none';
+  const laneEvents = [];
+  let laneTick = null, laneRecorderSeen = false;
+  // At most twice a second however fast the events come (a replayed run arrives all at once), and once more at the end.
+  const laneDraws = makeLaneScheduler(() => renderLanes(lanesBox, laneEvents), 500);
+  const scheduleLanes = () => laneDraws.schedule();
   const stepsCont = el('div', 'steps-list'); // Container for steps
   const resCont = el('div', 'summary'); // Resource tiles container
   const summaryLine = el('div', 'summary'); // Summary line
@@ -337,6 +534,7 @@ function connectEvents(id) {
   const heading = el('h3', '', id);
   liveCont.appendChild(heading);
   liveCont.appendChild(summaryLine);
+  liveCont.appendChild(lanesBox);
   liveCont.appendChild(resCont);
   liveCont.appendChild(stepsCont);
 
@@ -345,6 +543,16 @@ function connectEvents(id) {
 
   src.onmessage = (e) => {
     const ev = JSON.parse(e.data);
+    // The lanes are drawn from the events themselves, so a replayed run draws the same picture as a live one.
+    if(['run_started', 'fault', 'streams'].includes(ev.type)) {
+      laneEvents.push(ev);
+      scheduleLanes();
+    } else if(ev.type === 'sample' && laneEvents.length) {
+      // Only what the lanes need from the once-a-second samples: when the recorder first appeared, and the latest time.
+      if(ev.label === 'recorder' && !laneRecorderSeen) { laneRecorderSeen = true; laneEvents.push(ev); }
+      if(!laneTick) { laneTick = { type: 'tick', t: ev.t }; laneEvents.push(laneTick); } else laneTick.t = ev.t;
+      scheduleLanes();
+    }
     // Elapsed time comes from the events' own clock, so a replayed run reads the same as a live one.
     if(ev.type === 'run_started') startT = ev.t;
     if(ev.type === 'step_started') stepName = ev.name;
@@ -436,6 +644,7 @@ function connectEvents(id) {
     if(done) return;
     done = true;
     src.close();
+    if(laneEvents.length) laneDraws.flush();  // the last picture, whatever was pending
     if(!isFinished) document.getElementById('status').textContent = finalCounts ? `finished: ${finalCounts}` : 'finished';
     
     // Update Start/Stop buttons based on status
