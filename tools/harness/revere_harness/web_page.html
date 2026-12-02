@@ -53,14 +53,14 @@ a { color: var(--fg); text-decoration: underline; cursor: pointer; margin-right:
 <div class="grid">
 <aside>
 <h2>Run a suite</h2>
-<div id="suites"></div>
-<div id="params" style="display:none; margin-top:1rem;"></div>
-<div style="margin-top:1rem;">
+<div>
 <label><input type="checkbox" id="keep"> Keep recorder files</label>
-<button id="btn-start">Start</button>
+<button id="btn-start" disabled>Start</button>
 <button id="btn-stop" style="display:none;">Stop</button>
 <div id="err" class="error-msg"></div>
 </div>
+<div id="suites" style="margin-top:1rem;"></div>
+<div id="params" style="display:none; margin-top:1rem;"></div>
 </aside>
 <main>
 <h2>Live run</h2>
@@ -123,10 +123,21 @@ function paramWarnings(p, inp) {
 }
 
 let selectedSuite = null;
+// Whether a run is going right now (not merely whether one is open on the page).
+let runLive = false;
+function startStopState(live, suite) {
+  return { startDisabled: live || !suite, stopVisible: live };
+}
+function updateButtons() {
+  const st = startStopState(runLive, selectedSuite);
+  document.getElementById('btn-start').disabled = st.startDisabled;
+  document.getElementById('btn-stop').style.display = st.stopVisible ? 'inline-block' : 'none';
+}
 function selectSuite(suite, card) {
   document.querySelectorAll('.card').forEach(c => c.classList.remove('selected'));
   card.classList.add('selected');
   selectedSuite = suite;
+  updateButtons();
   const pCont = document.getElementById('params');
   pCont.innerHTML = '';
   if(suite.params && suite.params.length > 0) {
@@ -194,8 +205,8 @@ document.getElementById('btn-start').onclick = async () => {
     const res = await api('/api/run', 'POST', { suite: selectedSuite.name, keep, params: paramsObj });
     currentRunId = res.id;
     location.hash = `run=${currentRunId}`;
-    document.getElementById('btn-start').disabled = true;
-    document.getElementById('btn-stop').style.display = 'inline-block';
+    runLive = true;
+    updateButtons();
     document.getElementById('err').textContent = '';
     connectEvents(currentRunId);
     loadPastRuns();
@@ -340,10 +351,8 @@ function connectEvents(id) {
     
     // Update Start/Stop buttons based on status
     api('/api/status').then(s => {
-      if(!s.running) {
-        document.getElementById('btn-start').disabled = !selectedSuite;
-        document.getElementById('btn-stop').style.display = 'none';
-      }
+      runLive = !!s.running;
+      updateButtons();
     });
 
     loadPastRuns();
@@ -484,8 +493,13 @@ async function loadPastRuns() {
 function openRun(id) {
   currentRunId = id;
   location.hash = `run=${id}`;
-  document.getElementById('btn-start').disabled = true;
-  document.getElementById('btn-stop').style.display = 'inline-block';
+  // Start follows whether any run is live, not the one opened: a finished run opened while another is
+  // going keeps Start disabled, and with nothing going it is available. runLive is left alone until
+  // the status answers, so two quick opens cannot undo each other.
+  api('/api/status').then(s => {
+    runLive = !!s.running;
+    updateButtons();
+  }).catch(() => {});
   connectEvents(id);
 }
 
@@ -539,12 +553,11 @@ function updateStatusTimer() {
     const status = await api('/api/status');
     if(status.running) {
       currentRunId = status.run.id;
-      document.getElementById('btn-start').disabled = true;
-      document.getElementById('btn-stop').style.display = 'inline-block';
+      runLive = true;
+      updateButtons();
       connectEvents(currentRunId);
     } else {
-       // Enable start button if no run in progress and suite selected (or just generally)
-       document.getElementById('btn-start').disabled = false;
+      updateButtons();
     }
   }
   
