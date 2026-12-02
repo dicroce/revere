@@ -1,6 +1,7 @@
 """Smoke suite: the sandbox hides outside processes, and a headless recorder starts, answers, and stops cleanly."""
 from __future__ import annotations
 
+import json
 import time
 import psutil
 
@@ -36,6 +37,9 @@ def run(run: Run, ctx: object) -> None:
             run.check("version" in data and isinstance(data["version"], str) and len(data["version"]) > 0,
                       f"Missing or invalid version in response: {str(data)[:200]}")
             run.check("recorder_id" in data, f"Missing recorder_id in response: {str(data)[:200]}")
+            # Which build this was, for a full check's label (no recorder id: it names nothing worth keeping).
+            keep = {k: data.get(k) for k in ("version", "build_number", "git_revision", "build_time")}
+            (ctx.out_dir / "version.json").write_text(json.dumps(keep))
 
         with run.step("GET /auth_status is open"):
             if not started or recorder is None or recorder.proc is None:

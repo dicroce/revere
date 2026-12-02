@@ -119,6 +119,40 @@ SUITES.append({
 })
 
 
+# What a full check runs, in order: each part is a suite (with fixed parameters) and about how long it takes.
+FULL_PARTS: list[dict] = [
+    {"name": "smoke", "suite": "smoke", "params": {}, "title": "Smoke", "minutes": 0.2,
+     "help": "A headless recorder starts, answers and stops."},
+    {"name": "cameras", "suite": "cameras", "params": {}, "title": "Fake cameras", "minutes": 1.5,
+     "help": "The fake cameras and every fault control work."},
+    {"name": "discovery", "suite": "discovery", "params": {}, "title": "Discovery", "minutes": 0.5,
+     "help": "The recorder finds every fake camera."},
+    {"name": "recording", "suite": "recording", "params": {}, "title": "Recording", "minutes": 6,
+     "help": "Recordings grow and stay continuous, each drop shows as a gap, motion is detected."},
+    {"name": "many_cameras", "suite": "stress", "params": {"scenario": "many_cameras"}, "title": "Load: many cameras", "minutes": 6,
+     "help": "Eight cameras at once for a few minutes."},
+    {"name": "reconnect_storm", "suite": "stress", "params": {"scenario": "reconnect_storm"}, "title": "Load: reconnect storm", "minutes": 8,
+     "help": "Every camera dropped together, over and over, and timed coming back."},
+    {"name": "api_hammer", "suite": "stress", "params": {"scenario": "api_hammer"}, "title": "Load: API hammer", "minutes": 4,
+     "help": "A flood of requests from parallel clients."},
+    {"name": "soak", "suite": "stress", "params": {"scenario": "soak"}, "title": "Load: short soak", "minutes": 7,
+     "help": "Eight cameras for a few minutes, watching memory, threads and file descriptors."},
+]
+
+SUITES.append({
+    "name": "full",
+    "title": "Full check",
+    "description": "Every functional suite and a load pass, one after the other, saved as a release run. About 35 minutes with everything ticked.",
+    "params": [
+        {"name": "parts", "label": "Checks", "type": "multi", "default": ",".join(p["name"] for p in FULL_PARTS),
+         "choices": [p["name"] for p in FULL_PARTS],
+         "labels": {p["name"]: p["title"] for p in FULL_PARTS},
+         "choice_help": {p["name"]: f"{p['help']} About {p['minutes']:g} min." for p in FULL_PARTS},
+         "help": "Untick a check to leave it out. A release run with every check ticked is compared with the one before it."},
+    ],
+})
+
+
 _OPS = {
     "<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b,
 }
@@ -220,6 +254,18 @@ def _convert_value(raw: Any, param_def: dict) -> Any:
         raise ValueError(
             f"Parameter '{param_def['name']}' must be one of {choices}, got {raw!r}"
         )
+
+    if ptype == "multi":
+        choices = param_def.get("choices", [])
+        picked = [c.strip() for c in raw.split(",")] if isinstance(raw, str) else [str(c) for c in raw]
+        picked = [c for c in picked if c]
+        unknown = [c for c in picked if c not in choices]
+        if unknown:
+            raise ValueError(f"Parameter '{param_def['name']}' must be some of {choices}, got {unknown}")
+        if not picked:
+            raise ValueError(f"Parameter '{param_def['name']}' needs at least one choice")
+        # Always in the declared order, once each, as one comma-separated text.
+        return ",".join(c for c in choices if c in picked)
 
     # Fallback for unknown types or strings
     return raw

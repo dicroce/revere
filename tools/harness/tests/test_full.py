@@ -1,0 +1,122 @@
+import json
+import pathlib
+
+import pytest
+
+from revere_harness import catalog, full
+
+
+def test_the_full_check_lists_every_part_and_defaults_to_all_of_them():
+    suite = catalog.get("full")
+    names = [p["name"] for p in catalog.FULL_PARTS]
+    assert names == ["smoke", "cameras", "discovery", "recording", "many_cameras", "reconnect_storm", "api_hammer", "soak"]
+    assert catalog.validate("full", {})["parts"] == ",".join(names)
+    assert suite["params"][0]["choices"] == names
+
+
+def test_parts_are_checked_and_put_in_the_declared_order():
+    assert catalog.validate("full", {"parts": "soak, smoke"})["parts"] == "smoke,soak"
+    assert catalog.validate("full", {"parts": "smoke,smoke"})["parts"] == "smoke"
+    with pytest.raises(ValueError):
+        catalog.validate("full", {"parts": "smoke,bogus"})
+    with pytest.raises(ValueError):
+        catalog.validate("full", {"parts": ","})
+    with pytest.raises(ValueError):
+        catalog.validate("full", {"parts": ""})
+
+
+def test_every_stress_part_names_a_real_scenario():
+    stress = catalog.get("stress")
+    scenarios = next(p for p in stress["params"] if p["name"] == "scenario")["choices"]
+    for part in catalog.FULL_PARTS:
+        assert catalog.get(part["suite"]) is not None
+        if part["suite"] == "stress":
+            assert part["params"]["scenario"] in scenarios
+
+
+class _FakePart:
+    """Stands in for a part's process: writes what a real run leaves in its folder, then exits with a code."""
+
+    def __init__(self, command, outcome):
+        self.folder = pathlib.Path(command[command.index("--out") + 1])
+        suite = command[3]
+        scenario = next((c.split("=", 1)[1] for c in command if c.startswith("scenario=")), "")
+        fail = outcome.get(scenario or suite)
+        self.code = 1 if fail else 0
+        self.folder.mkdir(parents=True, exist_ok=True)
+        events = [
+            {"t": 1.0, "type": "run_started", "suite": suite},
+            {"t": 2.0, "type": "step_started", "name": "a step"},
+            {"t": 3.0, "type": "step_finished", "name": "a step", "status": "failed" if fail else "passed", "seconds": 1.0, "detail": ""},
+            {"t": 3.5, "type": "sample", "label": "recorder", "cpu_percent": 10.0, "rss_mb": 100.0},
+        ]
+        if scenario == "reconnect_storm":
+            events.append({"t": 4.0, "type": "metric", "name": "reconnect_slowest_s", "value": 12.0, "unit": "s"})
+        events.append({"t": 5.0, "type": "run_finished", "passed": 1, "failed": 0, "skipped": 0})
+        (self.folder / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        if outcome.get("__crash__") == (scenario or suite):
+            return  # no results.json
+        (self.folder / "results.json").write_text(json.dumps({
+            "suite": suite, "meta": {},
+            "summary": {"passed": 0 if fail else 1, "failed": 1 if fail else 0, "skipped": 0, "seconds": 1.0},
+            "steps": [{"suite": suite, "name": "a step", "status": "failed" if fail else "passed", "seconds": 1.0, "detail": "boom" if fail else ""}],
+            "resources": {"recorder": {"cpu_percent_max": 250.0, "rss_mb_max": 900.0, "rss_mb_last": 880.0, "threads_max": 120,
+                                       "samples": 3, "rss_mb_first": 100.0, "threads_max_": 1, "fds_max": 5}},
+        }))
+        if suite == "smoke":
+            (self.folder / "version.json").write_text(json.dumps({"version": "0.1.2", "build_number": 7, "git_revision": "abc1234"}))
+
+    def wait(self):
+        return self.code
+
+
+def _run(tmp_path, monkeypatch, parts, outcome=None):
+    outcome = outcome or {}
+    monkeypatch.setattr(full.subprocess, "Popen", lambda command, **kw: _FakePart(command, outcome))
+    out = tmp_path / "run"
+    code = full.run_full(tmp_path, out, {"parts": parts}, False)
+    return code, out
+
+
+def test_a_full_check_runs_each_part_and_writes_the_release_summary(tmp_path, monkeypatch):
+    code, out = _run(tmp_path, monkeypatch, ",".join(p["name"] for p in catalog.FULL_PARTS))
+    assert code == 0
+    release = json.loads((out / "release.json").read_text())
+    assert release["label"] == "0.1.2 build 7 (abc1234)"
+    assert release["complete"] is True and release["failed"] == 0
+    assert [p["name"] for p in release["parts"]] == [p["name"] for p in catalog.FULL_PARTS]
+    storm = next(p for p in release["parts"] if p["name"] == "reconnect_storm")
+    assert storm["metrics"] == {"reconnect_slowest_s": 12.0}
+    assert storm["recorder"] == {"cpu_max": 250.0, "rss_max_mb": 900.0, "rss_last_mb": 880.0, "threads_max": 120}
+    assert storm["status"] == "passed" and storm["folder"].endswith("reconnect_storm")
+    results = json.loads((out / "results.json").read_text())
+    assert results["suite"] == "full" and results["summary"]["passed"] == 8
+    assert "Load: reconnect storm: a step" in [s["name"] for s in results["steps"]]
+
+
+def test_the_feed_shows_every_part_with_its_own_start_and_one_end(tmp_path, monkeypatch):
+    _, out = _run(tmp_path, monkeypatch, "smoke,cameras")
+    events = [json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()]
+    kinds = [e["type"] for e in events]
+    assert kinds.count("run_started") == 1 and kinds.count("run_finished") == 1
+    assert [e["part"] for e in events if e["type"] == "part_started"] == ["smoke", "cameras"]
+    steps = [e["name"] for e in events if e["type"] == "step_finished"]
+    assert steps == ["Smoke: a step", "Fake cameras: a step"]
+    assert {e["part"] for e in events if e["type"] == "sample"} == {"smoke", "cameras"}
+    assert any(e["t"] == 3.5 for e in events)  # a part's own time is kept
+
+
+def test_a_failing_or_crashed_part_fails_the_check_but_the_rest_still_run(tmp_path, monkeypatch):
+    code, out = _run(tmp_path, monkeypatch, "smoke,cameras,discovery", {"cameras": True, "__crash__": "discovery"})
+    assert code == 1
+    release = json.loads((out / "release.json").read_text())
+    assert [p["status"] for p in release["parts"]] == ["passed", "failed", "failed"]
+    assert release["complete"] is False  # not every check was chosen
+    steps = json.loads((out / "results.json").read_text())["steps"]
+    assert any(s["name"] == "Discovery: finished" and s["status"] == "failed" for s in steps)
+
+
+def test_without_a_smoke_part_the_build_is_named_from_its_binary(tmp_path, monkeypatch):
+    (tmp_path / "revere").write_bytes(b"binary")
+    _, out = _run(tmp_path, monkeypatch, "cameras")
+    assert json.loads((out / "release.json").read_text())["label"].startswith("binary ")
