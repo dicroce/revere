@@ -62,9 +62,11 @@ const get = id => els[id] || (els[id] = {{ disabled: false, style: {{}} }});
 const document = {{ getElementById: get }};
 const location = {{ hash: '' }};
 let currentRunId = null, selectedSuite = {{ name: 'smoke' }}, runLive = {json.dumps(live_before)};
-const api = () => {json.dumps(status)} === null ? new Promise(() => {{}}) : Promise.resolve({json.dumps(status)});
+const status = {json.dumps(status)};
+const api = () => status === null ? new Promise(() => {{}}) : Promise.resolve(status);
 function connectEvents() {{}}
 {funcs}
+updateButtons();  // the buttons as the page already shows them for the run that is live
 openRun('b');
 setTimeout(() => console.log(JSON.stringify({{ startDisabled: get('btn-start').disabled, stop: get('btn-stop').style.display }})), 20);
 """
