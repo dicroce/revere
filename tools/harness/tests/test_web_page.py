@@ -62,7 +62,7 @@ const get = id => els[id] || (els[id] = {{ disabled: false, style: {{}} }});
 const document = {{ getElementById: get }};
 const location = {{ hash: '' }};
 let currentRunId = null, selectedSuite = {{ name: 'smoke' }}, runLive = {json.dumps(live_before)};
-const api = async () => ({json.dumps(status)});
+const api = () => {json.dumps(status)} === null ? new Promise(() => {{}}) : Promise.resolve({json.dumps(status)});
 function connectEvents() {{}}
 {funcs}
 openRun('b');
@@ -81,3 +81,10 @@ def test_opening_a_finished_run_while_another_is_live_keeps_start_disabled():
 def test_opening_a_finished_run_with_nothing_live_leaves_start_enabled():
     out = _open_run(False, {"running": False})
     assert out == {"startDisabled": False, "stop": "none"}
+
+
+@needs_node
+def test_start_stays_disabled_while_the_status_has_not_answered():
+    """Right after openRun, with a run live and the status request still pending."""
+    out = _open_run(True, None)
+    assert out == {"startDisabled": True, "stop": "inline-block"}
