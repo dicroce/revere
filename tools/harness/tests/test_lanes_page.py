@@ -138,7 +138,7 @@ def test_a_removal_clears_a_pending_recovery_and_any_fault_still_on():
 
 def _merge(segments, minimum):
     html = PAGE.read_text()
-    func = re.search(r"function mergeSegments\(.*?\n\}\n", html, re.S).group(0)
+    func = re.search(r"const LANE_SEVERITY = \{.*?\};\n", html, re.S).group(0) + re.search(r"function mergeSegments\(.*?\n\}\n", html, re.S).group(0)
     script = f"{func}\nconsole.log(JSON.stringify(mergeSegments({json.dumps(segments)}, {minimum})));"
     return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True).stdout)
 
@@ -148,15 +148,17 @@ def _seg(a, b, state):
 
 
 @needs_node
-def test_neighbours_in_the_same_state_are_one_bar_and_a_blip_is_folded_into_the_bar_before():
-    merged = _merge([_seg(0, 10, "up"), _seg(10, 10.2, "lost"), _seg(10.2, 20, "up"), _seg(20, 30, "down")], 0.5)
+def test_neighbours_in_the_same_state_are_one_bar():
+    merged = _merge([_seg(0, 10, "up"), _seg(10, 20, "up"), _seg(20, 30, "down")], 0.5)
     assert merged == [_seg(0, 20, "up"), _seg(20, 30, "down")]
 
 
 @needs_node
 def test_a_flapping_camera_over_a_long_run_is_a_few_rectangles():
     segments = [_seg(i, i + 1, "up" if i % 2 == 0 else "lost") for i in range(0, 3600)]
-    assert len(_merge(segments, 5)) < 20  # 3600 one-second flaps, each far under a pixel at that scale
+    merged = _merge(segments, 5)
+    assert len(merged) <= 3600 / 5 + 1 and len(merged) < 3600 / 2  # one bar per pixel at most, not one per flap
+    assert all(m["state"] == "lost" for m in merged)  # each pixel holds a loss, so it shows the loss
 
 
 @needs_node
@@ -178,4 +180,100 @@ def test_the_lanes_are_drawn_on_a_timer_and_once_more_when_the_run_ends():
     handler = html[html.index("src.onmessage"):html.index("// The stream is over")]
     assert "renderLanes(lanesBox, laneEvents)" not in handler and "scheduleLanes()" in handler
     finish = html[html.index("function finish()"):html.index("loadPastRuns();", html.index("function finish()"))]
-    assert "drawLanesNow()" in finish
+    assert "laneDraws.flush()" in finish
+
+
+@needs_node
+def test_a_five_second_loss_in_an_hour_still_shows_as_a_red_pixel_not_green():
+    merged = _merge([_seg(0, 1000, "up"), _seg(1000, 1005, "lost"), _seg(1005, 3600, "up")], 3600 / 540)
+    assert [m["state"] for m in merged] == ["up", "lost", "up"]
+    lost = merged[1]
+    assert lost["from"] == 1000 and lost["to"] - lost["from"] >= 3600 / 540 - 1e-9  # at least a pixel wide
+    assert merged[2]["from"] >= lost["to"] - 1e-9
+
+
+@needs_node
+def test_the_most_serious_state_wins_when_stretches_are_gathered():
+    # red over starting over grey over green, inside one pixel
+    for states, winner in ((["up", "down"], "down"), (["down", "starting", "up"], "starting"),
+                           (["up", "starting", "lost", "down"], "lost"), (["up", "up"], "up")):
+        segments = [_seg(i * 0.1, (i + 1) * 0.1, st) for i, st in enumerate(states)]
+        merged = _merge(segments, 1)
+        assert len(merged) == 1 and merged[0]["state"] == winner
+
+
+def _scheduler(events):
+    """Drive makeLaneScheduler() with a fake clock: events is a list of 'schedule' / 'fire' / 'flush' steps."""
+    html = PAGE.read_text()
+    func = re.search(r"function makeLaneScheduler\(.*?\n\}\n", html, re.S).group(0)
+    script = f"""{func}
+let draws = 0, pending = null, nextId = 1, sets = 0, cleared = 0;
+const timers = {{ set: (f, ms) => {{ sets++; pending = f; return nextId++; }}, clear: id => {{ cleared++; pending = null; }} }};
+const sched = makeLaneScheduler(() => {{ draws++; }}, 500, timers);
+for(const step of {json.dumps(events)}) {{
+  if(step === 'schedule') sched.schedule();
+  else if(step === 'fire') {{ if(pending) {{ const f = pending; pending = null; f(); }} }}
+  else if(step === 'flush') sched.flush();
+}}
+console.log(JSON.stringify({{ draws, sets, cleared }}));
+"""
+    return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True).stdout)
+
+
+@needs_node
+def test_many_events_within_the_delay_make_one_draw():
+    assert _scheduler(["schedule"] * 50 + ["fire"]) == {"draws": 1, "sets": 1, "cleared": 0}
+
+
+@needs_node
+def test_events_after_a_draw_schedule_the_next_one():
+    assert _scheduler(["schedule", "fire", "schedule", "schedule", "fire"]) == {"draws": 2, "sets": 2, "cleared": 0}
+
+
+@needs_node
+def test_the_end_of_the_run_draws_the_last_picture_and_drops_the_pending_timer():
+    assert _scheduler(["schedule", "schedule", "flush", "fire"]) == {"draws": 1, "sets": 1, "cleared": 1}
+    assert _scheduler(["flush"])["draws"] == 1  # nothing pending: it still draws once
+
+
+def _render(segments_by_camera):
+    """Run renderLanes() under node with a tiny DOM stub; returns the paths it made, per camera."""
+    html = PAGE.read_text()
+    consts = "".join(m.group(0) for m in re.finditer(r"const (?:FAULT_CAUSE|FAULT_WORDS|LANE_SEVERITY|LANE_COLORS) = \{.*?\};\n", html, re.S))
+    funcs = "\n".join(re.search(rf"function {n}\(.*?\n\}}\n", html, re.S).group(0) for n in ("buildLanes", "mergeSegments", "renderLanes"))
+    script = f"""{consts}
+{funcs}
+const made = [];
+const node = tag => ({{ tag, attrs: {{}}, kids: [], style: {{}}, setAttribute(k, v) {{ this.attrs[k] = v; }}, appendChild(k) {{ this.kids.push(k); return k; }} }});
+const document = {{ createElementNS: (ns, tag) => node(tag) }};
+const el = (tag, cls, text) => ({{ tag, cls, text, kids: [], attrs: {{}}, appendChild(k) {{ this.kids.push(k); return k; }} }});
+const box = node('div'); box.innerHTML = '';
+const events = {json.dumps(segments_by_camera)};
+renderLanes(box, events);
+const svg = box.kids[0];
+console.log(JSON.stringify(svg.kids.filter(k => k.tag === 'path').map(k => ({{ fill: k.attrs.fill, d: k.attrs.d }}))));
+"""
+    return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True).stdout)
+
+
+@needs_node
+def test_rendering_merges_a_flapping_camera_into_one_path_per_state():
+    events = [{"type": "run_started", "t": 0}]
+    for i in range(1, 3600, 2):
+        events.append({"type": "streams", "t": i, "cameras": {"cam001": {"receiving": i % 4 == 1, "failed": False}}})
+    events.append({"type": "tick", "t": 3600})
+    paths = _render(events)
+    assert len(paths) <= 2  # green and red, however many flaps there were
+    assert sum(p["d"].count("M") for p in paths) <= 600  # a pixel column at most, not one rectangle per flap (1800)
+    assert any(p["d"].count("M") > 1 for p in paths)       # and they share one path
+
+
+@needs_node
+def test_rendering_keeps_a_short_outage_visible_in_a_long_run():
+    events = [{"type": "run_started", "t": 0}, {"type": "streams", "t": 1, "cameras": {"cam001": {"receiving": True, "failed": False}}},
+              {"type": "streams", "t": 1000, "cameras": {"cam001": {"receiving": False, "failed": False}}},
+              {"type": "streams", "t": 1005, "cameras": {"cam001": {"receiving": True, "failed": False}}}, {"type": "tick", "t": 3600}]
+    red = [p for p in _render(events) if p["fill"] == "var(--err)"]
+    assert len(red) == 1 and red[0]["d"].count("M") == 1
+    width = float(red[0]["d"].split("h")[1].split("v")[0])
+    assert width >= 1

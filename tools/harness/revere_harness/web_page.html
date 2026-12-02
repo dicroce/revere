@@ -347,16 +347,46 @@ function buildLanes(events) {
   return { cams, ticker, tEnd, recorderFrom };
 }
 
-// Drawing: neighbours of the same state are one bar, and a stretch too short to see (under minSeconds) is folded
-// into the bar before it, so a flapping camera over a long run is a few rectangles, not thousands.
+// Drawing: one bar per stretch of the same state, and stretches too short to see (under minSeconds, one pixel)
+// are gathered into a single pixel-wide bar that keeps the most serious state among them, so a short outage in a
+// long run is still a red pixel rather than vanishing into the green around it.
+const LANE_SEVERITY = { removed: -2, unknown: -1, up: 0, down: 1, starting: 2, lost: 3 };
 function mergeSegments(segments, minSeconds) {
   const out = [];
-  segments.forEach(seg => {
+  let pending = null;
+  const severity = state => (state in LANE_SEVERITY ? LANE_SEVERITY[state] : -1);
+  const append = seg => {
     const last = out[out.length - 1];
-    if(last && (last.state === seg.state || seg.to - seg.from < minSeconds)) last.to = seg.to;
-    else out.push({ from: seg.from, to: seg.to, state: seg.state });
+    if(last && last.state === seg.state) { last.to = Math.max(last.to, seg.to); return; }
+    out.push({ from: last ? Math.max(seg.from, Math.min(last.to, seg.to)) : seg.from, to: seg.to, state: seg.state });
+  };
+  const flush = () => {
+    if(!pending) return;
+    append({ from: pending.from, to: Math.max(pending.to, pending.from + minSeconds), state: pending.state });
+    pending = null;
+  };
+  segments.forEach(seg => {
+    if(seg.to - seg.from >= minSeconds) { flush(); append(seg); return; }
+    if(!pending) pending = { from: seg.from, to: seg.to, state: seg.state };
+    else {
+      pending.to = seg.to;
+      if(severity(seg.state) > severity(pending.state)) pending.state = seg.state;
+    }
+    if(pending.to - pending.from >= minSeconds) flush();
   });
+  flush();
   return out;
+}
+
+// Redraws are coalesced: however fast events arrive, at most one draw per `delay`, and flush() draws the last
+// picture at the end. `timers` lets a test drive the clock.
+function makeLaneScheduler(draw, delay, timers) {
+  const t = timers || { set: (f, ms) => setTimeout(f, ms), clear: id => clearTimeout(id) };
+  let timer = null;
+  return {
+    schedule() { if(timer === null) timer = t.set(() => { timer = null; draw(); }, delay); },
+    flush() { if(timer !== null) { t.clear(timer); timer = null; } draw(); },
+  };
 }
 
 const LANE_COLORS = { up: 'var(--ok)', down: '#888', lost: 'var(--err)', starting: '#9ab', unknown: 'transparent' };
@@ -384,10 +414,17 @@ function renderLanes(box, events) {
   names.forEach((name, i) => {
     const c = model.cams[name], y = top + rowH * (i + 1);
     add('text', { x: 2, y: y + 12, 'font-size': 10, fill: 'currentColor' }, name);
+    // One path per state per lane, however many stretches there are.
+    const paths = {};
     mergeSegments(c.segments, span / (W - left - right)).forEach(seg => {
       if(seg.state === 'unknown' || seg.state === 'removed') return;
-      add('rect', { x: x(seg.from), y: y + 3, width: Math.max(1, x(seg.to) - x(seg.from)), height: rowH - 8, fill: LANE_COLORS[seg.state] }).appendChild(
-        Object.assign(document.createElementNS('http://www.w3.org/2000/svg', 'title'), { textContent: `${name}: ${{ up: 'receiving', down: 'cut off by the harness', lost: 'not receiving', starting: 'starting' }[seg.state]}, ${seg.from.toFixed(0)} to ${seg.to.toFixed(0)} s` }));
+      const x0 = x(seg.from), w = Math.max(1, x(seg.to) - x0);
+      paths[seg.state] = (paths[seg.state] || '') + `M${x0.toFixed(1)} ${y + 3}h${w.toFixed(1)}v${rowH - 8}h-${w.toFixed(1)}z`;
+    });
+    Object.entries(paths).forEach(([state, d]) => {
+      const path = add('path', { d, fill: LANE_COLORS[state] });
+      path.appendChild(Object.assign(document.createElementNS('http://www.w3.org/2000/svg', 'title'),
+        { textContent: `${name}: ${{ up: 'receiving', down: 'cut off by the harness', lost: 'not receiving', starting: 'starting' }[state]}` }));
     });
     c.recoveries.forEach(r => {
       add('line', { x1: x(r.at), x2: x(r.at), y1: y + 1, y2: y + rowH - 3, stroke: 'currentColor', 'stroke-width': 1.5 });
@@ -459,11 +496,10 @@ function connectEvents(id) {
   const lanesBox = el('div', 'lanes-box'); // Lanes: cameras and recorder over time (only when the run has any)
   lanesBox.style.display = 'none';
   const laneEvents = [];
-  let laneTick = null, laneRecorderSeen = false, laneTimer = null;
-  // Draw at most twice a second however fast the events come (a replayed run arrives all at once); the last
-  // draw happens when the run ends.
-  const scheduleLanes = () => { if(laneTimer === null) laneTimer = setTimeout(drawLanesNow, 500); };
-  const drawLanesNow = () => { laneTimer = null; renderLanes(lanesBox, laneEvents); };
+  let laneTick = null, laneRecorderSeen = false;
+  // At most twice a second however fast the events come (a replayed run arrives all at once), and once more at the end.
+  const laneDraws = makeLaneScheduler(() => renderLanes(lanesBox, laneEvents), 500);
+  const scheduleLanes = () => laneDraws.schedule();
   const stepsCont = el('div', 'steps-list'); // Container for steps
   const resCont = el('div', 'summary'); // Resource tiles container
   const summaryLine = el('div', 'summary'); // Summary line
@@ -582,8 +618,7 @@ function connectEvents(id) {
     if(done) return;
     done = true;
     src.close();
-    if(laneTimer !== null) clearTimeout(laneTimer);
-    if(laneEvents.length) drawLanesNow();  // the last picture, whatever the timer had pending
+    if(laneEvents.length) laneDraws.flush();  // the last picture, whatever was pending
     if(!isFinished) document.getElementById('status').textContent = finalCounts ? `finished: ${finalCounts}` : 'finished';
     
     // Update Start/Stop buttons based on status
