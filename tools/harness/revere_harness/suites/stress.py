@@ -65,9 +65,9 @@ class _Rig:
                     self.cams.append(cam)
                 except Exception as exc:
                     failed.append(f"{spec.name}: {exc}")
-            if self.cams:
-                # One camera is enough to see what a fake costs; sampling all of them adds noise.
-                self.ctx.sampler.watch("camera", self.cams[0].pid)
+            for cam in self.cams:
+                # One card per fake camera, named as the camera is, so each one's cost shows on its own.
+                self.ctx.sampler.watch(cam.spec.name, cam.pid)
             self.run.check(not failed, f"{len(self.cams)} of {count} cameras started; failures: {failed[:5]}")
 
     def start_recorder(self, small_disk: bool = False) -> None:
@@ -207,7 +207,7 @@ def run(run: Run, ctx: object) -> None:
             net.setup_bridge()
         if run.results[-1].status != "passed":
             return
-        ctx.reporter.note(f"scenario {scenario}: {params}")
+        ctx.reporter.note(f"scenario {scenario}: " + ", ".join(f"{k} {v}" for k, v in params.items() if k != "scenario"))
 
         if scenario in ("many_cameras", "soak"):
             rig.start_cameras(params["cameras"])

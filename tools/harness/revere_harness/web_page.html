@@ -593,12 +593,17 @@ function openRun(id) {
 }
 
 // Status Pill Timer
+// Over only when the run said so or its stream was closed for good; a stream that is merely
+// (re)connecting is still a live run.
+function runIsOver(isFinished, readyState) {
+  return isFinished || readyState === 2;  // EventSource.CLOSED
+}
 function updateStatusTimer() {
   if(!currentRunId || !eventSource) return;
   const pill = document.getElementById('status');
   
   // Check if stream is still open (readyState 1) and no run_finished event yet
-  if(eventSource.readyState === EventSource.OPEN && !isFinished) {
+  if(!runIsOver(isFinished, eventSource.readyState)) {
     // Calculate elapsed time from events
     let m, s;
     if(runStartedTime) {

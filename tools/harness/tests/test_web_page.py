@@ -153,3 +153,57 @@ def test_a_run_saves_its_settings_first_and_the_page_reads_the_saved_record():
     assert 'out_dir / "settings.json"' in web_py
     html = PAGE.read_text()
     assert "file/settings.json" in html and "settings not recorded" in html
+
+
+def _node_page_functions(*names):
+    html = PAGE.read_text()
+    return "\n".join(re.search(rf"(?:async )?function {n}\(.*?\n\}}\n", html, re.S).group(0) for n in names)
+
+
+@needs_node
+def test_a_stream_that_is_only_reconnecting_is_still_a_live_run():
+    script = _node_page_functions("runIsOver") + """
+console.log(JSON.stringify([runIsOver(false, 0), runIsOver(false, 1), runIsOver(false, 2), runIsOver(true, 1)]));
+"""
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == [False, False, True, True]
+
+
+def _show_run_settings(files):
+    """Run showRunSettings() under node with a fetch that serves only the given run files."""
+    script = _node_page_functions("describeSettings", "showRunSettings") + f"""
+const files = {json.dumps(files)};
+const fetch = async url => {{
+  const name = url.split('/').pop();
+  return {{ json: async () => (name in files ? files[name] : {{ error: 'not found' }}) }};
+}};
+const el = (tag, cls, text) => ({{ cls, text }});
+let currentRunId = 'r1';
+const suiteCatalog = [{{ name: 'stress', title: 'Stress', params: [{{ name: 'minutes', label: 'Duration', type: 'float', unit: 'min' }}] }}];
+const box = {{ kids: [], innerHTML: 'x', appendChild(k) {{ this.kids.push(k.text); }} }};
+showRunSettings('r1', box).then(() => console.log(JSON.stringify(box.kids)));
+"""
+    return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+
+@needs_node
+def test_settings_come_from_the_saved_record_when_there_is_one():
+    saved = {"suite": "stress", "keep": False, "params": {"minutes": 3}}
+    assert _show_run_settings({"settings.json": saved}) == ["Stress", "Duration: 3 min", "Files not kept"]
+
+
+@needs_node
+def test_an_older_run_falls_back_to_its_reports_copy_of_the_settings():
+    results = {"meta": {"suite": "stress", "keep": True, "params": {"minutes": 5}}}
+    assert _show_run_settings({"results.json": results}) == ["Stress", "Duration: 5 min", "Keep files"]
+
+
+@needs_node
+def test_a_run_with_no_record_at_all_says_settings_not_recorded():
+    assert _show_run_settings({}) == ["settings not recorded"]
+
+
+def test_the_stress_run_notes_its_settings_in_words_and_shows_a_card_per_camera():
+    text = (PAGE.parent / "suites" / "stress.py").read_text()
+    assert 'note(f"scenario {scenario}: {params}")' not in text
+    assert 'watch("camera"' not in text and "watch(cam.spec.name" in text
