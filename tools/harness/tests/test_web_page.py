@@ -244,3 +244,9 @@ def test_the_page_shows_a_heading_for_each_part_and_leads_with_the_full_check():
     assert "ev.type === 'part_started'" in html and "ev.type === 'part_finished'" in html
     assert "(b.name === 'full') - (a.name === 'full')" in html
     assert "p.type === 'multi'" in html
+
+
+def test_the_styles_the_full_check_relies_on_exist():
+    html = PAGE.read_text()
+    for rule in (".multi {", ".multi label {", ".part-row {", ".card.full-check {"):
+        assert rule in html
