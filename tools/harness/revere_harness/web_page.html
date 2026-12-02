@@ -51,6 +51,7 @@ input[type="number"] { width: 5.5rem; }
 .release-box .dim { color: var(--dim); font-size: 0.85rem; }
 .release-box .tag-row { margin: 0.4rem 0; display: flex; gap: 0.5rem; align-items: center; }
 .tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 24ch; width: 24ch; text-align: center; font-variant-numeric: tabular-nums; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
+.tile .busiest { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile .label { font-size: 0.75rem; color: var(--dim); margin-bottom: 2px; }
 .sparkline { width: 120px; height: 28px; display: block; margin-top: 4px; }
 .tile .peak-line { font-size: 0.7rem; color: var(--dim); }
@@ -852,8 +853,10 @@ function drawSparkline(svg, history, floor, top) {
 
 // One decimal always, so the digits of a number that changes every second don't move.
 function oneDecimal(n) {
+  // A reading that's missing is a dash, not a zero.
+  if(n === null || n === undefined || n === '') return '\u2014';
   const x = Number(n);
-  return Number.isFinite(x) ? x.toFixed(1) : String(n);
+  return Number.isFinite(x) ? x.toFixed(1) : '\u2014';
 }
 
 function renderResourceTile(sample, container) {
@@ -892,7 +895,7 @@ function renderResourceTile(sample, container) {
     tile.appendChild(cpu);
     tile.appendChild(mem);
     tile.appendChild(thr);
-    tile.appendChild(el('span', 'busiest-line', ''));
+    tile.appendChild(el('span', 'busiest', ''));
     tile.appendChild(el('span', 'peak-line', ''));
     tile.appendChild(el('span', 'peak-line', ''));
   } else {
@@ -901,7 +904,7 @@ function renderResourceTile(sample, container) {
     if(vals.length > 3) vals[3].textContent = `Threads ${sample.threads}`;
   }
   const lines = tile.querySelectorAll('span');
-  if(sample.busiest) lines[4].textContent = `Busiest ${sample.busiest} ${oneDecimal(sample.busiest_cpu)} %`;
+  if(sample.busiest) { lines[4].textContent = `Busiest ${sample.busiest} ${oneDecimal(sample.busiest_cpu)} %`; lines[4].title = lines[4].textContent; }
   const ext = extremesText(tile);
   lines[5].textContent = ext.cpu;
   lines[6].textContent = ext.mem;

@@ -300,9 +300,9 @@ def test_resource_numbers_have_one_decimal_so_digits_stay_put():
     html = PAGE.read_text()
     match = re.search(r"function oneDecimal\(.*?\n\}\n", html, re.S)
     assert match, "oneDecimal() is missing from the page"
-    script = match.group(0) + "\nconsole.log(JSON.stringify([5, 5.04, 1600, 99999.94, '7.25', null].map(oneDecimal)));"
+    script = match.group(0) + "\nconsole.log(JSON.stringify([5, 5.04, 1600, 99999.94, '7.25', null, undefined, '', 'x'].map(oneDecimal)));"
     out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
-    assert json.loads(out) == ["5.0", "5.0", "1600.0", "99999.9", "7.3", "0.0"]
+    assert json.loads(out) == ["5.0", "5.0", "1600.0", "99999.9", "7.3", "\u2014", "\u2014", "\u2014", "\u2014"]
 
 
 def test_resource_tiles_have_one_fixed_width_with_tabular_digits():
@@ -313,3 +313,10 @@ def test_resource_tiles_have_one_fixed_width_with_tabular_digits():
     # Every number a tile shows goes through oneDecimal().
     for field in ("cpu_percent", "rss_mb", "busiest_cpu"):
         assert f"oneDecimal(sample.{field})" in html
+
+
+def test_a_long_busiest_camera_name_stays_on_one_line_with_an_ellipsis():
+    html = PAGE.read_text()
+    rule = re.search(r"^\.tile \.busiest \{([^}]*)\}", html, re.M).group(1)
+    assert "white-space: nowrap" in rule and "text-overflow: ellipsis" in rule and "overflow: hidden" in rule
+    assert "el('span', 'busiest', '')" in html
