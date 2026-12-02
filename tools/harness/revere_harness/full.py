@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
+import platform
 import subprocess
 import sys
 import threading
@@ -99,8 +101,25 @@ def _label(out_dir: pathlib.Path, revere_dir: pathlib.Path) -> tuple[str, dict]:
 
 def _recorder_numbers(results: dict | None) -> dict:
     stats = ((results or {}).get("resources") or {}).get("recorder") or {}
-    keep = {"cpu_max": "cpu_percent_max", "rss_max_mb": "rss_mb_max", "rss_last_mb": "rss_mb_last", "threads_max": "threads_max"}
+    keep = {"cpu_max": "cpu_percent_max", "rss_max_mb": "rss_mb_max", "rss_last_mb": "rss_mb_last", "threads_max": "threads_max",
+            "fds_max": "fds_max"}
     return {k: stats[v] for k, v in keep.items() if v in stats}
+
+
+def history_dir() -> pathlib.Path:
+    """Where finished full checks are kept, outside any worktree so they survive harness restarts."""
+    override = os.environ.get("REVERE_HARNESS_HISTORY")
+    return pathlib.Path(override) if override else pathlib.Path.home() / ".local" / "share" / "revere-harness"
+
+
+def host_info() -> dict:
+    """The machine a check ran on. Two runs compare only when cores and memory match (the host class)."""
+    try:
+        mem_gb = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30)
+    except (ValueError, OSError):
+        mem_gb = 0
+    return {"name": platform.node(), "cores": os.cpu_count() or 0, "memory_gb": mem_gb, "kernel": platform.release(),
+            "class": f"{os.cpu_count() or 0} cores, {mem_gb} GB"}
 
 
 def run_full(revere_dir: pathlib.Path, out_dir: pathlib.Path, params: dict, keep: bool, console: Console | None = None) -> int:
@@ -118,7 +137,7 @@ def run_full(revere_dir: pathlib.Path, out_dir: pathlib.Path, params: dict, keep
 
     try:
         for index, part in enumerate(parts, 1):
-            summary = {"name": part["name"], "title": part["title"], "suite": part["suite"], "status": "skipped",
+            summary = {"name": part["name"], "steps": [], "title": part["title"], "suite": part["suite"], "status": "skipped",
                        "passed": 0, "failed": 0, "skipped": 0, "seconds": 0.0, "metrics": {}, "recorder": {}}
             summaries.append(summary)
             if interrupted:
@@ -150,6 +169,7 @@ def run_full(revere_dir: pathlib.Path, out_dir: pathlib.Path, params: dict, keep
                            recorder=_recorder_numbers(data), exit_code=code)
             if data:
                 for step in data.get("steps", []):
+                    summary["steps"].append({"name": step["name"], "status": step["status"], "seconds": float(step.get("seconds", 0))})
                     results.append(StepResult("full", f"{part['title']}: {step['name']}", step["status"],
                                               float(step.get("seconds", 0)), step.get("detail", "")))
                 counts = data.get("summary", {})
@@ -172,13 +192,24 @@ def run_full(revere_dir: pathlib.Path, out_dir: pathlib.Path, params: dict, keep
             meta["suite_error"] = "interrupted"
         report_path = write_reports(out_dir, "full", results, meta, resources)
         failed = sum(1 for r in results if r.status == "failed")
-        complete = not interrupted and len(parts) == len(catalog.FULL_PARTS)
-        (out_dir / "release.json").write_text(json.dumps({
-            "label": label, "version": version, "started": started_at, "finished": time.time(),
-            "complete": complete, "interrupted": interrupted, "parts": summaries,
+        complete = not interrupted and {p["name"] for p in catalog.FULL_PARTS if p["default"]} <= set(wanted)
+        record = {
+            "id": out_dir.name, "folder": str(out_dir), "label": label, "version": version, "started": started_at,
+            "finished": time.time(), "complete": complete, "interrupted": interrupted, "host": host_info(),
+            "pre_release": bool(params.get("pre_release")), "release_name": params.get("release_name", ""),
+            "params": params, "parts": summaries,
             "passed": sum(1 for r in results if r.status == "passed"), "failed": failed,
             "skipped": sum(1 for r in results if r.status == "skipped"),
-        }, indent=2))
+        }
+        (out_dir / "release.json").write_text(json.dumps(record, indent=2))
+        if not interrupted:
+            try:
+                # Append-only, one line per finished check, with everything a comparison needs: the run folder may go.
+                history_dir().mkdir(parents=True, exist_ok=True)
+                with open(history_dir() / "runs.jsonl", "a") as f:
+                    f.write(json.dumps(record) + "\n")
+            except OSError as exc:
+                reporter.note(f"could not save to the release history: {exc}")
         reporter.run_finished(results, report_path)
         reporter.close()
     if interrupted:

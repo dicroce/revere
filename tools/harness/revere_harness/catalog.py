@@ -119,36 +119,47 @@ SUITES.append({
 })
 
 
-# What a full check runs, in order: each part is a suite (with fixed parameters) and about how long it takes.
+# What a full check offers, in order: each part is a suite (with fixed parameters) and about how long it takes. The
+# ones marked "default" are what the Full check ticks; smoke is covered by the others, and the soak and the full disk
+# are opt-in (a soak is long by nature).
 FULL_PARTS: list[dict] = [
-    {"name": "smoke", "suite": "smoke", "params": {}, "title": "Smoke", "minutes": 0.2,
+    {"name": "smoke", "suite": "smoke", "params": {}, "title": "Smoke", "minutes": 0.2, "default": False,
      "help": "A headless recorder starts, answers and stops."},
-    {"name": "cameras", "suite": "cameras", "params": {}, "title": "Fake cameras", "minutes": 1.5,
+    {"name": "cameras", "suite": "cameras", "params": {}, "title": "Fake cameras", "minutes": 1.5, "default": True,
      "help": "The fake cameras and every fault control work."},
-    {"name": "discovery", "suite": "discovery", "params": {}, "title": "Discovery", "minutes": 0.5,
+    {"name": "discovery", "suite": "discovery", "params": {}, "title": "Discovery", "minutes": 0.5, "default": True,
      "help": "The recorder finds every fake camera."},
-    {"name": "recording", "suite": "recording", "params": {}, "title": "Recording", "minutes": 6,
+    {"name": "recording", "suite": "recording", "params": {}, "title": "Recording", "minutes": 6, "default": True,
      "help": "Recordings grow and stay continuous, each drop shows as a gap, motion is detected."},
-    {"name": "many_cameras", "suite": "stress", "params": {"scenario": "many_cameras"}, "title": "Load: many cameras", "minutes": 6,
+    {"name": "many_cameras", "suite": "stress", "params": {"scenario": "many_cameras"}, "title": "Load: many cameras", "minutes": 6, "default": True,
      "help": "Eight cameras at once for a few minutes."},
-    {"name": "reconnect_storm", "suite": "stress", "params": {"scenario": "reconnect_storm"}, "title": "Load: reconnect storm", "minutes": 8,
+    {"name": "reconnect_storm", "suite": "stress", "params": {"scenario": "reconnect_storm"}, "title": "Load: reconnect storm", "minutes": 7, "default": True,
      "help": "Every camera dropped together, over and over, and timed coming back."},
-    {"name": "api_hammer", "suite": "stress", "params": {"scenario": "api_hammer"}, "title": "Load: API hammer", "minutes": 4,
+    {"name": "add_remove", "suite": "stress", "params": {"scenario": "add_remove"}, "title": "Load: add and remove", "minutes": 5, "default": True,
+     "help": "Cameras added and removed rapidly while the recorder runs."},
+    {"name": "api_hammer", "suite": "stress", "params": {"scenario": "api_hammer"}, "title": "Load: API hammer", "minutes": 4, "default": True,
      "help": "A flood of requests from parallel clients."},
-    {"name": "soak", "suite": "stress", "params": {"scenario": "soak"}, "title": "Load: short soak", "minutes": 7,
+    {"name": "soak", "suite": "stress", "params": {"scenario": "soak"}, "title": "Load: short soak", "minutes": 7, "default": False,
      "help": "Eight cameras for a few minutes, watching memory, threads and file descriptors."},
+    {"name": "disk_full", "suite": "stress", "params": {"scenario": "disk_full"}, "title": "Load: full disk", "minutes": 3, "default": False,
+     "help": "Cameras added until a small test disk is full."},
 ]
 
 SUITES.append({
     "name": "full",
     "title": "Full check",
-    "description": "Every functional suite and a load pass, one after the other, saved as a release run. About 35 minutes with everything ticked.",
+    "description": "The functional suites and a load pass, one after the other, saved to the release history. About 30 minutes as ticked.",
     "params": [
-        {"name": "parts", "label": "Checks", "type": "multi", "default": ",".join(p["name"] for p in FULL_PARTS),
+        {"name": "parts", "label": "Checks", "type": "multi", "default": ",".join(p["name"] for p in FULL_PARTS if p["default"]),
          "choices": [p["name"] for p in FULL_PARTS],
          "labels": {p["name"]: p["title"] for p in FULL_PARTS},
-         "choice_help": {p["name"]: f"{p['help']} About {p['minutes']:g} min." for p in FULL_PARTS},
-         "help": "Untick a check to leave it out. A release run with every check ticked is compared with the one before it."},
+         "choice_help": {p["name"]: p["help"] for p in FULL_PARTS},
+         "minutes": {p["name"]: p["minutes"] for p in FULL_PARTS},
+         "help": "Untick a check to leave it out."},
+        {"name": "pre_release", "label": "Pre-release run", "type": "bool", "default": False,
+         "help": "Later runs are compared with the last pre-release run on this kind of machine."},
+        {"name": "release_name", "label": "Release name", "type": "text", "default": "",
+         "help": "Optional, for example 0.0.32-rc1."},
     ],
 })
 
@@ -197,6 +208,10 @@ def names() -> list[str]:
 def _convert_value(raw: Any, param_def: dict) -> Any:
     """Convert a raw value (usually str) to the type specified in param_def."""
     ptype = param_def["type"]
+
+    if ptype == "text":
+        # Free text; empty is fine.
+        return "" if raw is None else str(raw).strip()[:80]
 
     if raw is None or raw == "":
         raise ValueError(f"Parameter '{param_def['name']}' is required")

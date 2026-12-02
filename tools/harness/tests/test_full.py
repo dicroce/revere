@@ -9,9 +9,17 @@ from revere_harness import catalog, full
 def test_the_full_check_lists_every_part_and_defaults_to_all_of_them():
     suite = catalog.get("full")
     names = [p["name"] for p in catalog.FULL_PARTS]
-    assert names == ["smoke", "cameras", "discovery", "recording", "many_cameras", "reconnect_storm", "api_hammer", "soak"]
-    assert catalog.validate("full", {})["parts"] == ",".join(names)
+    assert names == ["smoke", "cameras", "discovery", "recording", "many_cameras", "reconnect_storm", "add_remove", "api_hammer",
+                     "soak", "disk_full"]
+    # Smoke is covered by the others; the soak and the full disk are opt-in.
+    assert catalog.validate("full", {})["parts"] == "cameras,discovery,recording,many_cameras,reconnect_storm,add_remove,api_hammer"
     assert suite["params"][0]["choices"] == names
+
+
+def test_a_release_can_be_tagged_when_it_starts():
+    got = catalog.validate("full", {"pre_release": "true", "release_name": "  0.0.32-rc1 "})
+    assert got["pre_release"] is True and got["release_name"] == "0.0.32-rc1"
+    assert catalog.validate("full", {})["release_name"] == ""
 
 
 def test_parts_are_checked_and_put_in_the_declared_order():
@@ -63,7 +71,7 @@ class _FakePart:
             "resources": {"recorder": {"cpu_percent_max": 250.0, "rss_mb_max": 900.0, "rss_mb_last": 880.0, "threads_max": 120,
                                        "samples": 3, "rss_mb_first": 100.0, "threads_max_": 1, "fds_max": 5}},
         }))
-        if suite == "smoke":
+        if not outcome.get("__noversion__"):
             (self.folder / "version.json").write_text(json.dumps({"version": "0.1.2", "build_number": 7, "git_revision": "abc1234"}))
 
     def wait(self):
@@ -72,6 +80,7 @@ class _FakePart:
 
 def _run(tmp_path, monkeypatch, parts, outcome=None):
     outcome = outcome or {}
+    monkeypatch.setenv("REVERE_HARNESS_HISTORY", str(tmp_path / "history"))
     monkeypatch.setattr(full.subprocess, "Popen", lambda command, **kw: _FakePart(command, outcome))
     out = tmp_path / "run"
     code = full.run_full(tmp_path, out, {"parts": parts}, False)
@@ -79,18 +88,18 @@ def _run(tmp_path, monkeypatch, parts, outcome=None):
 
 
 def test_a_full_check_runs_each_part_and_writes_the_release_summary(tmp_path, monkeypatch):
-    code, out = _run(tmp_path, monkeypatch, ",".join(p["name"] for p in catalog.FULL_PARTS))
+    code, out = _run(tmp_path, monkeypatch, ",".join(p["name"] for p in catalog.FULL_PARTS if p["default"]))
     assert code == 0
     release = json.loads((out / "release.json").read_text())
     assert release["label"] == "0.1.2 build 7 (abc1234)"
     assert release["complete"] is True and release["failed"] == 0
-    assert [p["name"] for p in release["parts"]] == [p["name"] for p in catalog.FULL_PARTS]
+    assert [p["name"] for p in release["parts"]] == [p["name"] for p in catalog.FULL_PARTS if p["default"]]
     storm = next(p for p in release["parts"] if p["name"] == "reconnect_storm")
     assert storm["metrics"] == {"reconnect_slowest_s": 12.0}
-    assert storm["recorder"] == {"cpu_max": 250.0, "rss_max_mb": 900.0, "rss_last_mb": 880.0, "threads_max": 120}
+    assert storm["recorder"] == {"cpu_max": 250.0, "rss_max_mb": 900.0, "rss_last_mb": 880.0, "threads_max": 120, "fds_max": 5}
     assert storm["status"] == "passed" and storm["folder"].endswith("reconnect_storm")
     results = json.loads((out / "results.json").read_text())
-    assert results["suite"] == "full" and results["summary"]["passed"] == 8
+    assert results["suite"] == "full" and results["summary"]["passed"] == 7
     assert "Load: reconnect storm: a step" in [s["name"] for s in results["steps"]]
 
 
@@ -118,5 +127,31 @@ def test_a_failing_or_crashed_part_fails_the_check_but_the_rest_still_run(tmp_pa
 
 def test_without_a_smoke_part_the_build_is_named_from_its_binary(tmp_path, monkeypatch):
     (tmp_path / "revere").write_bytes(b"binary")
-    _, out = _run(tmp_path, monkeypatch, "cameras")
+    _, out = _run(tmp_path, monkeypatch, "cameras", {"__noversion__": True})
     assert json.loads((out / "release.json").read_text())["label"].startswith("binary ")
+
+
+def test_a_finished_check_is_appended_to_the_history_with_what_a_comparison_needs(tmp_path, monkeypatch):
+    _run(tmp_path, monkeypatch, "cameras")
+    lines = (tmp_path / "history" / "runs.jsonl").read_text().splitlines()
+    record = json.loads(lines[0])
+    assert record["id"] == "run" and record["pre_release"] is False and record["host"]["cores"] >= 1
+    assert record["parts"][0]["steps"] == [{"name": "a step", "status": "passed", "seconds": 1.0}]
+
+
+def test_a_stopped_check_is_not_kept_in_the_history(tmp_path, monkeypatch):
+    monkeypatch.setenv("REVERE_HARNESS_HISTORY", str(tmp_path / "history"))
+
+    class _Stopped(_FakePart):
+        interrupted = False
+
+        def wait(self):
+            if not self.interrupted:
+                self.interrupted = True
+                raise KeyboardInterrupt
+            return 130
+
+    monkeypatch.setattr(full.subprocess, "Popen", lambda command, **kw: _Stopped(command, {}))
+    code = full.run_full(tmp_path, tmp_path / "run", {"parts": "cameras,discovery"}, False)
+    assert code == 130
+    assert not (tmp_path / "history" / "runs.jsonl").exists()
