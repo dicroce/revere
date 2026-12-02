@@ -493,11 +493,11 @@ async function loadPastRuns() {
 function openRun(id) {
   currentRunId = id;
   location.hash = `run=${id}`;
-  // A finished run opened from the list or a link leaves Start available.
-  runLive = false;
-  updateButtons();
+  // Start follows whether any run is live, not the one opened: a finished run opened while another is
+  // going keeps Start disabled, and with nothing going it is available. runLive is left alone until
+  // the status answers, so two quick opens cannot undo each other.
   api('/api/status').then(s => {
-    runLive = !!(s.running && s.run && s.run.id === id);
+    runLive = !!s.running;
     updateButtons();
   }).catch(() => {});
   connectEvents(id);

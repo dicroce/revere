@@ -42,10 +42,42 @@ def test_choosing_a_suite_and_opening_a_finished_run_refresh_the_buttons():
     select = re.search(r"function selectSuite\(.*?\n\}\n", html, re.S).group(0)
     assert "updateButtons()" in select
     opened = re.search(r"function openRun\(.*?\n\}\n", html, re.S).group(0)
-    assert "runLive = false" in opened and "btn-start').disabled = true" not in opened
+    assert "runLive = !!s.running" in opened and "runLive = false" not in opened
 
 
 def test_run_controls_come_before_the_suite_list():
     html = PAGE.read_text()
     assert html.index('id="btn-start"') < html.index('id="suites"')
     assert html.index('id="keep"') < html.index('id="suites"')
+
+
+def _open_run(live_before, status):
+    """Run the page's own openRun() under node with a stub page; returns the buttons afterwards."""
+    html = PAGE.read_text()
+    funcs = "\n".join(re.search(rf"function {n}\(.*?\n\}}\n", html, re.S).group(0)
+                      for n in ("startStopState", "updateButtons", "openRun"))
+    script = f"""
+const els = {{}};
+const get = id => els[id] || (els[id] = {{ disabled: false, style: {{}} }});
+const document = {{ getElementById: get }};
+const location = {{ hash: '' }};
+let currentRunId = null, selectedSuite = {{ name: 'smoke' }}, runLive = {json.dumps(live_before)};
+const api = async () => ({json.dumps(status)});
+function connectEvents() {{}}
+{funcs}
+openRun('b');
+setTimeout(() => console.log(JSON.stringify({{ startDisabled: get('btn-start').disabled, stop: get('btn-stop').style.display }})), 20);
+"""
+    return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+
+@needs_node
+def test_opening_a_finished_run_while_another_is_live_keeps_start_disabled():
+    out = _open_run(True, {"running": True, "run": {"id": "a"}})
+    assert out == {"startDisabled": True, "stop": "inline-block"}
+
+
+@needs_node
+def test_opening_a_finished_run_with_nothing_live_leaves_start_enabled():
+    out = _open_run(False, {"running": False})
+    assert out == {"startDisabled": False, "stop": "none"}
