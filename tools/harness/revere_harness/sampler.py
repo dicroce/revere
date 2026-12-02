@@ -170,7 +170,8 @@ class Sampler:
             busiest = max(members, key=lambda r: r.get("cpu_percent") or 0.0)
             live.append({
                 "time": members[0]["time"],
-                "label": f"{group} ({len(members)})",
+                "label": group,  # the card's name stays put when the count changes
+                "count": len(members),
                 "cpu_percent": round(sum(r.get("cpu_percent") or 0.0 for r in members), 1),
                 "rss_mb": round(sum(r.get("rss_mb") or 0.0 for r in members), 1),
                 "threads": sum(r.get("threads") or 0 for r in members),

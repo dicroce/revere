@@ -473,6 +473,8 @@ function renderResourceTile(sample, container) {
   
   // Update values
   const vals = tile.querySelectorAll('span');
+  // A group's card keeps one name; its member count is shown beside it and may change.
+  if(sample.count !== undefined && sample.count !== null && vals.length > 0) vals[0].textContent = `${sample.label} (${sample.count})`;
   if(vals.length < 3) {
     const cpu = el('span', '', `CPU ${sample.cpu_percent} %`);
     const mem = el('span', '', `Memory ${sample.rss_mb} MB`);

@@ -24,8 +24,9 @@ def test_grouped_cameras_reach_the_live_view_as_one_combined_card(tmp_path):
     sampler.watch("recorder", 2)
     live = _tick_rows(sampler, [_row("recorder", 50.0, 900.0), _row("cam001", 2.0, 40.0),
                                 _row("cam002", 9.0, 41.0), _row("cam003", 4.0, 42.0)])
-    assert [r["label"] for r in live] == ["recorder", "Fake cameras (3)"]
+    assert [r["label"] for r in live] == ["recorder", "Fake cameras"]
     combined = live[1]
+    assert combined["count"] == 3
     assert combined["cpu_percent"] == 15.0 and combined["rss_mb"] == 123.0
     assert combined["busiest"] == "cam002" and combined["busiest_cpu"] == 9.0
 
@@ -86,3 +87,50 @@ def test_the_feed_reads_on_from_its_last_offset_not_the_whole_file_each_time():
     text = (pathlib_web := __import__("pathlib").Path(web.__file__)).read_text()
     feed = text[text.index("def _events"):text.index("def serve")]
     assert "events.seek(offset)" in feed and "read_text" not in feed
+
+
+def test_the_card_name_does_not_change_when_the_camera_count_does(tmp_path):
+    sampler = Sampler(tmp_path / "r.csv")
+    sampler.watch("cam001", 1, group="Fake cameras")
+    sampler.watch("cam002", 1, group="Fake cameras")
+    two = sampler._live_rows([_row("cam001", 1.0, 40.0), _row("cam002", 1.0, 40.0)])
+    one = sampler._live_rows([_row("cam001", 1.0, 40.0)])
+    assert two[0]["label"] == one[0]["label"] == "Fake cameras"
+    assert (two[0]["count"], one[0]["count"]) == (2, 1)
+
+
+def test_the_sampler_loop_sends_the_live_view_combined_rows(tmp_path):
+    import os
+    seen = []
+    sampler = Sampler(tmp_path / "r.csv", interval=0.05, on_sample=seen.append)
+    sampler.watch("cam001", os.getpid(), group="Fake cameras")
+    sampler.watch("cam002", os.getpid(), group="Fake cameras")
+    sampler.watch("recorder", os.getpid())
+    sampler.start()
+    time.sleep(0.4)
+    sampler.stop()
+    labels = {row["label"] for row in seen}
+    assert labels == {"recorder", "Fake cameras"}  # no per-camera rows reach the live view
+    csv_text = (tmp_path / "r.csv").read_text()
+    assert "cam001" in csv_text and "cam002" in csv_text
+
+
+def test_stress_watches_every_camera_in_the_fake_cameras_group(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from revere_harness.suites import stress
+
+    class FakeCam:
+        def __init__(self, spec, log_dir):
+            self.spec, self.pid = spec, 4000 + spec.index
+
+        def start(self):
+            pass
+
+    watched = []
+    monkeypatch.setattr(stress, "FakeCamera", FakeCam)
+    sampler = SimpleNamespace(watch=lambda label, pid, group=None: watched.append((label, pid, group)))
+    params = {"resolution": "640x360", "fps": 10, "bitrate_kbps": 800}
+    ctx = SimpleNamespace(params=params, out_dir=tmp_path, sampler=sampler)
+    run = SimpleNamespace(step=lambda name: __import__("contextlib").nullcontext(), check=lambda ok, msg: None)
+    stress._Rig(run, ctx).start_cameras(3)
+    assert watched == [("cam001", 4001, "Fake cameras"), ("cam002", 4002, "Fake cameras"), ("cam003", 4003, "Fake cameras")]
