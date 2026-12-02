@@ -13,7 +13,7 @@ needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is no
 def _lanes(events):
     """Run the page's own buildLanes() under node on a list of events."""
     html = PAGE.read_text()
-    words = re.search(r"const FAULT_WORDS = \{.*?\};\n", html, re.S).group(0)
+    words = "".join(m.group(0) for m in re.finditer(r"const FAULT_(?:CAUSE|WORDS) = \{.*?\};\n", html, re.S))
     func = re.search(r"function buildLanes\(.*?\n\}\n", html, re.S).group(0)
     script = f"{words}\n{func}\nconsole.log(JSON.stringify(buildLanes({json.dumps(events)})));"
     return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
@@ -88,7 +88,7 @@ def test_a_run_with_no_cameras_has_no_lanes():
 def test_the_page_draws_the_lanes_from_the_events_it_receives():
     html = PAGE.read_text()
     handler = html[html.index("src.onmessage"):html.index("// The stream is over")]
-    assert "renderLanes(lanesBox, laneEvents)" in handler
+    assert "scheduleLanes()" in handler
     assert "'fault'" in handler and "'streams'" in handler
 
 
@@ -104,3 +104,78 @@ def test_a_camera_added_back_after_removal_gets_its_lane_again():
     model = _lanes(_run(_streams(1, cam005=True), _fault(10, "cam005", "removed", None), _streams(20, cam005=True),
                         {"type": "tick", "t": 30}))
     assert _segments(model, "cam005") == [(1, 10, "up"), (10, 20, "removed"), (20, 30, "up")]
+
+
+@needs_node
+def test_overlapping_faults_keep_the_camera_grey_until_the_last_one_ends():
+    model = _lanes(_run(_streams(1, cam001=True), _fault(10, "cam001", "unplug", True), _fault(20, "cam001", "stall on", True),
+                        _fault(30, "cam001", "plug", False), _streams(35, cam001=False), _fault(50, "cam001", "stall off", False),
+                        _streams(56, cam001=True), {"type": "tick", "t": 70}))
+    assert _segments(model, "cam001") == [(1, 10, "up"), (10, 50, "down"), (50, 56, "lost"), (56, 70, "up")]
+    assert [round(r["seconds"]) for r in model["cams"]["cam001"]["recoveries"]] == [6]  # counted from the last fault's end
+
+
+@needs_node
+def test_a_camera_re_added_after_removal_is_starting_not_lost_and_is_no_recovery():
+    model = _lanes(_run(_streams(1, cam005=True), _fault(10, "cam005", "removed", None), _streams(20, cam005=False),
+                        _streams(26, cam005=True), {"type": "tick", "t": 40}))
+    assert _segments(model, "cam005") == [(1, 10, "up"), (10, 20, "removed"), (20, 26, "starting"), (26, 40, "up")]
+    assert model["cams"]["cam005"]["recoveries"] == []
+
+
+@needs_node
+def test_a_camera_that_has_not_yet_received_anything_is_starting():
+    model = _lanes(_run(_streams(1, cam006=False), _streams(9, cam006=True), {"type": "tick", "t": 20}))
+    assert _segments(model, "cam006") == [(1, 9, "starting"), (9, 20, "up")]
+
+
+@needs_node
+def test_a_removal_clears_a_pending_recovery_and_any_fault_still_on():
+    model = _lanes(_run(_streams(1, cam007=True), _fault(5, "cam007", "unplug", True), _fault(8, "cam007", "removed", None),
+                        _streams(15, cam007=True), {"type": "tick", "t": 30}))
+    assert _segments(model, "cam007") == [(1, 5, "up"), (5, 8, "down"), (8, 15, "removed"), (15, 30, "up")]
+
+
+def _merge(segments, minimum):
+    html = PAGE.read_text()
+    func = re.search(r"function mergeSegments\(.*?\n\}\n", html, re.S).group(0)
+    script = f"{func}\nconsole.log(JSON.stringify(mergeSegments({json.dumps(segments)}, {minimum})));"
+    return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True).stdout)
+
+
+def _seg(a, b, state):
+    return {"from": a, "to": b, "state": state}
+
+
+@needs_node
+def test_neighbours_in_the_same_state_are_one_bar_and_a_blip_is_folded_into_the_bar_before():
+    merged = _merge([_seg(0, 10, "up"), _seg(10, 10.2, "lost"), _seg(10.2, 20, "up"), _seg(20, 30, "down")], 0.5)
+    assert merged == [_seg(0, 20, "up"), _seg(20, 30, "down")]
+
+
+@needs_node
+def test_a_flapping_camera_over_a_long_run_is_a_few_rectangles():
+    segments = [_seg(i, i + 1, "up" if i % 2 == 0 else "lost") for i in range(0, 3600)]
+    assert len(_merge(segments, 5)) < 20  # 3600 one-second flaps, each far under a pixel at that scale
+
+
+@needs_node
+def test_an_hour_of_events_for_eight_cameras_builds_quickly():
+    events = [{"type": "run_started", "t": 0}]
+    for i in range(1, 3600, 2):
+        for cam in range(1, 9):
+            events.append({"type": "streams", "t": i, "cameras": {f"cam{cam:03d}": {"receiving": i % 4 == 1, "failed": False}}})
+    html = PAGE.read_text()
+    consts = "".join(m.group(0) for m in re.finditer(r"const FAULT_(?:CAUSE|WORDS) = \{.*?\};\n", html, re.S))
+    func = re.search(r"function buildLanes\(.*?\n\}\n", html, re.S).group(0)
+    script = f"{consts}\n{func}\nconst ev = {json.dumps(events)};\nconst t = Date.now();\nbuildLanes(ev);\nconsole.log(Date.now() - t);"
+    elapsed_ms = int(subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True).stdout)
+    assert elapsed_ms < 1000
+
+
+def test_the_lanes_are_drawn_on_a_timer_and_once_more_when_the_run_ends():
+    html = PAGE.read_text()
+    handler = html[html.index("src.onmessage"):html.index("// The stream is over")]
+    assert "renderLanes(lanesBox, laneEvents)" not in handler and "scheduleLanes()" in handler
+    finish = html[html.index("function finish()"):html.index("loadPastRuns();", html.index("function finish()"))]
+    assert "drawLanesNow()" in finish

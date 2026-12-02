@@ -287,15 +287,20 @@ async function showRunSettings(id, box) {
 // ---- Lanes: what each camera and the recorder were doing, from the run's events ----
 // A camera is grey while the harness has it cut off on purpose, green while the recorder is receiving it, and
 // red when it is not receiving although it was not cut off (including the time it takes to recover).
+const FAULT_CAUSE = { 'unplug': 'link', 'plug': 'link', 'stall on': 'stall', 'stall off': 'stall', 'rtsp off': 'rtsp', 'rtsp on': 'rtsp' };
 const FAULT_WORDS = { 'unplug': 'cut off', 'plug': 'plugged back in', 'stall on': 'stalled', 'stall off': 'unstalled',
                       'rtsp off': 'stream switched off', 'rtsp on': 'stream switched on', 'slow': 'slowed', 'normal': 'back to normal speed', 'removed': 'removed from the recorder' };
 function buildLanes(events) {
   const cams = {};
   const ticker = [];
   let t0 = null, tEnd = 0, recorderFrom = null;
-  const lane = name => cams[name] || (cams[name] = { cut: false, recv: null, lostAt: null, from: null, state: null,
-                                                      segments: [], recoveries: [], faults: [] });
-  const stateOf = c => c.removed ? 'removed' : c.cut ? 'down' : (c.recv === true ? 'up' : (c.recv === false ? 'lost' : 'unknown'));
+  const lane = name => cams[name] || (cams[name] = { active: new Set(), recv: null, started: false, lostAt: null, from: null,
+                                                      state: null, segments: [], recoveries: [], faults: [] });
+  // Which "cut" each action starts or ends: faults overlap, and the camera stays cut until the last one ends.
+  const cause = action => FAULT_CAUSE[action] || action;
+  // A camera that has not yet received anything since it was added is "starting", not lost.
+  const stateOf = c => c.removed ? 'removed' : c.active.size ? 'down'
+    : (c.recv === true ? 'up' : (!c.started ? (c.recv === null ? 'unknown' : 'starting') : 'lost'));
   const move = (c, t) => {
     const next = stateOf(c);
     if(c.state === next) return;
@@ -310,11 +315,12 @@ function buildLanes(events) {
     if(ev.type === 'sample' && ev.label === 'recorder' && recorderFrom === null) recorderFrom = t;
     if(ev.type === 'fault') {
       const c = lane(ev.camera);
-      if(ev.action === 'removed') { c.removed = true; c.cut = false; c.lostAt = null; }
-      if(ev.down === true) c.cut = true;
+      if(ev.action === 'removed') { c.removed = true; c.active.clear(); c.recv = null; c.started = false; c.lostAt = null; }
+      if(ev.down === true) c.active.add(cause(ev.action));
       if(ev.down === false) {
-        c.cut = false;
-        if(c.recv !== true) c.lostAt = t;  // from now it is the recorder's turn to bring it back
+        c.active.delete(cause(ev.action));
+        // From the last fault's end it is the recorder's turn to bring the camera back.
+        if(c.active.size === 0 && c.started && c.recv !== true) c.lostAt = t;
       }
       c.faults.push({ t, action: ev.action });
       ticker.push({ t, text: `${ev.camera} ${FAULT_WORDS[ev.action] || ev.action} by the harness` });
@@ -325,8 +331,9 @@ function buildLanes(events) {
         c.removed = false;  // seen again: it was added back
         const was = c.recv;
         c.recv = !!st.receiving;
-        if(was === true && !c.recv && !c.cut) c.lostAt = t;
-        if(c.recv && c.lostAt !== null && !c.cut) {
+        if(was === true && !c.recv && c.active.size === 0) c.lostAt = t;
+        if(c.recv) c.started = true;
+        if(c.recv && c.lostAt !== null && c.active.size === 0) {
           const seconds = t - c.lostAt;
           c.recoveries.push({ at: t, seconds });
           ticker.push({ t, text: `${name} receiving again, ${seconds.toFixed(1)} s after it could be reached` });
@@ -340,7 +347,19 @@ function buildLanes(events) {
   return { cams, ticker, tEnd, recorderFrom };
 }
 
-const LANE_COLORS = { up: 'var(--ok)', down: '#888', lost: 'var(--err)', unknown: 'transparent' };
+// Drawing: neighbours of the same state are one bar, and a stretch too short to see (under minSeconds) is folded
+// into the bar before it, so a flapping camera over a long run is a few rectangles, not thousands.
+function mergeSegments(segments, minSeconds) {
+  const out = [];
+  segments.forEach(seg => {
+    const last = out[out.length - 1];
+    if(last && (last.state === seg.state || seg.to - seg.from < minSeconds)) last.to = seg.to;
+    else out.push({ from: seg.from, to: seg.to, state: seg.state });
+  });
+  return out;
+}
+
+const LANE_COLORS = { up: 'var(--ok)', down: '#888', lost: 'var(--err)', starting: '#9ab', unknown: 'transparent' };
 function renderLanes(box, events) {
   const model = buildLanes(events);
   const names = Object.keys(model.cams).sort();
@@ -365,10 +384,10 @@ function renderLanes(box, events) {
   names.forEach((name, i) => {
     const c = model.cams[name], y = top + rowH * (i + 1);
     add('text', { x: 2, y: y + 12, 'font-size': 10, fill: 'currentColor' }, name);
-    c.segments.forEach(seg => {
+    mergeSegments(c.segments, span / (W - left - right)).forEach(seg => {
       if(seg.state === 'unknown' || seg.state === 'removed') return;
       add('rect', { x: x(seg.from), y: y + 3, width: Math.max(1, x(seg.to) - x(seg.from)), height: rowH - 8, fill: LANE_COLORS[seg.state] }).appendChild(
-        Object.assign(document.createElementNS('http://www.w3.org/2000/svg', 'title'), { textContent: `${name}: ${{ up: 'receiving', down: 'cut off by the harness', lost: 'not receiving' }[seg.state]}, ${seg.from.toFixed(0)} to ${seg.to.toFixed(0)} s` }));
+        Object.assign(document.createElementNS('http://www.w3.org/2000/svg', 'title'), { textContent: `${name}: ${{ up: 'receiving', down: 'cut off by the harness', lost: 'not receiving', starting: 'starting' }[seg.state]}, ${seg.from.toFixed(0)} to ${seg.to.toFixed(0)} s` }));
     });
     c.recoveries.forEach(r => {
       add('line', { x1: x(r.at), x2: x(r.at), y1: y + 1, y2: y + rowH - 3, stroke: 'currentColor', 'stroke-width': 1.5 });
@@ -379,7 +398,7 @@ function renderLanes(box, events) {
         c.recoveries.length ? `${c.recoveries.length} back, slowest ${worst.toFixed(1)} s` : 'no reconnects');
   });
   box.appendChild(svg);
-  const legend = el('div', 'lane-legend', 'green: receiving   grey: cut off by the harness   red: not receiving   tick: came back');
+  const legend = el('div', 'lane-legend', 'green: receiving   grey: cut off by the harness   red: not receiving   blue-grey: starting   tick: came back');
   box.appendChild(legend);
   const list = el('div', 'lane-ticker', '');
   model.ticker.slice(-8).reverse().forEach(item => {
@@ -440,7 +459,11 @@ function connectEvents(id) {
   const lanesBox = el('div', 'lanes-box'); // Lanes: cameras and recorder over time (only when the run has any)
   lanesBox.style.display = 'none';
   const laneEvents = [];
-  let laneTick = null, laneRecorderSeen = false, laneSamples = 0;
+  let laneTick = null, laneRecorderSeen = false, laneTimer = null;
+  // Draw at most twice a second however fast the events come (a replayed run arrives all at once); the last
+  // draw happens when the run ends.
+  const scheduleLanes = () => { if(laneTimer === null) laneTimer = setTimeout(drawLanesNow, 500); };
+  const drawLanesNow = () => { laneTimer = null; renderLanes(lanesBox, laneEvents); };
   const stepsCont = el('div', 'steps-list'); // Container for steps
   const resCont = el('div', 'summary'); // Resource tiles container
   const summaryLine = el('div', 'summary'); // Summary line
@@ -461,12 +484,12 @@ function connectEvents(id) {
     // The lanes are drawn from the events themselves, so a replayed run draws the same picture as a live one.
     if(['run_started', 'fault', 'streams'].includes(ev.type)) {
       laneEvents.push(ev);
-      renderLanes(lanesBox, laneEvents);
+      scheduleLanes();
     } else if(ev.type === 'sample' && laneEvents.length) {
       // Only what the lanes need from the once-a-second samples: when the recorder first appeared, and the latest time.
       if(ev.label === 'recorder' && !laneRecorderSeen) { laneRecorderSeen = true; laneEvents.push(ev); }
       if(!laneTick) { laneTick = { type: 'tick', t: ev.t }; laneEvents.push(laneTick); } else laneTick.t = ev.t;
-      if(++laneSamples % 2 === 0) renderLanes(lanesBox, laneEvents);
+      scheduleLanes();
     }
     // Elapsed time comes from the events' own clock, so a replayed run reads the same as a live one.
     if(ev.type === 'run_started') startT = ev.t;
@@ -559,6 +582,8 @@ function connectEvents(id) {
     if(done) return;
     done = true;
     src.close();
+    if(laneTimer !== null) clearTimeout(laneTimer);
+    if(laneEvents.length) drawLanesNow();  // the last picture, whatever the timer had pending
     if(!isFinished) document.getElementById('status').textContent = finalCounts ? `finished: ${finalCounts}` : 'finished';
     
     // Update Start/Stop buttons based on status
