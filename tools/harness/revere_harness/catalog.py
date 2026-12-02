@@ -89,7 +89,7 @@ SUITES.append({
          "recommended": {"value": "many_cameras", "why": "the usual first check; the others each target one weakness."}},
         {"name": "cameras", "label": "Cameras", "type": "int", "default": 8, "min": 1, "max": 64, "unit": "cameras",
          "only_for": {"scenario": ["many_cameras", "reconnect_storm", "add_remove", "soak", "disk_full"]},
-         "help": "Each fake camera encodes its own video, so many cost the host CPU as well as the recorder.",
+         "help": "Each fake camera encodes its own video, so many cost the host CPU as well as the recorder. The recorder measures each camera for about 15 s as it is added, one after another, so 8 cameras take about 2 minutes before the test starts.",
          "recommended": {"value": 8, "why": "fits a 4-CPU container at 640x360 and 10 fps."},
          "warn": [{"op": ">", "value": 16, "message": "Many fake cameras: they encode their own video and can fall behind before the recorder does, which the recorder then answers by reconnecting. Check the report's lagging-camera notes."}]},
         {"name": "minutes", "label": "Duration", "type": "float", "default": 3, "min": 0.5, "max": 1440, "unit": "min", "step": 0.5,

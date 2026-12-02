@@ -56,9 +56,75 @@ class _State:
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
         self.run: dict | None = None
+        # A run this page did not start itself but found still going (the page was restarted meanwhile).
+        self.adopted_pid: int | None = None
+        self.adopted_ticks: int | None = None
+        # Whether the run has been told to stop: a second Stop must not interrupt its teardown again.
+        self.stop_signalled = False
+        self._adopt()
+
+    @staticmethod
+    def _stat_fields(pid: int) -> list[str] | None:
+        """The fields of /proc/<pid>/stat from the state on (after the command name), or None if it is gone."""
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            return None
+
+    @staticmethod
+    def _start_ticks(pid: int) -> int | None:
+        """When the process started, in clock ticks since boot: it tells a reused process id from the original."""
+        fields = _State._stat_fields(pid)
+        try:
+            return int(fields[19]) if fields else None
+        except (ValueError, IndexError):
+            return None
+
+    @staticmethod
+    def _is_harness_run(pid: int, folder_name: str, start_ticks: int | None) -> bool:
+        """Whether pid is still the harness run of this folder: alive, not a zombie, started when the run did,
+        and writing to this folder (a reused id, or another harness process, is not it)."""
+        fields = _State._stat_fields(pid)
+        if not fields or fields[0] == "Z" or start_ticks is None or _State._start_ticks(pid) != start_ticks:
+            return False
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            return False
+        if b"revere_harness" not in args:
+            return False
+        for i, arg in enumerate(args[:-1]):
+            if arg == b"--out":
+                return os.path.basename(args[i + 1].decode(errors="replace").rstrip("/")) == folder_name
+        return False
+
+    def _adopt(self) -> None:
+        """Find a run that is still going from its folder (run.json holds its process id)."""
+        if not self.runs_dir.is_dir():
+            return
+        for folder in sorted(self.runs_dir.iterdir(), reverse=True):
+            if not folder.is_dir() or not RUN_ID.match(folder.name) or (folder / "results.json").exists():
+                continue
+            try:
+                info = json.loads((folder / "run.json").read_text())
+                pid = int(info["pid"])
+                ticks = int(info["start_ticks"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if self._is_harness_run(pid, folder.name, ticks):
+                self.adopted_pid = pid
+                self.adopted_ticks = ticks
+                self.run = {"id": folder.name, "suite": folder.name.split("-", 2)[2],
+                            "started": float(info.get("started") or time.time()), "adopted": True}
+                return
 
     def running(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
+        if self.proc is not None and self.proc.poll() is None:
+            return True
+        return (self.adopted_pid is not None and self.run is not None
+                and self._is_harness_run(self.adopted_pid, self.run["id"], self.adopted_ticks))
 
     def status(self) -> dict:
         with self.lock:
@@ -87,6 +153,11 @@ class _State:
                 self.proc = subprocess.Popen(command, cwd=self.harness_dir, env=env, stdin=subprocess.DEVNULL,
                                              stdout=console, stderr=subprocess.STDOUT, start_new_session=True)
             self.run = {"id": run_id, "suite": suite, "started": time.time()}
+            self.adopted_pid = None
+            self.stop_signalled = False
+            # So a restarted page can find this run again, and tell it from another process that gets its id.
+            (out_dir / "run.json").write_text(json.dumps({"pid": self.proc.pid, "started": self.run["started"],
+                                                           "start_ticks": self._start_ticks(self.proc.pid)}))
             return run_id
 
     def stop(self) -> bool:
@@ -96,7 +167,14 @@ class _State:
             # SIGINT lets the harness stop its recorder and cameras and write its report.
             # The run is the leader of its own process group (start_new_session), so the
             # group holds exactly the processes this server started.
-            os.killpg(self.proc.pid, signal.SIGINT)
+            if self.stop_signalled:
+                return True  # already stopping; a second interrupt could break the teardown
+            pid = self.proc.pid if self.proc is not None and self.proc.poll() is None else self.adopted_pid
+            try:
+                os.killpg(pid, signal.SIGINT)
+            except ProcessLookupError:
+                return False  # it ended between the check and the signal
+            self.stop_signalled = True
             return True
 
     def runs(self) -> list[dict]:
@@ -341,11 +419,8 @@ def serve(harness_dir: pathlib.Path, runs_dir: pathlib.Path, port: int = 8090,
     except KeyboardInterrupt:
         pass
     finally:
-        if state.stop():
-            print("stopping the run in progress...", flush=True)
-            try:
-                state.proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                state.proc.kill()
+        if state.running():
+            # The run is its own process and keeps going; the next page finds it again from its folder.
+            print("a run is still in progress and keeps going; the next page will pick it up", flush=True)
         server.server_close()
     return 0
