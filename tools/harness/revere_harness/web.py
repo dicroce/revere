@@ -272,18 +272,31 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         path = folder / "events.jsonl"
-        sent, last_write = 0, time.monotonic()
+        last_write = time.monotonic()
+        # Read only what was appended since the last pass: the first pass skips the lines before `index`,
+        # then the file is read on from the byte offset it ended at. A half-written last line waits.
+        offset, skip, pending = 0, index, b""
         try:
             while True:
-                lines = path.read_text(errors="replace").splitlines() if path.exists() else []
+                chunk = b""
+                if path.exists():
+                    with open(path, "rb") as events:
+                        events.seek(offset)
+                        chunk = events.read()
+                    offset += len(chunk)
+                pending += chunk
+                *complete, pending = pending.split(b"\n")
                 finished = False
-                for line in lines[max(sent, index):]:
+                for raw in complete:
+                    line = raw.decode(errors="replace")
+                    if skip > 0:
+                        skip -= 1
+                        continue
                     if not line.strip():
                         continue
                     self.wfile.write(f"data: {line}\n\n".encode())
                     finished = finished or '"type": "run_finished"' in line
                     last_write = time.monotonic()
-                sent = max(sent, len(lines))
                 self.wfile.flush()
                 if finished:
                     return

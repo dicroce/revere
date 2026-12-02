@@ -207,3 +207,9 @@ def test_the_stress_run_notes_its_settings_in_words_and_shows_a_card_per_camera(
     text = (PAGE.parent / "suites" / "stress.py").read_text()
     assert 'note(f"scenario {scenario}: {params}")' not in text
     assert 'watch("camera"' not in text and "watch(cam.spec.name" in text
+
+
+def test_the_status_pill_decides_a_run_is_over_with_runIsOver():
+    html = PAGE.read_text()
+    timer = re.search(r"function updateStatusTimer\(.*?\n\}\n", html, re.S).group(0)
+    assert "runIsOver(" in timer and "EventSource.OPEN" not in timer

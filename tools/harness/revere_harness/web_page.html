@@ -480,11 +480,13 @@ function renderResourceTile(sample, container) {
     tile.appendChild(cpu);
     tile.appendChild(mem);
     tile.appendChild(thr);
+    if(sample.busiest) tile.appendChild(el('span', '', ''));
   } else {
     vals[1].textContent = `CPU ${sample.cpu_percent} %`;
     vals[2].textContent = `Memory ${sample.rss_mb} MB`;
     if(vals.length > 3) vals[3].textContent = `Threads ${sample.threads}`;
   }
+  if(sample.busiest && vals.length > 4) vals[4].textContent = `Busiest ${sample.busiest} ${sample.busiest_cpu} %`;
   
   // Update sparkline
   const svg = tile.querySelector('svg');

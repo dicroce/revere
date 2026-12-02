@@ -66,8 +66,8 @@ class _Rig:
                 except Exception as exc:
                     failed.append(f"{spec.name}: {exc}")
             for cam in self.cams:
-                # One card per fake camera, named as the camera is, so each one's cost shows on its own.
-                self.ctx.sampler.watch(cam.spec.name, cam.pid)
+                # Every camera is sampled and kept in resources.csv; the live view shows one combined card.
+                self.ctx.sampler.watch(cam.spec.name, cam.pid, group="Fake cameras")
             self.run.check(not failed, f"{len(self.cams)} of {count} cameras started; failures: {failed[:5]}")
 
     def start_recorder(self, small_disk: bool = False) -> None:
