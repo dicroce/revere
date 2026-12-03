@@ -33,6 +33,14 @@ input[type="number"] { width: 5.5rem; }
 .reset-link { display: inline-block; margin: 0 0 0.75rem; font-size: 0.85rem; }
 .status-pill { padding: 0.25rem 0.75rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.875rem; white-space: nowrap; }
 .summary { display: flex; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
+.part-row { margin: 0.75rem 0 0.25rem; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 2px; }
+.part-row .part-result { font-weight: 400; color: var(--dim); margin-left: 0.5rem; }
+.param-multi .param-line { display: block; }
+.param-multi .param-line > label:first-child { display: block; margin-bottom: 2px; }
+.multi { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.multi label { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.85rem; }
+.multi .minutes { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+.card.full-check { border-width: 2px; }
 .tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 80px; text-align: center; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
 .tile .label { font-size: 0.75rem; color: var(--dim); margin-bottom: 2px; }
 .sparkline { width: 120px; height: 28px; display: block; margin-top: 4px; }
@@ -107,11 +115,12 @@ async function api(path, method='GET', body=null) {
 let suiteCatalog = [];
 async function loadSuites() {
   const data = await api('/api/suites');
-  suiteCatalog = data.suites;
+  // The full check leads: it is the one to run before a release.
+  suiteCatalog = [...data.suites].sort((a, b) => (b.name === 'full') - (a.name === 'full'));
   const cont = document.getElementById('suites');
   cont.innerHTML = '';
-  data.suites.forEach(s => {
-    const c = el('div', 'card', s.title);
+  suiteCatalog.forEach(s => {
+    const c = el('div', s.name === 'full' ? 'card full-check' : 'card', s.title);
     c.appendChild(el('div', '', s.description));
     c.onclick = () => selectSuite(s, c);
     cont.appendChild(c);
@@ -150,6 +159,7 @@ function selectSuite(suite, card) {
   document.querySelectorAll('.card').forEach(c => c.classList.remove('selected'));
   card.classList.add('selected');
   selectedSuite = suite;
+  document.getElementById('btn-start').textContent = suite.name === 'full' ? 'Run selected checks' : 'Start';
   updateButtons();
   card.after(document.getElementById('params'));  // the settings sit right under the chosen suite
   buildParams(suite);
@@ -171,7 +181,12 @@ function buildParams(suite) {
   reset.href = '#';
   reset.onclick = ev => {
     ev.preventDefault();
-    suite.params.forEach(p => { const inp = inputs[p.name]; if(p.type === 'bool') inp.checked = !!p.default; else inp.value = p.default; });
+    suite.params.forEach(p => {
+      const inp = inputs[p.name];
+      if(p.type === 'multi') inp.querySelectorAll('input').forEach(b => { b.checked = String(p.default).split(',').includes(b.value); });
+      else if(p.type === 'bool') inp.checked = !!p.default;
+      else inp.value = p.default;
+    });
     refreshAll();
   };
   pCont.appendChild(reset);
@@ -181,7 +196,26 @@ function buildParams(suite) {
     const line = el('div', 'param-line');
     const lbl = el('label', '', p.label);
     let inp;
-    if(p.type === 'int' || p.type === 'float') {
+    if(p.type === 'multi') {
+      // One checkbox per choice, with about how long it takes; the total shows under them.
+      group.classList.add('param-multi');
+      inp = el('div', 'multi');
+      inp.dataset.multi = '1';
+      p.choices.forEach(c => {
+        const row = el('label', '');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.value = c;
+        box.checked = String(p.default).split(',').includes(c);
+        box.addEventListener('change', refreshAll);
+        row.appendChild(box);
+        row.appendChild(document.createTextNode((p.labels && p.labels[c]) || c));
+        const mins = (p.minutes || {})[c];
+        if(mins !== undefined) row.appendChild(el('span', 'minutes', `${mins < 1 ? '<1' : '~' + mins} min`));
+        row.title = (p.choice_help && p.choice_help[c]) || '';
+        inp.appendChild(row);
+      });
+    } else if(p.type === 'int' || p.type === 'float') {
       inp = document.createElement('input');
       inp.type = 'number';
       inp.value = p.default;
@@ -192,6 +226,11 @@ function buildParams(suite) {
       inp = document.createElement('input');
       inp.type = 'checkbox';
       inp.checked = !!p.default;
+    } else if(p.type === 'text') {
+      inp = document.createElement('input');
+      inp.type = 'text';
+      inp.maxLength = 80;
+      inp.value = p.default || '';
     } else {
       inp = document.createElement('select');
       p.choices.forEach(c => {
@@ -219,6 +258,12 @@ function buildParams(suite) {
       if(p.choice_help && p.choice_help[inp.value]) bits.push(p.choice_help[inp.value]);
       if(p.help) bits.push(p.help);
       help.textContent = bits.join(' ');
+      if(p.type === 'multi') {
+        const picked = [...inp.querySelectorAll('input:checked')].map(b => b.value);
+        const total = picked.reduce((n, c) => n + ((p.minutes || {})[c] || 0), 0);
+        help.textContent = `${picked.length} of ${p.choices.length} checks, about ${Math.max(1, Math.round(total))} minutes. ` + (p.help || '');
+        return;
+      }
       help.title = p.recommended ? `Recommended: ${p.recommended.value}, ${p.recommended.why}` : '';
       if(p.recommended && String(inp.value) !== String(p.recommended.value)) help.textContent += ` (Recommended: ${p.recommended.value})`;
       warnBox.textContent = paramWarnings(p, inp).join(' ');
@@ -238,7 +283,10 @@ function collectParams(root) {
     const row = inp.closest('.param');
     if(row && row.style.display === 'none') return;
     let val = inp.value;
-    if(inp.type === 'checkbox') val = inp.checked;
+    if(inp.dataset.multi) {
+      val = [...inp.querySelectorAll('input:checked')].map(b => b.value).join(',');
+      if(!val) throw new Error('Pick at least one check');
+    } else if(inp.type === 'checkbox') val = inp.checked;
     else if(inp.type === 'number') {
       val = parseFloat(val);
       if(Number.isNaN(val)) {
@@ -260,6 +308,13 @@ function describeSettings(rec, suites) {
     if(!(p.name in params)) return;
     if(!Object.entries(p.only_for || {}).every(([n, vals]) => !(n in params) || vals.includes(params[n]))) return;
     const v = params[p.name];
+    if(p.type === 'multi') {
+      const picked = String(v).split(',');
+      const same = (a, b) => a.length === b.length && a.every(x => b.includes(x));
+      const isDefault = same(picked, String(p.default).split(','));
+      chips.push(picked.length === p.choices.length ? 'All checks' : isDefault ? 'Default checks' : picked.map(c => (p.labels && p.labels[c]) || c).join(', '));
+      return;
+    }
     const text = p.type === 'choice' ? ((p.labels && p.labels[v]) || v) : (p.type === 'bool' ? (v ? 'yes' : 'no') : v);
     chips.push(p.type === 'choice' && p.name === 'scenario' ? text : `${p.label}: ${text}${p.unit && p.type !== 'choice' ? ' ' + p.unit : ''}`);
   });
@@ -573,6 +628,16 @@ function connectEvents(id) {
       suiteName = ev.suite || '';
       resCont.innerHTML = '';
       stepsCont.innerHTML = '';
+    } else if(ev.type === 'part_started') {
+      // A full check: each part gets a heading, and the resource boxes start over for its recorder.
+      resCont.innerHTML = '';
+      const row = el('div', 'part-row', `Part ${ev.index} of ${ev.total}: ${ev.title}`);
+      row.dataset.part = ev.part;
+      stepsCont.appendChild(row);
+      suiteName = `${ev.title} (${ev.index} of ${ev.total})`;
+    } else if(ev.type === 'part_finished') {
+      const row = stepsCont.querySelector(`.part-row[data-part="${ev.part}"]`);
+      if(row) row.appendChild(el('span', 'part-result', `${ev.passed} passed, ${ev.failed} failed, ${ev.skipped} skipped`));
     } else if(ev.type === 'step_started') {
       stepName = ev.name;
       const row = el('div', 'step-row');
