@@ -1691,6 +1691,14 @@ void test_r_http::test_server_response_empty_body()
     RTF_ASSERT_EQUAL(by_vector.get_body_size(), (size_t)0);
     RTF_ASSERT(by_vector.get_body_as_string().empty());
 
+    // A request's body, the same: empty by bytes or by string.
+    r_client_request request("127.0.0.1", 1);
+    request.set_method(METHOD_POST);
+    RTF_ASSERT_NO_THROW(request.set_body((const uint8_t*)nullptr, 0));
+    RTF_ASSERT_NO_THROW(request.set_body(string()));
+    const string hello = "hello";
+    RTF_ASSERT_NO_THROW(request.set_body((const uint8_t*)hello.data(), hello.size()));
+
     // And one with something in it is still all there.
     r_server_response full;
     const string text = "abc";
