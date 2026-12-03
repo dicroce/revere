@@ -317,6 +317,10 @@ def _reconnect_storm(rig: _Rig, seconds: float) -> None:
                               else f"cycle {len(cycles)}: still missing after {waited:.0f} s: {missing}")
         slowest = max(w for w, _ in cycles)
         ctx.reporter.note(f"{len(cycles)} cycles; slowest recovery {slowest:.0f} s")
+        times = sorted(w for w, _ in cycles)
+        ctx.reporter.metric("reconnect_slowest_s", round(slowest, 1), "s")
+        ctx.reporter.metric("reconnect_median_s", round(times[len(times) // 2], 1), "s")
+        ctx.reporter.metric("reconnect_cycles", len(cycles))
         failed = {i + 1: m for i, (_, m) in enumerate(cycles) if m}
         run.check(not failed, f"cameras did not come back, by cycle: {failed}")
     with run.step("every camera shows one gap per storm cycle"):

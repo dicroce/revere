@@ -124,6 +124,27 @@ class Reporter:
         """The recorder's view of the cameras whose state just changed: {camera: {receiving, failed}}."""
         self._event("streams", cameras=changed)
 
+    def metric(self, name: str, value: float, unit: str = "") -> None:
+        """A number worth comparing between runs (a reconnect time, say)."""
+        self._event("metric", name=name, value=value, unit=unit)
+
+    def part_started(self, part: str, title: str, index: int, total: int) -> None:
+        self.console.print(f"[bold]Part {index} of {total}:[/bold] {escape(title)}", highlight=False)
+        self._event("part_started", part=part, title=title, index=index, total=total)
+
+    def part_finished(self, part: str, passed: int, failed: int, skipped: int, seconds: float) -> None:
+        self._event("part_finished", part=part, passed=passed, failed=failed, skipped=skipped, seconds=round(seconds, 1))
+
+    def forward(self, record: dict) -> None:
+        """Write an event from another run's feed as it was, keeping its time (a full check shows its parts' events)."""
+        if self._events_path is None:
+            return
+        with self._events_lock:
+            if self._events_file is None:
+                self._events_file = open(self._events_path, "a")
+            self._events_file.write(json.dumps(record) + "\n")
+            self._events_file.flush()
+
     def snapshot(self, file: str, caption: str) -> None:
         redacted_caption = redact(caption)
         self._event("snapshot", file=file, caption=redacted_caption)

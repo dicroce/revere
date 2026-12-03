@@ -125,6 +125,10 @@ The fake cameras default to 1280x720 at 15 frames a second and 1500 kbps when th
 
 Every fake camera encodes its own video, so many cameras cost the host CPU as well as the recorder. Measured on one desktop machine, a camera at 640x360 and 10 frames a second used about 4% of one core; 1920x1080 has nine times the pixels and costs roughly in proportion, so 64 cameras at 1080p need a machine with many free cores. When the host cannot keep up, the cameras themselves fall behind and the run reports lagging cameras that are not the recorder's doing. The resource table in the report shows what one camera and the recorder used.
 
+### Full check
+
+`tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
+
 ## Findings
 
 When a check shows recorder behaviour that looks like a defect but is outside what the step asserts, the harness prints a note starting with FINDING and, where it applies, skips the step with the reason. Findings appear in the terminal and in events.jsonl.
