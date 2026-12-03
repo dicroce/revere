@@ -390,7 +390,8 @@ void r_server_request::_process_body(r_socket_base& socket, uint64_t timeout_mil
 
             if(r_string_utils::contains(_contentType, "x-www-form-urlencoded"))
             {
-                string rawBody((char*)&_body[0], (int)_body.size());
+                // A form body that never arrived is an empty string, not a read of a byte that isn't there.
+                string rawBody((const char*)_body.data(), _body.size());
 
                 vector<string> parts = r_string_utils::split(rawBody, "&");
 

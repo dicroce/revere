@@ -85,7 +85,9 @@ void r_server_response::set_body(const string& body)
 void r_server_response::set_body( size_t bodySize, const void* bits )
 {
     _body.resize( bodySize );
-    memcpy( &_body[0], bits, bodySize );
+    // An empty body has no first byte to point at: nothing to copy.
+    if( bodySize > 0 )
+        memcpy( _body.data(), bits, bodySize );
 }
 
 size_t r_server_response::get_body_size() const
@@ -95,12 +97,12 @@ size_t r_server_response::get_body_size() const
 
 const void* r_server_response::get_body() const
 {
-    return &_body[0];
+    return _body.data();
 }
 
 string r_server_response::get_body_as_string() const
 {
-    return string((char*)&_body[0], _body.size());
+    return string((const char*)_body.data(), _body.size());
 }
 
 void r_server_response::clear_additional_headers()
@@ -165,7 +167,7 @@ void r_server_response::write_response(r_socket_base& socket, uint64_t timeout_m
 
     if(_body.size() > 0)
     {
-        r_networking::r_send(socket, &_body[0], _body.size(), timeout_millis);
+        r_networking::r_send(socket, _body.data(), _body.size(), timeout_millis);
         if( !socket.valid() )
             R_STHROW( r_http_io_exception, ("Socket invalid."));
     }
