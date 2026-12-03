@@ -11,6 +11,7 @@
 #include "r_storage/r_md_storage_file_reader.h"
 #include "r_db/r_sqlite_conn.h"
 #include "r_utils/r_file.h"
+#include "r_utils/r_socket.h"
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -275,7 +276,7 @@ struct keeper_rig
         camera.do_motion_detection.set_value(true);
         devices.save_camera(camera);
 
-        sk = make_unique<r_stream_keeper>(devices, agent, KEEPER_TOP, 18559);
+        sk = make_unique<r_stream_keeper>(devices, agent, KEEPER_TOP, RTF_NEXT_PORT());   // never bound: the keeper isn't started
     }
 
     ~keeper_rig()
@@ -387,6 +388,48 @@ void test_r_md_writers::test_a_dead_stream_reconnect_keeps_the_writer()
         for(auto& rc : doomed)
             _end(rc);
     }
+    rig.ws.reset();
+    rig.sk.reset();
+
+    RTF_ASSERT_EQUAL(_segments(rig.rec), 1);
+    RTF_ASSERT_EQUAL(_blocks_used(rig.rec), 1);
+    RTF_ASSERT_EQUAL(r_md_storage_file_reader(rig.rec).query_all(0, ts + 1).size(), (size_t)15);
+}
+
+// The other reconnect, and the commoner one on a camera that falls behind: the pass finds the stream too far behind live
+// (told so here, rather than made to lag) and takes it out to start again. The writer stays, and the next context writes
+// on in the same segment and block.
+void test_r_md_writers::test_a_lag_reconnect_keeps_the_writer()
+{
+    int64_t ts = 1764400000000;
+    keeper_rig rig;
+    // A camera that takes the connection and never answers: its stream stays up (not dead) for the length of the test,
+    // as one that has fallen behind does.
+    const int port = RTF_NEXT_PORT();
+    r_socket silent;
+    silent.bind(port, "127.0.0.1");
+    silent.listen();
+    rig.camera.rtsp_url.set_value("rtsp://127.0.0.1:" + to_string(port) + "/main");
+    int asked = 0;
+    auto lagging = [&asked](const string& id, const r_recording_context&) { ++asked; return id == CAM_ID; };
+    for(int run = 0; run < 3; ++run)
+    {
+        std::map<std::string, shared_ptr<r_recording_context>> streams;
+        streams[CAM_ID] = rig.context();
+        for(int i = 0; i < 5; ++i)
+            streams[CAM_ID]->write_metadata("yolox_motion_plugin", R"({"n":1})", ts += 1000);
+
+        RTF_ASSERT(!streams[CAM_ID]->dead());   // not the dead-stream branch
+        vector<shared_ptr<r_recording_context>> doomed;
+        vector<string> give_up;
+        rig.sk->reap_reconnects(streams, 0, doomed, give_up, lagging);
+        RTF_ASSERT(streams.empty());
+        RTF_ASSERT_EQUAL(doomed.size(), (size_t)1);
+        RTF_ASSERT(rig.sk->md_writers().open(CAM_ID));
+        for(auto& rc : doomed)
+            _end(rc);
+    }
+    RTF_ASSERT_EQUAL(asked, 3);
     rig.ws.reset();
     rig.sk.reset();
 
