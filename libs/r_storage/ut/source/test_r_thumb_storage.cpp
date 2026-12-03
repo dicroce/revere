@@ -23,6 +23,10 @@ static void _make(uint32_t blocks = 64)
 
 static void _whack()
 {
+    std::error_code ec;
+    std::filesystem::remove_all(std::string(STRIP) + ".db", ec);   // a test puts a directory there
+    for(const auto& f : thumb_file_siblings(std::string(STRIP) + ".new"))
+        std::filesystem::remove(f, ec);
     for(const auto& f : thumb_file_siblings(STRIP))
         if(r_fs::file_exists(f))
             r_fs::remove_file(f);
@@ -340,4 +344,32 @@ void test_r_thumb_storage::test_a_strips_files_are_renamed_together()
         RTF_ASSERT(f.write(T0 + 100 * STEP, (const uint8_t*)"abc", 3));
     }
     RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, T0 * 2).size(), 6u);
+}
+
+// The catalog takes the new name before the strip does, and the renaming stops at the first file that can't be renamed:
+// a strip never has the new name with someone else's catalog beside it.
+void test_r_thumb_storage::test_a_strip_takes_its_name_last()
+{
+    const string other = string(STRIP) + ".new";
+    thumb_remove_files(other);
+    r_thumb_storage_file::allocate(other, 8);
+    // The catalog's new name is taken by something that can't be renamed over: a directory with a file in it.
+    const string in_the_way = string(STRIP) + ".db";
+    std::filesystem::create_directory(in_the_way);
+    {
+        std::ofstream f(in_the_way + "/x");
+        f << "x";
+    }
+    RTF_ASSERT(!thumb_rename_files(other, STRIP));
+    RTF_ASSERT(!r_fs::file_exists(STRIP));
+    RTF_ASSERT(r_fs::file_exists(other));
+    std::filesystem::remove_all(in_the_way);
+    // Out of the way: the same call finishes the job.
+    RTF_ASSERT(thumb_rename_files(other, STRIP));
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), 8u);
+    {
+        r_thumb_storage_file f(STRIP);
+        _fill(f, 2);
+    }
+    RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, T0 * 2).size(), 2u);
 }

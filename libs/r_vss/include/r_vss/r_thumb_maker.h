@@ -184,6 +184,9 @@ private:
         // The strip's size is looked at again (made again if wrong) not before this.
         int64_t resize_at_ms {0};
         int64_t since_ms {-1};        // when the camera was first seen
+        // The pictures of a strip that was deleted to be made again at another size, when the new one couldn't be
+        // made: they go into the strip the camera gets next.
+        std::vector<r_storage::r_thumbnail> carry;
     };
 
     // A strip being made again at another size.
@@ -214,6 +217,7 @@ private:
     bool _resize_begin(camera_state& st, const std::string& camera_id, int64_t now, int64_t upto_ms, remake& plan);
     std::string _resize_allocate(const std::string& camera_id, const std::string& thumb_path, const remake& plan);
     void _resize_finish(camera_state& st, const std::string& camera_id, const remake& plan);
+    static void _drop_carry(camera_state& st);
     void _keep_samples(const std::string& camera_id, const camera_state& st, int64_t now);
 
     r_thumb_maker_deps _deps;

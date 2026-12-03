@@ -98,8 +98,8 @@ R_API uint32_t thumb_blocks_of_file(const std::string& thumb_path);
 // Deletes a strip's files (it must not be open here). Returns false when one of them couldn't be deleted.
 R_API bool thumb_remove_files(const std::string& thumb_path);
 
-// Renames a strip's files (it must not be open here), in place of whatever is at the new name. Returns false when one of
-// them couldn't be renamed.
+// Renames a strip's files (it must not be open here), in place of whatever is at the new name: its catalog first and
+// the strip itself last. Stops at the first that can't be renamed, and returns false.
 R_API bool thumb_rename_files(const std::string& from_thumb_path, const std::string& to_thumb_path);
 
 // The time of the oldest picture the strip holds (ms), or 0 for no strip or an empty one. A recording has video from

@@ -38,6 +38,8 @@ static void _whack()
 {
     for(const auto& rec : RECS)
     {
+        std::error_code ec;
+        std::filesystem::remove_all(thumb_file_path(rec) + ".db", ec);   // a test puts a directory there
         thumb_remove_files(thumb_file_path(rec));
         thumb_remove_files(r_thumb_maker::making_path(thumb_file_path(rec)));
     }
@@ -306,6 +308,20 @@ void test_r_thumb_maker::test_a_filled_recordings_strip_is_sized_for_its_span()
     const auto path = thumb_file_path(RECS[0]);
     // What a strip being made again left behind when the recorder stopped in the middle: cleared with the first strip.
     r_thumb_storage_file::allocate(r_thumb_maker::making_path(path), 2);
+    // And a catalog that had the strip's name before the strip did (the strip itself is renamed last): a bigger
+    // strip's, with pictures in it.
+    {
+        const string bigger = path + ".bigger";
+        r_thumb_storage_file::allocate(bigger, thumb_blocks_for_days(2.0));
+        {
+            r_thumb_storage_file f(bigger);
+            const vector<uint8_t> picture(9000, 7);
+            for(int i = 0; i < 300; ++i)
+                f.write(T0 - (300 - i) * 20000LL, picture.data(), picture.size());
+        }
+        std::filesystem::rename(bigger + ".db", path + ".db");
+        thumb_remove_files(bigger);
+    }
     // One look can't tell a filled recording from a new one: the starting size, and a picture already.
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     RTF_ASSERT(!any_file_of(r_thumb_maker::making_path(path)));
@@ -655,6 +671,72 @@ void test_r_thumb_maker::test_a_release_while_a_strip_is_allocated_does_not_wait
     RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(4.0));
     RTF_ASSERT(!any_file_of(r_thumb_maker::making_path(path)));
     RTF_ASSERT_EQUAL(held(RECS[0]), 2u);
+}
+
+// A new strip that can't be had, after the old one was deleted for it: the camera starts a new strip when it is next
+// tried, and the pictures read from the old one go into that. Whether it couldn't be allocated, or couldn't be given the
+// strip's name. Into that new strip only: a strip that turns up there meanwhile isn't one they belong in.
+void test_r_thumb_maker::test_a_strip_that_cant_be_made_again_keeps_its_pictures()
+{
+    enum how { NOT_ALLOCATED, NOT_RENAMED, ANOTHER_STRIP_THERE };
+    for(how h : {NOT_ALLOCATED, NOT_RENAMED, ANOTHER_STRIP_THERE})
+    {
+        _whack();
+        fake_recorder r;
+        r.cams.pop_back();
+        r.span_days = 4.0;
+        r_thumb_maker maker(r.deps());
+        const auto path = thumb_file_path(RECS[0]);
+        const string in_the_way = path + ".db";
+        RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+        r.pass(20000);
+        RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+        r.on_making = [&](const string&) {
+            if(h != NOT_RENAMED)
+                throw runtime_error("no space left on the disk");
+            // The catalog's name is taken by something that can't be renamed over: a directory with a file in it.
+            std::filesystem::create_directory(in_the_way);
+            std::ofstream f(in_the_way + "/x");
+            f << "x";
+        };
+        r.pass(r_thumb_maker::WATCH_MS - 20000);
+        RTF_ASSERT_EQUAL(maker.run_once(), 0u);
+        RTF_ASSERT(!maker.has_open("cam-a"));
+        RTF_ASSERT(!r_fs::file_exists(path));
+        if(h == NOT_RENAMED)
+            std::filesystem::remove_all(in_the_way);
+        else
+            RTF_ASSERT(!any_file_of(r_thumb_maker::making_path(path)));
+        // Left alone like any camera that failed.
+        r.on_making = nullptr;
+        r.pass(20000);
+        RTF_ASSERT_EQUAL(maker.run_once(), 0u);
+        RTF_ASSERT(!r_fs::file_exists(path));
+        if(h == ANOTHER_STRIP_THERE)
+            r_thumb_storage_file::allocate(path, thumb_blocks_for_days(r_thumb_maker::STARTER_DAYS));
+        r.pass(r_thumb_maker::RETRY_AFTER_MS);
+        RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+        RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(r_thumb_maker::STARTER_DAYS));
+        RTF_ASSERT(!any_file_of(r_thumb_maker::making_path(path)));
+        auto kept = read_thumbnails(path, 0, T0 * 2);
+        if(h == ANOTHER_STRIP_THERE)
+        {
+            RTF_ASSERT_EQUAL(kept.size(), 1u);
+            continue;
+        }
+        // A starting strip with the two pictures and the pass's own.
+        RTF_ASSERT_EQUAL(kept.size(), 3u);
+        RTF_ASSERT_EQUAL(kept[0].ts_ms, T0);
+        RTF_ASSERT_EQUAL(kept[1].ts_ms, T0 + 20000);
+        // They were written once: nothing more of them the next time.
+        r.pass(20000);
+        RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+        RTF_ASSERT_EQUAL(held(RECS[0]), 4u);
+        // The size is tried again after a day, and then it is made.
+        r.pass(r_thumb_maker::RECHECK_MS);
+        RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+        RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(4.0));
+    }
 }
 
 // A camera whose stream stops and comes back within the hour goes on with the bitrate samples it had, the time away not

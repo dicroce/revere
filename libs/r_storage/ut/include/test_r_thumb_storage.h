@@ -13,6 +13,7 @@ public:
       TEST(test_r_thumb_storage::test_a_strip_says_where_its_pictures_begin);
       TEST(test_r_thumb_storage::test_a_strips_blocks_are_read_back_and_its_files_removed);
       TEST(test_r_thumb_storage::test_a_strips_files_are_renamed_together);
+      TEST(test_r_thumb_storage::test_a_strip_takes_its_name_last);
       TEST(test_r_thumb_storage::test_no_strip_reads_as_nothing);
       TEST(test_r_thumb_storage::test_it_is_a_fixed_size_and_writes_over_its_oldest);
       TEST(test_r_thumb_storage::test_a_capped_read_of_a_long_span_gives_the_oldest_and_stops);
@@ -33,6 +34,7 @@ public:
     void test_a_strip_says_where_its_pictures_begin();
     void test_a_strips_blocks_are_read_back_and_its_files_removed();
     void test_a_strips_files_are_renamed_together();
+    void test_a_strip_takes_its_name_last();
     void test_no_strip_reads_as_nothing();
     void test_it_is_a_fixed_size_and_writes_over_its_oldest();
     void test_a_capped_read_of_a_long_span_gives_the_oldest_and_stops();

@@ -167,8 +167,11 @@ bool r_thumb_maker::_make(camera_state& st, const string& camera_id, int64_t now
                       (unsigned long long)((room_needed(bytes, disk_size) - bytes) >> 20));
         return false;
     }
-    // What a strip being made again left under its other name, when the recorder stopped in the middle of that.
+    // What a strip being made again left when the recorder stopped in the middle of that: the file under its other
+    // name, and a catalog or a catalog's journal that had the strip's name before the strip did. (Allocating replaces
+    // a catalog it finds, but not a journal, which the new catalog would then be read with.)
     thumb_remove_files(making_path(st.thumb_path));
+    thumb_remove_files(st.thumb_path);
     r_thumb_storage_file::allocate(st.thumb_path, blocks);
     R_LOG_INFO("thumbnail strips: camera %s: a strip for %.0f day of pictures to start with, %llu MB", camera_id.c_str(), STARTER_DAYS,
                (unsigned long long)(bytes >> 20));
@@ -248,6 +251,11 @@ void r_thumb_maker::_resize_finish(camera_state& st, const string& camera_id, co
     R_LOG_INFO("thumbnail strips: camera %s: %s %.1f days; its strip is made again, %llu MB in place of %llu MB, with its newest %llu pictures",
                camera_id.c_str(), st.filled ? "its recording has filled and holds" : "by its bitrate its recording will hold about", plan.days,
                (unsigned long long)(plan.bytes >> 20), (unsigned long long)(plan.old_bytes >> 20), (unsigned long long)kept);
+}
+
+void r_thumb_maker::_drop_carry(camera_state& st)
+{
+    vector<r_thumbnail>().swap(st.carry);
 }
 
 size_t r_thumb_maker::run_once()
@@ -330,14 +338,37 @@ size_t r_thumb_maker::run_once()
                 st.file.reset();
             _watch(st, cam.camera_id, now);
             // No strip yet: one at its starting size, whole, if the disk keeps its margin after it.
-            if(!r_fs::file_exists(thumb_path) && !_make(st, cam.camera_id, now))
-                continue;
+            bool made = false;
+            if(!r_fs::file_exists(thumb_path))
+            {
+                if(!_make(st, cam.camera_id, now))
+                {
+                    _drop_carry(st);
+                    continue;
+                }
+                made = true;
+            }
             if(!st.file)
             {
                 opening = true;
                 st.file = make_unique<r_thumb_storage_file>(thumb_path);
                 opening = false;
                 st.open_failures = 0;
+            }
+            if(!st.carry.empty())
+            {
+                // Pictures of the strip that was deleted to be made again, which then couldn't be: into this new one,
+                // which is empty. (Any other strip found here isn't one they belong in.)
+                const auto carry = std::move(st.carry);
+                _drop_carry(st);
+                size_t kept = 0;
+                if(made)
+                    for(const auto& p : carry)
+                        if(st.file->write(p.ts_ms, p.jpeg.data(), p.jpeg.size()))
+                            ++kept;
+                if(made)
+                    R_LOG_INFO("thumbnail strips: camera %s: its new strip has the newest %llu pictures of the one before",
+                               cam.camera_id.c_str(), (unsigned long long)kept);
             }
             // The wrong size for what is now known of its recording: made again at the right one.
             remake plan;
@@ -357,10 +388,21 @@ size_t r_thumb_maker::run_once()
                 }
                 if(!why_not.empty())
                 {
+                    // The old strip is gone and the new one isn't to be had: the camera starts a new strip when it is
+                    // next tried, and the pictures read from the old one wait for that.
                     thumb_remove_files(making_path(thumb_path));
+                    st.carry = std::move(plan.carried);
                     R_THROW(("its strip couldn't be made again at its new size (%s)", why_not.c_str()));
                 }
-                _resize_finish(st, cam.camera_id, plan);
+                try
+                {
+                    _resize_finish(st, cam.camera_id, plan);
+                }
+                catch(...)
+                {
+                    st.carry = std::move(plan.carried);
+                    throw;
+                }
             }
             // The same key frame as last time (a camera that sends one rarely, or one that stopped): nothing new to keep.
             if(kf.value().ts <= st.file->last_ts())

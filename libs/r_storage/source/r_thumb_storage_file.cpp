@@ -80,9 +80,11 @@ bool r_storage::thumb_rename_files(const string& from_thumb_path, const string& 
 {
     const auto from = thumb_file_siblings(from_thumb_path);
     const auto to = thumb_file_siblings(to_thumb_path);
-    bool all = true;
-    for(size_t i = 0; i < from.size(); ++i)
+    // The catalog first and the strip itself last, stopping at the first that fails: a strip only has its name once
+    // its catalog has, so whatever stops this in the middle leaves no strip under the new name with another's catalog.
+    for(size_t n = from.size(); n > 0; --n)
     {
+        const size_t i = n - 1;
         try
         {
             // What isn't there to rename leaves nothing of that name behind either: a catalog's journal from an older
@@ -94,10 +96,10 @@ bool r_storage::thumb_rename_files(const string& from_thumb_path, const string& 
         }
         catch(const exception&)
         {
-            all = false;
+            return false;
         }
     }
-    return all && r_fs::file_exists(to_thumb_path);
+    return r_fs::file_exists(to_thumb_path);
 }
 
 void r_thumb_storage_file::allocate(const string& thumb_path, uint32_t blocks)
