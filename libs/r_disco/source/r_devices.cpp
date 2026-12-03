@@ -7,6 +7,8 @@
 #include "r_utils/r_secure_store.h"
 #include "r_utils/r_credential_crypto.h"
 #include "r_utils/r_socket.h"
+#include "r_utils/r_logger.h"
+#include "r_utils/3rdparty/json/json.h"
 #include <thread>
 #include <algorithm>
 #include <iterator>
@@ -605,7 +607,29 @@ const camera_column CAMERA_COLUMNS[] = {
     {14, "record_from", "TEXT"}
 };
 
-const int CAMERA_DB_VERSION = 14;
+const int CAMERA_DB_VERSION = 15;
+
+// Version 15: smaller streams are each camera's own choice. Before it, a switch for the whole computer (saved in
+// config/substreams.json, off unless turned on) kept every camera's choice from taking effect while off.
+const int SUBSTREAM_PER_CAMERA_VERSION = 15;
+
+bool _substream_switch_was_on(const string& top_dir)
+{
+    const auto path = top_dir + PATH_SLASH + "config" + PATH_SLASH + "substreams.json";
+    try
+    {
+        if(!r_fs::file_exists(path))
+            return false;
+        auto buf = r_fs::read_file(path);
+        auto j = nlohmann::json::parse(string((char*)buf.data(), buf.size()), nullptr, false);
+        return j.is_object() && j.contains("enabled") && j["enabled"].is_boolean() && j["enabled"].get<bool>();
+    }
+    catch(const exception& ex)
+    {
+        R_LOG_WARNING("Couldn't read %s, taking smaller streams as off: %s", path.c_str(), ex.what());
+        return false;
+    }
+}
 }
 
 void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
@@ -623,6 +647,13 @@ void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
         {
             if(existing.count(c.name) == 0)
                 conn.exec(string("ALTER TABLE cameras ADD COLUMN ") + c.name + " " + c.type + ";");
+        }
+        // Once, so that nothing changes on upgrade where the switch was off: no camera starts using a smaller
+        // stream it was not using. What was found about the stream is kept, for choosing it again.
+        if(current_version < SUBSTREAM_PER_CAMERA_VERSION && !_substream_switch_was_on(_top_dir))
+        {
+            conn.exec("UPDATE cameras SET sub_mode='off', sub_analysis=0 WHERE sub_mode='on';");
+            conn.exec("UPDATE cameras SET record_from='main' WHERE record_from='sub';");
         }
         if(current_version < CAMERA_DB_VERSION)
             _set_db_version(conn, CAMERA_DB_VERSION);

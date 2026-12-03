@@ -3391,7 +3391,7 @@ int main(int argc, char** argv)
         as.wizard_step = 1;
         as.wizard_total_steps = 9;
         as.sub_can_ask = false;
-        as.use_substream = true;
+        as.use_substream = false;
         as.sub_found = r_disco::r_camera();
         as.sub_line.clear();
 
@@ -3527,14 +3527,11 @@ int main(int argc, char** argv)
 
         string record_path;
         bool can_sync_time = false;
-        // The camera's smaller stream works as saved (and smaller streams are on here): "Record from" can be set to it.
-        bool record_from_available = false;
         {
             auto camera_opt = devices.get_camera_by_id(camera_id.value());
             if(!camera_opt.is_null())
             {
                 const auto& c = camera_opt.value();
-                record_from_available = r_vss::substream_usable(c, streamKeeper.substreams_enabled());
                 if(!c.record_file_path.is_null())
                     record_path = _get_storage_path(c.record_file_path.value());
                 can_sync_time = !c.ipv4.is_null() && !c.xaddrs.is_null();
@@ -3736,7 +3733,6 @@ int main(int argc, char** argv)
             ui_state.rtsp_transport,
             ui_state.rtsp_transport_status,
             ui_state.record_from,
-            record_from_available,
             record_path,
             streams,
             can_sync_time,
@@ -3848,7 +3844,6 @@ int main(int argc, char** argv)
                 std::lock_guard<std::mutex> g(streams.m);
                 gen = ++streams.generation;
                 streams.onvif = !camera.xaddrs.is_null() && !camera.ipv4.is_null();
-                streams.gateway_on = streamKeeper.substreams_enabled();
                 ask = streams.onvif;
                 streams.recording.clear();
                 if(!camera.video_codec.is_null() && !camera.video_codec_parameters.is_null())
@@ -3857,6 +3852,7 @@ int main(int argc, char** argv)
                     streams.recording = _stream_title(camera.video_codec.value(), size.first, size.second);
                 }
                 streams.candidates.clear();
+                streams.list_failed = false;
                 streams.sub = r_disco::r_camera();
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = false;
@@ -3868,6 +3864,7 @@ int main(int argc, char** argv)
                 std::thread([&agent, &devices, &streams, camera, gen](){
                     std::vector<revere::streams_state::candidate> list;
                     std::string main_title;
+                    bool failed = false;
                     try
                     {
                         auto creds = devices.get_credentials(camera.id);
@@ -3880,11 +3877,13 @@ int main(int argc, char** argv)
                     catch(const std::exception& e)
                     {
                         R_LOG_INFO("substream: couldn't list the camera's streams: %s", e.what());
+                        failed = true;
                     }
                     std::lock_guard<std::mutex> g(streams.m);
                     if(streams.generation != gen)
                         return;
                     streams.candidates = list;
+                    streams.list_failed = failed;
                     if(streams.recording.empty())
                         streams.recording = main_title;
                     streams.loading = false;
@@ -4372,12 +4371,6 @@ int main(int argc, char** argv)
             },
             [&](){
                 camera_setup_wizard.next("about_revere");
-            },
-            [&]() -> bool {
-                return streamKeeper.substreams_enabled();
-            },
-            [&](bool enabled){
-                streamKeeper.set_substreams_enabled(enabled);
             },
             [&](){
                 // The window was opened: the only thing that asks for the plugin list.

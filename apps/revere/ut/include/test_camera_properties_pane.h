@@ -6,6 +6,7 @@ public:
     RTF_FIXTURE(test_camera_properties_pane);
       TEST(test_camera_properties_pane::test_the_smaller_stream_can_be_chosen_only_when_it_works);
       TEST(test_camera_properties_pane::test_a_choice_already_made_stays_choosable_and_can_go_back);
+      TEST(test_camera_properties_pane::test_choosing_the_smaller_stream_sets_it_up);
     RTF_FIXTURE_END();
 
     virtual ~test_camera_properties_pane() throw() {}
@@ -15,4 +16,5 @@ public:
 
     void test_the_smaller_stream_can_be_chosen_only_when_it_works();
     void test_a_choice_already_made_stays_choosable_and_can_go_back();
+    void test_choosing_the_smaller_stream_sets_it_up();
 };

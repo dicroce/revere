@@ -920,9 +920,8 @@ void test_r_substream_recorder::test_feeds_motion_key_frames_only_when_told()
     RTF_ASSERT(codec == "h264");
 }
 
-// Smaller streams are off for a computer until Settings turns them on: a camera's own choice does nothing before that,
-// and each part of a usable choice still counts after it.
-void test_r_substream_recorder::test_off_for_the_computer_means_not_in_use()
+// A camera's substream is in use only when chosen and working, and recorded only with an address and a place for it.
+void test_r_substream_recorder::test_in_use_only_when_chosen_and_working()
 {
     r_camera cam;
     cam.sub_mode.set_value("on");
@@ -930,20 +929,18 @@ void test_r_substream_recorder::test_off_for_the_computer_means_not_in_use()
     cam.sub_rtsp_url.set_value("rtsp://10.0.0.5/sub");
     cam.record_file_path.set_value("cam.nts");
 
-    RTF_ASSERT(substream_in_use(cam, true));
-    RTF_ASSERT(substream_wanted(cam, true));
-    RTF_ASSERT(!substream_in_use(cam, false));
-    RTF_ASSERT(!substream_wanted(cam, false));
+    RTF_ASSERT(substream_in_use(cam));
+    RTF_ASSERT(substream_wanted(cam));
 
     auto without = [&](function<void(r_camera&)> f){ auto c = cam; f(c); return c; };
-    RTF_ASSERT(!substream_in_use(without([](r_camera& c){ c.sub_mode.set_value("off"); }), true));
-    RTF_ASSERT(!substream_in_use(without([](r_camera& c){ c.sub_mode = r_nullable<string>(); }), true));
-    RTF_ASSERT(!substream_in_use(without([](r_camera& c){ c.sub_status.set_value("pending"); }), true));
-    RTF_ASSERT(!substream_in_use(without([](r_camera& c){ c.sub_status = r_nullable<string>(); }), true));
+    RTF_ASSERT(!substream_in_use(without([](r_camera& c){ c.sub_mode.set_value("off"); })));
+    RTF_ASSERT(!substream_in_use(without([](r_camera& c){ c.sub_mode = r_nullable<string>(); })));
+    RTF_ASSERT(!substream_in_use(without([](r_camera& c){ c.sub_status.set_value("pending"); })));
+    RTF_ASSERT(!substream_in_use(without([](r_camera& c){ c.sub_status = r_nullable<string>(); })));
     // In use, but nothing to read or nowhere to keep it: not a recorder.
-    RTF_ASSERT(substream_in_use(without([](r_camera& c){ c.sub_rtsp_url = r_nullable<string>(); }), true));
-    RTF_ASSERT(!substream_wanted(without([](r_camera& c){ c.sub_rtsp_url = r_nullable<string>(); }), true));
-    RTF_ASSERT(!substream_wanted(without([](r_camera& c){ c.record_file_path = r_nullable<string>(); }), true));
+    RTF_ASSERT(substream_in_use(without([](r_camera& c){ c.sub_rtsp_url = r_nullable<string>(); })));
+    RTF_ASSERT(!substream_wanted(without([](r_camera& c){ c.sub_rtsp_url = r_nullable<string>(); })));
+    RTF_ASSERT(!substream_wanted(without([](r_camera& c){ c.record_file_path = r_nullable<string>(); })));
 }
 
 namespace
@@ -992,18 +989,18 @@ void test_r_substream_recorder::test_recording_from_the_substream_swaps_in_its_s
         auto cam = main_cam;
         if(*choice)
             cam.record_from.set_value(choice);
-        RTF_ASSERT(!recording_from_sub(cam, true));
-        auto seen = recording_camera(cam, true);
+        RTF_ASSERT(!recording_from_sub(cam));
+        auto seen = recording_camera(cam);
         RTF_ASSERT(seen.rtsp_url.value() == "rtsp://10.0.0.5/main");
         RTF_ASSERT(seen.video_codec.value() == "h265" && seen.audio_codec.value() == "aac");
-        RTF_ASSERT(substream_usable(cam, true) && substream_in_use(cam, true) && substream_wanted(cam, true));
+        RTF_ASSERT(substream_usable(cam) && substream_in_use(cam) && substream_wanted(cam));
     }
 
     // Set to the substream, and it works: its stream stands in for main's; everything else is the camera's own.
     auto sub_cam = main_cam;
     sub_cam.record_from.set_value("sub");
-    RTF_ASSERT(recording_from_sub(sub_cam, true));
-    auto seen = recording_camera(sub_cam, true);
+    RTF_ASSERT(recording_from_sub(sub_cam));
+    auto seen = recording_camera(sub_cam);
     RTF_ASSERT(seen.rtsp_url.value() == "rtsp://10.0.0.5/sub");
     RTF_ASSERT(seen.video_codec.value() == "h264");
     RTF_ASSERT(seen.video_codec_parameters.value() == "SUB-PARAMS");
@@ -1015,9 +1012,9 @@ void test_r_substream_recorder::test_recording_from_the_substream_swaps_in_its_s
     // The camera that was given is not changed (it is what is stored).
     RTF_ASSERT(sub_cam.rtsp_url.value() == "rtsp://10.0.0.5/main" && sub_cam.video_codec.value() == "h265");
     // No second stream: no recorder for it, and nothing reads a second stream.
-    RTF_ASSERT(substream_usable(sub_cam, true));
-    RTF_ASSERT(!substream_in_use(sub_cam, true));
-    RTF_ASSERT(!substream_wanted(sub_cam, true));
+    RTF_ASSERT(substream_usable(sub_cam));
+    RTF_ASSERT(!substream_in_use(sub_cam));
+    RTF_ASSERT(!substream_wanted(sub_cam));
 
     // The substream is away, for any reason: main, with the setting kept, and the substream not in use either.
     auto away = [&](function<void(r_camera&)> f){ auto c = sub_cam; f(c); return c; };
@@ -1029,21 +1026,18 @@ void test_r_substream_recorder::test_recording_from_the_substream_swaps_in_its_s
                   away([](r_camera& c){ c.sub_rtsp_url = r_nullable<string>(); }),
                   away([](r_camera& c){ c.sub_rtsp_url.set_value(""); })})
     {
-        RTF_ASSERT(!recording_from_sub(c, true));
-        auto s = recording_camera(c, true);
+        RTF_ASSERT(!recording_from_sub(c));
+        auto s = recording_camera(c);
         RTF_ASSERT(s.rtsp_url.value() == "rtsp://10.0.0.5/main");
         RTF_ASSERT(s.video_codec.value() == "h265");
         RTF_ASSERT(s.record_from.value() == "sub");     // the choice stays, so it applies again when the substream does
-        RTF_ASSERT(!substream_wanted(c, true));         // and nothing records the substream as a second stream
+        RTF_ASSERT(!substream_wanted(c));         // and nothing records the substream as a second stream
     }
     // A substream that does not work is not in use. One that works but has no address is as it was before the setting
     // existed: in use, and nothing to read, so not wanted.
-    RTF_ASSERT(!substream_in_use(away([](r_camera& c){ c.sub_status.set_value("pending"); }), true));
-    RTF_ASSERT(!substream_in_use(away([](r_camera& c){ c.sub_mode.set_value("off"); }), true));
-    RTF_ASSERT(substream_in_use(away([](r_camera& c){ c.sub_rtsp_url = r_nullable<string>(); }), true));
-    // Smaller streams off for this computer: the same.
-    RTF_ASSERT(!recording_from_sub(sub_cam, false));
-    RTF_ASSERT(recording_camera(sub_cam, false).rtsp_url.value() == "rtsp://10.0.0.5/main");
+    RTF_ASSERT(!substream_in_use(away([](r_camera& c){ c.sub_status.set_value("pending"); })));
+    RTF_ASSERT(!substream_in_use(away([](r_camera& c){ c.sub_mode.set_value("off"); })));
+    RTF_ASSERT(substream_in_use(away([](r_camera& c){ c.sub_rtsp_url = r_nullable<string>(); })));
 }
 
 // What a camera that keeps falling behind is told: use the setting when there is a substream that works and isn't
@@ -1051,19 +1045,18 @@ void test_r_substream_recorder::test_recording_from_the_substream_swaps_in_its_s
 void test_r_substream_recorder::test_the_lag_message_points_at_the_setting()
 {
     auto cam = camera_with_a_substream();
-    RTF_ASSERT(lag_flag_message(cam, true).find("record from the substream in the camera's properties") != string::npos);
-    RTF_ASSERT(lag_flag_message(cam, false) == LAG_FLAG_MESSAGE);                       // smaller streams off here
+    RTF_ASSERT(lag_flag_message(cam).find("record from the substream in the camera's properties") != string::npos);
     cam.sub_status.set_value("none:no smaller stream");
-    RTF_ASSERT(lag_flag_message(cam, true) == LAG_FLAG_MESSAGE);                        // no substream to point at
+    RTF_ASSERT(lag_flag_message(cam) == LAG_FLAG_MESSAGE);                        // no substream to point at
     cam = camera_with_a_substream();
     cam.record_from.set_value("sub");
-    RTF_ASSERT(lag_flag_message(cam, true) == "network can't keep up with this stream: use a wired link");
+    RTF_ASSERT(lag_flag_message(cam) == "network can't keep up with this stream: use a wired link");
     cam.sub_status.set_value("pending");                                                 // set to it, but away: not recording from it
-    RTF_ASSERT(lag_flag_message(cam, true) == LAG_FLAG_MESSAGE);
+    RTF_ASSERT(lag_flag_message(cam) == LAG_FLAG_MESSAGE);
 }
 
 // The running cameras that change streams: set to the smaller stream but started on main (it was away), or started on
-// the smaller stream that has gone away, or the computer's setting for smaller streams changed. Not-running cameras
+// the smaller stream that has gone away. Not-running cameras
 // and cameras that are where they should be are left alone.
 void test_r_substream_recorder::test_a_camera_changes_streams_when_its_substream_goes_or_comes()
 {
@@ -1074,22 +1067,20 @@ void test_r_substream_recorder::test_a_camera_changes_streams_when_its_substream
     auto gone = [](r_camera c, const char* id){ c.id = id; c.sub_status.set_value("none:no smaller stream"); return c; };
 
     // Running on the smaller stream, still works: stays. Running on main, set to main: stays.
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}, {"cam-2", false}}, {sub_cam, main_cam}, true).empty());
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}, {"cam-2", false}}, {sub_cam, main_cam}).empty());
     // Started on the smaller stream, which has gone away: changes (to main).
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}}, {gone(sub_cam, "cam-1")}, true) == vector<string>({"cam-1"}));
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}}, {gone(sub_cam, "cam-1")}) == vector<string>({"cam-1"}));
     // Started on main while the smaller stream was away, which has come back: changes (to the smaller stream).
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", false}}, {sub_cam}, true) == vector<string>({"cam-1"}));
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", false}}, {sub_cam}) == vector<string>({"cam-1"}));
     // Set to the smaller stream and it stays away: stays on main, nothing to restart.
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", false}}, {gone(sub_cam, "cam-1")}, true).empty());
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", false}}, {gone(sub_cam, "cam-1")}).empty());
     // The choice itself changed: main to the smaller stream, and back.
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-2", false}}, {[&]{ auto c = main_cam; c.record_from.set_value("sub"); return c; }()}, true) == vector<string>({"cam-2"}));
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}}, {[&]{ auto c = sub_cam; c.record_from.set_value("main"); return c; }()}, true) == vector<string>({"cam-1"}));
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-2", false}}, {[&]{ auto c = main_cam; c.record_from.set_value("sub"); return c; }()}) == vector<string>({"cam-2"}));
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}}, {[&]{ auto c = sub_cam; c.record_from.set_value("main"); return c; }()}) == vector<string>({"cam-1"}));
     // Smaller streams switched off (or on) for this computer.
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}}, {sub_cam}, false) == vector<string>({"cam-1"}));
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", false}}, {sub_cam}, false).empty());
     // Not running, or not known: left alone.
-    RTF_ASSERT(cameras_on_the_wrong_stream({}, {sub_cam, main_cam}, true).empty());
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-9", true}}, {sub_cam}, true).empty());
+    RTF_ASSERT(cameras_on_the_wrong_stream({}, {sub_cam, main_cam}).empty());
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-9", true}}, {sub_cam}).empty());
 }
 
 // A camera set to the smaller stream that stops getting video from it while main would work: after a couple of minutes
@@ -1119,10 +1110,10 @@ void test_r_substream_recorder::test_a_smaller_stream_that_stops_delivering_is_l
     // The wrong-stream decision follows it: a camera running on the smaller stream goes to main.
     auto cam = camera_with_a_substream();
     cam.record_from.set_value("sub");
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}}, {cam}, true, {"cam-1"}) == vector<string>({"cam-1"}));
-    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", false}}, {cam}, true, {"cam-1"}).empty());       // on main already
-    RTF_ASSERT(!recording_from_sub(cam, true, true) && recording_camera(cam, true, true).rtsp_url.value() == "rtsp://10.0.0.5/main");
-    RTF_ASSERT(recording_from_sub(cam, true, false));
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", true}}, {cam}, {"cam-1"}) == vector<string>({"cam-1"}));
+    RTF_ASSERT(cameras_on_the_wrong_stream({{"cam-1", false}}, {cam}, {"cam-1"}).empty());       // on main already
+    RTF_ASSERT(!recording_from_sub(cam, true) && recording_camera(cam, true).rtsp_url.value() == "rtsp://10.0.0.5/main");
+    RTF_ASSERT(recording_from_sub(cam, false));
 
     // While away it stays away until the retry time (even though main, which now records, "delivers").
     RTF_ASSERT(!g.pass("cam", false, false, failed_at + SUB_RECORD_RETRY_FIRST_MS - 1));

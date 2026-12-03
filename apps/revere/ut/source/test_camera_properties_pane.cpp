@@ -23,12 +23,18 @@ struct pane_ui
     streams_state streams;
     bool doorbell {false}, motion {false}, prune {false};
     string hours {"24"}, tier {"auto"}, tier_status, transport {"TCP"}, transport_status, record_from {"main"};
-    bool available {false};
+    vector<string> clicks;    // what the pane asked of the Streams state: "op token"
     string press_source {"onvif"};
     doorbell_view door;
 
-    pane_ui(const string& record_from_now, bool available_now) : ctx(ImGui::CreateContext()), record_from(record_from_now), available(available_now)
+    pane_ui(const string& record_from_now, bool available_now) : ctx(ImGui::CreateContext()), record_from(record_from_now)
     {
+        streams.onvif = true;
+        if(available_now)
+        {
+            streams.sub.sub_mode.set_value("on");
+            streams.sub.sub_status.set_value("ok");
+        }
         auto& io = ImGui::GetIO();
         io.IniFilename = nullptr;
         io.DisplaySize = ImVec2(1100.0f, 700.0f);
@@ -49,8 +55,8 @@ struct pane_ui
         ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
         ImGui::SetNextWindowSize(ImVec2(1100.0f, 700.0f));
         ImGui::Begin("pane", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
-        camera_properties_pane(session, doorbell, press_source, door, motion, prune, hours, tier, tier_status, transport, transport_status, record_from, available,
-                               "/tmp/cam.nts", streams, false, [](const string&, const string&) {}, []() {}, []() {}, []() {}, []() {}, []() {});
+        camera_properties_pane(session, doorbell, press_source, door, motion, prune, hours, tier, tier_status, transport, transport_status, record_from,
+                               "/tmp/cam.nts", streams, false, [this](const string& op, const string& token) { clicks.push_back(op + " " + token); }, []() {}, []() {}, []() {}, []() {}, []() {});
         ImGui::End();
         ImGui::Render();
     }
@@ -113,4 +119,19 @@ void test_camera_properties_pane::test_a_choice_already_made_stays_choosable_and
         // And back again.
         RTF_ASSERT(ui.click_until("sub"));
     }
+}
+
+// With nothing set up, choosing it asks for the camera's smaller stream; a check that then finds none puts the choice
+// back to the main stream.
+void test_camera_properties_pane::test_choosing_the_smaller_stream_sets_it_up()
+{
+    pane_ui ui("main", false);
+    ui.streams.candidates.push_back({"profile_2", "H.264"});
+    ui.frame();
+    RTF_ASSERT(ui.click_until("sub"));
+    RTF_ASSERT(ui.clicks == vector<string>({"use "}));
+    ui.streams.sub.sub_mode.set_value("off");
+    ui.streams.sub.sub_status.set_value("none: no video");
+    ui.frame();
+    RTF_ASSERT(ui.record_from == "main");
 }

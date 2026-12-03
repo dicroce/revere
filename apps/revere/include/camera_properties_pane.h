@@ -41,8 +41,8 @@ inline const tier_choice* tier_choices(size_t& n)
 // Draws the properties in the space left in the current window and returns what the user chose at the bottom.
 // tier_status says what the camera uses now and why; rtsp_transport is "TCP" or "UDP"; transport_status, when not
 // empty, says the camera is on UDP because it refused TCP; record_from is "main" or "sub", the stream it records from,
-// and record_from_available says the camera's smaller stream works as saved (the choice is off until it does, unless
-// it is already set); streams is the Streams state (see streams_state) and
+// "Smaller stream" sets the camera's smaller stream up when it isn't (streams_cb "use"); streams is the Streams state
+// (see streams_state) and
 // streams_cb(op, token) is called for a click in it: op "off" (use the recording stream), "use" (the smaller stream
 // with that profile token), "find" (look again) or "analysis" (token "1" or "0"). can_sync_time: the camera was found
 // by ONVIF discovery, so its clock can be set. sync_time_cb, move_storage_cb and change_retention_cb open the small
@@ -65,7 +65,6 @@ camera_properties_result camera_properties_pane(
     std::string& rtsp_transport,
     const std::string& transport_status,
     std::string& record_from,
-    bool record_from_available,
     const std::string& record_file_path,
     streams_state& streams,
     bool can_sync_time,
@@ -80,11 +79,20 @@ camera_properties_result camera_properties_pane(
     using namespace r_ui_utils::theme;
 
     bool streams_changed, checking_streams;
+    record_sub_state sub_state;
+    std::string sub_reason, sub_token;
     {
         std::lock_guard<std::mutex> g(streams.m);
         streams_changed = streams.changed;
         checking_streams = streams.working;
+        sub_state = record_sub_state_of(streams.onvif, streams.loading, streams.working, !streams.candidates.empty(), streams.list_failed, streams.sub);
+        sub_reason = r_disco::substream_none_reason(streams.sub);
+        if(!streams.sub.sub_onvif_profile_token.is_null())
+            sub_token = streams.sub.sub_onvif_profile_token.value();
     }
+    // Chosen here and then found to have nothing to record from: back to the main stream.
+    if(record_from == "sub" && session.record_from != "sub" && !record_sub_choosable(sub_state) && sub_state != record_sub_state::looking)
+        record_from = "main";
     // Pruning needs motion detection.
     if(!do_motion_detection)
         do_motion_pruning = false;
@@ -249,7 +257,7 @@ camera_properties_result camera_properties_pane(
             divider(d);
             if(action(d, nullptr, "Change retention", "Resize the recording file to hold more or fewer days of video. Clears this camera's existing recordings."))
                 change_retention_cb();
-            // The stream recorded. The smaller stream can be chosen once it works (and stays chosen if it goes away).
+            // The stream recorded. Choosing the smaller stream sets it up if need be; it stays chosen if it goes away.
             divider(d);
             d.label("Record from");
             d.gap(2.0f);
@@ -257,14 +265,19 @@ camera_properties_result camera_properties_pane(
                 record_from = "main";
             // Already the saved choice when the pane opened (the stream may just be away): it stays choosable, so flipping to Main
             // and back needs no Cancel.
-            const bool sub_choosable = record_from_available || session.record_from == "sub";
+            const bool sub_choosable = record_sub_choosable(sub_state) || session.record_from == "sub";
             ImGui::BeginDisabled(!sub_choosable);
             if(d.pill("##record_sub", "Smaller stream", record_from == "sub", false))
+            {
+                // Not set up yet: find it, test it and (on Save) keep it, as choosing it under Streams does.
+                if(record_from != "sub" && sub_state == record_sub_state::set_up)
+                    streams_cb(std::string("use"), sub_token);
                 record_from = "sub";
+            }
             ImGui::EndDisabled();
             d.gap(2.0f);
             d.body(record_from_description(record_from));
-            const auto status = record_from_status(record_from, record_from_available);
+            const auto status = record_from_status(record_from, sub_state, sub_reason);
             if(!status.empty())
             {
                 d.gap(2.0f);

@@ -6,7 +6,7 @@ public:
     RTF_FIXTURE(test_r_substream_recorder);
       TEST(test_r_substream_recorder::test_ring_path);
       TEST(test_r_substream_recorder::test_next_step);
-      TEST(test_r_substream_recorder::test_off_for_the_computer_means_not_in_use);
+      TEST(test_r_substream_recorder::test_in_use_only_when_chosen_and_working);
       TEST(test_r_substream_recorder::test_recording_from_the_substream_swaps_in_its_stream_and_only_while_it_works);
       TEST(test_r_substream_recorder::test_the_lag_message_points_at_the_setting);
       TEST(test_r_substream_recorder::test_a_camera_changes_streams_when_its_substream_goes_or_comes);
@@ -39,7 +39,7 @@ public:
 
     void test_ring_path();
     void test_next_step();
-    void test_off_for_the_computer_means_not_in_use();
+    void test_in_use_only_when_chosen_and_working();
     void test_recording_from_the_substream_swaps_in_its_stream_and_only_while_it_works();
     void test_the_lag_message_points_at_the_setting();
     void test_a_camera_changes_streams_when_its_substream_goes_or_comes();
