@@ -5,6 +5,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/resource.h>
 #endif
 #include "r_utils/r_nullable.h"
 #include <type_traits>
@@ -735,6 +737,62 @@ void test_r_utils::test_socket_wont_block()
     RTF_ASSERT( read_thirteen == true );
 
     t.join();
+}
+
+// A recorder with a few dozen cameras has more than 1024 descriptors open. select() cannot wait on those (FD_SET past the
+// end of its set smashed the stack), so connecting and waiting must work on a descriptor above that.
+void test_r_utils::test_socket_with_a_descriptor_past_select_limit()
+{
+    struct rlimit lim;
+    RTF_ASSERT( getrlimit(RLIMIT_NOFILE, &lim) == 0 );
+    const rlim_t wanted = 1300;
+    if(lim.rlim_cur < wanted)
+    {
+        lim.rlim_cur = (lim.rlim_max < wanted) ? lim.rlim_max : wanted;
+        setrlimit(RLIMIT_NOFILE, &lim);
+        getrlimit(RLIMIT_NOFILE, &lim);
+    }
+    if(lim.rlim_cur < wanted)
+        return;  // can't make a high descriptor here; nothing to check
+
+    // Fill the table up to 1100 so the sockets below get descriptors above FD_SETSIZE.
+    std::vector<int> filler;
+    for(int fd = ::open("/dev/null", O_RDONLY); fd >= 0; fd = (fd < 1100) ? ::open("/dev/null", O_RDONLY) : -1)
+        filler.push_back(fd);
+
+    int port = RTF_NEXT_PORT();
+
+    thread t([&](){
+        r_socket server_sok;
+        server_sok.bind( port );
+        server_sok.listen();
+        auto connected = server_sok.accept();
+        unsigned int val = 13;
+        uint64_t timeout = 5000;
+        if( connected.wait_till_send_wont_block( timeout ) )
+            connected.send( &val, 4 );
+    });
+
+    std::this_thread::sleep_for(std::chrono::microseconds(250000));
+
+    bool read_thirteen = false;
+    {
+        r_socket client_sok;
+        client_sok.connect( "127.0.0.1", port );
+        uint64_t timeout = 5000;
+        if( client_sok.wait_till_recv_wont_block( timeout ) )
+        {
+            unsigned int val = 0;
+            client_sok.recv( &val, 4 );
+            read_thirteen = (val == 13);
+        }
+    }
+
+    t.join();
+    for(int fd : filler)
+        ::close(fd);
+
+    RTF_ASSERT( read_thirteen == true );
 }
 
 // shutdown() from another thread ends a wait_till_recv_wont_block() that has a long timeout, whichever platform: on

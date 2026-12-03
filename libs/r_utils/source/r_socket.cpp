@@ -21,12 +21,27 @@
 #ifndef IS_WINDOWS
 #include <fcntl.h>
 #include <errno.h>
+#include <poll.h>
 #endif
 
 using namespace r_utils;
 using namespace std;
 
 static const int POLL_NFDS = 1;
+
+#ifndef IS_WINDOWS
+// Waits for a socket to be readable or writable. select() cannot: its fd_set holds descriptors below FD_SETSIZE (1024)
+// only, and a recorder with a few dozen cameras has more open than that, so FD_SET on a high descriptor wrote past the
+// set and smashed the stack. Returns the number of ready sockets (0 on timeout, -1 on error), as select() did.
+static int _wait_for_socket(int sok, short events, uint64_t millis)
+{
+    struct pollfd p;
+    p.fd = sok;
+    p.events = events;
+    p.revents = 0;
+    return poll(&p, POLL_NFDS, (int)(millis > 2000000000ULL ? 2000000000ULL : millis));
+}
+#endif
 
 void r_raw_socket::socket_startup()
 {
@@ -190,6 +205,7 @@ void r_raw_socket::connect( const string& host, int port, uint64_t timeout_ms )
         bool connected = false;
         if( pending )
         {
+#ifdef IS_WINDOWS
             // Writable once connected; Windows reports a failed connect as an exception.
             fd_set write_fds, except_fds;
             FD_ZERO( &write_fds );
@@ -210,6 +226,17 @@ void r_raw_socket::connect( const string& host, int port, uint64_t timeout_ms )
                     FD_ISSET( sok, &write_fds ) )
                     connected = true;
             }
+#else
+            // Writable once connected; a failed connect also wakes the wait, and its error is in SO_ERROR.
+            int n = _wait_for_socket( sok, POLLOUT, (uint64_t)timeout_ms );
+            if( n > 0 )
+            {
+                int so_error = 0;
+                socklen_t len = sizeof(so_error);
+                if( getsockopt( sok, SOL_SOCKET, SO_ERROR, (char*)&so_error, &len ) == 0 && so_error == 0 )
+                    connected = true;
+            }
+#endif
             else if( n == 0 )
             {
                 _set_blocking( sok, true );
@@ -383,15 +410,7 @@ bool r_raw_socket::wait_till_recv_wont_block( uint64_t& millis ) const
         left -= slice;
     }
 #else
-    struct timeval recv_timeout;
-    recv_timeout.tv_sec = (uint32_t)(millis / 1000);
-    recv_timeout.tv_usec = (uint32_t)((millis % 1000) * 1000);
-
-    fd_set recv_fds;
-    FD_ZERO(&recv_fds);
-    FD_SET((int)sok, &recv_fds);
-
-    auto fds_with_data = select((int)(sok + 1), &recv_fds, NULL, NULL, &recv_timeout);
+    auto fds_with_data = _wait_for_socket(sok, POLLIN, millis);
 #endif
 
     auto after = std::chrono::steady_clock::now();
@@ -432,6 +451,9 @@ bool r_raw_socket::wait_till_send_wont_block( uint64_t& millis ) const
     if(sok == kInvalidSock)
         return false;
 
+    auto before = std::chrono::steady_clock::now();
+
+#ifdef IS_WINDOWS
     struct timeval send_timeout;
     send_timeout.tv_sec = (uint32_t)(millis / 1000);
     send_timeout.tv_usec = (uint32_t)((millis % 1000) * 1000);
@@ -440,9 +462,10 @@ bool r_raw_socket::wait_till_send_wont_block( uint64_t& millis ) const
     FD_ZERO(&send_fds);
     FD_SET((int)sok, &send_fds);
 
-    auto before = std::chrono::steady_clock::now();
-
     auto fds_with_data = select((int)(sok + 1), NULL, &send_fds, NULL, &send_timeout);
+#else
+    auto fds_with_data = _wait_for_socket(sok, POLLOUT, millis);
+#endif
 
     auto after = std::chrono::steady_clock::now();
 
