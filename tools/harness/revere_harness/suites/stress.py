@@ -203,7 +203,10 @@ class _Rig:
             else:
                 results = growth.analyse(self.ctx.sampler.rows("recorder"), min_seconds=self.growth_min_seconds, since=self.load_started)
             if not results:
-                self.run.skip(f"run too short to judge growth (needs at least {2 * self.growth_min_seconds:.0f} s of load)")
+                if self.settled_times:
+                    self.run.skip(f"run too short to judge growth (needs at least 3 add/remove cycles, had {len(self.settled_times)})")
+                else:
+                    self.run.skip(f"run too short to judge growth (needs at least {2 * self.growth_min_seconds:.0f} s of load)")
             flagged = []
             for result in results:
                 text = growth.describe("recorder", result)
