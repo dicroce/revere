@@ -113,7 +113,7 @@ def test_the_stress_rig_starts_the_lane_poller_once_cameras_are_added_and_stops_
     api.listing = [_cam("cam001", True)]
     api.add_camera = lambda name, *a, **k: {"camera_id": f"id-{name}"}
     events = []
-    ctx = SimpleNamespace(reporter=SimpleNamespace(streams=events.append, fault=lambda *a: None))
+    ctx = SimpleNamespace(reporter=SimpleNamespace(streams=events.append, fault=lambda *a: None, progress=lambda *a: None, note=lambda *a: None))
     run = SimpleNamespace(step=lambda n: nullcontext(), check=lambda ok, msg: None)
     rig = stress._Rig(run, ctx)
     rig.api = api
@@ -201,7 +201,7 @@ def test_stress_gives_each_camera_the_reporters_fault_hook(tmp_path, monkeypatch
     assert told == [("cam001", "unplug"), ("cam002", "unplug")]
 
 
-def test_add_remove_follows_each_added_camera_and_marks_each_removal(tmp_path):
+def test_add_remove_follows_each_added_camera_and_marks_each_removal(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from types import SimpleNamespace
     from revere_harness.suites import stress
@@ -219,11 +219,15 @@ def test_add_remove_follows_each_added_camera_and_marks_each_removal(tmp_path):
     rig.api = api
     rig.need_recorder = lambda: None
     rig.cams = [SimpleNamespace(spec=SimpleNamespace(name=f"cam00{i}", username="u", password="p")) for i in (1, 2)]
+    monkeypatch.setattr(stress, "SETTLE_SECONDS", 0.0)
+    clock = __import__("itertools").count(1000, 7)
+    ctx.sampler.elapsed = lambda: float(next(clock))
     try:
         stress._add_remove(rig, 0.01)
     finally:
         rig.stop_everything()
     assert rig.lanes is not None and sorted(rig.lanes._names) == []
+    assert len(rig.settled_times) >= 1 and rig.settled_times == sorted(rig.settled_times)   # one quiet moment per cycle
     assert ("cam001", "removed") in faults and ("cam002", "removed") in faults
 
 
@@ -291,3 +295,73 @@ def test_a_change_that_could_not_be_written_is_reported_again_on_the_next_poll()
         pass
     fail[0] = False
     assert poller.poll_once() == {"cam001": {"receiving": True, "failed": False}} and len(seen) == 1
+
+
+def test_cameras_are_added_several_at_once_and_failures_are_reported(tmp_path):
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from revere_harness.api import ApiError
+    from revere_harness.suites import stress
+
+    inside, peak, lock = 0, 0, threading.Lock()
+
+    def add(name, *a, **k):
+        nonlocal inside, peak
+        with lock:
+            inside += 1
+            peak = max(peak, inside)
+        time.sleep(0.05)
+        with lock:
+            inside -= 1
+        if name == "cam003":
+            raise ApiError(0, "no")
+        return {"camera_id": f"id-{name}"}
+
+    checks, progress = [], []
+    ctx = SimpleNamespace(reporter=SimpleNamespace(streams=lambda c: None, fault=lambda *a: None, progress=progress.append, note=lambda *a: None))
+    run = SimpleNamespace(step=lambda n: nullcontext(), check=lambda ok, msg: checks.append((ok, msg)))
+    rig = stress._Rig(run, ctx)
+    api = _Api()
+    api.listing = [_cam(f"cam{i:03d}", True) for i in range(1, 9)]
+    api.add_camera = add
+    rig.api = api
+    rig.cams = [SimpleNamespace(spec=SimpleNamespace(name=f"cam{i:03d}", username="u", password="p")) for i in range(1, 9)]
+    rig.add_all()
+    rig.stop_everything()
+    assert 1 < peak <= stress.ADD_WORKERS
+    assert list(rig.ids) == [f"cam{i:03d}" for i in range(1, 9) if i != 3]  # in camera order, the failed one left out
+    assert checks and checks[0][0] is False and "cam003" in checks[0][1]
+    assert len(progress) == 8 and progress[-1].startswith("added 8 of 8")
+
+
+def _finishing_rig(settled, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from revere_harness import growth
+    from revere_harness.suites import stress
+
+    calls = []
+    monkeypatch.setattr(growth, "analyse_settled", lambda rows, times, **k: calls.append(("settled", list(times))) or [])
+    monkeypatch.setattr(growth, "analyse", lambda rows, **k: calls.append(("second half", None)) or [])
+    skipped = []
+    run = SimpleNamespace(step=lambda n: nullcontext(), check=lambda ok, msg: None, skip=skipped.append)
+    ctx = SimpleNamespace(sampler=SimpleNamespace(rows=lambda name: []), reporter=SimpleNamespace(note=lambda t: None))
+    rig = stress._Rig(run, ctx)
+    rig.recorder = SimpleNamespace(proc=SimpleNamespace(poll=lambda: None, returncode=None), stop=lambda: 0)
+    rig.api = object()
+    rig.settled_times = settled
+    return rig, calls, skipped
+
+
+def test_a_run_with_quiet_moments_is_judged_at_them_and_says_how_many_it_needs(monkeypatch):
+    rig, calls, skipped = _finishing_rig([10.0, 20.0], monkeypatch)
+    rig.finish()
+    assert calls == [("settled", [10.0, 20.0])]
+    assert "3 add/remove cycles" in skipped[0] and "150" not in skipped[0]
+
+
+def test_a_run_without_quiet_moments_is_judged_on_its_second_half(monkeypatch):
+    rig, calls, skipped = _finishing_rig([], monkeypatch)
+    rig.finish()
+    assert calls == [("second half", None)] and "150 s" in skipped[0]

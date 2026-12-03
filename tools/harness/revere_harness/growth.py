@@ -104,6 +104,35 @@ def analyse(rows: list[dict[str, Any]], min_seconds: float = 60.0, since: float 
     return results
 
 
+def analyse_settled(rows: list[dict[str, Any]], settled: list[float], window: float = 5.0) -> list[dict[str, Any]]:
+    """Judge growth by the values at the quiet moments of a run that rises and falls by design.
+
+    `settled` are times (as in rows) when the load had just been taken away, e.g. after every camera was
+    removed. At each, a metric's value is the median of the samples in the `window` seconds before it.
+    Needs three such moments. Same result shape as analyse; the slope is over those values only.
+    """
+    if len(settled) < 3:
+        return []
+    results = []
+    for metric, threshold in THRESHOLDS.items():
+        points = []
+        for t in settled:
+            near = [r[metric] for r in rows if t - window <= r["time"] <= t and metric in r]
+            if near:
+                points.append((t, _median(near)))
+        if len(points) < 3:
+            continue
+        minutes = (points[-1][0] - points[0][0]) / 60.0
+        slope = slope_per_minute(points)
+        rise = points[-1][1] - points[0][1]
+        results.append({
+            "metric": metric, "per_minute": slope, "threshold": threshold, "first": points[0][1], "last": points[-1][1],
+            "min_rise": min_rise(metric, minutes), "flagged": slope > threshold and rise > min_rise(metric, minutes),
+            "basis": f"over {len(points)} points after the load was removed",
+        })
+    return results
+
+
 def describe(label: str, result: dict[str, Any]) -> str:
     """Describe a growth check result.
 
@@ -115,7 +144,8 @@ def describe(label: str, result: dict[str, Any]) -> str:
     first_val = result["first"]
     last_val = result["last"]
 
+    basis = result.get("basis", "over the second half of the run")
     return (
-        f"{label} {metric} grew {slope:.1f} per minute over the second half of the run "
+        f"{label} {metric} grew {slope:.1f} per minute {basis} "
         f"({first_val:.1f} -> {last_val:.1f}), threshold {threshold}"
     )

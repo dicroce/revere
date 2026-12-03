@@ -53,6 +53,7 @@ input[type="number"] { width: 5.5rem; }
 .tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 80px; text-align: center; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
 .tile .label { font-size: 0.75rem; color: var(--dim); margin-bottom: 2px; }
 .sparkline { width: 120px; height: 28px; display: block; margin-top: 4px; }
+.tile .peak-line { font-size: 0.7rem; color: var(--dim); }
 table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid var(--border); }
 .table-wrap { overflow-x: auto; }
@@ -648,7 +649,7 @@ function connectEvents(id) {
   const src = new EventSource(`/api/runs/${id}/events?from=0`);
   eventSource = src;
   
-  let passed=0, failed=0, skipped=0, elapsed=0, stepName='', startT=0, suiteName='', finalCounts='';
+  let passed=0, failed=0, skipped=0, elapsed=0, stepName='', startT=0, suiteName='', finalCounts='', stepNote='';
   let runStartedTime = null;
   let isFinished = false;
 
@@ -688,14 +689,15 @@ function connectEvents(id) {
     }
     // Elapsed time comes from the events' own clock, so a replayed run reads the same as a live one.
     if(ev.type === 'run_started') startT = ev.t;
-    if(ev.type === 'step_started') stepName = ev.name;
-    if(ev.type === 'step_finished') stepName = '';
+    if(ev.type === 'step_started') { stepName = ev.name; stepNote = ''; }
+    if(ev.type === 'step_finished') { stepName = ''; stepNote = ''; }
+    if(ev.type === 'progress') stepNote = ev.text;
     if(ev.type === 'run_finished') { setTimeout(() => showRelease(id, releaseBox), 500); isFinished = true; finalCounts = `${ev.passed} passed, ${ev.failed} failed`; }
     setTimeout(() => {
       const secs = Math.max(0, Math.floor((ev.t || startT) - startT));
       const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
-      summaryLine.textContent = `${passed} passed, ${failed} failed, ${skipped} skipped   ${clock}` + (stepName ? `   running: ${stepName}` : '');
-      document.getElementById('status').textContent = isFinished ? `finished: ${finalCounts}` : `running ${suiteName} ${clock}`;
+      summaryLine.textContent = `${passed} passed, ${failed} failed, ${skipped} skipped   ${clock}` + (stepName ? `   running: ${stepName}` + (stepNote ? ` (${stepNote})` : '') : '');
+      document.getElementById('status').textContent = isFinished ? `finished: ${finalCounts}` : `running ${suiteName} ${clock}` + (stepNote ? `: ${stepNote}` : '');
     }, 0);
     
     if(ev.type === 'run_started') {
@@ -802,6 +804,52 @@ function connectEvents(id) {
   src.onerror = finish;
 }
 
+const fmt1 = n => String(Math.round(n * 10) / 10);
+
+// The clock time a sample was taken, in the viewer's own time zone: "15:07:12".
+function clockOf(t) {
+  if(!t) return '';
+  const d = new Date(t * 1000);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+// A tile's highest and lowest CPU and highest memory so far, with when. Kept apart from the drawn history,
+// which is trimmed, so a peak stays on the card after the run ends and when a saved run is replayed.
+function noteExtremes(tile, sample) {
+  const d = tile.dataset;
+  const cpu = Number(sample.cpu_percent), mem = Number(sample.rss_mb);
+  if(Number.isFinite(cpu)) {
+    if(d.cpuPeak === undefined || cpu > Number(d.cpuPeak)) { d.cpuPeak = cpu; d.cpuPeakT = sample.t || ''; }
+    if(d.cpuLow === undefined || cpu < Number(d.cpuLow)) { d.cpuLow = cpu; d.cpuLowT = sample.t || ''; }
+  }
+  if(Number.isFinite(mem) && (d.memPeak === undefined || mem > Number(d.memPeak))) { d.memPeak = mem; d.memPeakT = sample.t || ''; }
+}
+
+function extremesText(tile) {
+  const d = tile.dataset;
+  if(d.cpuPeak === undefined) return {cpu: '', mem: ''};
+  const at = t => t ? ` at ${clockOf(Number(t))}` : '';
+  return {
+    cpu: `CPU peak ${fmt1(Number(d.cpuPeak))} %${at(d.cpuPeakT)}, low ${fmt1(Number(d.cpuLow))} %`,
+    mem: `Memory peak ${fmt1(Number(d.memPeak))} MB${at(d.memPeakT)}`,
+  };
+}
+
+// A line chart in a small box. The vertical scale runs from `floor` to the run's highest value, so a peak always
+// reaches the top and the chart does not rescale itself as the run goes on.
+function drawSparkline(svg, history, floor, top) {
+  svg.innerHTML = '';
+  if(history.length < 2) return;
+  const range = (top - floor) || 1;
+  const points = history.map((v, i) => `${(i / (history.length - 1)) * 120},${28 - ((v - floor) / range) * 28}`).join(' ');
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", `M ${points}`);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "var(--fg)");
+  path.setAttribute("stroke-width", "1");
+  svg.appendChild(path);
+}
+
 function renderResourceTile(sample, container) {
   // Find existing tile or create new
   let tile = document.getElementById(`res-${sample.label}`);
@@ -810,19 +858,23 @@ function renderResourceTile(sample, container) {
     tile.id = `res-${sample.label}`;
     const lbl = el('span', 'label', sample.label);
     tile.appendChild(lbl);
-    
-    // Sparkline SVG
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "sparkline");
-    svg.setAttribute("viewBox", "0 0 120 28");
-    svg.setAttribute("title", "memory over the run");
-    tile.appendChild(svg);
-    
-    // Memory history array
+
+    // Two small charts: CPU over the run, then memory.
+    for(const [kind, title] of [['cpu', 'CPU over the run, scaled to its peak'], ['mem', 'memory over the run, scaled to its peak']]) {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("class", `sparkline spark-${kind}`);
+      svg.setAttribute("viewBox", "0 0 120 28");
+      svg.setAttribute("title", title);
+      tile.appendChild(svg);
+    }
+
     tile.dataset.history = JSON.stringify([]);
+    tile.dataset.cpuHistory = JSON.stringify([]);
     container.appendChild(tile);
   }
-  
+
+  noteExtremes(tile, sample);
+
   // Update values
   const vals = tile.querySelectorAll('span');
   // A group's card keeps one name; its member count is shown beside it and may change.
@@ -834,40 +886,31 @@ function renderResourceTile(sample, container) {
     tile.appendChild(cpu);
     tile.appendChild(mem);
     tile.appendChild(thr);
-    if(sample.busiest) tile.appendChild(el('span', '', ''));
+    tile.appendChild(el('span', 'busiest-line', ''));
+    tile.appendChild(el('span', 'peak-line', ''));
+    tile.appendChild(el('span', 'peak-line', ''));
   } else {
     vals[1].textContent = `CPU ${sample.cpu_percent} %`;
     vals[2].textContent = `Memory ${sample.rss_mb} MB`;
     if(vals.length > 3) vals[3].textContent = `Threads ${sample.threads}`;
   }
-  if(sample.busiest && vals.length > 4) vals[4].textContent = `Busiest ${sample.busiest} ${sample.busiest_cpu} %`;
-  
-  // Update sparkline
-  const svg = tile.querySelector('svg');
-  let history = JSON.parse(tile.dataset.history);
-  history.push(sample.rss_mb);
-  if(history.length > 600) history.shift();
-  tile.dataset.history = JSON.stringify(history);
-  
-  if(history.length > 1) {
-    const min = Math.min(...history);
-    const max = Math.max(...history);
-    const range = max - min || 1;
-    const points = history.map((v, i) => {
-      const x = (i / (history.length - 1)) * 120;
-      const y = 28 - ((v - min) / range) * 28;
-      return `${x},${y}`;
-    }).join(' ');
-    
-    // Clear and redraw path
-    svg.innerHTML = '';
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", `M ${points}`);
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", "var(--fg)");
-    path.setAttribute("stroke-width", "1");
-    svg.appendChild(path);
-  }
+  const lines = tile.querySelectorAll('span');
+  if(sample.busiest) lines[4].textContent = `Busiest ${sample.busiest} ${sample.busiest_cpu} %`;
+  const ext = extremesText(tile);
+  lines[5].textContent = ext.cpu;
+  lines[6].textContent = ext.mem;
+
+  // Update the charts. CPU from zero to its peak; memory from its lowest to its peak.
+  const memHistory = JSON.parse(tile.dataset.history);
+  memHistory.push(sample.rss_mb);
+  if(memHistory.length > 600) memHistory.shift();
+  tile.dataset.history = JSON.stringify(memHistory);
+  const cpuHistory = JSON.parse(tile.dataset.cpuHistory);
+  cpuHistory.push(sample.cpu_percent);
+  if(cpuHistory.length > 600) cpuHistory.shift();
+  tile.dataset.cpuHistory = JSON.stringify(cpuHistory);
+  drawSparkline(tile.querySelector('.spark-cpu'), cpuHistory, 0, Number(tile.dataset.cpuPeak));
+  drawSparkline(tile.querySelector('.spark-mem'), memHistory, Math.min(...memHistory), Number(tile.dataset.memPeak));
 }
 
 function showSnapshot(src) {

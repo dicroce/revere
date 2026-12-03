@@ -113,6 +113,9 @@ def test_the_feed_shows_every_part_with_its_own_start_and_one_end(tmp_path, monk
     assert steps == ["Smoke: a step", "Fake cameras: a step"]
     assert {e["part"] for e in events if e["type"] == "sample"} == {"smoke", "cameras"}
     assert any(e["t"] == 3.5 for e in events)  # a part's own time is kept
+    # The closing event carries the whole check's counts, not the orchestrator's own (none).
+    end = next(e for e in events if e["type"] == "run_finished")
+    assert (end["passed"], end["failed"]) == (2, 0)
 
 
 def test_a_failing_or_crashed_part_fails_the_check_but_the_rest_still_run(tmp_path, monkeypatch):
