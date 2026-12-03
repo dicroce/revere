@@ -53,6 +53,8 @@ struct r_thumb_maker_deps
     std::function<void(const std::string& path, uint64_t& size, uint64_t& free)> disk;
     // Now, in ms. Any clock that only goes forward.
     std::function<int64_t()> now_ms;
+    // Optional, for the tests: told as a bigger or smaller strip's file is about to be allocated, with no lock held.
+    std::function<void(const std::string& camera_id)> on_making;
 };
 
 // Keeps every recording camera's thumbnail strip (r_storage/r_thumb_storage_file.h): one small picture per camera every
@@ -77,11 +79,18 @@ struct r_thumb_maker_deps
 //    strip still at its starting size is sized this way: once sized, an estimate never moves it again.
 //  - When such a recording later fills, its real span is known, and a strip more than RESIZE_FACTOR off it is put right.
 //  A strip is only made again when it is more than RESIZE_FACTOR off, either way, and when the disk has the room (the
-//  old strip's room counted). The newest CARRY_MAX pictures go over into the new one; older ones are lost, and the
-//  timeline reads those from the recording. After one, the size is left alone for RECHECK_MS.
+//  old strip's room counted). The newest CARRY_MAX pictures (a day's) go over into the new one; older ones are lost,
+//  and the timeline reads those from the recording. After one, the size is left alone for RECHECK_MS.
 //
 // A camera's strip is closed the moment the recorder says so (release): whatever stops a camera's stream may delete or
-// move its files next, and an open file can't be deleted on Windows.
+// move its files next, and an open file can't be deleted on Windows. A release waits for the one step the maker is at
+// with a camera, and no step is long: a picture's decode; or, of making a strip again, reading the pictures to carry
+// and deleting the old strip, or writing them into the new one. Allocating the new strip is what takes the time (most
+// of a second for a big one), so that is done with no lock held, under a name of the maker's own (making_path), and the
+// file takes the strip's name only if its camera wasn't released meanwhile.
+//
+// The bitrate samples of a camera whose stream stops are kept for SAMPLES_KEEP_MS, so a camera that reconnects now
+// and then still comes to its ten minutes. A stream's first SAMPLE_EVERY_MS aren't sampled.
 class r_thumb_maker final
 {
 public:
@@ -105,8 +114,11 @@ public:
     static constexpr int64_t SETTLED_WATCH_MS = 60 * 60 * 1000;
     // A new strip is for this many days of pictures, until its camera's recording says more.
     static constexpr double STARTER_DAYS = 1.0;
-    // When a strip is made again, this many of its newest pictures go over into the new one.
-    static constexpr size_t CARRY_MAX = 600;
+    // When a strip is made again, this many of its newest pictures go over into the new one: a day's. They are held in
+    // memory meanwhile (about 43 MB at the budgeted size).
+    static constexpr size_t CARRY_MAX = 86400 / r_storage::THUMB_INTERVAL_S;
+    // How long the bitrate samples of a camera whose stream stopped are kept for its return.
+    static constexpr int64_t SAMPLES_KEEP_MS = 60 * 60 * 1000;
     // A strip sized from an estimate (a recording that hasn't filled) is for at most this many days.
     static constexpr double ESTIMATE_MAX_DAYS = 30.0;
     // A strip this many times bigger or smaller than its filled recording's span is made again.
@@ -124,6 +136,9 @@ public:
     // Whether a strip of `strip_blocks` is the wrong size for a filled recording that holds `span_days`.
     R_API static bool wrong_size(uint32_t strip_blocks, double span_days);
 
+    // The name a strip being made again is allocated under, before it takes the strip's own.
+    R_API static std::string making_path(const std::string& thumb_path);
+
     R_API explicit r_thumb_maker(r_thumb_maker_deps deps);
     R_API ~r_thumb_maker() noexcept;
 
@@ -137,10 +152,11 @@ public:
     // tick; public for the tests.
     R_API size_t run_once();
 
-    // The camera's strip is closed now, before this returns, and everything known of the camera is dropped: its stream
-    // has stopped (suspended, removed, changed), and its files may be deleted, moved or made again next. The pass under
-    // way leaves the camera alone; a camera still recording, or recording again, is picked up afresh at the next pass.
-    // Any thread. Not to be called holding a lock the maker's deps take.
+    // The camera's strip is closed now, before this returns, and what is known of the camera is dropped (but for its
+    // bitrate samples, kept a while): its stream has stopped (suspended, removed, changed), and its files may be
+    // deleted, moved or made again next. The pass under way leaves the camera alone; a camera still recording, or
+    // recording again, is picked up afresh at the next pass. Any thread. Not to be called holding a lock the maker's
+    // deps take.
     R_API void release(const std::string& camera_id);
 
     // Whether the camera's strip is open here (for the tests).
@@ -170,11 +186,35 @@ private:
         int64_t since_ms {-1};        // when the camera was first seen
     };
 
+    // A strip being made again at another size.
+    struct remake
+    {
+        uint32_t blocks {0};
+        uint64_t bytes {0};
+        uint64_t old_bytes {0};
+        double days {0.0};
+        std::vector<r_storage::r_thumbnail> carried;   // the old strip's newest pictures
+    };
+    struct kept_samples
+    {
+        double bps_sum {0.0};
+        int64_t samples {0};
+        int64_t first_ms {-1};
+        int64_t at_ms {0};            // when they were put by
+    };
+
     void _loop();
     void _watch(camera_state& st, const std::string& camera_id, int64_t now);
     // Makes the camera's strip at its starting size if the disk has the room. True when the file is there after.
     bool _make(camera_state& st, const std::string& camera_id, int64_t now);
-    void _resize(camera_state& st, const std::string& camera_id, int64_t now);
+    // Making a strip again, in three steps. Under the lock: whether it is to be, and if so the pictures to carry are
+    // read (those up to `upto_ms`) and the old strip is closed and deleted. With no lock: the new one is allocated
+    // under making_path; returns why not, or nothing. Under the lock again: it takes the strip's name, is opened, and
+    // gets the carried pictures.
+    bool _resize_begin(camera_state& st, const std::string& camera_id, int64_t now, int64_t upto_ms, remake& plan);
+    std::string _resize_allocate(const std::string& camera_id, const std::string& thumb_path, const remake& plan);
+    void _resize_finish(camera_state& st, const std::string& camera_id, const remake& plan);
+    void _keep_samples(const std::string& camera_id, const camera_state& st, int64_t now);
 
     r_thumb_maker_deps _deps;
     // _cameras and _let_go, and every strip file: held for one camera's work at a time, so release waits for no more.
@@ -182,6 +222,8 @@ private:
     std::map<std::string, camera_state> _cameras;
     // Cameras released since the pass under way took its list: it leaves them alone.
     std::set<std::string> _let_go;
+    // The bitrate samples of cameras whose stream stopped a little while ago (under _state_lock).
+    std::map<std::string, kept_samples> _kept;
     std::thread _thread;
     std::mutex _lock;
     std::condition_variable _cv;

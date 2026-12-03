@@ -17,6 +17,9 @@ public:
       TEST(test_r_thumb_maker::test_a_strip_far_from_its_filled_recordings_span_is_made_again);
       TEST(test_r_thumb_maker::test_a_strip_is_not_made_bigger_without_the_room);
       TEST(test_r_thumb_maker::test_the_old_strips_room_counts_towards_the_new_one);
+      TEST(test_r_thumb_maker::test_a_release_while_a_strip_is_allocated_does_not_wait);
+      TEST(test_r_thumb_maker::test_a_camera_back_soon_goes_on_with_its_bitrate_samples);
+      TEST(test_r_thumb_maker::test_the_keeper_releases_a_strip_before_its_files_can_go);
       TEST(test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day);
       TEST(test_r_thumb_maker::test_a_strip_file_that_never_opens_is_made_again);
       TEST(test_r_thumb_maker::test_it_starts_and_stops);
@@ -41,6 +44,9 @@ public:
     void test_a_strip_far_from_its_filled_recordings_span_is_made_again();
     void test_a_strip_is_not_made_bigger_without_the_room();
     void test_the_old_strips_room_counts_towards_the_new_one();
+    void test_a_release_while_a_strip_is_allocated_does_not_wait();
+    void test_a_camera_back_soon_goes_on_with_its_bitrate_samples();
+    void test_the_keeper_releases_a_strip_before_its_files_can_go();
     void test_no_strip_without_room_and_a_look_a_day();
     void test_a_strip_file_that_never_opens_is_made_again();
     void test_it_starts_and_stops();

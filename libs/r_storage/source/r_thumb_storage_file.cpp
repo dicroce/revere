@@ -76,6 +76,30 @@ bool r_storage::thumb_remove_files(const string& thumb_path)
     return all;
 }
 
+bool r_storage::thumb_rename_files(const string& from_thumb_path, const string& to_thumb_path)
+{
+    const auto from = thumb_file_siblings(from_thumb_path);
+    const auto to = thumb_file_siblings(to_thumb_path);
+    bool all = true;
+    for(size_t i = 0; i < from.size(); ++i)
+    {
+        try
+        {
+            // What isn't there to rename leaves nothing of that name behind either: a catalog's journal from an older
+            // strip would be read as the new one's.
+            if(r_fs::file_exists(from[i]))
+                r_fs::atomic_rename_file(from[i], to[i]);
+            else if(r_fs::file_exists(to[i]))
+                r_fs::remove_file(to[i]);
+        }
+        catch(const exception&)
+        {
+            all = false;
+        }
+    }
+    return all && r_fs::file_exists(to_thumb_path);
+}
+
 void r_thumb_storage_file::allocate(const string& thumb_path, uint32_t blocks)
 {
     if(r_fs::file_exists(thumb_path))

@@ -1,3 +1,4 @@
+#include <fstream>
 #include "test_r_thumb_storage.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_utils/r_file.h"
@@ -305,4 +306,38 @@ void test_r_thumb_storage::test_a_strips_blocks_are_read_back_and_its_files_remo
     for(const auto& f : thumb_file_siblings(STRIP))
         RTF_ASSERT(!r_fs::file_exists(f));
     RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), 0u);
+}
+
+// A strip made under another name takes its own with its catalog, and reads as before. Nothing of the other name is
+// left, and nothing older under the new name is kept.
+void test_r_thumb_storage::test_a_strips_files_are_renamed_together()
+{
+    const string other = string(STRIP) + ".new";
+    thumb_remove_files(other);
+    RTF_ASSERT(!thumb_rename_files(other, STRIP));   // nothing there to rename
+    r_thumb_storage_file::allocate(other, 8);
+    {
+        r_thumb_storage_file f(other);
+        _fill(f, 5);
+    }
+    // An older, bigger strip already has the name, and its catalog left a journal the new one has none of.
+    r_thumb_storage_file::allocate(STRIP, 16);
+    const string journal = string(STRIP) + ".db-wal";
+    RTF_ASSERT(!r_fs::file_exists(other + ".db-wal"));
+    {
+        std::ofstream stale(journal, std::ios::binary);
+        stale << "an older catalog's journal";
+    }
+    RTF_ASSERT(r_fs::file_exists(journal));
+    RTF_ASSERT(thumb_rename_files(other, STRIP));
+    RTF_ASSERT(!r_fs::file_exists(journal));
+    for(const auto& f : thumb_file_siblings(other))
+        RTF_ASSERT(!r_fs::file_exists(f));
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), 8u);
+    RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, T0 * 2).size(), 5u);
+    {
+        r_thumb_storage_file f(STRIP);
+        RTF_ASSERT(f.write(T0 + 100 * STEP, (const uint8_t*)"abc", 3));
+    }
+    RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, T0 * 2).size(), 6u);
 }
