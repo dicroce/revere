@@ -337,7 +337,8 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     _export_th = thread(&r_ws::_export_entry_point, this);
 
     _measure_running = true;
-    _measure_th = thread(&r_ws::_measure_entry_point, this);
+    for(size_t i = 0; i < MEASURE_WORKERS; ++i)
+        _measure_ths.emplace_back(&r_ws::_measure_entry_point, this);
 }
 
 r_ws::~r_ws()
@@ -354,8 +355,10 @@ void r_ws::stop()
     }
     if(_measure_running.exchange(false))
     {
-        _measure_q.wake();
-        _measure_th.join();
+        // Workers poll with a timeout and look at _measure_running, so no wake-up can be lost between them.
+        for(auto& th : _measure_ths)
+            th.join();
+        _measure_ths.clear();
     }
     // A storage operation runs to its end (only a move's copy can stop early);
     // its suspend/resume are served by the stream keeper's thread, which is
@@ -3934,11 +3937,34 @@ void r_ws::_measure_entry_point()
 {
     while(true)
     {
-        auto item = _measure_q.poll();
+        auto item = _measure_q.poll(milliseconds(500));
         if(item.is_null())
-            break;
+        {
+            if(!_measure_running)
+                break;
+            continue;
+        }
 
         auto job_id = item.value();
+
+        // One camera at a time: a job for a camera that is being measured goes back in the queue and waits its turn.
+        string camera_id;
+        bool busy = false;
+        {
+            lock_guard<mutex> lock(_measure_mutex);
+            auto job = _measure_jobs.find(job_id);
+            if(job != _measure_jobs.end())
+            {
+                camera_id = job->second.camera_id;
+                busy = !_measuring_cameras.claim(camera_id);
+            }
+        }
+        if(busy)
+        {
+            _measure_q.post(job_id);
+            this_thread::sleep_for(milliseconds(200));
+            continue;
+        }
 
         try
         {
@@ -3956,6 +3982,7 @@ void r_ws::_measure_entry_point()
             }
         }
 
+        _measuring_cameras.release(camera_id);
         lock_guard<mutex> lock(_measure_mutex);
         auto it = _measure_results.find(job_id);
         if(it != _measure_results.end())

@@ -100,6 +100,8 @@ add_executable(
     include/test_r_record_from.h
     source/test_r_record_from.cpp
     include/test_r_doorbell_rings.h
+    include/test_r_measure_slots.h
+    source/test_r_measure_slots.cpp
     source/test_r_doorbell_rings.cpp
     include/test_r_audio_policy.h
     source/test_r_audio_policy.cpp
