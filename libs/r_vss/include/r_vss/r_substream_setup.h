@@ -75,14 +75,16 @@ class r_substream_setups final
 {
 public:
     R_API r_substream_setups(const substream_setup_hooks& hooks);
-    // Waits for the setups under way.
+    // As stop().
     R_API ~r_substream_setups() noexcept;
 
     r_substream_setups(const r_substream_setups&) = delete;
     r_substream_setups& operator=(const r_substream_setups&) = delete;
 
     // Does what was asked for the camera: stores what can be stored at once, and starts a setup when one is needed.
-    // The plan says what was done, or why nothing was.
+    // The plan says what was done, or why nothing was. One change at a time for a camera: another meanwhile is
+    // "busy", and so is any after stop(). The hooks are called without the setups' lock held, so a slow save or
+    // restart doesn't hold up view().
     R_API substream_change_plan request(const std::string& camera_id, const substream_change& change);
 
     // The camera as it reads now: as given, or its pending view while a setup is under way for it.
@@ -93,10 +95,18 @@ public:
     // Returns when no setup is under way.
     R_API void wait();
 
+    // For the recorder's shutdown, while what the hooks call still answers: no setup is started after it, the ones
+    // under way are waited for, and one that finishes looking after it saves nothing and calls no hook (the
+    // recording it would start again is being stopped).
+    R_API void stop();
+
 private:
+    // A camera's change under way: claimed by request() while it stores what it can, then, for a setup, its worker.
     struct setup
     {
         substream_change_plan plan;
+        // The camera reads as pending (a setup, from the moment it is known to be one).
+        bool pending {false};
         std::thread worker;
         bool done {false};
     };
@@ -104,10 +114,12 @@ private:
     void _run(const std::string& camera_id, r_disco::r_camera camera, const substream_change_plan& plan);
     // Joins the setups that are done; the caller holds _m.
     void _reap();
+    void _release(const std::string& camera_id);
 
     substream_setup_hooks _hooks;
     mutable std::mutex _m;
     std::map<std::string, setup> _setups;
+    bool _stopped {false};
 };
 
 }

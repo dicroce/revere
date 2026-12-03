@@ -13,6 +13,8 @@ public:
       TEST(test_r_substream_setup::test_a_setup_that_finds_none_leaves_the_main_stream);
       TEST(test_r_substream_setup::test_one_setup_at_a_time_for_a_camera);
       TEST(test_r_substream_setup::test_a_setup_keeps_what_was_saved_meanwhile);
+      TEST(test_r_substream_setup::test_a_recorder_that_stops_saves_and_restarts_nothing);
+      TEST(test_r_substream_setup::test_a_change_is_stored_without_holding_up_the_camera_list);
       TEST(test_r_substream_setup::test_an_unknown_camera);
     RTF_FIXTURE_END();
 
@@ -30,5 +32,7 @@ public:
     void test_a_setup_that_finds_none_leaves_the_main_stream();
     void test_one_setup_at_a_time_for_a_camera();
     void test_a_setup_keeps_what_was_saved_meanwhile();
+    void test_a_recorder_that_stops_saves_and_restarts_nothing();
+    void test_a_change_is_stored_without_holding_up_the_camera_list();
     void test_an_unknown_camera();
 };

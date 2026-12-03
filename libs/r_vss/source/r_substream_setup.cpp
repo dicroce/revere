@@ -115,7 +115,7 @@ r_substream_setups::r_substream_setups(const substream_setup_hooks& hooks) :
 
 r_substream_setups::~r_substream_setups() noexcept
 {
-    wait();
+    stop();
 }
 
 void r_substream_setups::_reap()
@@ -132,6 +132,14 @@ void r_substream_setups::_reap()
     }
 }
 
+void r_substream_setups::_release(const string& camera_id)
+{
+    lock_guard<mutex> g(_m);
+    auto found = _setups.find(camera_id);
+    if(found != _setups.end() && !found->second.worker.joinable())
+        _setups.erase(found);
+}
+
 void r_substream_setups::wait()
 {
     // The workers take _m to finish, so they are joined outside it.
@@ -139,15 +147,24 @@ void r_substream_setups::wait()
     {
         lock_guard<mutex> g(_m);
         for(auto& s : _setups)
-            workers.push_back(std::move(s.second.worker));
+        {
+            if(s.second.worker.joinable())
+                workers.push_back(std::move(s.second.worker));
+        }
     }
     for(auto& w : workers)
-    {
-        if(w.joinable())
-            w.join();
-    }
+        w.join();
     lock_guard<mutex> g(_m);
     _reap();
+}
+
+void r_substream_setups::stop()
+{
+    {
+        lock_guard<mutex> g(_m);
+        _stopped = true;
+    }
+    wait();
 }
 
 bool r_substream_setups::busy(const string& camera_id) const
@@ -161,37 +178,69 @@ r_camera r_substream_setups::view(const r_camera& camera) const
 {
     lock_guard<mutex> g(_m);
     auto found = _setups.find(camera.id);
-    if(found == _setups.end() || found->second.done)
+    if(found == _setups.end() || found->second.done || !found->second.pending)
         return camera;
     return substream_pending_view(camera, found->second.plan);
 }
 
 substream_change_plan r_substream_setups::request(const string& camera_id, const substream_change& change)
 {
+    // What can't be asked of any camera is said first, whatever the camera is doing.
+    auto unasked = plan_substream_change(r_camera(), change, true);
+    if(unasked.code == "invalid")
+        return unasked;
+
+    // The camera is claimed before it is read, so what is planned and stored here is never from before a setup that
+    // finished meanwhile. The hooks are called with _m released.
+    {
+        lock_guard<mutex> g(_m);
+        _reap();
+        if(_stopped || _setups.count(camera_id) != 0)
+            return _refused("busy");
+        _setups[camera_id];
+    }
+
+    substream_change_plan plan;
+    r_camera camera;
+    try
+    {
+        auto maybe_camera = _hooks.get_camera(camera_id);
+        plan = maybe_camera.is_null() ? _refused("no_camera") : plan_substream_change(maybe_camera.value(), change, false);
+        if(!plan.ok)
+        {
+            _release(camera_id);
+            return plan;
+        }
+        camera = maybe_camera.value();
+
+        if(plan.set_up)
+        {
+            lock_guard<mutex> g(_m);
+            auto& s = _setups[camera_id];
+            s.plan = plan;
+            s.pending = true;
+        }
+
+        if(apply_substream_change(camera, plan))
+        {
+            _hooks.save_camera(camera);
+            _hooks.changed(camera_id);
+        }
+    }
+    catch(...)
+    {
+        _release(camera_id);
+        throw;
+    }
+
     lock_guard<mutex> g(_m);
-    _reap();
-
-    auto maybe_camera = _hooks.get_camera(camera_id);
-    if(maybe_camera.is_null())
-        return _refused("no_camera");
-    auto camera = maybe_camera.value();
-
-    auto plan = plan_substream_change(camera, change, _setups.count(camera_id) != 0);
-    if(!plan.ok)
+    auto found = _setups.find(camera_id);
+    if(found == _setups.end())
         return plan;
-
-    if(apply_substream_change(camera, plan))
-    {
-        _hooks.save_camera(camera);
-        _hooks.changed(camera_id);
-    }
-
-    if(plan.set_up)
-    {
-        auto& s = _setups[camera_id];
-        s.plan = plan;
-        s.worker = thread(&r_substream_setups::_run, this, camera_id, camera, plan);
-    }
+    if(plan.set_up && !_stopped)
+        found->second.worker = thread(&r_substream_setups::_run, this, camera_id, camera, plan);
+    else
+        _setups.erase(found);
     return plan;
 }
 
@@ -212,9 +261,17 @@ void r_substream_setups::_run(const string& camera_id, r_camera camera, const su
         substream_clear(camera, "couldn't ask the camera");
     }
 
+    bool stopped = false;
+    {
+        lock_guard<mutex> g(_m);
+        stopped = _stopped;
+    }
+
+    // A recorder that is stopping saves nothing and starts nothing again: the camera stays as it was, and can be
+    // asked again. (One that began to save just before stop() is waited for there, while its hooks still answer.)
     try
     {
-        auto stored = _hooks.get_camera(camera_id);
+        auto stored = stopped ? r_nullable<r_camera>() : _hooks.get_camera(camera_id);
         // A camera removed meanwhile has nothing to save to.
         if(!stored.is_null())
         {

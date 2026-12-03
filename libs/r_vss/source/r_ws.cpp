@@ -76,15 +76,16 @@ static substream_setup_hooks _substream_setup_hooks(r_devices& devices, r_agent&
     return hooks;
 }
 
-// A camera's smaller stream as a reply carries it: what /cameras says of it.
-static json _substream_state_json(const r_camera& c)
+// A camera's smaller stream as a reply carries it: what /cameras says of it. sub_away: the stream isn't delivering
+// video just now (the stream keeper's status), so the recording is from the main stream meanwhile.
+static json _substream_state_json(const r_camera& c, bool sub_away)
 {
     return json{
         {"sub_mode", r_disco::substream_on(c) ? "on" : "off"},
         {"sub_status", c.sub_status.is_null() ? "" : c.sub_status.value()},
         {"sub_profile", c.sub_onvif_profile_token.is_null() ? "" : c.sub_onvif_profile_token.value()},
         {"record_from", r_disco::record_from_sub(c) ? "sub" : "main"},
-        {"record_from_effective", recording_from_sub(c) ? "sub" : "main"}
+        {"record_from_effective", recording_from_sub(c, sub_away) ? "sub" : "main"}
     };
 }
 
@@ -392,6 +393,10 @@ void r_ws::stop()
             th.join();
         _measure_ths.clear();
     }
+    // A smaller-stream setup under way saves and restarts nothing from here on; the one that already began to is
+    // waited for while the stream keeper's thread, which serves its restart, is still running.
+    _substream_setups.stop();
+
     // A storage operation runs to its end (only a move's copy can stop early);
     // its suspend/resume are served by the stream keeper's thread, which is
     // still running here.
@@ -4210,12 +4215,22 @@ r_http::r_server_response r_ws::_post_configure_camera(r_utils::r_socket_base&, 
 
         // use_substream: also set up the camera's smaller stream (as POST /camera_substream with sub_mode "on" does),
         // behind this reply. Off unless asked. "substream" says it was started ("pending"), or why it wasn't.
-        if(req.value("use_substream", false))
+        // The camera is added by now: anything but true leaves it be, and a setup that couldn't be started is said
+        // here, not as this request's failure.
+        if(req.contains("use_substream") && req["use_substream"].is_boolean() && req["use_substream"].get<bool>())
         {
-            substream_change change;
-            change.sub_mode.set_value("on");
-            auto plan = _substream_setups.request(camera_id, change);
-            j["substream"] = !plan.ok ? plan.code : (plan.set_up ? "pending" : "ok");
+            try
+            {
+                substream_change change;
+                change.sub_mode.set_value("on");
+                auto plan = _substream_setups.request(camera_id, change);
+                j["substream"] = !plan.ok ? plan.code : (plan.set_up ? "pending" : "ok");
+            }
+            catch(const std::exception& ex)
+            {
+                R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+                j["substream"] = "failed";
+            }
         }
 
         r_server_response response;
@@ -4379,7 +4394,16 @@ r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, 
         {
             auto camera = _devices.get_camera_by_id(camera_id);
             if(!camera.is_null())
-                j["state"] = _substream_state_json(_substream_setups.view(camera.value()));
+            {
+                // As /cameras has it: a smaller stream that is away records from main meanwhile.
+                bool sub_away = false;
+                for(auto& status : _stream_keeper.fetch_stream_status())
+                {
+                    if(status.camera.id == camera_id)
+                        sub_away = status.sub_away;
+                }
+                j["state"] = _substream_state_json(_substream_setups.view(camera.value()), sub_away);
+            }
         }
     }
     R_WS_PASS_CLIENT_ERRORS

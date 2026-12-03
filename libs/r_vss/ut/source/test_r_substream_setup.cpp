@@ -2,9 +2,12 @@
 #include "r_vss/r_substream_setup.h"
 #include "r_vss/r_substream_recorder.h"
 #include "r_disco/r_substream.h"
+#include <chrono>
 #include <condition_variable>
+#include <thread>
 #include <map>
 #include <mutex>
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -112,10 +115,11 @@ struct recorder
         lock_guard<mutex> g(m);
         return cameras.at(id);
     }
-    void wait_for_search()
+    // Whether a search began: a setup that never starts one fails the test, and doesn't hang it.
+    bool wait_for_search()
     {
         unique_lock<mutex> g(m);
-        cv.wait(g, [this]{ return searching; });
+        return cv.wait_for(g, chrono::seconds(10), [this]{ return searching; });
     }
     void let_go()
     {
@@ -276,7 +280,7 @@ void test_r_substream_setup::test_a_setup_reads_as_pending_then_as_what_it_found
 
     auto plan = setups.request("cam-1", _change(nullptr, "sub"));
     RTF_ASSERT(plan.ok && plan.set_up);
-    r.wait_for_search();
+    RTF_ASSERT(r.wait_for_search());
     RTF_ASSERT(setups.busy("cam-1"));
     // Nothing is stored yet; the camera reads as pending, set to record from the smaller stream.
     RTF_ASSERT(r.saves == 0 && r.restarted.empty());
@@ -337,7 +341,7 @@ void test_r_substream_setup::test_one_setup_at_a_time_for_a_camera()
     {
         r_substream_setups setups(r.hooks());
         RTF_ASSERT(setups.request("cam-1", _change("on", nullptr)).ok);
-        r.wait_for_search();
+        RTF_ASSERT(r.wait_for_search());
         RTF_ASSERT(setups.request("cam-1", _change("on", nullptr)).code == "busy");
         RTF_ASSERT(setups.request("cam-1", _change("off", nullptr)).code == "busy");
         RTF_ASSERT(setups.request("cam-1", _change(nullptr, "main")).code == "busy");
@@ -346,7 +350,8 @@ void test_r_substream_setup::test_one_setup_at_a_time_for_a_camera()
         RTF_ASSERT(setups.request("cam-2", _change("on", nullptr)).ok);
         RTF_ASSERT(setups.busy("cam-2"));
         r.let_go();
-        // Leaving waits for both.
+        setups.wait();
+        RTF_ASSERT(!setups.busy("cam-1") && !setups.busy("cam-2"));
     }
     RTF_ASSERT(r.searches == 2);
     RTF_ASSERT(substream_usable(r.stored("cam-1")) && substream_usable(r.stored("cam-2")));
@@ -359,7 +364,7 @@ void test_r_substream_setup::test_a_setup_keeps_what_was_saved_meanwhile()
     r.hold = true;
     r_substream_setups setups(r.hooks());
     RTF_ASSERT(setups.request("cam-1", _change("on", nullptr)).ok);
-    r.wait_for_search();
+    RTF_ASSERT(r.wait_for_search());
     {
         // The camera is renamed in its properties while the search runs.
         lock_guard<mutex> g(r.m);
@@ -376,7 +381,7 @@ void test_r_substream_setup::test_a_setup_keeps_what_was_saved_meanwhile()
     r.cameras["cam-1"].sub_mode.set_value("off");
     const int saves = r.saves;
     RTF_ASSERT(setups.request("cam-1", _change("on", nullptr)).set_up);
-    r.wait_for_search();
+    RTF_ASSERT(r.wait_for_search());
     {
         lock_guard<mutex> g(r.m);
         r.cameras.erase("cam-1");
@@ -384,6 +389,77 @@ void test_r_substream_setup::test_a_setup_keeps_what_was_saved_meanwhile()
     r.let_go();
     setups.wait();
     RTF_ASSERT(r.cameras.count("cam-1") == 0 && r.saves == saves);
+}
+
+void test_r_substream_setup::test_a_recorder_that_stops_saves_and_restarts_nothing()
+{
+    recorder r;
+    r.cameras["cam-1"] = _camera("cam-1");
+    r.cameras["cam-2"] = _camera_with_sub("cam-2");
+    r.hold = true;
+    r_substream_setups setups(r.hooks());
+    RTF_ASSERT(setups.request("cam-1", _change(nullptr, "sub")).set_up);
+    RTF_ASSERT(r.wait_for_search());
+
+    // The recorder stops while the camera is still being asked: stop() waits for the search, which ends after it.
+    thread stopping([&setups]{ setups.stop(); });
+    // Once stopping, nothing new is taken, for any camera.
+    bool refused = false;
+    for(int i = 0; i < 2000 && !refused; ++i)
+    {
+        refused = setups.request("cam-2", _change(nullptr, "main")).code == "busy";
+        if(!refused)
+            this_thread::sleep_for(chrono::milliseconds(5));
+    }
+    RTF_ASSERT(refused);
+    r.let_go();
+    stopping.join();
+
+    // The search found a stream that works, and none of it was saved; nothing was started again (in the recorder that
+    // call waits on a thread that is going away). The camera is as it was.
+    const int saved = r.saves;
+    RTF_ASSERT(r.searches == 1);
+    RTF_ASSERT(r.stored("cam-1").sub_mode.is_null() && r.stored("cam-1").record_from.is_null());
+    RTF_ASSERT(find(r.restarted.begin(), r.restarted.end(), "cam-1") == r.restarted.end());
+    RTF_ASSERT(!setups.busy("cam-1"));
+    // And it stays stopped.
+    RTF_ASSERT(setups.request("cam-1", _change("on", nullptr)).code == "busy");
+    RTF_ASSERT(setups.request("cam-1", _change("auto", nullptr)).code == "invalid");
+    RTF_ASSERT(r.saves == saved && r.searches == 1);
+}
+
+void test_r_substream_setup::test_a_change_is_stored_without_holding_up_the_camera_list()
+{
+    // While a change is being saved (a slow save, or a recording slow to start again), other cameras still read.
+    recorder r;
+    r.cameras["cam-1"] = _camera_with_sub("cam-1");
+    r.cameras["cam-2"] = _camera("cam-2");
+    r_substream_setups* inside = nullptr;
+    bool read_inside = false;
+    bool busy_inside = false;
+    auto hooks = r.hooks();
+    auto changed = hooks.changed;
+    hooks.changed = [&](const string& id) {
+        // From inside the hook: with the setups' lock held this would never return.
+        read_inside = inside->view(_camera("cam-2")).sub_status.is_null();
+        busy_inside = inside->busy(id) && inside->request(id, _change("on", nullptr)).code == "busy";
+        changed(id);
+    };
+    r_substream_setups setups(hooks);
+    inside = &setups;
+    RTF_ASSERT(setups.request("cam-1", _change(nullptr, "sub")).ok);
+    RTF_ASSERT(read_inside && busy_inside);
+    RTF_ASSERT(_from(r.stored("cam-1")) == "sub");
+    // A change that isn't a setup never reads as pending, and leaves nothing behind.
+    RTF_ASSERT(!setups.busy("cam-1"));
+    RTF_ASSERT(_status(setups.view(r.stored("cam-1"))) == "ok");
+
+    // A save that throws leaves the camera free to be asked again.
+    hooks.save_camera = [](const r_camera&) { throw runtime_error("disk"); };
+    r_substream_setups failing(hooks);
+    bool threw = false;
+    try { failing.request("cam-1", _change(nullptr, "main")); } catch(const runtime_error&) { threw = true; }
+    RTF_ASSERT(threw && !failing.busy("cam-1"));
 }
 
 void test_r_substream_setup::test_an_unknown_camera()
