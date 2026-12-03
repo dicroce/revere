@@ -741,7 +741,10 @@ void test_r_utils::test_socket_wont_block()
 
 // A recorder with a few dozen cameras has more than 1024 descriptors open. select() cannot wait on those (FD_SET past the
 // end of its set smashed the stack), so connecting and waiting must work on a descriptor above that.
-void test_r_utils::test_socket_with_a_descriptor_past_select_limit()
+// Raises the descriptor limit and opens descriptors up to 1100 so the next sockets get numbers above FD_SETSIZE (1024).
+// When the limit can't be raised it says so on stderr and returns false: a test that quietly checked nothing would
+// look like a pass.
+static bool fill_descriptors_past_select_limit(std::vector<int>& filler, const char* test_name)
 {
     struct rlimit lim;
     RTF_ASSERT( getrlimit(RLIMIT_NOFILE, &lim) == 0 );
@@ -753,12 +756,21 @@ void test_r_utils::test_socket_with_a_descriptor_past_select_limit()
         getrlimit(RLIMIT_NOFILE, &lim);
     }
     if(lim.rlim_cur < wanted)
-        return;  // can't make a high descriptor here; nothing to check
-
-    // Fill the table up to 1100 so the sockets below get descriptors above FD_SETSIZE.
-    std::vector<int> filler;
+    {
+        fprintf(stderr, "SKIPPED %s: the descriptor limit is %llu and cannot be raised to %llu, so no descriptor above 1024 can be made; "
+                        "this test checked nothing\n", test_name, (unsigned long long)lim.rlim_cur, (unsigned long long)wanted);
+        return false;
+    }
     for(int fd = ::open("/dev/null", O_RDONLY); fd >= 0; fd = (fd < 1100) ? ::open("/dev/null", O_RDONLY) : -1)
         filler.push_back(fd);
+    return true;
+}
+
+void test_r_utils::test_socket_with_a_descriptor_past_select_limit()
+{
+    std::vector<int> filler;
+    if(!fill_descriptors_past_select_limit(filler, "test_socket_with_a_descriptor_past_select_limit"))
+        return;
 
     int port = RTF_NEXT_PORT();
 
@@ -1705,6 +1717,39 @@ void test_r_utils::test_udp_send()
 
         t.join();
     }
+}
+
+// The same limit applies to waiting on a UDP receiver: its socket may be numbered above 1024 in a busy recorder.
+void test_r_utils::test_udp_receive_with_a_descriptor_past_select_limit()
+{
+    std::vector<int> filler;
+    if(!fill_descriptors_past_select_limit(filler, "test_udp_receive_with_a_descriptor_past_select_limit"))
+        return;
+
+    int port = RTF_NEXT_PORT();
+    int val = 0;
+    {
+        r_udp_receiver server( port, DEFAULT_UDP_RECV_BUF_SIZE, ip4_addr_any );
+
+        vector<uint8_t> out(4);
+        r_byte_ptr_rw writer(&out[0], 4);
+        writer.write<int>(42);
+        r_udp_sender client( "127.0.0.1", port );
+        client.send( &out[0], out.size() );
+
+        vector<uint8_t> buffer;
+        int from = 0;
+        if( server.receive( from, buffer, 5000 ) && buffer.size() == 4 )
+        {
+            r_byte_ptr_rw reader(&buffer[0], buffer.size());
+            val = reader.consume<int>();
+        }
+    }
+
+    for(int fd : filler)
+        ::close(fd);
+
+    RTF_ASSERT( val == 42 );
 }
 
 void test_r_utils::test_udp_associated_send()

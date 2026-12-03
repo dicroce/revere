@@ -36,6 +36,7 @@ public:
       TEST(test_r_utils::test_socket_close_warm_socket);
       TEST(test_r_utils::test_socket_wont_block);
       TEST(test_r_utils::test_socket_with_a_descriptor_past_select_limit);
+      TEST(test_r_utils::test_udp_receive_with_a_descriptor_past_select_limit);
       TEST(test_r_utils::test_socket_connect_timeout);
       TEST(test_r_utils::test_raw_socket_shutdown_wakes_a_waiting_recv);
       TEST(test_r_utils::test_raw_socket_shutdown_belongs_to_the_socket);
@@ -170,6 +171,7 @@ public:
     void test_socket_close_warm_socket();
     void test_socket_wont_block();
     void test_socket_with_a_descriptor_past_select_limit();
+    void test_udp_receive_with_a_descriptor_past_select_limit();
     void test_socket_connect_timeout();
     void test_raw_socket_shutdown_wakes_a_waiting_recv();
     void test_raw_socket_shutdown_belongs_to_the_socket();
