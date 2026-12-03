@@ -5,6 +5,9 @@ flags growth in its memory, threads and file descriptors.
 """
 from __future__ import annotations
 
+import json
+import math
+import random
 import shutil
 import subprocess
 import threading
@@ -13,7 +16,7 @@ import time
 from datetime import timedelta
 
 from revere_harness import growth, net, sandbox
-from revere_harness.api import Api, ApiError, utcnow
+from revere_harness.api import Api, ApiError, gaps, utcnow
 from revere_harness.camera import CameraSpec, FakeCamera
 from revere_harness.lanes import LanePoller
 from revere_harness.recorder import Recorder
@@ -25,6 +28,11 @@ RECOVERY_TIMEOUT = 120.0
 # sessions are shorter than its 60 s long-session mark (2, 4, 8 ... up to 60 s), so a storm that dropped sooner would measure
 # that wait growing instead of how fast cameras reconnect.
 STORM_STREAM = 65.0
+# What a picture at a recorded time may take: an app that asks for one gives up at 6 s, a plugin asks the recorder for at
+# least 10 s whatever it passes and answers nothing after that, and this run gives up on a request at 20 s.
+APP_WAIT_S = 6.0
+PLUGIN_FLOOR_S = 10.0
+REQUEST_CAP_S = 20.0
 DISK_MB = 96
 ADD_WORKERS = 4          # cameras added at once; the recorder measures this many in parallel
 SLOW_ADD_SECONDS = 10.0  # a camera taking longer than this to add (counting one worker's share) is worth saying so
@@ -293,6 +301,12 @@ def run(run: Run, ctx: object) -> None:
             rig.start_cameras(max(3, params["cameras"]))
             rig.start_recorder(small_disk=True)
             _disk_full(rig)
+        elif scenario == "still_sweep":
+            rig.start_cameras(params["cameras"])
+            rig.start_recorder()
+            rig.add_all()
+            rig.all_receiving()
+            _still_sweep(rig, seconds, params)
         rig.finish()
     finally:
         rig.stop_everything()
@@ -524,6 +538,149 @@ def _disk_full(rig: _Rig) -> None:
         rig.need_recording()
         missing, waited = rig.wait_receiving(rig.names, 60)
         run.check(not missing, f"not receiving after {waited:.0f} s: {missing}")
+
+
+def _percentile(values: list[float], share: float) -> float:
+    """The value `share` (0 to 1) of the way up the sorted values, by nearest rank; 0 for none."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(share * len(ordered)) - 1))]
+
+
+def _still_phase(rig: _Rig, in_flight: int, seconds: float, window: tuple, h265: set[str]) -> dict:
+    """`in_flight` clients asking the recorder for a picture at a recorded time (what an app's timeline thumbnails do),
+    one after another, for `seconds`; with 0, only watching. Returns what it cost and how long each took."""
+    api = rig.api
+    lock = threading.Lock()
+    samples: list[tuple[str, float, str]] = []   # camera name, seconds, outcome: ok, none or error
+    lag = {"max": 0, "lagging": 0, "not_receiving": 0, "looks": 0}
+    started = time.monotonic()
+    deadline = started + seconds
+    began = rig.ctx.sampler.elapsed()
+    names = rig.names
+    start_dt, end_dt = window
+
+    def client(offset: int) -> None:
+        rng = random.Random(offset)
+        i = offset
+        while time.monotonic() < deadline:
+            name = names[i % len(names)]
+            i += 1
+            # A time on the timeline's step inside what was recorded (the newest few seconds are still being written).
+            span = max(1, int((end_dt - start_dt).total_seconds()) - 10)
+            at = start_dt + timedelta(seconds=5 + rng.randrange(0, span))
+            # As the plugin asks: a width and no height.
+            query = {"camera_id": rig.ids[name], "start_time": _iso(at), "width": 640, "height": 0}
+            began_at = time.monotonic()
+            try:
+                status, body = api.request("GET", "/jpg", query=query, timeout=REQUEST_CAP_S)
+                outcome = "ok" if status == 200 and body[:2] == b"\xff\xd8" else "none"
+            except ApiError:
+                outcome = "none"
+            except Exception:
+                outcome = "error"
+            took = time.monotonic() - began_at
+            with lock:
+                samples.append((name, took, outcome))
+
+    def watch() -> None:
+        # The live side: is every camera still received and how far behind the recorder's intake is.
+        while time.monotonic() < deadline:
+            try:
+                state = rig.health()
+                lag["looks"] += 1
+                lag["max"] = max(lag["max"], state["max_lag_ms"])
+                lag["lagging"] += 1 if state["lagging"] else 0
+                lag["not_receiving"] += 1 if state["not_receiving"] else 0
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+    threads = [threading.Thread(target=client, args=(n,), daemon=True) for n in range(in_flight)]
+    threads.append(threading.Thread(target=watch, daemon=True))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(seconds + 60)
+    ended = rig.ctx.sampler.elapsed()
+
+    # What was recorded during the phase: a gap there is a live frame the recorder did not keep.
+    now = utcnow()
+    gap_count = 0
+    for name in names:
+        try:
+            segments = api.contents(rig.ids[name], now - timedelta(seconds=seconds + 5), now)
+        except ApiError:
+            continue
+        gap_count += sum(1 for _, length in gaps(segments) if length > 2.0)
+    rows = [r for r in rig.ctx.sampler.rows("recorder") if began <= r.get("time", 0) <= ended]
+    cpu = [r.get("cpu_percent") or 0.0 for r in rows]
+    ok = [t for _, t, o in samples if o == "ok"]
+    on_h265 = [t for n, t, o in samples if o == "ok" and n in h265]
+    return {
+        "in_flight": in_flight, "seconds": round(time.monotonic() - started, 1),
+        "ok": len(ok), "none": sum(1 for *_, o in samples if o == "none"), "errors": sum(1 for *_, o in samples if o == "error"),
+        "per_second": round(len(ok) / max(seconds, 1), 1),
+        "over_app_wait": sum(1 for t in ok if t > APP_WAIT_S), "over_plugin_floor": sum(1 for t in ok if t > PLUGIN_FLOOR_S),
+        "p50_ms": round(_percentile(ok, 0.5) * 1000), "p95_ms": round(_percentile(ok, 0.95) * 1000),
+        "max_ms": round(max(ok, default=0) * 1000),
+        "h265_p50_ms": round(_percentile(on_h265, 0.5) * 1000), "h265_p95_ms": round(_percentile(on_h265, 0.95) * 1000),
+        "ingest_lag_max_ms": lag["max"], "lagging_looks": lag["lagging"], "not_receiving_looks": lag["not_receiving"], "looks": lag["looks"],
+        "gaps": gap_count, "cpu_mean": round(sum(cpu) / len(cpu), 1) if cpu else 0.0, "cpu_max": round(max(cpu, default=0.0), 1),
+    }
+
+
+def _still_table(results: list[dict], codecs: str) -> str:
+    head = ("| in flight | pictures/s | p50 ms | p95 ms | max ms | H.265 p50/p95 ms | over 6 s (app gives up) | over 10 s (plugin fails) | none | no answer in 20 s | "
+            "ingest lag max ms | lagging looks | gaps | recorder CPU mean/max % |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    rows = [f"| {r['in_flight'] or 'none (baseline)'} | {r['per_second']} | {r['p50_ms']} | {r['p95_ms']} | {r['max_ms']} | "
+            f"{r['h265_p50_ms']}/{r['h265_p95_ms']} | {r['over_app_wait']} | {r['over_plugin_floor']} | {r['none']} | {r['errors']} | {r['ingest_lag_max_ms']} | "
+            f"{r['lagging_looks']}/{r['looks']} | {r['gaps']} | {r['cpu_mean']}/{r['cpu_max']} |" for r in results]
+    return f"Cameras: {codecs}\n\n" + head + "\n" + "\n".join(rows)
+
+
+def _still_sweep(rig: _Rig, record_seconds: float, params: dict) -> None:
+    """Asks the recorder for pictures at recorded times, 1 to 4 at once, while it records, and reports what that costs.
+
+    An app's picture at a recorded time is answered by the recorder's own picture-at-a-time read (GET /jpg with
+    start_time), run by a few threads of a plugin. The number of pictures in flight is what those threads set, so this
+    sweeps it and shows per-picture time, the recorder's CPU and whether recording kept up. No plugin is in this run;
+    the table is what one would ask of the recorder.
+    """
+    run, ctx = rig.run, rig.ctx
+    levels = [1, 2, 3, 4] if params["inflight"] == "sweep" else [int(params["inflight"])]
+    phase = float(params["phase_seconds"])
+    h265 = {c.spec.name for c in rig.cams if c.spec.video == "h265"}
+    codecs = f"{len(rig.cams) - len(h265)} H.264, {len(h265)} H.265" + ("" if h265 else " (no H.265 camera: add cameras, even numbers are H.265)")
+    if not h265:
+        ctx.reporter.note("FINDING: no H.265 camera in this run; the table has no H.265 column")
+    with run.step(f"record {record_seconds / 60:g} minutes of footage to ask for"):
+        rig.need_recording()
+        started = time.monotonic()
+        rig.load_started = rig.ctx.sampler.elapsed()
+        while time.monotonic() - started < record_seconds:
+            time.sleep(min(10.0, max(0.0, record_seconds - (time.monotonic() - started))))
+        stale, waited = rig.wait_recording(rig.names, 30)
+        run.check(not stale, f"not advancing after {waited:.0f} s: {stale}")
+    window = (utcnow() - timedelta(seconds=record_seconds), utcnow())
+    results: list[dict] = []
+    for level in [0] + levels:
+        label = "baseline, no pictures asked for" if level == 0 else f"{level} pictures in flight"
+        with run.step(f"{label}, for {phase:g} s"):
+            rig.need_recording()
+            window = (window[0], utcnow())
+            result = _still_phase(rig, level, phase, window, h265)
+            results.append(result)
+            ctx.reporter.note(f"{label}: {result}")
+            run.check(result["errors"] == 0, f"{result['errors']} requests got no answer at all")
+            run.check(result["not_receiving_looks"] == 0, f"a camera was not receiving in {result['not_receiving_looks']} of {result['looks']} looks")
+    with run.step("the table"):
+        table = _still_table(results, codecs)
+        ctx.reporter.note(table)
+        (ctx.out_dir / "still_sweep.md").write_text(table + "\n")
+        (ctx.out_dir / "still_sweep.json").write_text(json.dumps(results, indent=2))
 
 
 def _iso(moment) -> str:
