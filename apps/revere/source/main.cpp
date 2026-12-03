@@ -96,6 +96,7 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "assignment_state.h"
 #include "streams_state.h"
 #include "configure_state.h"
+#include "scope_end.h"
 #include "rtsp_source_camera_config.h"
 
 #include "R_32x32.h"
@@ -2894,6 +2895,25 @@ int main(int argc, char** argv)
 
     r_pipeline::gstreamer_init();
 
+    // The last steps of a clean stop, run when main() is left: declared before the workers below, so they run after
+    // every one of them is destroyed. They used to run at the end of main(), before its return destroyed the workers:
+    // the stream keeper then let go of its RTSP server, mounts and whatever was still open on them after GStreamer had
+    // been shut down, with the log already closed and the process lock already released. A stop that hung there said
+    // "Shutdown complete", logged nothing more, and --quit, seeing the lock free, left the process running.
+    bool stopped_cleanly = false;
+    revere::scope_end last_steps(stopped_cleanly, [&]() {
+        R_LOG_INFO("Discovery agent freed");
+        r_pipeline::gstreamer_deinit();
+        r_raw_socket::socket_cleanup();
+
+        R_LOG_INFO("Shutdown complete");
+        r_logger::clear_log_callback();
+        r_logger::uninstall_logger();
+
+        // Release the process lock last: we have fully shut down.
+        release_process_lock();
+    });
+
     // Setup Dear ImGui context early so we can pass it to stream keeper
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -2903,8 +2923,12 @@ int main(int argc, char** argv)
     // without waiting for a person: the last value the cloud sent, or off (held until confirmed) when it never sent
     // one (r_disco::load_camera_move_policy). A different MAC is always held.
     agent.set_follow_unverified_moves(r_disco::load_camera_move_policy(r_fs::platform_path(top_dir)));
+    // A line on either side of each worker going, so a stop that hangs in one of them shows which.
+    revere::scope_end devices_freed(stopped_cleanly, []() { R_LOG_INFO("Devices freed; freeing the discovery agent..."); });
     r_disco::r_devices devices(r_fs::platform_path(top_dir));
+    revere::scope_end keeper_freed(stopped_cleanly, []() { R_LOG_INFO("Stream keeper freed; freeing devices..."); });
     r_vss::r_stream_keeper streamKeeper(devices, agent, r_fs::platform_path(top_dir));
+    revere::scope_end freeing_keeper(stopped_cleanly, []() { R_LOG_INFO("Freeing the stream keeper..."); });
     streamKeeper.set_system_plugin_api_result_cb([&cfg_state](const std::string& name, const std::string& json) {
         if(name == "camera_answers")
         {
@@ -3046,9 +3070,9 @@ int main(int argc, char** argv)
         R_LOG_INFO("Stopping discovery agent...");
         agent.stop();
         R_LOG_INFO("Discovery agent stopped");
-        // devices.stop() runs from its destructor after streamKeeper is gone.
-
-        r_pipeline::gstreamer_deinit();
+        // devices.stop() runs from its destructor after streamKeeper is gone, and GStreamer is shut down after both
+        // (last_steps).
+        stopped_cleanly = true;
         return 0;
     }
 
@@ -4620,16 +4644,8 @@ int main(int argc, char** argv)
     SDL_DestroyWindow(window);
     SDL_Quit();
 
-    r_pipeline::gstreamer_deinit();
-
-    r_raw_socket::socket_cleanup();
-
-    R_LOG_INFO("Shutdown complete");
-    r_logger::clear_log_callback();
-    r_logger::uninstall_logger();
-
-    // Release the process lock last: we have fully shut down.
-    release_process_lock();
-
+    // 3. The workers are destroyed as main() returns, and then the last steps run: GStreamer shut down, the log
+    // closed, the process lock released (last_steps, above).
+    stopped_cleanly = true;
     return 0;
 }
