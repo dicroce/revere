@@ -87,7 +87,7 @@ SUITES.append({
          "choice_help": {
              "many_cameras": "Runs many fake cameras at once and checks the recorder keeps every one recording.",
              "reconnect_storm": "Drops every camera together, over and over, and checks they all come back.",
-             "add_remove": "Adds and removes cameras rapidly while the recorder runs.",
+             "add_remove": "Adds and removes cameras rapidly while the recorder runs, at least three times over, so it can outlast a short duration.",
              "api_hammer": "Sends the recorder's API a flood of requests from parallel clients.",
              "soak": "Runs for a long time and watches for slow growth in memory, threads and file descriptors.",
              "disk_full": "Adds cameras until a small test disk is full, and checks the recorder refuses cleanly.",
@@ -153,7 +153,7 @@ FULL_PARTS: list[dict] = [
      "help": "Eight cameras at once for a few minutes."},
     {"name": "reconnect_storm", "suite": "stress", "params": {"scenario": "reconnect_storm"}, "title": "Load: reconnect storm", "minutes": 7, "default": True,
      "help": "Every camera dropped together, over and over, and timed coming back."},
-    {"name": "add_remove", "suite": "stress", "params": {"scenario": "add_remove"}, "title": "Load: add and remove", "minutes": 5, "default": True,
+    {"name": "add_remove", "suite": "stress", "params": {"scenario": "add_remove"}, "title": "Load: add and remove", "minutes": 8, "default": True,
      "help": "Cameras added and removed rapidly while the recorder runs."},
     {"name": "api_hammer", "suite": "stress", "params": {"scenario": "api_hammer"}, "title": "Load: API hammer", "minutes": 4, "default": True,
      "help": "A flood of requests from parallel clients."},
