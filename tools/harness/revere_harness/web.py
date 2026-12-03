@@ -23,7 +23,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from revere_harness import catalog
+from revere_harness import catalog, releases
 from revere_harness.redact import redact
 
 RUN_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[a-z_]+$")
@@ -191,6 +191,10 @@ class _State:
                                  skipped=summary["skipped"], seconds=summary["seconds"])
                 except (OSError, ValueError, KeyError):
                     pass
+                try:
+                    entry["label"] = json.loads((folder / "release.json").read_text()).get("label")
+                except (OSError, ValueError, AttributeError):
+                    pass
                 found.append(entry)
         return found[:200]
 
@@ -247,10 +251,28 @@ class _Handler(BaseHTTPRequestHandler):
                 if parts[4] == "events" and len(parts) == 5:
                     self._events(folder, query)
                     return
+                if parts[4] == "release" and len(parts) == 5:
+                    self._release(parts[3])
+                    return
                 if parts[4] == "file" and len(parts) > 5:
                     self._file(folder, "/".join(parts[5:]))
                     return
             self._json(404, {"error": "not found"})
+
+    def _release(self, run_id: str) -> None:
+        """A finished full check's summary, and how it compares with the last pre-release run on this kind of machine."""
+        try:
+            record = json.loads((self.state.runs_dir / run_id / "release.json").read_text())
+        except (OSError, ValueError):
+            self._json(404, {"error": "not a full check"})
+            return
+        records = releases.history()
+        kept = next((r for r in records if r["id"] == run_id), None)
+        if kept is not None:
+            record["pre_release"], record["release_name"] = kept["pre_release"], kept["release_name"]  # the latest tag
+        before = releases.baseline(records, record) if not record.get("interrupted") else None
+        self._json(200, {"release": record, "comparison": releases.compare(record, before) if before else None,
+                         "kept": kept is not None})
 
     def do_POST(self) -> None:
         gate = self._gate()
@@ -283,7 +305,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": f"bad JSON: {exc}"})
             return
 
-        if path == "/api/run":
+        if path.startswith("/api/runs/") and path.endswith("/tag"):
+            run_id = path.split("/")[3]
+            if not RUN_ID.match(run_id) or not (self.state.runs_dir / run_id / "release.json").is_file():
+                self._json(404, {"error": "not a full check"})
+                return
+            releases.tag(run_id, bool(body.get("pre_release")), body.get("release_name") or "")
+            self._json(200, {"ok": True})
+        elif path == "/api/run":
             try:
                 suite = str(body.get("suite", ""))
                 params = catalog.validate(suite, body.get("params") or {})
