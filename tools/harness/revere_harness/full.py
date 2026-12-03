@@ -112,6 +112,24 @@ def history_dir() -> pathlib.Path:
     return pathlib.Path(override) if override else pathlib.Path.home() / ".local" / "share" / "revere-harness"
 
 
+def append_line(path: pathlib.Path, line: str) -> None:
+    """Append one line to a history file so that it can't be glued onto a torn one.
+
+    A write that was cut short (a crash, a full disk) leaves a last line without its newline; the next record would
+    join it and both would be lost. So a newline goes first when the file doesn't end with one, in the same single
+    write (O_APPEND), which also keeps two processes' lines apart.
+    """
+    data = line.rstrip("\n").encode() + b"\n"
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            data = b"\n" + data
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
 def host_info() -> dict:
     """The machine a check ran on. Two runs compare only when cores and memory match (the host class)."""
     try:
@@ -206,8 +224,7 @@ def run_full(revere_dir: pathlib.Path, out_dir: pathlib.Path, params: dict, keep
             try:
                 # Append-only, one line per finished check, with everything a comparison needs: the run folder may go.
                 history_dir().mkdir(parents=True, exist_ok=True)
-                with open(history_dir() / "runs.jsonl", "a") as f:
-                    f.write(json.dumps(record) + "\n")
+                append_line(history_dir() / "runs.jsonl", json.dumps(record))
             except OSError as exc:
                 reporter.note(f"could not save to the release history: {exc}")
         reporter.run_finished(results, report_path)

@@ -155,3 +155,26 @@ def test_a_stopped_check_is_not_kept_in_the_history(tmp_path, monkeypatch):
     code = full.run_full(tmp_path, tmp_path / "run", {"parts": "cameras,discovery"}, False)
     assert code == 130
     assert not (tmp_path / "history" / "runs.jsonl").exists()
+
+
+def test_a_record_is_never_glued_onto_a_torn_line(tmp_path):
+    path = tmp_path / "runs.jsonl"
+    full.append_line(path, json.dumps({"id": "one"}))
+    with open(path, "a") as f:
+        f.write('{"id": "tor')  # a write cut short
+    full.append_line(path, json.dumps({"id": "two"}))
+    full.append_line(path, json.dumps({"id": "three"}))
+    lines = path.read_text().splitlines()
+    assert lines[0] == '{"id": "one"}' and lines[1] == '{"id": "tor'
+    assert [json.loads(line)["id"] for line in (lines[0], lines[2], lines[3])] == ["one", "two", "three"]
+    assert path.read_text().endswith("\n")
+
+
+def test_appending_to_a_missing_or_empty_file_adds_no_blank_line(tmp_path):
+    path = tmp_path / "new.jsonl"
+    full.append_line(path, "a")
+    assert path.read_text() == "a\n"
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("")
+    full.append_line(empty, "b\n")
+    assert empty.read_text() == "b\n"
