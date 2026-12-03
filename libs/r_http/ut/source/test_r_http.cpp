@@ -1671,3 +1671,29 @@ void test_r_http::test_web_server_read_deadline()
 
     ws.stop();
 }
+
+// An answer with nothing in it (no pictures in a span, an empty list) is an empty body, by any of the three ways to set
+// one. Setting it by size and pointer used to take the address of an empty vector's first byte, which a standard library
+// built with its checks on ends the recorder for.
+void test_r_http::test_server_response_empty_body()
+{
+    r_server_response by_bytes;
+    RTF_ASSERT_NO_THROW(by_bytes.set_body((size_t)0, nullptr));
+    RTF_ASSERT_EQUAL(by_bytes.get_body_size(), (size_t)0);
+    RTF_ASSERT(by_bytes.get_body_as_string().empty());
+
+    r_server_response by_string;
+    RTF_ASSERT_NO_THROW(by_string.set_body(string()));
+    RTF_ASSERT_EQUAL(by_string.get_body_size(), (size_t)0);
+
+    r_server_response by_vector;
+    RTF_ASSERT_NO_THROW(by_vector.set_body(vector<uint8_t>()));
+    RTF_ASSERT_EQUAL(by_vector.get_body_size(), (size_t)0);
+    RTF_ASSERT(by_vector.get_body_as_string().empty());
+
+    // And one with something in it is still all there.
+    r_server_response full;
+    const string text = "abc";
+    full.set_body(text.size(), text.data());
+    RTF_ASSERT(full.get_body_as_string() == "abc");
+}
