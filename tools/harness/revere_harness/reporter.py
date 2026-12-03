@@ -87,12 +87,20 @@ class Reporter:
     def set_status(self, text: str) -> None:
         self.status_text = text
 
+    def progress(self, text: str) -> None:
+        """Where a long step has got to ("added 22 of 40 cameras"). Shown beside the step on the page, not kept as a note."""
+        self._event("progress", text=redact(text))
+
     def note(self, text: str) -> None:
         redacted_text = redact(text)
         self.console.print(f"  [dim]note:[/dim] {escape(redacted_text)}", highlight=False)
         self._event("note", text=redacted_text)
 
-    def run_finished(self, results: list[StepResult], report_path: pathlib.Path) -> None:
+    def run_finished(self, results: list[StepResult], report_path: pathlib.Path,
+                     counts: tuple[int, int, int] | None = None) -> None:
+        """counts is (passed, failed, skipped) when they are not this reporter's own, as for a full check."""
+        if counts is not None:
+            self.passed_count, self.failed_count, self.skipped_count = counts
         elapsed_str = self._elapsed()
 
         table = Table(title=f"{self.suite}: finished")

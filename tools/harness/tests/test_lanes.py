@@ -113,7 +113,7 @@ def test_the_stress_rig_starts_the_lane_poller_once_cameras_are_added_and_stops_
     api.listing = [_cam("cam001", True)]
     api.add_camera = lambda name, *a, **k: {"camera_id": f"id-{name}"}
     events = []
-    ctx = SimpleNamespace(reporter=SimpleNamespace(streams=events.append, fault=lambda *a: None))
+    ctx = SimpleNamespace(reporter=SimpleNamespace(streams=events.append, fault=lambda *a: None, progress=lambda *a: None, note=lambda *a: None))
     run = SimpleNamespace(step=lambda n: nullcontext(), check=lambda ok, msg: None)
     rig = stress._Rig(run, ctx)
     rig.api = api
@@ -291,3 +291,41 @@ def test_a_change_that_could_not_be_written_is_reported_again_on_the_next_poll()
         pass
     fail[0] = False
     assert poller.poll_once() == {"cam001": {"receiving": True, "failed": False}} and len(seen) == 1
+
+
+def test_cameras_are_added_several_at_once_and_failures_are_reported(tmp_path):
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from revere_harness.api import ApiError
+    from revere_harness.suites import stress
+
+    inside, peak, lock = 0, 0, threading.Lock()
+
+    def add(name, *a, **k):
+        nonlocal inside, peak
+        with lock:
+            inside += 1
+            peak = max(peak, inside)
+        time.sleep(0.05)
+        with lock:
+            inside -= 1
+        if name == "cam003":
+            raise ApiError(0, "no")
+        return {"camera_id": f"id-{name}"}
+
+    checks, progress = [], []
+    ctx = SimpleNamespace(reporter=SimpleNamespace(streams=lambda c: None, fault=lambda *a: None, progress=progress.append, note=lambda *a: None))
+    run = SimpleNamespace(step=lambda n: nullcontext(), check=lambda ok, msg: checks.append((ok, msg)))
+    rig = stress._Rig(run, ctx)
+    api = _Api()
+    api.listing = [_cam(f"cam{i:03d}", True) for i in range(1, 9)]
+    api.add_camera = add
+    rig.api = api
+    rig.cams = [SimpleNamespace(spec=SimpleNamespace(name=f"cam{i:03d}", username="u", password="p")) for i in range(1, 9)]
+    rig.add_all()
+    rig.stop_everything()
+    assert 1 < peak <= stress.ADD_WORKERS
+    assert list(rig.ids) == [f"cam{i:03d}" for i in range(1, 9) if i != 3]  # in camera order, the failed one left out
+    assert checks and checks[0][0] is False and "cam003" in checks[0][1]
+    assert len(progress) == 8 and progress[-1].startswith("added 8 of 8")

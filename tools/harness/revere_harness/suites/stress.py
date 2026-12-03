@@ -8,6 +8,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from datetime import timedelta
 
@@ -21,6 +22,9 @@ from revere_harness.steps import Run
 STORM_DOWN = 30.0        # longer than the recorder's dead-stream timeout, so every stream restarts
 RECOVERY_TIMEOUT = 120.0
 DISK_MB = 96
+ADD_WORKERS = 4          # cameras added at once; the recorder measures this many in parallel
+SLOW_ADD_SECONDS = 10.0  # a camera taking longer than this to add (counting one worker's share) is worth saying so
+SETTLE_SECONDS = 10.0     # after the last camera is removed, before the recorder is judged to be at rest
 
 
 class _Rig:
@@ -35,6 +39,7 @@ class _Rig:
         self.ids: dict[str, str] = {}
         # When the scenario's load began, on the sampler's clock; growth is judged from here, not from the set-up.
         self.load_started: float | None = None
+        self.settled_times: list[float] = []  # quiet moments of a scenario whose load rises and falls
         self.growth_min_seconds = 75.0
         self.lanes: LanePoller | None = None
 
@@ -98,13 +103,36 @@ class _Rig:
         with self.run.step(f"recorder starts recording {len(self.cams)} cameras"):
             self.need_recorder()
             failed = []
-            for cam in self.cams:
+            started = time.monotonic()
+            done = 0
+            lock = threading.Lock()
+
+            def add(cam) -> None:
+                nonlocal done
                 spec = cam.spec
                 try:
-                    self.ids[spec.name] = self.api.add_camera(spec.name, spec.username, spec.password,
-                                                              retention_days=retention_days)["camera_id"]
+                    camera_id = self.api.add_camera(spec.name, spec.username, spec.password,
+                                                    retention_days=retention_days)["camera_id"]
                 except ApiError as exc:
-                    failed.append(f"{spec.name}: {exc}")
+                    camera_id, error = None, f"{spec.name}: {exc}"
+                else:
+                    error = None
+                # Each add waits while the recorder probes the camera, so many cameras take minutes: say where it is.
+                with lock:
+                    if camera_id is not None:
+                        self.ids[spec.name] = camera_id
+                    else:
+                        failed.append(error)
+                    done += 1
+                    each = (time.monotonic() - started) / done
+                    slow = " (slow: the recorder is busy)" if each * ADD_WORKERS > SLOW_ADD_SECONDS else ""
+                    self.ctx.reporter.progress(f"added {done} of {len(self.cams)} cameras, one every {each:.0f} s{slow}")
+
+            # The recorder measures several cameras at once, so adding them one by one is not needed.
+            with ThreadPoolExecutor(max_workers=ADD_WORKERS) as pool:
+                list(pool.map(add, self.cams))
+            self.ids = {cam.spec.name: self.ids[cam.spec.name] for cam in self.cams if cam.spec.name in self.ids}
+            self.ctx.reporter.note(f"added {len(self.ids)} of {len(self.cams)} cameras in {time.monotonic() - started:.0f} s")
             self.run.check(not failed, f"{len(self.ids)} of {len(self.cams)} cameras added; failures: {failed[:5]}")
             # From here on the recorder's view of each camera goes to the events, for the page's lanes.
             if self.ids:
@@ -119,6 +147,7 @@ class _Rig:
             waited = time.monotonic() - started
             if not missing or waited >= timeout:
                 return missing, waited
+            self.ctx.reporter.progress(f"{len(names) - len(missing)} of {len(names)} cameras receiving video, waited {waited:.0f} s of up to {timeout:.0f}")
             time.sleep(2)
 
     def wait_recording(self, names: list[str], timeout: float) -> tuple[list[str], float]:
@@ -139,6 +168,7 @@ class _Rig:
             waited = time.monotonic() - started
             if not stale or waited >= timeout:
                 return stale, waited
+            self.ctx.reporter.progress(f"{len(names) - len(stale)} of {len(names)} cameras recording again, waited {waited:.0f} s of up to {timeout:.0f}")
             time.sleep(2)
 
     def all_receiving(self) -> None:
@@ -167,7 +197,11 @@ class _Rig:
         with self.run.step("no resource growth in the recorder"):
             self.need_recorder()
             # A short run is still warming up; its second half says nothing about growth.
-            results = growth.analyse(self.ctx.sampler.rows("recorder"), min_seconds=self.growth_min_seconds, since=self.load_started)
+            if self.settled_times:
+                # The load rises and falls by design: judge the quiet moments, not the climb in between.
+                results = growth.analyse_settled(self.ctx.sampler.rows("recorder"), self.settled_times)
+            else:
+                results = growth.analyse(self.ctx.sampler.rows("recorder"), min_seconds=self.growth_min_seconds, since=self.load_started)
             if not results:
                 self.run.skip(f"run too short to judge growth (needs at least {2 * self.growth_min_seconds:.0f} s of load)")
             flagged = []
@@ -371,6 +405,8 @@ def _add_remove(rig: _Rig, seconds: float) -> None:
                     ctx.reporter.fault(name, "removed")
                 except ApiError as exc:
                     errors.append(f"cycle {cycles} remove {name}: {exc}")
+            time.sleep(SETTLE_SECONDS)  # let the recorder let go before the quiet moment is noted
+            rig.settled_times.append(ctx.sampler.elapsed())
         ctx.reporter.note(f"{cycles} cycles, {adds} adds, {removes} removes, {len(errors)} errors")
         run.check(not errors, f"{len(errors)} errors; first: {errors[:5]}")
     with run.step("no camera is left assigned"):

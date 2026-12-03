@@ -252,3 +252,45 @@ def test_the_styles_the_full_check_relies_on_exist():
     html = PAGE.read_text()
     for rule in (".multi {", ".multi label {", ".part-row {", ".card.full-check {"):
         assert rule in html
+
+
+def test_the_page_shows_a_long_steps_progress_beside_its_name_and_in_the_pill():
+    html = PAGE.read_text()
+    assert "ev.type === 'progress'" in html
+    assert "(stepNote ? ` (${stepNote})` : '')" in html          # the summary line
+    assert "`running ${suiteName} ${clock}` + (stepNote ? `: ${stepNote}` : '')" in html  # the pill
+    assert "stepNote = ''" in html                                  # cleared when a step starts or ends
+
+
+def test_progress_is_an_event_not_a_note(tmp_path):
+    from revere_harness.reporter import Reporter
+    path = tmp_path / "events.jsonl"
+    reporter = Reporter(events_path=path)
+    reporter.progress("added 22 of 40 cameras, about 15 s each")
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [(e["type"], e["text"]) for e in events] == [("progress", "added 22 of 40 cameras, about 15 s each")]
+
+
+def _extremes(samples):
+    """Feed samples through the page's own noteExtremes/extremesText under node, in UTC."""
+    html = PAGE.read_text()
+    parts = [re.search(pattern, html, re.S).group(0) for pattern in (
+        r"const fmt1 = .*?\n", r"function clockOf\(.*?\n\}\n", r"function noteExtremes\(.*?\n\}\n", r"function extremesText\(.*?\n\}\n")]
+    script = "\n".join(parts) + f"""
+const tile = {{dataset: {{}}}};
+for (const s of {json.dumps(samples)}) noteExtremes(tile, s);
+console.log(JSON.stringify(extremesText(tile)));"""
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, env={"TZ": "UTC", "PATH": "/usr/bin:/bin"}).stdout
+    return json.loads(out)
+
+
+@needs_node
+def test_a_card_keeps_the_runs_peak_cpu_and_memory_with_the_time_they_were_reached():
+    base = 1796252400  # 2026-12-02 23:00:00 UTC
+    got = _extremes([
+        {"t": base, "cpu_percent": 10.0, "rss_mb": 500.0},
+        {"t": base + 60, "cpu_percent": 680.4, "rss_mb": 900.0},
+        {"t": base + 120, "cpu_percent": 2.0, "rss_mb": 700.0},  # the run has wound down
+    ])
+    assert got["cpu"] == "CPU peak 680.4 % at 23:01:00, low 2 %"
+    assert got["mem"] == "Memory peak 900 MB at 23:01:00"

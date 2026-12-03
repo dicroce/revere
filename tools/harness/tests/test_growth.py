@@ -134,3 +134,32 @@ class TestDescribe:
         assert "test_label" in desc
         assert "fds" in desc
         assert "0.5" in desc
+
+
+def _cycles(trough_values, tops=300.0):
+    """A recorder that climbs to a peak and falls back to a trough each 100 s; returns rows and settle times."""
+    rows, settled = [], []
+    for i, trough in enumerate(trough_values):
+        base = i * 100.0
+        for s in range(100):
+            rise = (tops - trough) * (1 - abs(s - 50) / 50)
+            rows.append({"time": base + s, "private_mb": trough + rise, "threads": 10, "fds": 10})
+        settled.append(base + 99)
+    return rows, settled
+
+
+def test_the_climb_of_each_cycle_is_not_growth_when_the_troughs_stay_level():
+    rows, settled = _cycles([100.0, 100.0, 100.0, 100.0])
+    assert not any(r["flagged"] for r in growth.analyse_settled(rows, settled))
+
+
+def test_troughs_that_keep_rising_are_growth():
+    rows, settled = _cycles([100.0, 160.0, 220.0, 280.0])
+    flagged = [r for r in growth.analyse_settled(rows, settled) if r["flagged"]]
+    assert [r["metric"] for r in flagged] == ["private_mb"]
+    assert "after the load was removed" in growth.describe("recorder", flagged[0])
+
+
+def test_fewer_than_three_quiet_moments_say_nothing():
+    rows, settled = _cycles([100.0, 160.0])
+    assert growth.analyse_settled(rows, settled) == []

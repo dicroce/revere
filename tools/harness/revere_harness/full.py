@@ -227,7 +227,7 @@ def run_full(revere_dir: pathlib.Path, out_dir: pathlib.Path, params: dict, keep
                 append_line(history_dir() / "runs.jsonl", json.dumps(record))
             except OSError as exc:
                 reporter.note(f"could not save to the release history: {exc}")
-        reporter.run_finished(results, report_path)
+        reporter.run_finished(results, report_path, counts=(record["passed"], failed, record["skipped"]))
         reporter.close()
     if interrupted:
         return 130

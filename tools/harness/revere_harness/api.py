@@ -147,7 +147,8 @@ class Api:
         job_id = measure_resp["id"]
 
         # Poll progress
-        deadline = utcnow().timestamp() + 60.0
+        # A measurement streams the camera for about 15 s; with several adds at once, one may wait for another's.
+        deadline = utcnow().timestamp() + 150.0
         while True:
             if utcnow().timestamp() > deadline:
                 raise ApiError(0, f"Timeout measuring camera {name}")
