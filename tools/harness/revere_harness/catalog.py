@@ -20,7 +20,10 @@ SUITES: list[dict] = [
         "name": "cameras",
         "title": "Fake cameras",
         "description": "Starts six fake ONVIF cameras and proves that streams, discovery and every fault control work. No recorder. About 90 seconds.",
-        "params": [],
+        "params": [
+        {"name": "real_clips", "label": "Use real clips (detections)", "type": "bool", "default": False,
+         "help": "Some fake cameras play recorded footage kept on this machine (not in the repository), and the check also confirms the recorder reports what is in it. "
+                 "Skipped, with a note, when no clips are installed."}],
     },
     {
         "name": "discovery",
@@ -33,6 +36,9 @@ SUITES: list[dict] = [
         "title": "Recording",
         "description": "Records from four fake cameras; checks that recordings grow and stay continuous, that each deliberate drop shows as a gap, and that scripted motion is detected. About 6 minutes.",
         "params": [
+            {"name": "real_clips", "label": "Use real clips (detections)", "type": "bool", "default": False,
+         "help": "Some fake cameras play recorded footage kept on this machine (not in the repository), and the check also confirms the recorder reports what is in it. "
+                 "Skipped, with a note, when no clips are installed."},
             {
                 "name": "long_drop",
                 "label": "Long drop",

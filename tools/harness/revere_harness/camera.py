@@ -39,6 +39,8 @@ class CameraSpec:
     fps: int = _picture(10, 15)
     bitrate_kbps: int = _picture(500, 1500)
     scene: str = "moving"
+    # A recorded clip the camera plays on a loop (scene "clip"); the path of a file from clips.py, or "".
+    clip: str = ""
 
     @property
     def ip(self) -> str:
@@ -98,6 +100,7 @@ class FakeCamera:
             "bitrate_kbps": self.spec.bitrate_kbps,
             "substream": self.spec.substream,
             "scene": self.spec.scene,
+            "clip": self.spec.clip,
         }
 
         cmd = [

@@ -204,6 +204,17 @@ class Api:
             result.append((s, e))
         return sorted(result, key=lambda x: x[0])
 
+    def detected_classes(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> set[str]:
+        """GET /analytics; the class names of every detection the recorder stored in the period."""
+        query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
+        data = self.get_json("/analytics", **query)
+        names: set[str] = set()
+        for entry in data.get("analytics", []):
+            for detection in entry.get("detections", []):
+                if isinstance(detection.get("class_name"), str):
+                    names.add(detection["class_name"])
+        return names
+
     def motion_events(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> list[dict]:
         """GET /motion_events; returns the 'motion_events' list."""
         query = {
