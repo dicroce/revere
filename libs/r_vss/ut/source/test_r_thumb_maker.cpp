@@ -8,6 +8,9 @@
 #include "r_utils/r_file.h"
 #include "r_utils/r_time_utils.h"
 #include <chrono>
+#include <thread>
+#include <future>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -608,21 +611,36 @@ void test_r_thumb_maker::test_a_release_while_a_strip_is_allocated_does_not_wait
     const auto path = thumb_file_path(RECS[0]);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     int told = 0;
-    bool was_open = true, old_there = true, new_there = true;
+    bool old_there = true, new_there = true;
+    std::atomic<bool> was_open {true};
+    bool waited = false;
+    std::thread releaser;
     r.on_making = [&](const string& id) {
         if(id != "cam-a")
             return;
         ++told;
-        // The old strip is closed and gone already. Were the maker's lock held here, neither call would return.
-        was_open = maker.has_open("cam-a");
+        // The old strip is closed and gone already.
         old_there = any_file_of(path);
-        maker.release("cam-a");
+        // Released from another thread, as the recorder does it, and given five seconds: with the maker's lock held
+        // here it would only return once this pass has let the camera go.
+        std::promise<void> released;
+        auto done = released.get_future();
+        releaser = std::thread([&maker, &was_open, p = std::move(released)]() mutable {
+            was_open = maker.has_open("cam-a");
+            maker.release("cam-a");
+            p.set_value();
+        });
+        waited = done.wait_for(std::chrono::seconds(5)) != std::future_status::ready;
         new_there = any_file_of(r_thumb_maker::making_path(path));
     };
     r.pass(r_thumb_maker::WATCH_MS);
-    RTF_ASSERT_EQUAL(maker.run_once(), 0u);
+    const size_t written = maker.run_once();
+    if(releaser.joinable())
+        releaser.join();
     RTF_ASSERT_EQUAL(told, 1);
-    RTF_ASSERT(!was_open && !old_there && !new_there);
+    RTF_ASSERT(!waited);
+    RTF_ASSERT_EQUAL(written, 0u);
+    RTF_ASSERT(!was_open.load() && !old_there && !new_there);
     // Released: the maker holds nothing of the camera's, and what it was making is gone, not given the strip's name.
     RTF_ASSERT(!maker.has_open("cam-a"));
     RTF_ASSERT(!any_file_of(path));
