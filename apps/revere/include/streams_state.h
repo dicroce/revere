@@ -62,6 +62,9 @@ inline void streams_note_click(streams_state& s, const std::string& op)
         s.set_up_for_record = false;
         return;
     }
+    // Where motion is found is a setting of the stream, not a choice of stream: it leaves the setup undoable.
+    if(op == "analysis")
+        return;
     s.set_up_for_record = op == "set_up";
     if(s.set_up_for_record)
     {

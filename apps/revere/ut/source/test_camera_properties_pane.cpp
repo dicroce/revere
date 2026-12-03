@@ -149,6 +149,15 @@ void test_camera_properties_pane::test_going_back_to_main_undoes_the_setup()
     streams_note_click(s, "undo");
     RTF_ASSERT(s.sub.sub_mode.is_null() && !s.changed && !s.working && s.attempt != running);
 
+    // Ticking motion on the smaller stream doesn't keep the setup: going back to main still undoes both.
+    streams_note_click(s, "set_up");
+    s.sub.sub_mode.set_value("on");
+    s.changed = true;
+    streams_note_click(s, "analysis");
+    s.sub.sub_analysis.set_value(1);
+    streams_note_click(s, "undo");
+    RTF_ASSERT(s.sub.sub_mode.is_null() && s.sub.sub_analysis.is_null() && !s.changed);
+
     // A stream chosen under Streams afterwards is its own choice: going back to main leaves it.
     streams_note_click(s, "set_up");
     streams_note_click(s, "use");
