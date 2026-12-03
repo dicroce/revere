@@ -21,6 +21,10 @@ from revere_harness.steps import Run
 
 STORM_DOWN = 30.0        # longer than the recorder's dead-stream timeout, so every stream restarts
 RECOVERY_TIMEOUT = 120.0
+# Every camera streams this long between one drop and the next. The recorder waits longer to restart a camera whose
+# sessions are shorter than its 60 s long-session mark (2, 4, 8 ... up to 60 s), so a storm that dropped sooner would measure
+# that wait growing instead of how fast cameras reconnect.
+STORM_STREAM = 65.0
 DISK_MB = 96
 ADD_WORKERS = 4          # cameras added at once; the recorder measures this many in parallel
 SLOW_ADD_SECONDS = 10.0  # a camera taking longer than this to add (counting one worker's share) is worth saying so
@@ -348,8 +352,9 @@ def _reconnect_storm(rig: _Rig, seconds: float) -> None:
                 cam.plug()
             missing, waited = rig.wait_recording(rig.names, RECOVERY_TIMEOUT)
             cycles.append((waited, missing))
-            # A stretch of clean recording between cycles, so each one stands alone.
-            time.sleep(10)
+            # A stretch of clean recording between cycles, so each one stands alone, and long enough that no
+            # camera's session counts as short.
+            time.sleep(STORM_STREAM)
             ctx.reporter.note(f"cycle {len(cycles)}: all back after {waited:.0f} s" if not missing
                               else f"cycle {len(cycles)}: still missing after {waited:.0f} s: {missing}")
         slowest = max(w for w, _ in cycles)
