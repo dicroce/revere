@@ -19,6 +19,12 @@ r_thumb_maker::~r_thumb_maker() noexcept
     try { stop(); } catch(...) {}
 }
 
+uint64_t r_thumb_maker::room_needed(uint64_t strip_bytes, uint64_t disk_size)
+{
+    const uint64_t share = disk_size / MARGIN_SHARE;
+    return strip_bytes + (share > MARGIN_MIN_BYTES ? share : MARGIN_MIN_BYTES);
+}
+
 void r_thumb_maker::start()
 {
     {
@@ -89,18 +95,6 @@ size_t r_thumb_maker::run_once()
 
         try
         {
-            // Once an hour, give back what is older than the recording. Not with the strip open for writing.
-            if(st.last_freed_ms < 0 || now - st.last_freed_ms >= FREE_EVERY_MS)
-            {
-                st.last_freed_ms = now;
-                const int64_t oldest = _deps.oldest_video_ms ? _deps.oldest_video_ms(cam.camera_id) : 0;
-                if(oldest > 0)
-                {
-                    st.file.reset();
-                    r_thumb_storage_file::free_before(thumb_path, oldest);
-                }
-            }
-
             if(st.last_try_ms >= 0 && now - st.last_try_ms < INTERVAL_MS)
                 continue;
             st.last_try_ms = now;
@@ -112,6 +106,29 @@ size_t r_thumb_maker::run_once()
             // strip is one nobody can read any more. A new one.
             if(st.file && !r_fs::file_exists(thumb_path))
                 st.file.reset();
+            if(!st.file && !r_fs::file_exists(thumb_path))
+            {
+                // No strip yet: one the size of the recording's days, whole, if the disk keeps its margin after it.
+                const double days = _deps.retention_days ? _deps.retention_days(cam.camera_id) : 0.0;
+                if(!(days > 0.0))
+                    continue;   // not known yet (no bitrate measured): at the next look
+                const uint32_t blocks = thumb_blocks_for_days(days);
+                const uint64_t bytes = thumb_file_bytes(blocks);
+                uint64_t disk_size = 0, disk_free = 0;
+                _deps.disk(thumb_path, disk_size, disk_free);
+                if(disk_free < room_needed(bytes, disk_size))
+                {
+                    st.retry_at_ms = now + RECHECK_MS;
+                    R_LOG_WARNING("thumbnail strips: camera %s: no strip made: it needs %llu MB and the disk has %llu MB free, of which %llu MB "
+                                  "are kept clear; its thumbnails are read from the recording, and this is looked at again in a day",
+                                  cam.camera_id.c_str(), (unsigned long long)(bytes >> 20), (unsigned long long)(disk_free >> 20),
+                                  (unsigned long long)((room_needed(bytes, disk_size) - bytes) >> 20));
+                    continue;
+                }
+                r_thumb_storage_file::allocate(thumb_path, blocks);
+                R_LOG_INFO("thumbnail strips: camera %s: a strip for %.1f days of pictures, %llu MB", cam.camera_id.c_str(),
+                           (double)blocks * THUMB_BLOCK_SIZE / THUMB_BUDGET_BYTES * THUMB_INTERVAL_S / 86400.0, (unsigned long long)(bytes >> 20));
+            }
             if(!st.file)
                 st.file = make_unique<r_thumb_storage_file>(thumb_path);
             // The same key frame as last time (a camera that sends one rarely, or one that stopped): nothing new to keep.

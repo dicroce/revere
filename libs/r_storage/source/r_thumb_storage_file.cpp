@@ -1,6 +1,8 @@
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_utils/r_exception.h"
 #include "r_utils/r_file.h"
+#include <algorithm>
+#include <chrono>
 #include <climits>
 
 using namespace r_utils;
@@ -28,39 +30,43 @@ vector<string> r_storage::thumb_file_siblings(const string& thumb_path)
     return {thumb_path, thumb_path + ".db", thumb_path + ".db-shm", thumb_path + ".db-wal"};
 }
 
-uint32_t r_storage::thumb_max_blocks(int64_t days)
+uint32_t r_storage::thumb_blocks_for_days(double days)
 {
-    if(days < 1)
-        days = 1;
-    const int64_t pictures = days * 86400 / THUMB_INTERVAL_S;
-    const int64_t bytes = pictures * (int64_t)THUMB_BUDGET_BYTES;
-    const int64_t blocks = (bytes + THUMB_BLOCK_SIZE - 1) / THUMB_BLOCK_SIZE;
+    if(!(days >= 1.0))
+        days = 1.0;
+    if(days > (double)THUMB_MAX_DAYS)
+        days = (double)THUMB_MAX_DAYS;
+    const double pictures = days * 86400.0 / (double)THUMB_INTERVAL_S;
+    const double bytes = pictures * (double)THUMB_BUDGET_BYTES;
+    const uint64_t blocks = (uint64_t)((bytes + (double)THUMB_BLOCK_SIZE - 1.0) / (double)THUMB_BLOCK_SIZE);
     return (uint32_t)(blocks < 2 ? 2 : blocks);
 }
 
-void r_thumb_storage_file::create(const string& thumb_path)
+uint64_t r_storage::thumb_file_bytes(uint32_t blocks)
+{
+    // nanots keeps a 64 KiB header before its blocks.
+    return 65536ULL + (uint64_t)blocks * THUMB_BLOCK_SIZE;
+}
+
+void r_thumb_storage_file::allocate(const string& thumb_path, uint32_t blocks)
 {
     if(r_fs::file_exists(thumb_path))
         return;
-    nanots_writer::allocate_growable(thumb_path, THUMB_BLOCK_SIZE, thumb_max_blocks());
-}
-
-void r_thumb_storage_file::free_before(const string& thumb_path, int64_t ts_ms)
-{
-    if(ts_ms <= 0 || !r_fs::file_exists(thumb_path))
-        return;
-    nanots_writer::free_blocks(thumb_path, THUMB_STREAM, 0, NANOTS_SEC_KEY_UNSET, ts_ms - 1, INT64_MAX);
+    nanots_writer::allocate(thumb_path, THUMB_BLOCK_SIZE, blocks < 2 ? 2 : blocks);
 }
 
 r_thumb_storage_file::r_thumb_storage_file(const string& thumb_path) :
     _path(thumb_path)
 {
-    create(thumb_path);
-    // What it already holds: a strip opened again goes on after its newest picture.
+    if(!r_fs::file_exists(thumb_path))
+        R_THROW(("No thumbnail strip at %s.", thumb_path.c_str()));
+    // Its newest picture, if it is a recent one: a strip opened again after a restart goes on after it. Only the last
+    // few minutes are read, not the whole strip.
     try
     {
+        const int64_t now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
         nanots_reader reader(thumb_path);
-        reader.read(THUMB_STREAM, 0, NANOTS_SEC_KEY_UNSET, LLONG_MAX, INT64_MAX,
+        reader.read(THUMB_STREAM, now_ms - THUMB_OPEN_LOOKBACK_MS, NANOTS_SEC_KEY_UNSET, LLONG_MAX, INT64_MAX,
             [&](const uint8_t*, size_t, uint32_t, int64_t timestamp, int64_t, int64_t, const string&) {
                 if(timestamp > _last_ts)
                     _last_ts = timestamp;
@@ -85,7 +91,15 @@ bool r_thumb_storage_file::write(int64_t ts_ms, const uint8_t* jpeg, size_t size
     lock_guard<mutex> g(_lock);
     if(ts_ms <= _last_ts)
         return false;
-    _writer->write(*_ctx, jpeg, size, 0, ts_ms);
+    try
+    {
+        _writer->write(*_ctx, jpeg, size, 0, ts_ms);
+    }
+    catch(const nanots_exception&)
+    {
+        // The file wouldn't take it (its times must go forward): not kept.
+        return false;
+    }
     _last_ts = ts_ms;
     return true;
 }
@@ -103,26 +117,77 @@ vector<r_thumbnail> r_storage::read_thumbnails(const string& thumb_path, int64_t
         return out;
     try
     {
+        // Only where the strip has pictures: from its oldest one, to no later than now. A span asked from long before (or
+        // to long after) is not walked for nothing.
+        const int64_t oldest = thumb_oldest_ts(thumb_path);
+        if(oldest == 0)
+            return out;
+        if(start_ms < oldest)
+            start_ms = oldest;
+        const int64_t now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
+        if(end_ms > now_ms + 86400000LL)
+            end_ms = now_ms + 86400000LL;
+        if(end_ms < start_ms)
+            return out;
+
         nanots_reader reader(thumb_path);
         int64_t last_kept = LLONG_MIN;
-        reader.read(THUMB_STREAM, start_ms, NANOTS_SEC_KEY_UNSET, end_ms, INT64_MAX,
-            [&](const uint8_t* data, size_t size, uint32_t, int64_t timestamp, int64_t, int64_t, const string&) {
-                if(out.size() >= max_count || timestamp < start_ms || timestamp > end_ms)
-                    return;
-                if(every_ms > 0 && last_kept != LLONG_MIN && timestamp - last_kept < every_ms)
-                    return;
-                last_kept = timestamp;
-                r_thumbnail t;
-                t.ts_ms = timestamp;
-                t.jpeg.assign(data, data + size);
-                out.push_back(std::move(t));
-            });
+        // A step of the span at a time: a read that has its fill stops, and doesn't walk the rest of a long span. A
+        // thinned read takes longer steps, as it keeps fewer pictures of each.
+        const int64_t step = max<int64_t>(THUMB_READ_STEP_MS, every_ms * 64);
+        for(int64_t from = start_ms; from <= end_ms && out.size() < max_count;)
+        {
+            const int64_t to = (end_ms - from > step) ? from + step - 1 : end_ms;
+            try
+            {
+                reader.read(THUMB_STREAM, from, NANOTS_SEC_KEY_UNSET, to, INT64_MAX,
+                    [&](const uint8_t* data, size_t size, uint32_t, int64_t timestamp, int64_t, int64_t, const string&) {
+                        if(out.size() >= max_count || timestamp < from || timestamp > to)
+                            return;
+                        if(every_ms > 0 && last_kept != LLONG_MIN && timestamp - last_kept < every_ms)
+                            return;
+                        last_kept = timestamp;
+                        r_thumbnail t;
+                        t.ts_ms = timestamp;
+                        t.jpeg.assign(data, data + size);
+                        out.push_back(std::move(t));
+                    });
+            }
+            catch(const nanots_exception&)
+            {
+                // nothing in this step
+            }
+            if(to == end_ms)
+                break;
+            from = to + 1;
+        }
     }
     catch(const nanots_exception&)
     {
-        // no such stream yet, or nothing in the span
+        // no such stream yet
     }
     return out;
+}
+
+int64_t r_storage::thumb_oldest_ts(const string& thumb_path)
+{
+    if(!r_fs::file_exists(thumb_path))
+        return 0;
+    try
+    {
+        // From the file's own index of its blocks: nothing of the pictures is read.
+        nanots_reader reader(thumb_path);
+        auto segments = reader.query_contiguous_segments(THUMB_STREAM, 0, NANOTS_SEC_KEY_UNSET, LLONG_MAX, INT64_MAX);
+        int64_t oldest = 0;
+        for(const auto& seg : segments)
+            if(seg.start_timestamp > 0 && (oldest == 0 || seg.start_timestamp < oldest))
+                oldest = seg.start_timestamp;
+        return oldest;
+    }
+    catch(const nanots_exception&)
+    {
+        return 0;
+    }
 }
 
 vector<uint8_t> r_storage::pack_thumbnails(const vector<r_thumbnail>& pictures)

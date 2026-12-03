@@ -37,10 +37,12 @@ struct fake_recorder
     vector<r_thumb_camera> cams {{"cam-a", RECS[0]}, {"cam-b", RECS[1]}};
     // Each camera's key frames fall at their own moments (cam-b's 7 ms after cam-a's).
     map<string, int64_t> key_ts {{"cam-a", T0}, {"cam-b", T0 + 7}};
-    map<string, int64_t> oldest;
-    map<string, int> oldest_asked;
     string failing;      // a camera whose picture can't be made
     int encoded {0};
+    double days {0.1};   // what each camera's recording holds
+    uint64_t disk_size {500ULL << 30};
+    uint64_t disk_free {100ULL << 30};
+    int disk_asked {0};
 
     r_thumb_maker_deps deps()
     {
@@ -64,7 +66,8 @@ struct fake_recorder
             ++encoded;
             return vector<uint8_t>(9000, (uint8_t)(kf.ts & 0xff));
         };
-        d.oldest_video_ms = [this](const string& id) { ++oldest_asked[id]; return oldest.count(id) ? oldest[id] : (int64_t)0; };
+        d.retention_days = [this](const string&) { return days; };
+        d.disk = [this](const string&, uint64_t& size, uint64_t& free) { ++disk_asked; size = disk_size; free = disk_free; };
         d.now_ms = [this]() { return now; };
         return d;
     }
@@ -144,38 +147,6 @@ void test_r_thumb_maker::test_a_camera_that_fails_waits_and_the_others_go_on()
     RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
 }
 
-void test_r_thumb_maker::test_pictures_older_than_the_recording_are_given_back_hourly()
-{
-    // A strip with 600 older pictures, about 5 blocks.
-    {
-        r_thumb_storage_file f(thumb_file_path(RECS[0]));
-        vector<uint8_t> p(9000, 7);
-        for(int i = 0; i < 600; ++i)
-            f.write(T0 - (600 - i) * 20000LL, p.data(), p.size());
-    }
-    RTF_ASSERT_EQUAL(held(RECS[0]), 600u);
-    fake_recorder r;
-    // The recording now starts 200 pictures back: what is older has no video.
-    r.oldest["cam-a"] = T0 - 200 * 20000LL;
-    r_thumb_maker maker(r.deps());
-    maker.run_once();
-    auto left = held(RECS[0]);
-    RTF_ASSERT(left < 400u && left >= 201u);   // whole blocks only, and the new picture
-    RTF_ASSERT_EQUAL(r.oldest_asked["cam-a"], 1);
-    // Asked once an hour, not every look.
-    for(int i = 0; i < 10; ++i)
-    {
-        r.pass(20000);
-        maker.run_once();
-    }
-    RTF_ASSERT_EQUAL(r.oldest_asked["cam-a"], 1);
-    r.pass(r_thumb_maker::FREE_EVERY_MS);
-    maker.run_once();
-    RTF_ASSERT_EQUAL(r.oldest_asked["cam-a"], 2);
-    // And the strip went on taking pictures after its blocks were given back.
-    RTF_ASSERT(held(RECS[0]) > left);
-}
-
 void test_r_thumb_maker::test_a_camera_that_stops_recording_is_let_go()
 {
     fake_recorder r;
@@ -210,6 +181,66 @@ void test_r_thumb_maker::test_a_strip_deleted_under_it_is_made_again()
     RTF_ASSERT(r_fs::file_exists(thumb_file_path(RECS[0])));
     RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
     RTF_ASSERT_EQUAL(held(RECS[1]), 2u);
+}
+
+// A camera with no strip gets one the size of its recording's days, whole, when the disk keeps its margin after it.
+void test_r_thumb_maker::test_a_strip_is_made_at_its_full_size_when_there_is_room()
+{
+    fake_recorder r;
+    r.days = 2.0;
+    r_thumb_maker maker(r.deps());
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    const auto path = thumb_file_path(RECS[0]);
+    RTF_ASSERT(r_fs::file_exists(path));
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), thumb_file_bytes(thumb_blocks_for_days(2.0)));
+    // The same size after more pictures: it doesn't grow.
+    r.pass(20000);
+    maker.run_once();
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), thumb_file_bytes(thumb_blocks_for_days(2.0)));
+    // The margin: 2 GiB at least, 5% of a disk when that is more.
+    RTF_ASSERT_EQUAL(r_thumb_maker::room_needed(100, 10ULL << 30), 100 + (2ULL << 30));
+    RTF_ASSERT_EQUAL(r_thumb_maker::room_needed(100, 400ULL << 30), 100 + (20ULL << 30));
+}
+
+// A disk without the room: no strip, no pictures, one look a day, and the cameras that have strips carry on. With the
+// room back, the strip is made at the next look.
+void test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day()
+{
+    fake_recorder r;
+    // 5 GiB free on a 100 GiB disk: under the strip's 43 MiB plus the 5 GiB kept clear.
+    r.disk_size = 100ULL << 30;
+    r.disk_free = 5ULL << 30;
+    r_thumb_maker maker(r.deps());
+    RTF_ASSERT_EQUAL(maker.run_once(), 0u);
+    RTF_ASSERT(!r_fs::file_exists(thumb_file_path(RECS[0])));
+    RTF_ASSERT(!r_fs::file_exists(thumb_file_path(RECS[1])));
+    RTF_ASSERT_EQUAL(r.disk_asked, 2);
+    // Room comes back, but it isn't looked at again for a day.
+    r.disk_free = 50ULL << 30;
+    for(int i = 0; i < 5; ++i)
+    {
+        r.pass(20000);
+        RTF_ASSERT_EQUAL(maker.run_once(), 0u);
+    }
+    RTF_ASSERT_EQUAL(r.disk_asked, 2);
+    r.pass(r_thumb_maker::RECHECK_MS);
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    RTF_ASSERT(r_fs::file_exists(thumb_file_path(RECS[0])));
+    RTF_ASSERT_EQUAL(r_thumb_maker::RECHECK_MS, (int64_t)24 * 60 * 60 * 1000);
+}
+
+// How many days a camera's recording holds isn't known until its bitrate is measured: no strip is sized on a guess.
+void test_r_thumb_maker::test_no_strip_until_the_recordings_days_are_known()
+{
+    fake_recorder r;
+    r.days = 0.0;
+    r_thumb_maker maker(r.deps());
+    RTF_ASSERT_EQUAL(maker.run_once(), 0u);
+    RTF_ASSERT(!r_fs::file_exists(thumb_file_path(RECS[0])));
+    RTF_ASSERT_EQUAL(r.disk_asked, 0);
+    r.days = 1.0;
+    r.pass(20000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
 }
 
 void test_r_thumb_maker::test_it_starts_and_stops()

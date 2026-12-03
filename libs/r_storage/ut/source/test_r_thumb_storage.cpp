@@ -1,6 +1,7 @@
 #include "test_r_thumb_storage.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_utils/r_file.h"
+#include <chrono>
 #include <filesystem>
 
 using namespace std;
@@ -12,6 +13,12 @@ REGISTER_TEST_FIXTURE(test_r_thumb_storage);
 static const char* STRIP = "thumb_test.thumbs";
 static const int64_t T0 = 1790000000000LL;   // a time in ms, as the recorder stamps frames
 static const int64_t STEP = THUMB_INTERVAL_S * 1000;
+
+// A strip of 64 blocks: room for the tests' pictures without wrapping.
+static void _make(uint32_t blocks = 64)
+{
+    r_thumb_storage_file::allocate(STRIP, blocks);
+}
 
 static void _whack()
 {
@@ -61,6 +68,7 @@ void test_r_thumb_storage::test_the_strip_sits_beside_the_recording()
 void test_r_thumb_storage::test_pictures_written_are_read_back_in_order()
 {
     {
+        _make();
         r_thumb_storage_file f(STRIP);
         _fill(f, 50);
         RTF_ASSERT_EQUAL(f.last_ts(), T0 + 49 * STEP);
@@ -77,6 +85,7 @@ void test_r_thumb_storage::test_pictures_written_are_read_back_in_order()
 void test_r_thumb_storage::test_a_read_is_a_span_thinned_and_capped()
 {
     {
+        _make();
         r_thumb_storage_file f(STRIP);
         _fill(f, 90);   // 30 minutes
     }
@@ -105,6 +114,7 @@ void test_r_thumb_storage::test_a_read_is_a_span_thinned_and_capped()
 
 void test_r_thumb_storage::test_only_newer_pictures_are_kept()
 {
+    _make();
     r_thumb_storage_file f(STRIP);
     auto p = _picture(1);
     RTF_ASSERT(f.write(T0, p.data(), p.size()));
@@ -123,75 +133,128 @@ void test_r_thumb_storage::test_only_newer_pictures_are_kept()
 
 void test_r_thumb_storage::test_a_strip_opened_again_goes_on_after_its_newest()
 {
+    // Pictures of the last few minutes, as a recorder that restarts has them.
+    const int64_t now = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t recent = now - 5 * STEP;
     {
+        _make();
         r_thumb_storage_file f(STRIP);
-        _fill(f, 5);
+        _fill(f, 5, recent);
     }
     r_thumb_storage_file again(STRIP);
-    RTF_ASSERT_EQUAL(again.last_ts(), T0 + 4 * STEP);
+    RTF_ASSERT_EQUAL(again.last_ts(), recent + 4 * STEP);
     auto p = _picture(9);
     // A picture from before the recorder stopped isn't written a second time.
-    RTF_ASSERT(!again.write(T0 + 4 * STEP, p.data(), p.size()));
-    RTF_ASSERT(again.write(T0 + 5 * STEP, p.data(), p.size()));
-    RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, T0 + 100 * STEP).size(), 6u);
+    RTF_ASSERT(!again.write(recent + 4 * STEP, p.data(), p.size()));
+    RTF_ASSERT(again.write(recent + 5 * STEP, p.data(), p.size()));
+    RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, now + 100 * STEP).size(), 6u);
+}
+
+// An old strip isn't read through to find its newest picture when it is opened: only its last few minutes are looked
+// at. The recorder's pictures are always newer than what a strip holds, and they go in after it.
+void test_r_thumb_storage::test_an_old_strip_is_not_read_through_when_opened()
+{
+    {
+        _make();
+        r_thumb_storage_file f(STRIP);
+        _fill(f, 5);   // months old
+    }
+    RTF_ASSERT(THUMB_OPEN_LOOKBACK_MS < 60 * 60 * 1000);
+    r_thumb_storage_file again(STRIP);
+    RTF_ASSERT_EQUAL(again.last_ts(), (int64_t)0);
+    const int64_t now = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
+    auto p = _picture(9);
+    RTF_ASSERT(again.write(now, p.data(), p.size()));
+    RTF_ASSERT_EQUAL(again.last_ts(), now);
+    auto all = read_thumbnails(STRIP, 0, now + STEP);
+    RTF_ASSERT_EQUAL(all.size(), 6u);
+    RTF_ASSERT_EQUAL(all.front().ts_ms, T0);
+    RTF_ASSERT_EQUAL(all.back().ts_ms, now);
 }
 
 void test_r_thumb_storage::test_no_strip_reads_as_nothing()
 {
     RTF_ASSERT(read_thumbnails("no_such_camera.thumbs", 0, T0).empty());
-    // Made, with nothing in it yet.
-    r_thumb_storage_file::create(STRIP);
+    // A strip is only opened once it has been allocated.
+    RTF_ASSERT_THROWS(r_thumb_storage_file("no_such_camera.thumbs"), std::exception);
+    RTF_ASSERT(!r_fs::file_exists("no_such_camera.thumbs"));
+    // Allocated, with nothing in it yet.
+    _make();
     RTF_ASSERT(r_fs::file_exists(STRIP));
     RTF_ASSERT(read_thumbnails(STRIP, 0, T0).empty());
-    // Making it again leaves it be.
-    r_thumb_storage_file::create(STRIP);
-    RTF_ASSERT(read_thumbnails(STRIP, 0, T0).empty());
 }
 
-// A recorder that is upgraded doesn't lose disk to every camera at once: the strip starts at its header and grows with
-// what is written, up to its cap.
-void test_r_thumb_storage::test_it_takes_no_space_ahead_and_is_bounded()
+// A strip is made whole, at the size of its camera's days of recording, and is never bigger: it can't fill the disk.
+void test_r_thumb_storage::test_it_is_a_fixed_size_and_writes_over_its_oldest()
 {
-    r_thumb_storage_file::create(STRIP);
-    auto empty_size = std::filesystem::file_size(STRIP);
-    RTF_ASSERT(empty_size < THUMB_BLOCK_SIZE);
-    {
-        r_thumb_storage_file f(STRIP);
-        _fill(f, 300);   // about 2.7 MB of pictures
-    }
-    auto used = std::filesystem::file_size(STRIP);
-    RTF_ASSERT(used > empty_size);
-    RTF_ASSERT(used < 16u * THUMB_BLOCK_SIZE);
-    // The cap: 60 days at a picture every 20 s and 12 KB each, in 1 MiB blocks; a day is 51 blocks.
-    RTF_ASSERT_EQUAL(thumb_max_blocks(1), 51u);
-    RTF_ASSERT_EQUAL(thumb_max_blocks(), 3038u);
-    RTF_ASSERT_EQUAL(thumb_max_blocks(0), thumb_max_blocks(1));
+    // The size: a day of pictures at one every 20 s and 10 KB each is 43 blocks of 1 MiB (about 43 MB); at least a day's,
+    // at most 60 days'.
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(1.0), 43u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(30.0), 1266u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(0.1), 43u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(0.0), 43u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(-3.0), 43u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(60.0), thumb_blocks_for_days(400.0));
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(60.0), 2532u);
+    RTF_ASSERT_EQUAL(thumb_file_bytes(43), (uint64_t)65536 + 43ull * 1024 * 1024);
     RTF_ASSERT_EQUAL(THUMB_MAX_DAYS, (int64_t)60);
-}
 
-// The recording wrote over its oldest video: the pictures from before what is left are freed, a block at a time.
-void test_r_thumb_storage::test_pictures_older_than_the_recording_are_freed()
-{
+    // Allocated whole, and the same size however much is written.
+    _make(3);
+    const auto size = std::filesystem::file_size(STRIP);
+    RTF_ASSERT_EQUAL((uint64_t)size, thumb_file_bytes(3));
+    // Allocating again leaves it as it is.
+    r_thumb_storage_file::allocate(STRIP, 9);
+    RTF_ASSERT_EQUAL((uint64_t)std::filesystem::file_size(STRIP), thumb_file_bytes(3));
     {
         r_thumb_storage_file f(STRIP);
-        _fill(f, 600);   // about 5 blocks
+        _fill(f, 600);   // about 5 MB into 3 MiB
     }
-    RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, T0 + 1000 * STEP, 0, 100000).size(), 600u);
-    const int64_t oldest_video = T0 + 400 * STEP;
-    r_thumb_storage_file::free_before(STRIP, oldest_video);
+    RTF_ASSERT_EQUAL((uint64_t)std::filesystem::file_size(STRIP), (uint64_t)size);
+    // The newest pictures are there and the oldest were written over.
     auto left = read_thumbnails(STRIP, 0, T0 + 1000 * STEP, 0, 100000);
-    // Whole blocks only: everything from the recording's oldest frame on is still there, and most of what was older is gone.
-    RTF_ASSERT(left.size() < 400u);
-    RTF_ASSERT(left.size() >= 200u);
-    RTF_ASSERT(left.front().ts_ms <= oldest_video);
-    RTF_ASSERT_EQUAL(read_thumbnails(STRIP, oldest_video, T0 + 1000 * STEP, 0, 100000).size(), 200u);
-    // Nothing to free, or no strip: no harm.
-    r_thumb_storage_file::free_before(STRIP, 0);
-    r_thumb_storage_file::free_before("no_such_camera.thumbs", oldest_video);
-    // And it goes on taking pictures.
-    r_thumb_storage_file f(STRIP);
-    auto p = _picture(3);
-    RTF_ASSERT(f.write(T0 + 600 * STEP, p.data(), p.size()));
+    RTF_ASSERT(left.size() < 600u && left.size() >= 100u);
+    RTF_ASSERT_EQUAL(left.back().ts_ms, T0 + 599 * STEP);
+    RTF_ASSERT(left.front().ts_ms > T0);
+}
+
+// A read that has its fill stops there, however long the span: it walks the span a step at a time.
+void test_r_thumb_storage::test_a_capped_read_of_a_long_span_gives_the_oldest_and_stops()
+{
+    {
+        _make();
+        r_thumb_storage_file f(STRIP);
+        _fill(f, 1500, T0, 2000);   // over 8 hours of pictures: several steps
+    }
+    RTF_ASSERT(1500 * STEP > 3 * THUMB_READ_STEP_MS);
+    auto capped = read_thumbnails(STRIP, T0, T0 + 1500 * STEP, 0, 600);
+    RTF_ASSERT_EQUAL(capped.size(), 600u);
+    RTF_ASSERT_EQUAL(capped.front().ts_ms, T0);
+    RTF_ASSERT_EQUAL(capped.back().ts_ms, T0 + 599 * STEP);
+    // The whole span, across the steps' edges: every picture once, in order.
+    auto all = read_thumbnails(STRIP, T0, T0 + 1500 * STEP, 0, 100000);
+    RTF_ASSERT_EQUAL(all.size(), 1500u);
+    for(size_t i = 1; i < all.size(); ++i)
+        RTF_ASSERT_EQUAL(all[i].ts_ms - all[i - 1].ts_ms, STEP);
+    // Thinned across the steps too: one every ten minutes.
+    auto thinned = read_thumbnails(STRIP, T0, T0 + 1500 * STEP, 600000, 100000);
+    RTF_ASSERT_EQUAL(thinned.size(), 50u);
+    for(size_t i = 1; i < thinned.size(); ++i)
+        RTF_ASSERT_EQUAL(thinned[i].ts_ms - thinned[i - 1].ts_ms, (int64_t)600000);
+}
+
+// Where a strip's pictures begin: a recording has video from before its strip was kept, and a reader needs to know
+// from when the strip can be asked.
+void test_r_thumb_storage::test_a_strip_says_where_its_pictures_begin()
+{
+    RTF_ASSERT_EQUAL(thumb_oldest_ts("no_such_camera.thumbs"), (int64_t)0);
+    _make();
+    RTF_ASSERT_EQUAL(thumb_oldest_ts(STRIP), (int64_t)0);
+    {
+        r_thumb_storage_file f(STRIP);
+        _fill(f, 300);
+    }
+    RTF_ASSERT_EQUAL(thumb_oldest_ts(STRIP), T0);
 }
 
 void test_r_thumb_storage::test_several_pictures_pack_into_one_body_and_back()

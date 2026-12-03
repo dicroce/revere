@@ -235,7 +235,14 @@ def run(run: Run, ctx: object) -> None:
                 before = api.thumbnails(cam_id, first - timedelta(hours=2), first - timedelta(hours=1))
                 run.check(not before, f"{len(before)} pictures from before the recording began")
                 fpath = Path(api.camera(spec.name).get("record_file_path"))
-                run.check(fpath.with_suffix(".thumbs").exists(), "no .thumbs file beside the recording")
+                strip_file = fpath.with_suffix(".thumbs")
+                run.check(strip_file.exists(), "no .thumbs file beside the recording")
+                # Made whole: a day of pictures at least (43 MiB), not a file that grows.
+                run.check(strip_file.stat().st_size >= 43 * 1024 * 1024, f"the strip is only {strip_file.stat().st_size} bytes")
+                # The recorder says where the strip begins: at its first picture, inside the recording.
+                begins = api.strip_from(cam_id)
+                run.check(begins is not None and abs((begins - times[0]).total_seconds()) < 1.0,
+                          f"the strip is said to begin at {begins}, and its first picture is from {times[0]}")
                 ctx.reporter.note(f"{spec.name}: {len(pictures)} pictures, {sum(len(j) for _, j in pictures) // max(1, len(pictures))} bytes each on average")
 
         # 9. Drop tests on cam1

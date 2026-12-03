@@ -198,6 +198,19 @@ class Api:
             raise ApiError(status, body.decode("utf-8", errors="replace"))
         return unpack_thumbnails(body)
 
+    def strip_from(self, camera_id: str) -> datetime | None:
+        """Where the camera's thumbnail strip begins (the X-Strip-From header of /thumbnails), or None for no strip."""
+        now = utcnow()
+        url = self.base_url + "/thumbnails?" + urllib.parse.urlencode(
+            {"camera_id": camera_id, "start_time": iso(now), "end_time": iso(now)})
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=60.0) as resp:
+                ms = int(resp.headers.get("X-Strip-From", "0") or 0)
+        except Exception as e:
+            raise ApiError(0, str(e)) from e
+        return datetime.fromtimestamp(ms / 1000, tz=timezone.utc) if ms > 0 else None
+
     def contents(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> list[tuple[datetime.datetime, datetime.datetime]]:
         """GET /contents; returns sorted list of (start, end) datetimes."""
         query = {

@@ -1559,7 +1559,8 @@ r_http::r_server_response r_ws::_get_analytics(r_utils::r_socket_base&, const r_
 
 // A camera's thumbnail strip for a span, all in one answer (r_storage/r_thumb_storage_file.h): for each picture its time
 // (8 bytes, ms since the epoch, big-endian), its length (4 bytes, big-endian) and its JPEG. every_s thins it to at
-// most one picture per that many seconds, for a wide span. An empty body when there are none.
+// most one picture per that many seconds, for a wide span. An empty body when there are none. X-Strip-From says where
+// the camera's strip begins, so an empty answer for an older time is known to be "no strip then".
 r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     try
@@ -1586,12 +1587,16 @@ r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r
             every_s = stoll(text);
         }
 
-        auto pictures = query_get_thumbnails(_top_dir, _devices, args["camera_id"], start_tp, end_tp, every_s * 1000);
+        auto strip = query_get_thumbnails(_top_dir, _devices, args["camera_id"], start_tp, end_tp, every_s * 1000);
+        const auto& pictures = strip.pictures;
         auto body = r_storage::pack_thumbnails(pictures);
 
         r_server_response response;
         response.set_content_type("application/octet-stream");
         response.add_additional_header("X-Thumbnail-Count", std::to_string(pictures.size()));
+        // Where this camera's strip begins (ms since the epoch), 0 for a camera with none: before it, an empty answer
+        // means no strip was kept then, and the picture is asked of the recording (/jpg) instead.
+        response.add_additional_header("X-Strip-From", std::to_string(strip.strip_from_ms));
         // None in the span is an empty body, not an error.
         response.set_body(std::move(body));
         return response;

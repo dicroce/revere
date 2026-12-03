@@ -368,9 +368,21 @@ void r_stream_keeper::start()
         deps.jpeg = [](const r_live_key_frame& kf) {
             return encode_key_frame_jpg(kf.codec_name, kf.codec_parameters, kf.data, r_storage::THUMB_WIDTH, r_storage::THUMB_WIDTH);
         };
-        deps.oldest_video_ms = [this](const string& camera_id) -> int64_t {
-            auto first = query_get_first_ts(_top_dir, _devices, camera_id);
-            return first.is_null() ? 0 : r_time_utils::tp_to_epoch_millis(first.value());
+        // The days its recording holds, as the storage page shows them: the file's size over the bitrate measured now.
+        deps.retention_days = [this](const string& camera_id) -> double {
+            auto camera = _devices.get_camera_by_id(camera_id);
+            if(camera.is_null() || camera.value().n_record_file_blocks.is_null() || camera.value().record_file_block_size.is_null())
+                return 0.0;
+            int64_t bps = 0;
+            for(auto& st : fetch_stream_status())
+                if(st.camera.id == camera_id)
+                    bps = st.bytes_per_second;
+            const int64_t bytes = camera.value().n_record_file_blocks.value() * camera.value().record_file_block_size.value();
+            return (bps > 0 && bytes > 0) ? (double)bytes / (double)bps / 86400.0 : 0.0;
+        };
+        deps.disk = [](const string& path, uint64_t& size, uint64_t& free) {
+            auto slash = path.find_last_of("/\\");
+            r_fs::get_fs_usage(slash == string::npos ? string(".") : path.substr(0, slash), size, free);
         };
         deps.now_ms = []() {
             return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
