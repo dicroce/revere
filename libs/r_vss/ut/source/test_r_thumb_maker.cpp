@@ -501,6 +501,28 @@ void test_r_thumb_maker::test_a_strip_is_not_made_bigger_without_the_room()
     RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(4.0));
 }
 
+// The old strip is deleted before the new one is made, so its room counts towards the new one's: a disk that has the
+// room only with it counted still gets the bigger strip.
+void test_r_thumb_maker::test_the_old_strips_room_counts_towards_the_new_one()
+{
+    fake_recorder r;
+    r.cams.pop_back();
+    r.span_days = 4.0;
+    r_thumb_maker maker(r.deps());
+    const auto path = thumb_file_path(RECS[0]);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
+    // A 100 GiB disk keeps 5 GiB clear. Free: 20 MiB short of the new strip and the margin, and the old strip is 43 MiB.
+    r.disk_size = 100ULL << 30;
+    r.disk_free = (5ULL << 30) + size_for(4.0) - (20ULL << 20);
+    RTF_ASSERT(r.disk_free < r_thumb_maker::room_needed(size_for(4.0), r.disk_size));
+    RTF_ASSERT(r.disk_free + size_for(1.0) >= r_thumb_maker::room_needed(size_for(4.0), r.disk_size));
+    r.pass(r_thumb_maker::WATCH_MS);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(4.0));
+    RTF_ASSERT_EQUAL(held(RECS[0]), 2u);
+}
+
 // A disk without the room: no strip, no pictures, one look a day, and the cameras that have strips carry on. With the
 // room back, the strip is made at the next look.
 void test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day()
