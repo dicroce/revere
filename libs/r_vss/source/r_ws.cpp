@@ -1591,8 +1591,9 @@ r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r
 
         r_server_response response;
         response.set_content_type("application/octet-stream");
-        response.set_body(body.size(), body.data());
         response.add_additional_header("X-Thumbnail-Count", std::to_string(pictures.size()));
+        // None in the span is an empty body, not an error.
+        response.set_body(std::move(body));
         return response;
     }
     R_WS_PASS_CLIENT_ERRORS
