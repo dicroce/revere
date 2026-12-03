@@ -50,7 +50,8 @@ input[type="number"] { width: 5.5rem; }
 .release-box .better, .release-box .fixed { color: #2a9d4b; }
 .release-box .dim { color: var(--dim); font-size: 0.85rem; }
 .release-box .tag-row { margin: 0.4rem 0; display: flex; gap: 0.5rem; align-items: center; }
-.tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 80px; text-align: center; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
+.tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 24ch; width: 24ch; text-align: center; font-variant-numeric: tabular-nums; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
+.tile .busiest { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile .label { font-size: 0.75rem; color: var(--dim); margin-bottom: 2px; }
 .sparkline { width: 120px; height: 28px; display: block; margin-top: 4px; }
 .tile .peak-line { font-size: 0.7rem; color: var(--dim); }
@@ -850,6 +851,14 @@ function drawSparkline(svg, history, floor, top) {
   svg.appendChild(path);
 }
 
+// One decimal always, so the digits of a number that changes every second don't move.
+function oneDecimal(n) {
+  // A reading that's missing is a dash, not a zero.
+  if(n === null || n === undefined || n === '') return '\u2014';
+  const x = Number(n);
+  return Number.isFinite(x) ? x.toFixed(1) : '\u2014';
+}
+
 function renderResourceTile(sample, container) {
   // Find existing tile or create new
   let tile = document.getElementById(`res-${sample.label}`);
@@ -880,22 +889,22 @@ function renderResourceTile(sample, container) {
   // A group's card keeps one name; its member count is shown beside it and may change.
   if(sample.count !== undefined && sample.count !== null && vals.length > 0) vals[0].textContent = `${sample.label} (${sample.count})`;
   if(vals.length < 3) {
-    const cpu = el('span', '', `CPU ${sample.cpu_percent} %`);
-    const mem = el('span', '', `Memory ${sample.rss_mb} MB`);
+    const cpu = el('span', '', `CPU ${oneDecimal(sample.cpu_percent)} %`);
+    const mem = el('span', '', `Memory ${oneDecimal(sample.rss_mb)} MB`);
     const thr = el('span', '', `Threads ${sample.threads}`);
     tile.appendChild(cpu);
     tile.appendChild(mem);
     tile.appendChild(thr);
-    tile.appendChild(el('span', 'busiest-line', ''));
+    tile.appendChild(el('span', 'busiest', ''));
     tile.appendChild(el('span', 'peak-line', ''));
     tile.appendChild(el('span', 'peak-line', ''));
   } else {
-    vals[1].textContent = `CPU ${sample.cpu_percent} %`;
-    vals[2].textContent = `Memory ${sample.rss_mb} MB`;
+    vals[1].textContent = `CPU ${oneDecimal(sample.cpu_percent)} %`;
+    vals[2].textContent = `Memory ${oneDecimal(sample.rss_mb)} MB`;
     if(vals.length > 3) vals[3].textContent = `Threads ${sample.threads}`;
   }
   const lines = tile.querySelectorAll('span');
-  if(sample.busiest) lines[4].textContent = `Busiest ${sample.busiest} ${sample.busiest_cpu} %`;
+  if(sample.busiest) { lines[4].textContent = `Busiest ${sample.busiest} ${oneDecimal(sample.busiest_cpu)} %`; lines[4].title = lines[4].textContent; }
   const ext = extremesText(tile);
   lines[5].textContent = ext.cpu;
   lines[6].textContent = ext.mem;
