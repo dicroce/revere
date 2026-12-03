@@ -54,6 +54,40 @@ def test_a_run_can_be_tagged_afterwards_and_the_latest_tag_wins(tmp_path):
     assert releases.history(path)[0]["pre_release"] is False
 
 
+def test_a_change_over_the_floor_but_under_a_fifth_is_the_same_and_a_big_drop_is_better():
+    part = lambda rss: _part("soak", "Load: short soak", recorder={"rss_max_mb": rss})
+    before = _record("a", 1, [part(1000.0)])
+    verdict = lambda rss: releases.compare(_record("b", 2, [part(rss)]), before)["numbers"][0]["verdict"]
+    assert verdict(1150.0) == "same"   # +150 MB is over the 50 MB floor but under 20%
+    assert verdict(1250.0) == "worse"
+    assert verdict(700.0) == "better"
+    assert verdict(960.0) == "same"    # under the floor
+
+
+def test_a_pre_release_run_after_this_one_is_not_its_baseline(tmp_path):
+    path = tmp_path / "runs.jsonl"
+    _write(path, _record("20261201-100000-full", 1, []), _record("20261203-100000-full", 3, []), _record("20261202-100000-full", 2, []))
+    records = releases.history(path)
+    assert [r["id"] for r in records] == ["20261201-100000-full", "20261202-100000-full", "20261203-100000-full"]
+    assert releases.baseline(records, records[1])["id"] == "20261201-100000-full"   # the later run is ignored
+
+
+def test_a_number_the_earlier_run_had_and_this_one_lacks_is_gone():
+    before = _record("a", 1, [_part("soak", "Load: short soak", recorder={"rss_max_mb": 900.0, "fds_max": 300})])
+    now = _record("b", 2, [_part("soak", "Load: short soak", recorder={"rss_max_mb": 910.0})])
+    verdicts = {n["key"]: n["verdict"] for n in releases.compare(now, before)["numbers"]}
+    assert verdicts == {"rss_max_mb": "same", "fds_max": "gone"}
+
+
+def test_tagging_after_a_torn_line_keeps_both_records(tmp_path):
+    path = tmp_path / "runs.jsonl"
+    _write(path, _record("20261201-100000-full", 1, [], pre_release=False))
+    with open(path, "a") as f:
+        f.write('{"id": "torn')
+    releases.tag("20261201-100000-full", True, "0.0.32-rc1", path)
+    assert releases.history(path)[0]["pre_release"] is True
+
+
 def test_parts_and_steps_that_changed_result_are_named(tmp_path):
     before = _record("a", 1, [_part("smoke", "Smoke", steps=[("a", "passed", 1)]),
                               _part("cameras", "Fake cameras", "failed", steps=[("b", "failed", 1), ("c", "passed", 1)])])

@@ -58,8 +58,7 @@ def history(path: pathlib.Path | None = None) -> list[dict]:
 def tag(run_id: str, pre_release: bool, release_name: str, path: pathlib.Path | None = None) -> None:
     path = path or full.history_dir() / "runs.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as f:
-        f.write(json.dumps({"type": "tag", "id": run_id, "pre_release": bool(pre_release), "release_name": str(release_name).strip()[:80]}) + "\n")
+    full.append_line(path, json.dumps({"type": "tag", "id": run_id, "pre_release": bool(pre_release), "release_name": str(release_name).strip()[:80]}))
 
 
 def baseline(records: list[dict], record: dict) -> dict | None:
