@@ -114,6 +114,27 @@ R_API int64_t playback_mount_clock_ms();
 // taken the URL; how many it removed.
 R_API size_t remove_unused_playback_mounts(GstRTSPMountPoints* mounts, int64_t now_ms);
 
+// The playback sessions alive in this process: each from its media's configure
+// until its reader is joined and it is freed.
+R_API size_t playback_sessions_alive();
+
+// Ends what is open on server before its loop stops: closes its clients and
+// sessions, as their leaving would, then waits up to wait_ms for the playback
+// sessions to go. A session still open when the loop stops is never closed, and
+// its reader goes on reading storage (through its r_devices) after whatever
+// stopped the server has moved on. The loop must still be running; not for the
+// loop's own thread. True when no playback session is left.
+R_API bool end_rtsp_sessions(GstRTSPServer* server, int wait_ms);
+
+// How long a session's reader waits before its next fetch, in ms: nothing when
+// the last fetch posted frames, or when its window (starting at query_start) is
+// not yet past the present, so a gap in the recording is still crossed at once.
+// Past the present there is nothing to read until more is recorded: it waits
+// PLAYBACK_READER_IDLE_MS, rather than fetching again and again without a pause.
+enum { PLAYBACK_READER_IDLE_MS = 50 };
+R_API int playback_reader_wait_ms(size_t posted, std::chrono::system_clock::time_point query_start,
+                                  std::chrono::system_clock::time_point now);
+
 }
 
 #endif
