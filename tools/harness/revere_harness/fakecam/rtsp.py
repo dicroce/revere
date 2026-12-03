@@ -157,15 +157,16 @@ class RtspServer:
     def _loop_clip(self, media: GstRtspServer.RTSPMedia) -> None:
         """Start the clip again each time it ends, so the camera never runs dry.
 
-        Only the clip's branch is rewound, and the branch's time is pushed on by the length of what it has played, so the
-        stream's timestamps keep rising from one pass to the next. (Seeking the whole pipeline, or the branch without the
-        offset, starts the running time again from zero: the timestamps a recorder sees would step back every pass.)
+        Only the clip's branch is rewound. Two things keep the rest of the camera running through it. The rewind's flush is
+        stopped where the branch leaves the pacer: let through, it restarts the whole pipeline's time, and every sink then
+        waits a clip's length for the next frame. And the branch's time is pushed on by the length of what it has played,
+        on the way into the pacer, so the pacer goes on pacing and the stream's timestamps keep rising.
         """
         pipeline = media.get_element()
         pacer = pipeline.get_by_name(CLIP_PACER)
         if pacer is None:
             return
-        src = pacer.get_static_pad("src")
+        into, out = pacer.get_static_pad("sink"), pacer.get_static_pad("src")
         played = {"end": 0, "offset": 0}  # the end of the last frame of this pass, and the time already played before it
 
         def note_frame(pad: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
@@ -179,15 +180,22 @@ class RtspServer:
             if event is None or event.type != Gst.EventType.EOS:
                 return Gst.PadProbeReturn.OK
             played["offset"] += played["end"]
-            GLib.idle_add(self._rewind, pacer, src, played["offset"])
+            GLib.idle_add(self._rewind, pacer, into, played["offset"])
             return Gst.PadProbeReturn.DROP  # the end of the clip is not the end of the stream
 
-        src.add_probe(Gst.PadProbeType.BUFFER, note_frame)
-        src.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, at_end)
+        def keep_flush_here(pad: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+            event = info.get_event()
+            if event is not None and event.type in (Gst.EventType.FLUSH_START, Gst.EventType.FLUSH_STOP):
+                return Gst.PadProbeReturn.DROP
+            return Gst.PadProbeReturn.OK
+
+        out.add_probe(Gst.PadProbeType.BUFFER, note_frame)
+        out.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, at_end)
+        out.add_probe(Gst.PadProbeType.EVENT_FLUSH, keep_flush_here)
 
     @staticmethod
-    def _rewind(pacer: Gst.Element, src: Gst.Pad, offset: int) -> bool:
-        src.set_offset(offset)
+    def _rewind(pacer: Gst.Element, into: Gst.Pad, offset: int) -> bool:
+        into.set_offset(offset)
         pacer.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
         return False  # once
 
