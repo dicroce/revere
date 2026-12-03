@@ -22,7 +22,7 @@
 #include "r_utils/r_blocking_q.h"
 #include "r_utils/r_secure_store.h"
 #include "r_utils/r_credential_crypto.h"
-#include <set>
+#include "r_vss/r_measure_slots.h"
 #include <vector>
 #include <chrono>
 #include <map>
@@ -383,7 +383,7 @@ private:
     // cameras is not one 15 s wait after another. A camera is only ever measured by one worker at a time.
     static constexpr size_t MEASURE_WORKERS = 4;
     std::vector<std::thread> _measure_ths;
-    std::set<std::string> _measuring_cameras;   // guarded by _measure_mutex
+    r_measure_slots _measuring_cameras;
     std::atomic<bool> _measure_running {false};
     r_utils::r_blocking_q<std::string> _measure_q;   // job ids
     std::map<std::string, measure_job> _measure_jobs;

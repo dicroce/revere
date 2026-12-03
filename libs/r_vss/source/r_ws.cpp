@@ -3956,7 +3956,7 @@ void r_ws::_measure_entry_point()
             if(job != _measure_jobs.end())
             {
                 camera_id = job->second.camera_id;
-                busy = !_measuring_cameras.insert(camera_id).second;
+                busy = !_measuring_cameras.claim(camera_id);
             }
         }
         if(busy)
@@ -3982,8 +3982,8 @@ void r_ws::_measure_entry_point()
             }
         }
 
+        _measuring_cameras.release(camera_id);
         lock_guard<mutex> lock(_measure_mutex);
-        _measuring_cameras.erase(camera_id);
         auto it = _measure_results.find(job_id);
         if(it != _measure_results.end())
         {
