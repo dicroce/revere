@@ -213,3 +213,110 @@ def test_the_status_pill_decides_a_run_is_over_with_runIsOver():
     html = PAGE.read_text()
     timer = re.search(r"function updateStatusTimer\(.*?\n\}\n", html, re.S).group(0)
     assert "runIsOver(" in timer and "EventSource.OPEN" not in timer
+
+
+@needs_node
+def test_the_full_check_sends_the_ticked_checks_and_refuses_none():
+    html = PAGE.read_text()
+    func = re.search(r"function collectParams\(.*?\n\}\n", html, re.S).group(0)
+    script = func + """
+const boxes = values => ({ querySelectorAll: () => values.map(v => ({ value: v })) });
+const field = values => ({ dataset: { name: 'parts', multi: '1' }, closest: () => ({ style: { display: '' } }), ...boxes(values) });
+console.log(JSON.stringify(collectParams({ querySelectorAll: () => [field(['smoke', 'soak'])] })));
+try { collectParams({ querySelectorAll: () => [field([])] }); console.log('no error'); } catch(e) { console.log(e.message); }
+"""
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout.splitlines()
+    assert json.loads(out[0]) == {"parts": "smoke,soak"}
+    assert out[1] == "Pick at least one check"
+
+
+def test_a_full_check_run_is_described_by_its_checks():
+    from revere_harness import catalog
+    defaults = ",".join(p["name"] for p in catalog.FULL_PARTS if p["default"])
+    assert _describe({"suite": "full", "keep": False, "params": {"parts": defaults}})[:2] == ["Full check", "Default checks"]
+    every = ",".join(p["name"] for p in catalog.FULL_PARTS)
+    assert _describe({"suite": "full", "keep": False, "params": {"parts": every}})[1] == "All checks"
+    assert _describe({"suite": "full", "keep": False, "params": {"parts": "smoke,soak"}})[1] == "Smoke, Load: short soak"
+    chips = _describe({"suite": "full", "keep": False, "params": {"parts": "smoke", "pre_release": True, "release_name": "0.0.32-rc1"}})
+    assert "Pre-release run: yes" in chips and "Release name: 0.0.32-rc1" in chips
+
+
+def test_the_page_shows_a_heading_for_each_part_and_leads_with_the_full_check():
+    html = PAGE.read_text()
+    assert "ev.type === 'part_started'" in html and "ev.type === 'part_finished'" in html
+    assert "(b.name === 'full') - (a.name === 'full')" in html
+    assert "p.type === 'multi'" in html
+
+
+def test_the_styles_the_full_check_relies_on_exist():
+    html = PAGE.read_text()
+    for rule in (".multi {", ".multi label {", ".part-row {", ".card.full-check {"):
+        assert rule in html
+
+
+def test_the_page_shows_a_long_steps_progress_beside_its_name_and_in_the_pill():
+    html = PAGE.read_text()
+    assert "ev.type === 'progress'" in html
+    assert "(stepNote ? ` (${stepNote})` : '')" in html          # the summary line
+    assert "`running ${suiteName} ${clock}` + (stepNote ? `: ${stepNote}` : '')" in html  # the pill
+    assert "stepNote = ''" in html                                  # cleared when a step starts or ends
+
+
+def test_progress_is_an_event_not_a_note(tmp_path):
+    from revere_harness.reporter import Reporter
+    path = tmp_path / "events.jsonl"
+    reporter = Reporter(events_path=path)
+    reporter.progress("added 22 of 40 cameras, about 15 s each")
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [(e["type"], e["text"]) for e in events] == [("progress", "added 22 of 40 cameras, about 15 s each")]
+
+
+def _extremes(samples):
+    """Feed samples through the page's own noteExtremes/extremesText under node, in UTC."""
+    html = PAGE.read_text()
+    parts = [re.search(pattern, html, re.S).group(0) for pattern in (
+        r"const fmt1 = .*?\n", r"function clockOf\(.*?\n\}\n", r"function noteExtremes\(.*?\n\}\n", r"function extremesText\(.*?\n\}\n")]
+    script = "\n".join(parts) + f"""
+const tile = {{dataset: {{}}}};
+for (const s of {json.dumps(samples)}) noteExtremes(tile, s);
+console.log(JSON.stringify(extremesText(tile)));"""
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, env={"TZ": "UTC", "PATH": "/usr/bin:/bin"}).stdout
+    return json.loads(out)
+
+
+@needs_node
+def test_a_card_keeps_the_runs_peak_cpu_and_memory_with_the_time_they_were_reached():
+    base = 1796252400  # 2026-12-02 23:00:00 UTC
+    got = _extremes([
+        {"t": base, "cpu_percent": 10.0, "rss_mb": 500.0},
+        {"t": base + 60, "cpu_percent": 680.4, "rss_mb": 900.0},
+        {"t": base + 120, "cpu_percent": 2.0, "rss_mb": 700.0},  # the run has wound down
+    ])
+    assert got["cpu"] == "CPU peak 680.4 % at 23:01:00, low 2 %"
+    assert got["mem"] == "Memory peak 900 MB at 23:01:00"
+
+
+def test_resource_numbers_have_one_decimal_so_digits_stay_put():
+    html = PAGE.read_text()
+    match = re.search(r"function oneDecimal\(.*?\n\}\n", html, re.S)
+    assert match, "oneDecimal() is missing from the page"
+    script = match.group(0) + "\nconsole.log(JSON.stringify([5, 5.04, 1600, 99999.94, '7.25', null, undefined, '', 'x'].map(oneDecimal)));"
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == ["5.0", "5.0", "1600.0", "99999.9", "7.3", "\u2014", "\u2014", "\u2014", "\u2014"]
+
+
+def test_resource_tiles_have_one_fixed_width_with_tabular_digits():
+    html = PAGE.read_text()
+    rule = re.search(r"^\.tile \{([^}]*)\}", html, re.M).group(1)
+    assert re.search(r"(?<!-)width:\s*24ch", rule) and re.search(r"min-width:\s*24ch", rule)
+    assert "tabular-nums" in rule
+    # Every number a tile shows goes through oneDecimal().
+    for field in ("cpu_percent", "rss_mb", "busiest_cpu"):
+        assert f"oneDecimal(sample.{field})" in html
+
+
+def test_a_long_busiest_camera_name_stays_on_one_line_with_an_ellipsis():
+    html = PAGE.read_text()
+    rule = re.search(r"^\.tile \.busiest \{([^}]*)\}", html, re.M).group(1)
+    assert "white-space: nowrap" in rule and "text-overflow: ellipsis" in rule and "overflow: hidden" in rule
+    assert "el('span', 'busiest', '')" in html

@@ -33,9 +33,28 @@ input[type="number"] { width: 5.5rem; }
 .reset-link { display: inline-block; margin: 0 0 0.75rem; font-size: 0.85rem; }
 .status-pill { padding: 0.25rem 0.75rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.875rem; white-space: nowrap; }
 .summary { display: flex; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
-.tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 80px; text-align: center; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
+.part-row { margin: 0.75rem 0 0.25rem; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 2px; }
+.part-row .part-result { font-weight: 400; color: var(--dim); margin-left: 0.5rem; }
+.param-multi .param-line { display: block; }
+.param-multi .param-line > label:first-child { display: block; margin-bottom: 2px; }
+.multi { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.multi label { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.85rem; }
+.multi .minutes { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+.card.full-check { border-width: 2px; }
+.release-box { margin: 0 0 1rem; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: 4px; background: var(--card); }
+.release-box h3 { margin: 0 0 0.25rem; }
+.release-box table { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin: 0.5rem 0; }
+.release-box th, .release-box td { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+.release-box .num { text-align: right; }
+.release-box .worse, .release-box .newly-failing { color: #d33; font-weight: 600; }
+.release-box .better, .release-box .fixed { color: #2a9d4b; }
+.release-box .dim { color: var(--dim); font-size: 0.85rem; }
+.release-box .tag-row { margin: 0.4rem 0; display: flex; gap: 0.5rem; align-items: center; }
+.tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 24ch; width: 24ch; text-align: center; font-variant-numeric: tabular-nums; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
+.tile .busiest { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile .label { font-size: 0.75rem; color: var(--dim); margin-bottom: 2px; }
 .sparkline { width: 120px; height: 28px; display: block; margin-top: 4px; }
+.tile .peak-line { font-size: 0.7rem; color: var(--dim); }
 table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid var(--border); }
 .table-wrap { overflow-x: auto; }
@@ -107,11 +126,12 @@ async function api(path, method='GET', body=null) {
 let suiteCatalog = [];
 async function loadSuites() {
   const data = await api('/api/suites');
-  suiteCatalog = data.suites;
+  // The full check leads: it is the one to run before a release.
+  suiteCatalog = [...data.suites].sort((a, b) => (b.name === 'full') - (a.name === 'full'));
   const cont = document.getElementById('suites');
   cont.innerHTML = '';
-  data.suites.forEach(s => {
-    const c = el('div', 'card', s.title);
+  suiteCatalog.forEach(s => {
+    const c = el('div', s.name === 'full' ? 'card full-check' : 'card', s.title);
     c.appendChild(el('div', '', s.description));
     c.onclick = () => selectSuite(s, c);
     cont.appendChild(c);
@@ -150,6 +170,7 @@ function selectSuite(suite, card) {
   document.querySelectorAll('.card').forEach(c => c.classList.remove('selected'));
   card.classList.add('selected');
   selectedSuite = suite;
+  document.getElementById('btn-start').textContent = suite.name === 'full' ? 'Run selected checks' : 'Start';
   updateButtons();
   card.after(document.getElementById('params'));  // the settings sit right under the chosen suite
   buildParams(suite);
@@ -171,7 +192,12 @@ function buildParams(suite) {
   reset.href = '#';
   reset.onclick = ev => {
     ev.preventDefault();
-    suite.params.forEach(p => { const inp = inputs[p.name]; if(p.type === 'bool') inp.checked = !!p.default; else inp.value = p.default; });
+    suite.params.forEach(p => {
+      const inp = inputs[p.name];
+      if(p.type === 'multi') inp.querySelectorAll('input').forEach(b => { b.checked = String(p.default).split(',').includes(b.value); });
+      else if(p.type === 'bool') inp.checked = !!p.default;
+      else inp.value = p.default;
+    });
     refreshAll();
   };
   pCont.appendChild(reset);
@@ -181,7 +207,26 @@ function buildParams(suite) {
     const line = el('div', 'param-line');
     const lbl = el('label', '', p.label);
     let inp;
-    if(p.type === 'int' || p.type === 'float') {
+    if(p.type === 'multi') {
+      // One checkbox per choice, with about how long it takes; the total shows under them.
+      group.classList.add('param-multi');
+      inp = el('div', 'multi');
+      inp.dataset.multi = '1';
+      p.choices.forEach(c => {
+        const row = el('label', '');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.value = c;
+        box.checked = String(p.default).split(',').includes(c);
+        box.addEventListener('change', refreshAll);
+        row.appendChild(box);
+        row.appendChild(document.createTextNode((p.labels && p.labels[c]) || c));
+        const mins = (p.minutes || {})[c];
+        if(mins !== undefined) row.appendChild(el('span', 'minutes', `${mins < 1 ? '<1' : '~' + mins} min`));
+        row.title = (p.choice_help && p.choice_help[c]) || '';
+        inp.appendChild(row);
+      });
+    } else if(p.type === 'int' || p.type === 'float') {
       inp = document.createElement('input');
       inp.type = 'number';
       inp.value = p.default;
@@ -192,6 +237,11 @@ function buildParams(suite) {
       inp = document.createElement('input');
       inp.type = 'checkbox';
       inp.checked = !!p.default;
+    } else if(p.type === 'text') {
+      inp = document.createElement('input');
+      inp.type = 'text';
+      inp.maxLength = 80;
+      inp.value = p.default || '';
     } else {
       inp = document.createElement('select');
       p.choices.forEach(c => {
@@ -219,6 +269,12 @@ function buildParams(suite) {
       if(p.choice_help && p.choice_help[inp.value]) bits.push(p.choice_help[inp.value]);
       if(p.help) bits.push(p.help);
       help.textContent = bits.join(' ');
+      if(p.type === 'multi') {
+        const picked = [...inp.querySelectorAll('input:checked')].map(b => b.value);
+        const total = picked.reduce((n, c) => n + ((p.minutes || {})[c] || 0), 0);
+        help.textContent = `${picked.length} of ${p.choices.length} checks, about ${Math.max(1, Math.round(total))} minutes. ` + (p.help || '');
+        return;
+      }
       help.title = p.recommended ? `Recommended: ${p.recommended.value}, ${p.recommended.why}` : '';
       if(p.recommended && String(inp.value) !== String(p.recommended.value)) help.textContent += ` (Recommended: ${p.recommended.value})`;
       warnBox.textContent = paramWarnings(p, inp).join(' ');
@@ -238,7 +294,10 @@ function collectParams(root) {
     const row = inp.closest('.param');
     if(row && row.style.display === 'none') return;
     let val = inp.value;
-    if(inp.type === 'checkbox') val = inp.checked;
+    if(inp.dataset.multi) {
+      val = [...inp.querySelectorAll('input:checked')].map(b => b.value).join(',');
+      if(!val) throw new Error('Pick at least one check');
+    } else if(inp.type === 'checkbox') val = inp.checked;
     else if(inp.type === 'number') {
       val = parseFloat(val);
       if(Number.isNaN(val)) {
@@ -260,6 +319,13 @@ function describeSettings(rec, suites) {
     if(!(p.name in params)) return;
     if(!Object.entries(p.only_for || {}).every(([n, vals]) => !(n in params) || vals.includes(params[n]))) return;
     const v = params[p.name];
+    if(p.type === 'multi') {
+      const picked = String(v).split(',');
+      const same = (a, b) => a.length === b.length && a.every(x => b.includes(x));
+      const isDefault = same(picked, String(p.default).split(','));
+      chips.push(picked.length === p.choices.length ? 'All checks' : isDefault ? 'Default checks' : picked.map(c => (p.labels && p.labels[c]) || c).join(', '));
+      return;
+    }
     const text = p.type === 'choice' ? ((p.labels && p.labels[v]) || v) : (p.type === 'bool' ? (v ? 'yes' : 'no') : v);
     chips.push(p.type === 'choice' && p.name === 'scenario' ? text : `${p.label}: ${text}${p.unit && p.type !== 'choice' ? ' ' + p.unit : ''}`);
   });
@@ -282,6 +348,71 @@ async function showRunSettings(id, box) {
   box.innerHTML = '';
   if(!rec || !rec.suite) { box.appendChild(el('span', 'chip dim', 'settings not recorded')); return; }
   describeSettings(rec, suiteCatalog).forEach(c => box.appendChild(el('span', 'chip', c)));
+}
+
+// ---- Release runs: a finished full check against the release run before it ----
+const CHANGE_WORDS = { 'same': 'same', 'new': 'new', 'fixed': 'fixed', 'newly failing': 'newly failing' };
+function releaseRows(data) {
+  const cmp = data.comparison;
+  const parts = (cmp ? cmp.parts : data.release.parts.map(p => ({ title: p.title, now: p.status, before: null, change: 'none', steps: [] }))).map(p => ({
+    title: p.title, now: p.now, before: p.before || '', change: p.change === 'none' ? '' : (CHANGE_WORDS[p.change] || p.change),
+    cls: p.change.replace(' ', '-'),
+    steps: (p.steps || []).map(s => `${s.name}: ${s.before || 'not run'} \u2192 ${s.now || 'not run'}`),
+  }));
+  const fmt = (v, unit) => (v === null || v === undefined) ? '\u2014' : `${Number(v).toFixed(unit === '' ? 0 : 1)}${unit ? ' ' + unit : ''}`;
+  const numbers = (cmp ? cmp.numbers : []).map(n => ({
+    title: n.title, label: n.label, before: fmt(n.before, n.unit), now: fmt(n.now, n.unit),
+    change: n.delta === null ? (n.verdict === 'new' ? 'new' : 'gone') : `${n.delta > 0 ? '+' : ''}${Number(n.delta).toFixed(n.unit === '' ? 0 : 1)}${n.unit ? ' ' + n.unit : ''}`,
+    cls: n.verdict,
+  }));
+  const durations = (cmp ? cmp.durations : []).map(d => ({ text: `${d.title}: ${d.name} took ${fmt(d.now, 's')}, was ${fmt(d.before, 's')}`, cls: d.verdict }));
+  return { parts, numbers, durations, left_out: cmp ? cmp.left_out : [] };
+}
+
+async function showRelease(id, box) {
+  let data = null;
+  try { const r = await fetch(`/api/runs/${id}/release`); if(r.ok) data = await r.json(); } catch(e) {}
+  if(currentRunId !== id) return;
+  box.innerHTML = '';
+  if(!data) { box.style.display = 'none'; return; }
+  box.style.display = '';
+  const cmp = data.comparison;
+  const rows = releaseRows(data);
+  const rel = data.release;
+  box.appendChild(el('h3', '', `Full check: ${rel.label}${rel.pre_release ? ' (pre-release)' : ''}${rel.release_name ? ' ' + rel.release_name : ''}`));
+  box.appendChild(el('div', 'dim', cmp ? `Compared with the last pre-release run: ${cmp.before_label}${cmp.before_name ? ' ' + cmp.before_name : ''} (${cmp.before})`
+    : 'No earlier pre-release run on this kind of machine to compare with.'));
+  if(data.kept) {
+    // Mark it afterwards: later runs are compared with the last pre-release run.
+    const tagRow = el('div', 'tag-row', '');
+    const box1 = document.createElement('input'); box1.type = 'checkbox'; box1.checked = !!rel.pre_release;
+    const name = document.createElement('input'); name.type = 'text'; name.maxLength = 80; name.value = rel.release_name || ''; name.placeholder = 'release name';
+    const save = el('button', '', 'Save');
+    save.onclick = async () => {
+      try { await api(`/api/runs/${id}/tag`, 'POST', { pre_release: box1.checked, release_name: name.value }); showRelease(id, box); }
+      catch(e) { document.getElementById('err').textContent = e.message; }
+    };
+    const lab = el('label', '', ' Pre-release run '); lab.insertBefore(box1, lab.firstChild);
+    [lab, name, save].forEach(x => tagRow.appendChild(x));
+    box.appendChild(tagRow);
+  }
+  const table = (heads, bodyRows) => {
+    const t = el('table', '');
+    const hr = el('tr', '');
+    heads.forEach((h, i) => hr.appendChild(el('th', i > 1 ? 'num' : '', h)));
+    t.appendChild(hr);
+    bodyRows.forEach(r => {
+      const tr = el('tr', '');
+      r.cells.forEach((c, i) => { const td = el('td', (i > 1 ? 'num ' : '') + (i === r.cells.length - 1 ? r.cls : ''), c); tr.appendChild(td); });
+      t.appendChild(tr);
+      (r.extra || []).forEach(x => { const xr = el('tr', ''); const td = el('td', 'dim', x); td.colSpan = r.cells.length; xr.appendChild(td); t.appendChild(xr); });
+    });
+    return t;
+  };
+  box.appendChild(table(['Check', 'Result now', 'Before', 'Change'], rows.parts.map(p => ({ cells: [p.title, p.now, p.before || '\u2014', p.change], cls: p.cls, extra: p.steps }))));
+  if(rows.numbers.length) box.appendChild(table(['Check', 'Measure', 'Before', 'Now', 'Change'], rows.numbers.map(n => ({ cells: [n.title, n.label, n.before, n.now, n.change], cls: n.cls }))));
+  rows.durations.forEach(d => box.appendChild(el('div', d.cls, d.text)));
+  if(rows.left_out.length) box.appendChild(el('div', 'dim', `Not run this time: ${rows.left_out.join(', ')}`));
 }
 
 // ---- Lanes: what each camera and the recorder were doing, from the run's events ----
@@ -511,11 +642,15 @@ function connectEvents(id) {
   const settingsLine = el('div', 'run-settings', '');
   liveCont.appendChild(settingsLine);
   showRunSettings(id, settingsLine);
+  const releaseBox = el('div', 'release-box'); // a finished full check against the one before it
+  releaseBox.style.display = 'none';
+  liveCont.appendChild(releaseBox);
+  showRelease(id, releaseBox);
 
   const src = new EventSource(`/api/runs/${id}/events?from=0`);
   eventSource = src;
   
-  let passed=0, failed=0, skipped=0, elapsed=0, stepName='', startT=0, suiteName='', finalCounts='';
+  let passed=0, failed=0, skipped=0, elapsed=0, stepName='', startT=0, suiteName='', finalCounts='', stepNote='';
   let runStartedTime = null;
   let isFinished = false;
 
@@ -555,14 +690,15 @@ function connectEvents(id) {
     }
     // Elapsed time comes from the events' own clock, so a replayed run reads the same as a live one.
     if(ev.type === 'run_started') startT = ev.t;
-    if(ev.type === 'step_started') stepName = ev.name;
-    if(ev.type === 'step_finished') stepName = '';
-    if(ev.type === 'run_finished') { isFinished = true; finalCounts = `${ev.passed} passed, ${ev.failed} failed`; }
+    if(ev.type === 'step_started') { stepName = ev.name; stepNote = ''; }
+    if(ev.type === 'step_finished') { stepName = ''; stepNote = ''; }
+    if(ev.type === 'progress') stepNote = ev.text;
+    if(ev.type === 'run_finished') { setTimeout(() => showRelease(id, releaseBox), 500); isFinished = true; finalCounts = `${ev.passed} passed, ${ev.failed} failed`; }
     setTimeout(() => {
       const secs = Math.max(0, Math.floor((ev.t || startT) - startT));
       const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
-      summaryLine.textContent = `${passed} passed, ${failed} failed, ${skipped} skipped   ${clock}` + (stepName ? `   running: ${stepName}` : '');
-      document.getElementById('status').textContent = isFinished ? `finished: ${finalCounts}` : `running ${suiteName} ${clock}`;
+      summaryLine.textContent = `${passed} passed, ${failed} failed, ${skipped} skipped   ${clock}` + (stepName ? `   running: ${stepName}` + (stepNote ? ` (${stepNote})` : '') : '');
+      document.getElementById('status').textContent = isFinished ? `finished: ${finalCounts}` : `running ${suiteName} ${clock}` + (stepNote ? `: ${stepNote}` : '');
     }, 0);
     
     if(ev.type === 'run_started') {
@@ -573,6 +709,16 @@ function connectEvents(id) {
       suiteName = ev.suite || '';
       resCont.innerHTML = '';
       stepsCont.innerHTML = '';
+    } else if(ev.type === 'part_started') {
+      // A full check: each part gets a heading, and the resource boxes start over for its recorder.
+      resCont.innerHTML = '';
+      const row = el('div', 'part-row', `Part ${ev.index} of ${ev.total}: ${ev.title}`);
+      row.dataset.part = ev.part;
+      stepsCont.appendChild(row);
+      suiteName = `${ev.title} (${ev.index} of ${ev.total})`;
+    } else if(ev.type === 'part_finished') {
+      const row = stepsCont.querySelector(`.part-row[data-part="${ev.part}"]`);
+      if(row) row.appendChild(el('span', 'part-result', `${ev.passed} passed, ${ev.failed} failed, ${ev.skipped} skipped`));
     } else if(ev.type === 'step_started') {
       stepName = ev.name;
       const row = el('div', 'step-row');
@@ -659,6 +805,60 @@ function connectEvents(id) {
   src.onerror = finish;
 }
 
+const fmt1 = n => String(Math.round(n * 10) / 10);
+
+// The clock time a sample was taken, in the viewer's own time zone: "15:07:12".
+function clockOf(t) {
+  if(!t) return '';
+  const d = new Date(t * 1000);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+// A tile's highest and lowest CPU and highest memory so far, with when. Kept apart from the drawn history,
+// which is trimmed, so a peak stays on the card after the run ends and when a saved run is replayed.
+function noteExtremes(tile, sample) {
+  const d = tile.dataset;
+  const cpu = Number(sample.cpu_percent), mem = Number(sample.rss_mb);
+  if(Number.isFinite(cpu)) {
+    if(d.cpuPeak === undefined || cpu > Number(d.cpuPeak)) { d.cpuPeak = cpu; d.cpuPeakT = sample.t || ''; }
+    if(d.cpuLow === undefined || cpu < Number(d.cpuLow)) { d.cpuLow = cpu; d.cpuLowT = sample.t || ''; }
+  }
+  if(Number.isFinite(mem) && (d.memPeak === undefined || mem > Number(d.memPeak))) { d.memPeak = mem; d.memPeakT = sample.t || ''; }
+}
+
+function extremesText(tile) {
+  const d = tile.dataset;
+  if(d.cpuPeak === undefined) return {cpu: '', mem: ''};
+  const at = t => t ? ` at ${clockOf(Number(t))}` : '';
+  return {
+    cpu: `CPU peak ${fmt1(Number(d.cpuPeak))} %${at(d.cpuPeakT)}, low ${fmt1(Number(d.cpuLow))} %`,
+    mem: `Memory peak ${fmt1(Number(d.memPeak))} MB${at(d.memPeakT)}`,
+  };
+}
+
+// A line chart in a small box. The vertical scale runs from `floor` to the run's highest value, so a peak always
+// reaches the top and the chart does not rescale itself as the run goes on.
+function drawSparkline(svg, history, floor, top) {
+  svg.innerHTML = '';
+  if(history.length < 2) return;
+  const range = (top - floor) || 1;
+  const points = history.map((v, i) => `${(i / (history.length - 1)) * 120},${28 - ((v - floor) / range) * 28}`).join(' ');
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", `M ${points}`);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "var(--fg)");
+  path.setAttribute("stroke-width", "1");
+  svg.appendChild(path);
+}
+
+// One decimal always, so the digits of a number that changes every second don't move.
+function oneDecimal(n) {
+  // A reading that's missing is a dash, not a zero.
+  if(n === null || n === undefined || n === '') return '\u2014';
+  const x = Number(n);
+  return Number.isFinite(x) ? x.toFixed(1) : '\u2014';
+}
+
 function renderResourceTile(sample, container) {
   // Find existing tile or create new
   let tile = document.getElementById(`res-${sample.label}`);
@@ -667,64 +867,59 @@ function renderResourceTile(sample, container) {
     tile.id = `res-${sample.label}`;
     const lbl = el('span', 'label', sample.label);
     tile.appendChild(lbl);
-    
-    // Sparkline SVG
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "sparkline");
-    svg.setAttribute("viewBox", "0 0 120 28");
-    svg.setAttribute("title", "memory over the run");
-    tile.appendChild(svg);
-    
-    // Memory history array
+
+    // Two small charts: CPU over the run, then memory.
+    for(const [kind, title] of [['cpu', 'CPU over the run, scaled to its peak'], ['mem', 'memory over the run, scaled to its peak']]) {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("class", `sparkline spark-${kind}`);
+      svg.setAttribute("viewBox", "0 0 120 28");
+      svg.setAttribute("title", title);
+      tile.appendChild(svg);
+    }
+
     tile.dataset.history = JSON.stringify([]);
+    tile.dataset.cpuHistory = JSON.stringify([]);
     container.appendChild(tile);
   }
-  
+
+  noteExtremes(tile, sample);
+
   // Update values
   const vals = tile.querySelectorAll('span');
   // A group's card keeps one name; its member count is shown beside it and may change.
   if(sample.count !== undefined && sample.count !== null && vals.length > 0) vals[0].textContent = `${sample.label} (${sample.count})`;
   if(vals.length < 3) {
-    const cpu = el('span', '', `CPU ${sample.cpu_percent} %`);
-    const mem = el('span', '', `Memory ${sample.rss_mb} MB`);
+    const cpu = el('span', '', `CPU ${oneDecimal(sample.cpu_percent)} %`);
+    const mem = el('span', '', `Memory ${oneDecimal(sample.rss_mb)} MB`);
     const thr = el('span', '', `Threads ${sample.threads}`);
     tile.appendChild(cpu);
     tile.appendChild(mem);
     tile.appendChild(thr);
-    if(sample.busiest) tile.appendChild(el('span', '', ''));
+    tile.appendChild(el('span', 'busiest', ''));
+    tile.appendChild(el('span', 'peak-line', ''));
+    tile.appendChild(el('span', 'peak-line', ''));
   } else {
-    vals[1].textContent = `CPU ${sample.cpu_percent} %`;
-    vals[2].textContent = `Memory ${sample.rss_mb} MB`;
+    vals[1].textContent = `CPU ${oneDecimal(sample.cpu_percent)} %`;
+    vals[2].textContent = `Memory ${oneDecimal(sample.rss_mb)} MB`;
     if(vals.length > 3) vals[3].textContent = `Threads ${sample.threads}`;
   }
-  if(sample.busiest && vals.length > 4) vals[4].textContent = `Busiest ${sample.busiest} ${sample.busiest_cpu} %`;
-  
-  // Update sparkline
-  const svg = tile.querySelector('svg');
-  let history = JSON.parse(tile.dataset.history);
-  history.push(sample.rss_mb);
-  if(history.length > 600) history.shift();
-  tile.dataset.history = JSON.stringify(history);
-  
-  if(history.length > 1) {
-    const min = Math.min(...history);
-    const max = Math.max(...history);
-    const range = max - min || 1;
-    const points = history.map((v, i) => {
-      const x = (i / (history.length - 1)) * 120;
-      const y = 28 - ((v - min) / range) * 28;
-      return `${x},${y}`;
-    }).join(' ');
-    
-    // Clear and redraw path
-    svg.innerHTML = '';
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", `M ${points}`);
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", "var(--fg)");
-    path.setAttribute("stroke-width", "1");
-    svg.appendChild(path);
-  }
+  const lines = tile.querySelectorAll('span');
+  if(sample.busiest) { lines[4].textContent = `Busiest ${sample.busiest} ${oneDecimal(sample.busiest_cpu)} %`; lines[4].title = lines[4].textContent; }
+  const ext = extremesText(tile);
+  lines[5].textContent = ext.cpu;
+  lines[6].textContent = ext.mem;
+
+  // Update the charts. CPU from zero to its peak; memory from its lowest to its peak.
+  const memHistory = JSON.parse(tile.dataset.history);
+  memHistory.push(sample.rss_mb);
+  if(memHistory.length > 600) memHistory.shift();
+  tile.dataset.history = JSON.stringify(memHistory);
+  const cpuHistory = JSON.parse(tile.dataset.cpuHistory);
+  cpuHistory.push(sample.cpu_percent);
+  if(cpuHistory.length > 600) cpuHistory.shift();
+  tile.dataset.cpuHistory = JSON.stringify(cpuHistory);
+  drawSparkline(tile.querySelector('.spark-cpu'), cpuHistory, 0, Number(tile.dataset.cpuPeak));
+  drawSparkline(tile.querySelector('.spark-mem'), memHistory, Math.min(...memHistory), Number(tile.dataset.memPeak));
 }
 
 function showSnapshot(src) {
@@ -749,7 +944,7 @@ async function loadPastRuns() {
     tdId.style.cursor = 'pointer';
     tr.appendChild(tdId);
     
-    tr.appendChild(el('td', '', r.suite));
+    tr.appendChild(el('td', '', r.label ? `${r.suite} (${r.label})` : r.suite));
     
     // Result
     if(r.finished) {

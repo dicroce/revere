@@ -43,6 +43,12 @@ inline bool is_camera_report(const r_detection& d) { return d.source == "camera"
 // version is this host's R_MOTION_PLUGIN_ABI_VERSION.
 R_API std::string motion_plugin_abi_problem(int (*abi_version)());
 
+// Why a motion plugin's library couldn't be opened, from the loader's error (r_dynamic_library's). The ABI version
+// can't be asked of a library that doesn't open, and one built for another Revere often doesn't: it needs a function
+// this Revere's libraries no longer have under that name. That case says so, and to rebuild it; any other is
+// plugin_load_error_text()'s words.
+R_API std::string motion_plugin_load_problem(const std::string& error);
+
 // posted_at_ms: gateway wall clock (epoch ms) when the detection was put on the bus.
 typedef void (*r_detection_callback)(void* userdata, const r_detection& det, int64_t posted_at_ms);
 

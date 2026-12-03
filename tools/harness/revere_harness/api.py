@@ -147,7 +147,8 @@ class Api:
         job_id = measure_resp["id"]
 
         # Poll progress
-        deadline = utcnow().timestamp() + 60.0
+        # A measurement streams the camera for about 15 s; with several adds at once, one may wait for another's.
+        deadline = utcnow().timestamp() + 150.0
         while True:
             if utcnow().timestamp() > deadline:
                 raise ApiError(0, f"Timeout measuring camera {name}")
@@ -226,6 +227,17 @@ class Api:
             e = parse_iso(seg["end_time"])
             result.append((s, e))
         return sorted(result, key=lambda x: x[0])
+
+    def detected_classes(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> set[str]:
+        """GET /analytics; the class names of every detection the recorder stored in the period."""
+        query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
+        data = self.get_json("/analytics", **query)
+        names: set[str] = set()
+        for entry in data.get("analytics", []):
+            for detection in entry.get("detections", []):
+                if isinstance(detection.get("class_name"), str):
+                    names.add(detection["class_name"])
+        return names
 
     def motion_events(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> list[dict]:
         """GET /motion_events; returns the 'motion_events' list."""

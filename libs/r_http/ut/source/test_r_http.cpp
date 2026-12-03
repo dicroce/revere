@@ -1681,6 +1681,8 @@ void test_r_http::test_server_response_empty_body()
     RTF_ASSERT_NO_THROW(by_bytes.set_body((size_t)0, nullptr));
     RTF_ASSERT_EQUAL(by_bytes.get_body_size(), (size_t)0);
     RTF_ASSERT(by_bytes.get_body_as_string().empty());
+    // The pointer to an empty body is asked for without harm too (nobody reads through it).
+    RTF_ASSERT_NO_THROW((void)by_bytes.get_body());
 
     r_server_response by_string;
     RTF_ASSERT_NO_THROW(by_string.set_body(string()));

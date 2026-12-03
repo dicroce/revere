@@ -8,9 +8,11 @@
 #include "r_utils/r_logger.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_time_utils.h"
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <tuple>
 
 using namespace r_vss;
@@ -45,6 +47,12 @@ struct playback_mount
 typedef map<string, pair<GstRTSPMediaFactory*, int64_t>> unused_mounts;
 const char* UNUSED_MOUNTS_KEY = "r-playback-unused-mounts";
 std::mutex _unused_lock;
+
+// playback_sessions_alive().
+std::atomic<size_t> _sessions_alive {0};
+
+// playback_fetches_made().
+std::atomic<size_t> _fetches_made {0};
 
 void _free_unused_mounts(gpointer data)
 {
@@ -193,32 +201,41 @@ r_gst_caps _create_caps(const string& codec_parameters, const string& key)
     R_THROW(("Unable to find %s in codec parameters!", key.c_str()));
 }
 
+// Whether anything is recorded at or after window_end (newest_recorded_ms: the newest frame recorded, < 0 for none).
+bool _recorded_past(system_clock::time_point window_end, int64_t newest_recorded_ms)
+{
+    return newest_recorded_ms >= 0 && system_clock::time_point{milliseconds{newest_recorded_ms}} >= window_end;
+}
+
+// The next sample for appsrc from q, waited for. appsrc asks once ("need-data") and then waits for a buffer: a
+// handler that returns with nothing is not asked again, and the stream stops for good. It used to give up after 3 s,
+// so playback that had caught up with a camera still recording ended at the first 3 s without a frame. While the
+// session's reader runs, more may come, and it waits for it; it stops waiting when the media is being shut down (so
+// the shutdown is not held up), or 3 s after the reader ended, as before.
+r_nullable<_frame_context> _next_sample(GstElement* appsrc, r_blocking_q<_frame_context>& q, playback_restreaming_state* prs)
+{
+    const int SLICE_MS = 250;
+    int since_reader_ended_ms = 0;
+    for(;;)
+    {
+        auto sample = q.poll(chrono::milliseconds(SLICE_MS));
+        if(!sample.is_null() || GST_STATE_TARGET(appsrc) < GST_STATE_PAUSED)
+            return sample;
+        if(!prs->running && (since_reader_ended_ms += SLICE_MS) >= 3000)
+            return sample;
+    }
+}
+
 void _need_playback_data_cbs(GstElement* appsrc, guint, playback_restreaming_state* prs)
 {
-    if(appsrc == prs->v_appsrc)
+    auto sample = _next_sample(appsrc, (appsrc == prs->v_appsrc) ? prs->video_samples : prs->audio_samples, prs);
+    if(!sample.is_null())
     {
-        auto sample = prs->video_samples.poll(chrono::milliseconds(3000));
-        if(!sample.is_null())
-        {
-            auto output_buffer = sample.value().buffer;
-            GST_BUFFER_PTS(output_buffer.get()) = sample.value().gst_pts;
-            GST_BUFFER_DTS(output_buffer.get()) = sample.value().gst_dts;
-            int ret;
-            g_signal_emit_by_name(appsrc, "push-buffer", output_buffer.get(), &ret);
-        }
-    }
-    else
-    {
-        auto sample = prs->audio_samples.poll(chrono::milliseconds(3000));
-        if(!sample.is_null())
-        {
-            auto output_buffer = sample.value().buffer;
-            GST_BUFFER_PTS(output_buffer.get()) = sample.value().gst_pts;
-            GST_BUFFER_DTS(output_buffer.get()) = sample.value().gst_dts;
-            int ret;
-            g_signal_emit_by_name(appsrc, "push-buffer", output_buffer.get(), &ret);
-
-        }
+        auto output_buffer = sample.value().buffer;
+        GST_BUFFER_PTS(output_buffer.get()) = sample.value().gst_pts;
+        GST_BUFFER_DTS(output_buffer.get()) = sample.value().gst_dts;
+        int ret;
+        g_signal_emit_by_name(appsrc, "push-buffer", output_buffer.get(), &ret);
     }
 }
 
@@ -250,10 +267,22 @@ void _playback_entry_point(playback_restreaming_state* prs)
         {
             if(_time_to_get_more_data(prs))
             {
-                auto video_buffer = query_get_video(prs->top_dir, prs->devices, prs->camera_id, prs->query_start, prs->query_end);
+                const auto window_start = prs->query_start;
+                const auto window_end = prs->query_end;
+                size_t posted = 0;
+                // The newest frame recorded, asked before the fetch: with one at or after the window's end, all that
+                // belongs in the window was recorded before the fetch read it.
+                auto newest = query_get_last_ts(prs->top_dir, prs->devices, prs->camera_id);
+                const int64_t newest_recorded_ms = newest.is_null() ? -1 : r_time_utils::tp_to_epoch_millis(newest.value());
 
-                prs->query_start = prs->query_end;
-                prs->query_end = prs->query_start + seconds(5);
+                if(!playback_reader_fetches(prs->stayed, newest_recorded_ms, prs->recorded_at_fetch_ms))
+                {
+                    this_thread::sleep_for(chrono::milliseconds(PLAYBACK_READER_IDLE_MS));
+                    continue;
+                }
+
+                ++_fetches_made;
+                auto video_buffer = query_get_video(prs->top_dir, prs->devices, prs->camera_id, window_start, window_end);
 
                 uint32_t version = 0;
                 auto bt = r_blob_tree::deserialize(video_buffer.data(), video_buffer.size(), version);
@@ -301,14 +330,24 @@ void _playback_entry_point(playback_restreaming_state* prs)
                         {
                             prs->video_samples.post(fc);
                             prs->last_posted_v_ts = ts;
+                            ++posted;
                         }
                         else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO)
                         {
                             prs->audio_samples.post(fc);
                             prs->last_posted_a_ts = ts;
+                            ++posted;
                         }
                     }
                 }
+
+                tie(prs->query_start, prs->query_end) = playback_next_window(window_start, window_end, prs->last_posted_v_ts, newest_recorded_ms);
+                prs->stayed = !_recorded_past(window_end, newest_recorded_ms);
+                prs->recorded_at_fetch_ms = newest_recorded_ms;
+
+                auto wait_ms = playback_reader_wait_ms(posted, window_end, newest_recorded_ms);
+                if(wait_ms > 0 && prs->running)
+                    this_thread::sleep_for(chrono::milliseconds(wait_ms));
             }
             else this_thread::sleep_for(chrono::milliseconds(200));
         }
@@ -346,11 +385,13 @@ void _playback_restream_cleanup(gpointer data)
     }
 
     delete prs;
+    --_sessions_alive;
 }
 
 void _configure_session(GstRTSPMediaFactory* factory, GstRTSPMedia* media, const playback_mount& pm)
 {
     auto prs = new playback_restreaming_state(pm.top_dir, *pm.devices);
+    ++_sessions_alive;
     prs->media = media;
     prs->mounts = GST_RTSP_MOUNT_POINTS(g_object_ref(pm.mounts));
     prs->factory = factory;
@@ -370,7 +411,7 @@ void _configure_session(GstRTSPMediaFactory* factory, GstRTSPMedia* media, const
         _get_playback_url_parts();
 
     prs->query_start = prs->start_time;
-    prs->query_end = prs->start_time + seconds(5);
+    prs->query_end = prs->start_time + seconds(PLAYBACK_READER_WINDOW_S);
     prs->camera_id = pm.camera_id;
 
     tie(prs->con, prs->playback_duration) =
@@ -447,6 +488,17 @@ void _free_playback_mount(gpointer data, GClosure*)
     delete static_cast<playback_mount*>(data);
 }
 
+// end_rtsp_sessions(): every client, and every session, goes.
+GstRTSPFilterResult _remove_client(GstRTSPServer*, GstRTSPClient*, gpointer)
+{
+    return GST_RTSP_FILTER_REMOVE;
+}
+
+GstRTSPFilterResult _remove_session(GstRTSPSessionPool*, GstRTSPSession*, gpointer)
+{
+    return GST_RTSP_FILTER_REMOVE;
+}
+
 }
 
 r_nullable<r_camera> r_vss::playback_camera(const vector<r_camera>& cameras, const string& name)
@@ -493,6 +545,55 @@ size_t r_vss::remove_unused_playback_mounts(GstRTSPMountPoints* mounts, int64_t 
         it = u.erase(it);
     }
     return removed;
+}
+
+size_t r_vss::playback_sessions_alive()
+{
+    return _sessions_alive;
+}
+
+bool r_vss::end_rtsp_sessions(GstRTSPServer* server, int wait_ms)
+{
+    g_list_free_full(gst_rtsp_server_client_filter(server, _remove_client, nullptr), g_object_unref);
+    if(auto pool = gst_rtsp_server_get_session_pool(server))
+    {
+        g_list_free_full(gst_rtsp_session_pool_filter(pool, _remove_session, nullptr), g_object_unref);
+        g_object_unref(pool);
+    }
+    // The medias go on the server's own threads, a moment after their clients.
+    const auto until = steady_clock::now() + milliseconds(wait_ms);
+    while(_sessions_alive > 0 && steady_clock::now() < until)
+        this_thread::sleep_for(milliseconds(10));
+    return _sessions_alive == 0;
+}
+
+int r_vss::playback_reader_wait_ms(size_t posted, system_clock::time_point window_end, int64_t newest_recorded_ms)
+{
+    return (posted == 0 && !_recorded_past(window_end, newest_recorded_ms)) ? (int)PLAYBACK_READER_IDLE_MS : 0;
+}
+
+bool r_vss::playback_reader_fetches(bool stayed, int64_t newest_recorded_ms, int64_t recorded_at_fetch_ms)
+{
+    return !stayed || newest_recorded_ms > recorded_at_fetch_ms;
+}
+
+size_t r_vss::playback_fetches_made()
+{
+    return _fetches_made;
+}
+
+pair<system_clock::time_point, system_clock::time_point>
+r_vss::playback_next_window(system_clock::time_point start, system_clock::time_point end, int64_t newest_posted_ms, int64_t newest_recorded_ms)
+{
+    if(_recorded_past(end, newest_recorded_ms))
+        start = end;
+    else
+    {
+        const system_clock::time_point newest{milliseconds{newest_posted_ms}};
+        if(newest_posted_ms >= 0 && newest > start)
+            start = newest;
+    }
+    return make_pair(start, start + seconds(PLAYBACK_READER_WINDOW_S));
 }
 
 bool r_vss::add_playback_mount(GstRTSPMountPoints* mounts, const string& url, const string& top_dir, r_devices& devices,

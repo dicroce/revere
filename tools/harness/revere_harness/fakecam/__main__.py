@@ -31,6 +31,7 @@ def main() -> None:
     bitrate_kbps = cfg["bitrate_kbps"]
     substream = cfg.get("substream", False)
     scene = cfg.get("scene", "moving")
+    clip = cfg.get("clip") or None
 
     profiles = []
     main_profile = {
@@ -72,10 +73,12 @@ def main() -> None:
 
     rtsp_server = RtspServer(port=rtsp_port, username=username, password=password)
     for p in profiles:
-        # The substream carries video only, as on most cameras.
+        # The substream carries video only, as on most cameras; it plays the same clip (at its own size), since a recorder
+        # may do its motion detection on the substream.
         stream_audio = audio_codec if p["token"] == "main" else "none"
         launch = launch_string(
-            video_codec, stream_audio, p["width"], p["height"], p["fps"], p["bitrate_kbps"], scene
+            video_codec, stream_audio, p["width"], p["height"], p["fps"], p["bitrate_kbps"], scene,
+            clip=clip,
         )
         rtsp_server.add_stream(p["path"], launch)
 

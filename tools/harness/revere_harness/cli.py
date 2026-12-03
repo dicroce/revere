@@ -52,7 +52,8 @@ class Context:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="run.sh", description="End-to-end test harness for the recorder.")
-    parser.add_argument("suite", choices=sorted(SUITES) + ["web"], help='a suite, or "web" for the local control page')
+    parser.add_argument("suite", choices=sorted(SUITES) + ["full", "web"],
+                        help='a suite, "full" for every suite in turn, or "web" for the local control page')
     parser.add_argument("--revere-dir", default=None, help="folder holding the revere binary and its libraries")
     parser.add_argument("--out", default=None, help="output folder for this run")
     parser.add_argument("--keep", action="store_true",
@@ -82,6 +83,13 @@ def main(argv: list[str] | None = None) -> int:
 
     revere_dir = resolve_revere_dir(args.revere_dir)
     out_dir = resolve_out_dir(args.out, args.suite)
+    if args.suite == "full":
+        # Not sandboxed itself: each part it starts enters its own.
+        if sandbox.in_sandbox():
+            print("error: a full check starts its own sandboxes", file=sys.stderr)
+            return 2
+        from revere_harness import full
+        return full.run_full(revere_dir, out_dir, params, args.keep)
     if sandbox.in_sandbox():
         return run_sandboxed(revere_dir, out_dir, args.suite, params, args.keep)
     return run_host(revere_dir, out_dir, args)

@@ -98,6 +98,18 @@ struct r_camera
     std::string stream_config_hash;
 };
 
+// Whether a camera can talk (an ONVIF backchannel), as found when it was paired (r_talk_manager): kept with the camera,
+// so a restart doesn't ask again. probe_key is what it was found for (its stream address, login, model and firmware):
+// when that changes, it's asked again. It's made of the login, so it's kept encrypted like the login. A camera that
+// didn't answer has none stored.
+struct r_camera_talk
+{
+    int can {0};                 // 1 it has a backchannel, 0 it hasn't
+    std::string probe_key;
+    std::string codec;           // the backchannel's, when it has one ("PCMU")
+    int rate {0};
+};
+
 // "doorbell" or "camera": the kind the person chose, or, until they choose, "doorbell" for a camera whose model
 // says it is one (ONVIF's GetDeviceInformation: Reolink's is "Reolink Video Doorbell PoE"), else "camera".
 inline std::string camera_kind(const r_camera& camera)

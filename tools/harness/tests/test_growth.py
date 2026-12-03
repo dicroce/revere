@@ -134,3 +134,61 @@ class TestDescribe:
         assert "test_label" in desc
         assert "fds" in desc
         assert "0.5" in desc
+
+
+def _cycles(trough_values, tops=300.0):
+    """A recorder that climbs to a peak and falls back to a trough each 100 s; returns rows and settle times."""
+    rows, settled = [], []
+    for i, trough in enumerate(trough_values):
+        base = i * 100.0
+        for s in range(100):
+            rise = (tops - trough) * (1 - abs(s - 50) / 50)
+            rows.append({"time": base + s, "private_mb": trough + rise, "threads": 10, "fds": 10})
+        settled.append(base + 99)
+    return rows, settled
+
+
+def test_the_climb_of_each_cycle_is_not_growth_when_the_troughs_stay_level():
+    rows, settled = _cycles([100.0, 100.0, 100.0, 100.0])
+    assert not any(r["flagged"] for r in growth.analyse_settled(rows, settled))
+
+
+def test_troughs_that_keep_rising_are_growth():
+    rows, settled = _cycles([100.0, 160.0, 220.0, 280.0])
+    flagged = [r for r in growth.analyse_settled(rows, settled) if r["flagged"]]
+    assert [r["metric"] for r in flagged] == ["private_mb"]
+    assert "after the load was removed" in growth.describe("recorder", flagged[0])
+
+
+def test_fewer_than_three_quiet_moments_say_nothing():
+    rows, settled = _cycles([100.0, 160.0])
+    assert growth.analyse_settled(rows, settled) == []
+
+
+def _flat(values, window_before=60.0):
+    """One reading a second; at each settle time the value is given, with `window_before` seconds of other values before it."""
+    rows, settled = [], []
+    for i, v in enumerate(values):
+        t = 100.0 * i + 99
+        for s in range(100):
+            rows.append({"time": 100.0 * i + s, "private_mb": 500.0 if s < 94 else v, "threads": 10, "fds": 10})
+        settled.append(t)
+    return rows, settled
+
+
+def test_only_the_seconds_just_before_each_quiet_moment_count():
+    # 500 MB until 5 s before the quiet moment, then the real trough: widening the window would pick the 500 up.
+    rows, settled = _flat([100.0, 100.0, 100.0])
+    rows.append({"time": settled[0] + 1, "private_mb": 9999.0, "threads": 10, "fds": 10})  # after the moment: not counted
+    private = next(r for r in growth.analyse_settled(rows, settled) if r["metric"] == "private_mb")
+    assert private["first"] == 100.0 and private["last"] == 100.0 and not private["flagged"]
+
+
+def test_a_steep_slope_over_a_small_rise_is_noise():
+    # +1 MB every 10 s is 6 MB a minute, over the threshold, but 3 MB in all is under the floor for noise.
+    rows = [{"time": float(t), "private_mb": 100.0 + t // 10, "threads": 10, "fds": 10} for t in range(0, 31)]
+    result = next(r for r in growth.analyse_settled(rows, [10.0, 20.0, 30.0]) if r["metric"] == "private_mb")
+    assert result["per_minute"] > result["threshold"]
+    assert result["last"] - result["first"] < result["min_rise"]
+    assert not result["flagged"]
+    assert [r["metric"] for r in growth.analyse_settled(rows, [10.0, 20.0, 30.0]) if r["flagged"]] == []

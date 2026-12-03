@@ -198,7 +198,7 @@ typedef struct r_talk* r_talk_handle;
 // Why talk_open refused.
 enum
 {
-    R_TALK_UNSUPPORTED = 1,   // the camera can't talk: no backchannel, or not a doorbell
+    R_TALK_UNSUPPORTED = 1,   // the camera can't talk: no backchannel (or, not a doorbell, it hasn't said it has one)
     R_TALK_BUSY        = 2,   // someone is already talking to it
     R_TALK_UNAVAILABLE = 3    // not now: the camera isn't one revere has, or has no stream address
 };
@@ -272,8 +272,8 @@ typedef struct r_system_plugin_host_api
 
     // Version 5: talking to a camera. A plugin calls these only when version >= 5 and struct_size covers them.
     //
-    // Whether camera_id can talk: 1 yes, 0 no, -1 not known yet. Revere asks each doorbell once when it first sees
-    // it, and again when its kind, address or login changes.
+    // Whether camera_id can talk: 1 yes, 0 no, -1 not known yet. Revere asks each camera (doorbell or not) once when
+    // it first sees it, and again when its kind, address or login changes.
     int (*talk_capable)(void* host, const char* camera_id);
     // Starts a talk on camera_id: its handle, or null with *error set to an R_TALK_* reason. One talk per camera. The
     // backchannel opens on the talk's first audio, and closes 10 s after its last (the next audio opens it again):

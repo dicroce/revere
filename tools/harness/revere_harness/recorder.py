@@ -75,8 +75,9 @@ class Recorder:
                 log_lines = self._read_last_log(20)
                 raise RecorderError(f"Recorder exited during startup with code {self.proc.returncode}. Log:\n{log_lines}")
             try:
-                status, _ = self.get("/version")
+                status, body = self.get("/version")
                 if status == 200:
+                    self._note_version(body)
                     return
             except RecorderError:
                 pass
@@ -85,6 +86,15 @@ class Recorder:
         self.stop(timeout=5.0)
         log_lines = self._read_last_log(20)
         raise RecorderError(f"Recorder did not become ready within {ready_timeout}s. Log:\n{log_lines}")
+
+    def _note_version(self, body: bytes) -> None:
+        """Keep which build this is next to the run's other files, for a full check's label. Never fails the start."""
+        try:
+            data = json.loads(body.decode("utf-8"))
+            keep = {k: data.get(k) for k in ("version", "build_number", "git_revision", "build_time")}
+            (self.data_dir.parent.parent / "version.json").write_text(json.dumps(keep))
+        except (ValueError, OSError, AttributeError):
+            pass
 
     def token(self, timeout: float = 10.0) -> str:
         """Poll for the local API token file written by this throwaway recorder."""

@@ -2,6 +2,9 @@
 #include "r_utils/r_udp_receiver.h"
 #if defined(IS_LINUX) || defined(IS_MACOS)
 #include <unistd.h>
+#ifndef IS_WINDOWS
+    #include <poll.h>
+#endif
 #endif
 #ifdef IS_WINDOWS
     #include <WinSock2.h>
@@ -9,6 +12,7 @@
     #include <Iphlpapi.h>
 #endif
 #include <chrono>
+#include <cerrno>
 using namespace r_utils;
 using namespace std;
 
@@ -155,7 +159,13 @@ bool r_udp_receiver::non_blocking_receive( int& port, vector<uint8_t>& buffer )
 
 bool r_udp_receiver::_receive( int& port, vector<uint8_t>& buffer, bool block, int waitMillis )
 {
+#ifdef IS_WINDOWS
     fd_set readFileDescriptors;
+#else
+    // poll(), not select(): an fd_set holds descriptors below 1024 only, and a recorder with a few dozen cameras has
+    // more open than that, so FD_SET on one wrote past the set and smashed the stack.
+    std::vector<struct pollfd> polled;
+#endif
     int selectRet = 0;
 
     auto beforeSelect = std::chrono::steady_clock::now();
@@ -172,6 +182,7 @@ bool r_udp_receiver::_receive( int& port, vector<uint8_t>& buffer, bool block, i
 
     while( (_sok > 0) && (selectRet == 0) )
     {
+#ifdef IS_WINDOWS
         struct timeval tv = { 0, block ? 250000 : 0 };
 
         FD_ZERO( &readFileDescriptors );
@@ -199,6 +210,20 @@ bool r_udp_receiver::_receive( int& port, vector<uint8_t>& buffer, bool block, i
                             nullptr,
                             nullptr,
                             &tv );
+#else
+        polled.clear();
+        polled.push_back( { (int)_sok, POLLIN, 0 } );
+        for(const auto& receiver : receiversSnapshot)
+        {
+            if(receiver->_sok > 0)
+                polled.push_back( { (int)receiver->_sok, POLLIN, 0 } );
+        }
+
+        selectRet = poll( polled.data(), (nfds_t)polled.size(), block ? 250 : 0 );
+        // An interrupted wait is tried again; any other error leaves the loop, as select()'s -1 did.
+        if( selectRet < 0 && errno == EINTR )
+            selectRet = 0;
+#endif
 
         // Check for timeout (if one is provided)
         if( (waitMillis > 0) && (selectRet == 0) )
@@ -216,7 +241,19 @@ bool r_udp_receiver::_receive( int& port, vector<uint8_t>& buffer, bool block, i
 
     if( selectRet > 0 )
     {
-        if( FD_ISSET( _sok, &readFileDescriptors ) )
+#ifdef IS_WINDOWS
+        const bool selfReady = FD_ISSET( _sok, &readFileDescriptors );
+#else
+        // A closed or errored socket counts as readable, as it did for select(): the recv() below reports it.
+        auto readyOf = [&polled](sock_t sok) {
+            for(const auto& p : polled)
+                if(p.fd == (int)sok)
+                    return (p.revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+            return false;
+        };
+        const bool selfReady = readyOf( _sok );
+#endif
+        if( selfReady )
         {
             unsigned char bytes[2048];
 
@@ -243,7 +280,12 @@ bool r_udp_receiver::_receive( int& port, vector<uint8_t>& buffer, bool block, i
             // Check the snapshot for which receiver has data
             for(const auto& receiver : receiversSnapshot)
             {
-                if(receiver->_sok > 0 && FD_ISSET(receiver->_sok, &readFileDescriptors))
+#ifdef IS_WINDOWS
+                const bool ready = receiver->_sok > 0 && FD_ISSET(receiver->_sok, &readFileDescriptors);
+#else
+                const bool ready = receiver->_sok > 0 && readyOf( receiver->_sok );
+#endif
+                if(ready)
                     return receiver->receive(port, buffer);
             }
         }

@@ -33,7 +33,9 @@ enum r_devices_cmd_type
     GET_MODIFIED_CAMERAS = 6,
     GET_ASSIGNED_CAMERAS_ADDED = 7,
     GET_ASSIGNED_CAMERAS_REMOVED = 8,
-    GET_CREDENTIALS_BY_ID = 9
+    GET_CREDENTIALS_BY_ID = 9,
+    GET_TALK_CAPABILITIES = 10,
+    SET_TALK_CAPABILITY = 11
 };
 
 struct r_devices_cmd
@@ -42,12 +44,14 @@ struct r_devices_cmd
     std::vector<std::pair<r_stream_config, std::string>> configs;
     std::vector<r_camera> cameras;
     std::string id;
+    r_camera_talk talk;
 };
 
 struct r_devices_cmd_result
 {
     std::vector<r_camera> cameras;
     std::pair<r_utils::r_nullable<std::string>, r_utils::r_nullable<std::string>> credentials;
+    std::map<std::string, r_camera_talk> talk;
 };
 
 class r_devices
@@ -81,6 +85,10 @@ public:
     R_API std::vector<r_camera> get_assigned_cameras_removed(const std::vector<r_camera>& cameras);
 
     R_API std::pair<r_utils::r_nullable<std::string>, r_utils::r_nullable<std::string>> get_credentials(const std::string& id);
+
+    // Each camera's stored talk capability (r_camera_talk), by camera id; and storing one. A removed camera's goes.
+    R_API std::map<std::string, r_camera_talk> get_talk_capabilities();
+    R_API void set_talk_capability(const std::string& camera_id, const r_camera_talk& talk);
 
     // In-memory per-camera alerts. Used by r_agent to flag a camera that needs
     // user attention (e.g. the camera was reconfigured in a way that the
@@ -133,6 +141,8 @@ private:
     r_devices_cmd_result _get_assigned_cameras_added(const r_db::r_sqlite_conn& conn, const std::vector<r_camera>& cameras) const;
     r_devices_cmd_result _get_assigned_cameras_removed(const r_db::r_sqlite_conn& conn, const std::vector<r_camera>& cameras) const;
     r_devices_cmd_result _get_credentials(const r_db::r_sqlite_conn& conn, const std::string& id);
+    r_devices_cmd_result _get_talk_capabilities(const r_db::r_sqlite_conn& conn) const;
+    r_devices_cmd_result _set_talk_capability(const r_db::r_sqlite_conn& conn, const std::string& id, const r_camera_talk& talk) const;
 
     // Credential encryption helpers
     std::string _encrypt_credential(const std::string& plaintext) const;

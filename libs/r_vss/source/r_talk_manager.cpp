@@ -37,12 +37,16 @@ string secret_hash(const string& s)
     return h.get_as_string();
 }
 
-// What a camera's talk capability was found for: asked again when any of it changes. The password only as a hash.
+// What a camera's talk capability was found for: asked again when any of it changes (another address, login, model or
+// firmware: re-interrogated, moved, swapped or updated). Not its kind: a speaker is the hardware's. The password only
+// as a hash; stored encrypted all the same (r_devices), as it's made of the login.
 string capability_key(const r_disco::r_camera& c)
 {
-    return r_disco::camera_kind(c) + "|" + (c.rtsp_url.is_null() ? string() : c.rtsp_url.value()) + "|" +
+    return (c.rtsp_url.is_null() ? string() : c.rtsp_url.value()) + "|" +
            (c.rtsp_username.is_null() ? string() : c.rtsp_username.value()) + "|" +
-           (c.rtsp_password.is_null() ? string() : secret_hash(c.rtsp_password.value()));
+           (c.rtsp_password.is_null() ? string() : secret_hash(c.rtsp_password.value())) + "|" +
+           (c.model.is_null() ? string() : c.model.value()) + "|" +
+           (c.firmware_version.is_null() ? string() : c.firmware_version.value());
 }
 
 struct packet
@@ -369,6 +373,14 @@ r_talk_manager::r_talk_manager(camera_lookup lookup, camera_list list, const opt
 {
 }
 
+void r_talk_manager::set_store(capability_load load, capability_save save)
+{
+    lock_guard<mutex> pass(_probe_lock);
+    _load = std::move(load);
+    _save = std::move(save);
+    _stored_loaded = false;
+}
+
 r_talk_manager::~r_talk_manager() noexcept
 {
     stop();
@@ -445,6 +457,20 @@ void r_talk_manager::_probe_once()
         return;
     }
 
+    // What was found when each camera was paired, read once (a restart reads it again, and asks nothing it answers).
+    if(!_stored_loaded && _load)
+    {
+        try
+        {
+            _stored = _load();
+            _stored_loaded = true;
+        }
+        catch(const std::exception& e)
+        {
+            R_LOG_ERROR("talk: couldn't read the cameras' stored capabilities: %s", e.what());
+        }
+    }
+
     map<string, bool> seen;
     for(auto& c : cameras)
     {
@@ -459,22 +485,34 @@ void r_talk_manager::_probe_once()
             if(found != _capable.end())
                 cap = found->second;
         }
-        if(r_disco::camera_kind(c) != "doorbell" || c.rtsp_url.is_null() || c.rtsp_url.value().empty())
+        bool doorbell = r_disco::camera_kind(c) == "doorbell";
+        if(c.rtsp_url.is_null() || c.rtsp_url.value().empty())
         {
             lock_guard<mutex> g(_lock);
             _capable[c.id] = {key, 0, 0};
             continue;
         }
-        bool known = cap.key == key && (cap.can >= 0 || now_ms() < cap.retry_at_ms);
+        // Known: a clean answer, or one that didn't answer and isn't due to be asked again yet.
+        bool known = cap.key == key && (cap.retry_at_ms != 0 ? now_ms() < cap.retry_at_ms : cap.can >= 0);
         if(known)
             continue;
+
+        // Found when it was paired, for the camera as it is now: not asked again.
+        auto stored = _stored.find(c.id);
+        if(stored != _stored.end() && stored->second.probe_key == key)
+        {
+            lock_guard<mutex> g(_lock);
+            _capable[c.id] = {key, stored->second.can ? 1 : 0, 0};
+            continue;
+        }
 
         capability next {key, -1, 0};
         try
         {
             // probe_backchannel(), with the DESCRIBE where stop() can interrupt it.
             r_backchannel b(c.rtsp_url.value(), c.rtsp_username.is_null() ? string() : c.rtsp_username.value(),
-                            c.rtsp_password.is_null() ? string() : c.rtsp_password.value(), _opts.io_timeout_ms);
+                            c.rtsp_password.is_null() ? string() : c.rtsp_password.value(),
+                            doorbell ? _opts.io_timeout_ms : (std::min)(_opts.io_timeout_ms, _opts.probe_timeout_ms));
             {
                 lock_guard<mutex> g(_lock);
                 if(_stopping)
@@ -488,14 +526,50 @@ void r_talk_manager::_probe_once()
             } done {this};
             auto track = b.describe();
             next.can = track.is_null() ? 0 : 1;
+            // A clean answer is kept with the camera; one that didn't answer isn't (asked again, as below).
+            r_disco::r_camera_talk found;
+            found.can = next.can;
+            found.probe_key = key;
+            if(!track.is_null())
+            {
+                found.codec = track.value().codec;
+                found.rate = track.value().rate;
+            }
+            _stored[c.id] = found;
+            if(_save)
+            {
+                try
+                {
+                    _save(c.id, found);
+                }
+                catch(const std::exception& e)
+                {
+                    R_LOG_ERROR("talk[%s]: couldn't store whether it can talk: %s", c.id.c_str(), e.what());
+                }
+            }
             if(track.is_null())
                 R_LOG_INFO("talk[%s]: no backchannel, so it can't talk", c.id.c_str());
             else R_LOG_INFO("talk[%s]: it can talk (backchannel %s/%d)", c.id.c_str(), track.value().codec.c_str(), track.value().rate);
         }
         catch(const std::exception& e)
         {
-            next.retry_at_ms = now_ms() + _opts.probe_retry_ms;
-            R_LOG_INFO("talk[%s]: couldn't ask whether it can talk (%s); asking again later", c.id.c_str(), e.what());
+            if(doorbell)
+            {
+                next.retry_at_ms = now_ms() + _opts.probe_retry_ms;
+                R_LOG_INFO("talk[%s]: couldn't ask whether it can talk (%s); asking again later", c.id.c_str(), e.what());
+            }
+            else
+            {
+                // Can't talk for now; asked again later, less often each time (it may be starting after a power cut).
+                next.can = 0;
+                next.failures = (cap.key == key ? cap.failures : 0) + 1;
+                uint64_t wait = 1800000;
+                if(!_opts.camera_retry_ms.empty())
+                    wait = _opts.camera_retry_ms[(std::min)(next.failures, _opts.camera_retry_ms.size()) - 1];
+                next.retry_at_ms = now_ms() + wait;
+                R_LOG_INFO("talk[%s]: didn't say whether it can talk (%s), so it can't for now; asking again in %llu s",
+                           c.id.c_str(), e.what(), (unsigned long long)(wait / 1000));
+            }
         }
         lock_guard<mutex> g(_lock);
         _capable[c.id] = next;
@@ -543,7 +617,8 @@ uint64_t r_talk_manager::open(const string& camera_id, int& error)
             error = R_TALK_UNSUPPORTED;
             return 0;
         }
-        if(r_disco::camera_kind(camera.value()) != "doorbell")
+        // A camera that isn't a doorbell talks only once it has said it can.
+        if(r_disco::camera_kind(camera.value()) != "doorbell" && (cap == _capable.end() || cap->second.can != 1))
         {
             error = R_TALK_UNSUPPORTED;
             return 0;

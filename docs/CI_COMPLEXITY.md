@@ -132,7 +132,7 @@ into the binary at build time:
 github.com/dicroce/revere/releases/download/vX.Y.Z/revere-vX.Y.Z-<platform>-cloud-<ext>
 ```
 
-`REVERE_VERSION` only resolves to a clean `X.Y.Z` when HEAD is **exactly on a
+`r_vss::revere_release_version()` only resolves to a clean `X.Y.Z` when HEAD is **exactly on a
 `v*` tag** (otherwise it falls back to the git short hash). This means:
 
 - Release builds **must** come from a tag, or the in-app download links are dead.

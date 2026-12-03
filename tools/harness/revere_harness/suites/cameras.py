@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from revere_harness import net, sandbox, probe
+from revere_harness import clips as real_clips, net, sandbox, probe
 from revere_harness.camera import CameraSpec, FakeCamera
 from revere_harness.steps import Run
 
@@ -26,6 +26,7 @@ def run(run: Run, ctx: object) -> None:
             CameraSpec(name="cam6", index=6, username="", password="", scene="static"),
         ]
 
+        real_clips.assign(specs, ["cam4"], getattr(ctx, "params", {}) or {}, ctx.reporter.note)
         for spec in specs:
             with run.step(f"camera {spec.name} starts"):
                 cam = FakeCamera(spec, ctx.out_dir / "cameras")

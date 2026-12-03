@@ -9,7 +9,7 @@ from revere_harness.api import Api, gaps, parse_iso, utcnow
 from revere_harness.camera import CameraSpec, FakeCamera
 from revere_harness.recorder import Recorder
 from revere_harness.steps import Run
-from revere_harness import net, sandbox
+from revere_harness import clips as real_clips, net, sandbox
 
 GAP_START_TOLERANCE = 3.0
 SETTLE = 12.0
@@ -86,6 +86,7 @@ def run(run: Run, ctx: object) -> None:
             CameraSpec(name="cam5", index=5, video="h265", audio="aac", substream=True),
         ]
 
+        clip_cameras = real_clips.assign(specs, ["cam4", "cam5"], params, ctx.reporter.note)
         for spec in specs:
             with run.step(f"camera {spec.name} starts"):
                 cam = FakeCamera(spec, ctx.out_dir / "fake_cams")
@@ -342,6 +343,22 @@ def run(run: Run, ctx: object) -> None:
                 if len(g_list) > 0:
                     gap_info = ", ".join([f"{s} ({d:.1f}s)" for s, d in g_list])
                     run.check(False, f"Found gaps: {gap_info}")
+
+        # 10b. Real footage: the recorder reports what is in each clip.
+        detect_within = float(params.get("detect_within", real_clips.DETECT_WITHIN))
+        for name, clip in clip_cameras.items():
+            with run.step(f"{name}: the recorder reports {', '.join(clip.expected_classes)} within {detect_within:.0f} s"):
+                _need_recording(run, name, cameras_state)
+                state = cameras_state[name]
+                deadline = time.monotonic() + detect_within
+                found: set[str] = set()
+                while True:
+                    found = api.detected_classes(state.camera_id, state.motion_from, utcnow() + timedelta(seconds=5))
+                    left = real_clips.missing_classes(clip.expected_classes, found)
+                    if not left or time.monotonic() > deadline:
+                        break
+                    time.sleep(5.0)
+                run.check(not left, f"not reported: {', '.join(left)}; the recorder reported: {', '.join(sorted(found)) or 'nothing'}")
 
         # 11. Motion on cam3. It has shown a still picture since it started, so the
         # recorder's motion model has settled by now.
