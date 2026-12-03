@@ -15,6 +15,9 @@ public:
       TEST(test_r_playback_restream::test_server_end_closes_open_sessions);
       TEST(test_r_playback_restream::test_server_end_gives_up_on_a_stuck_session);
       TEST(test_r_playback_restream::test_reader_waits_past_the_present);
+      TEST(test_r_playback_restream::test_plays_what_is_recorded_after_it_caught_up);
+      TEST(test_r_playback_restream::test_next_window);
+      TEST(test_r_playback_restream::test_reader_fetches_when_more_is_recorded);
     RTF_FIXTURE_END();
 
     virtual ~test_r_playback_restream() throw() {}
@@ -33,4 +36,7 @@ public:
     void test_server_end_closes_open_sessions();
     void test_server_end_gives_up_on_a_stuck_session();
     void test_reader_waits_past_the_present();
+    void test_plays_what_is_recorded_after_it_caught_up();
+    void test_next_window();
+    void test_reader_fetches_when_more_is_recorded();
 };
