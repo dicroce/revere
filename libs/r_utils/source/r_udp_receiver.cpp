@@ -12,6 +12,7 @@
     #include <Iphlpapi.h>
 #endif
 #include <chrono>
+#include <cerrno>
 using namespace r_utils;
 using namespace std;
 
@@ -219,7 +220,8 @@ bool r_udp_receiver::_receive( int& port, vector<uint8_t>& buffer, bool block, i
         }
 
         selectRet = poll( polled.data(), (nfds_t)polled.size(), block ? 250 : 0 );
-        if( selectRet < 0 )
+        // An interrupted wait is tried again; any other error leaves the loop, as select()'s -1 did.
+        if( selectRet < 0 && errno == EINTR )
             selectRet = 0;
 #endif
 
