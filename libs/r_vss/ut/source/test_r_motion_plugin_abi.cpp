@@ -31,3 +31,18 @@ void test_r_motion_plugin_abi::test_a_stale_plugin_is_refused()
     RTF_ASSERT(old.find("ABI version " + to_string(R_MOTION_PLUGIN_ABI_VERSION - 1)) != string::npos);
     RTF_ASSERT(old.find("this Revere's is " + to_string(R_MOTION_PLUGIN_ABI_VERSION)) != string::npos);
 }
+
+// A plugin built for another Revere often doesn't open at all: it needs a function this Revere's libraries no longer
+// have under that name, so its ABI version can't even be asked. The log says that, and to rebuild it.
+void test_r_motion_plugin_abi::test_a_plugin_that_does_not_open_says_why()
+{
+    const string rebuilt = "it needs a function this Revere's libraries don't have, so it was built for another version of Revere; rebuild it with this Revere";
+    RTF_ASSERT(motion_plugin_load_problem("Failed to load library 'C:\\revere\\motion_plugins\\yolox_motion_plugin.dll'. Windows error code: 127") == rebuilt);
+    RTF_ASSERT(motion_plugin_load_problem("Failed to load library '/opt/revere/motion_plugins/yolox_motion_plugin.so': /opt/revere/motion_plugins/yolox_motion_plugin.so: "
+                                          "undefined symbol: _ZNK5r_vss14r_early_alerts17is_parked_vehicleE") == rebuilt);
+    RTF_ASSERT(motion_plugin_load_problem("Failed to load library 'p.dylib': dlopen(p.dylib, 0x0002): Symbol not found: __ZNK5r_vss14r_early_alerts17is_parked_vehicleE") == rebuilt);
+    // Anything else is the loader's own reason, as for a system plugin.
+    RTF_ASSERT(motion_plugin_load_problem("Failed to load library 'C:\\p.dll'. Windows error code: 126") == "it needs a library this revere doesn't have");
+    RTF_ASSERT(motion_plugin_load_problem("Failed to load library 'p.so': libncnn.so.1: cannot open shared object file: No such file or directory") ==
+               "it needs libncnn.so.1, which this revere doesn't have");
+}

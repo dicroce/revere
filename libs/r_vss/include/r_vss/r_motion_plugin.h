@@ -95,7 +95,12 @@ typedef void* r_motion_event_plugin_host_handle;
 // so it must be built against the same headers. Bump this when any of them
 // changes layout, or the events change. Version 2: r_detection gained source. Version 3: motion_event_continue
 // (evt 3), which a plugin built before it would ignore, missing every event's start after the first in a chain.
-#define R_MOTION_PLUGIN_ABI_VERSION 3
+// Version 4: r_camera gained record_from, and r_early_alerts' is_parked_vehicle and event_ended took another argument.
+//
+// Bump it too when a function a plugin calls in revere's libraries changes its arguments or goes: a plugin built
+// before then doesn't even open (the loader can't find the function), and the host can only say so in general
+// (motion_plugin_load_problem). Every bundled and catalog motion plugin is rebuilt for a release that bumps it.
+#define R_MOTION_PLUGIN_ABI_VERSION 4
 
 // Plugin entry points that must be implemented by each plugin
 // motion_plugin_abi_version: R_MOTION_PLUGIN_ABI_VERSION as the plugin was
