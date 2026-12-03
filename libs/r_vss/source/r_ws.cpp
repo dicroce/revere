@@ -1600,6 +1600,8 @@ r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r
         // Where this camera's strip begins (ms since the epoch), 0 for a camera with none: before it, an empty answer
         // means no strip was kept then, and the picture is asked of the recording (/jpg) instead.
         response.add_additional_header("X-Strip-From", std::to_string(strip.strip_from_ms));
+        // 1 when the span holds more pictures than one answer does (these are its oldest), else 0.
+        response.add_additional_header("X-Thumbnail-More", strip.more ? "1" : "0");
         // None in the span is an empty body, not an error.
         response.set_body(std::move(body));
         return response;

@@ -375,17 +375,39 @@ void r_stream_keeper::start()
         deps.jpeg = [](const r_live_key_frame& kf) {
             return encode_key_frame_jpg(kf.codec_name, kf.codec_parameters, kf.data, r_storage::THUMB_WIDTH, r_storage::THUMB_WIDTH);
         };
-        // The days its recording holds, as the storage page shows them: the file's size over the bitrate measured now.
-        deps.retention_days = [this](const string& camera_id) -> double {
+        // The recording a strip is sized from: its file's size, and the span of video in it.
+        deps.recording = [this](const string& camera_id) -> r_thumb_recording {
+            r_thumb_recording out;
             auto camera = _devices.get_camera_by_id(camera_id);
             if(camera.is_null() || camera.value().n_record_file_blocks.is_null() || camera.value().record_file_block_size.is_null())
-                return 0.0;
-            int64_t bps = 0;
-            for(auto& st : fetch_stream_status())
-                if(st.camera.id == camera_id)
-                    bps = st.bytes_per_second;
+                return out;
             const int64_t bytes = camera.value().n_record_file_blocks.value() * camera.value().record_file_block_size.value();
-            return (bps > 0 && bytes > 0) ? (double)bytes / (double)bps / 86400.0 : 0.0;
+            out.file_bytes = bytes > 0 ? (uint64_t)bytes : 0;
+            try
+            {
+                auto first = query_get_first_ts(_top_dir, _devices, camera_id);
+                auto last = query_get_last_ts(_top_dir, _devices, camera_id);
+                if(!first.is_null() && !last.is_null())
+                {
+                    out.oldest_ms = r_time_utils::tp_to_epoch_millis(first.value());
+                    out.newest_ms = r_time_utils::tp_to_epoch_millis(last.value());
+                }
+            }
+            catch(const std::exception&)
+            {
+                // No recording to read yet: nothing is known of its span.
+            }
+            return out;
+        };
+        deps.bitrate = [this](const string& camera_id) -> int64_t {
+            std::shared_ptr<r_recording_context> rc;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    rc = it->second;
+            }
+            return rc ? (int64_t)rc->bytes_per_second() : 0;
         };
         deps.disk = [](const string& path, uint64_t& size, uint64_t& free) {
             auto slash = path.find_last_of("/\\");
@@ -1420,6 +1442,11 @@ bool r_stream_keeper::recording_now(const string& id)
         std::lock_guard<std::mutex> lock(_streams_mutex);
         recording = _streams.find(id) != _streams.end();
     }
+    // Not recording: its thumbnail strip is closed before this says so. The keeper's own thread closes it a moment after
+    // it takes the stream out of the list, and a caller that deletes the camera's files on this answer may get here in
+    // that moment.
+    if(!recording && _thumb_maker)
+        _thumb_maker->release(id);
     // A camera no longer assigned, whose stream was down, may still have its analytics writer: this can be answered
     // before the pass that lets it go (release_except). Its files are deleted once this says false (removing a camera
     // with its files), so it is let go here, and until the last holder (a context still being torn down) closes it, the
@@ -2052,7 +2079,14 @@ void r_stream_keeper::_entry_point()
                 // what was open has ended.
                 _settle_camera_events();
                 for(auto& rc : doomed)
+                {
+                    // Its thumbnail strip is closed now: a camera removed or changed may have its files deleted as soon
+                    // as it no longer counts as recording, and an open file can't be deleted on Windows. (Outside
+                    // _streams_mutex: the strips' worker takes that under its own lock.)
+                    if(_thumb_maker)
+                        _thumb_maker->release(rc->camera().id);
                     _teardowns.push(rc->camera().id, _display_name(rc->camera()), rc);
+                }
                 doomed.clear();
                 _warn_stuck_teardowns();
                 for(auto& id : substreams_to_give_up)
@@ -2173,6 +2207,11 @@ void r_stream_keeper::_entry_point()
                     // Its analytics writer goes with the context below, before the ack, like the context's own files:
                     // the caller may move or delete the .mdnts next.
                     _md_writers.release(cmd.first.id);
+
+                    // And its thumbnail strip, closed before the ack for the same reason: the caller may delete, move
+                    // or re-create the camera's files next, the strip among them.
+                    if(_thumb_maker)
+                        _thumb_maker->release(cmd.first.id);
 
                     if(rc)
                     {

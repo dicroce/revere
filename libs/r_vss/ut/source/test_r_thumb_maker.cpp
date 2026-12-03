@@ -1,7 +1,15 @@
 #include "test_r_thumb_maker.h"
 #include "r_vss/r_thumb_maker.h"
 #include "r_storage/r_thumb_storage_file.h"
+#include "r_storage/r_storage_file.h"
+#include "r_vss/r_query.h"
+#include "r_disco/r_devices.h"
+#include "r_utils/r_exception.h"
 #include "r_utils/r_file.h"
+#include "r_utils/r_time_utils.h"
+#include <chrono>
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -17,12 +25,24 @@ REGISTER_TEST_FIXTURE(test_r_thumb_maker);
 static const vector<string> RECS = {"thumb_maker_a.nts", "thumb_maker_b.nts"};
 static const int64_t T0 = 1790000000000LL;
 
+// For the query: a recorder's top directory and three cameras' recordings.
+static const char* const QUERY_TOP = "thumb_query_top";
+static const vector<string> QUERY_RECS = {"./thumb_query_a.nts", "./thumb_query_b.nts", "./thumb_query_c.nts"};
+
 static void _whack()
 {
     for(const auto& rec : RECS)
         for(const auto& f : thumb_file_siblings(thumb_file_path(rec)))
             if(r_fs::file_exists(f))
                 r_fs::remove_file(f);
+    std::filesystem::remove_all(QUERY_TOP);
+    for(const auto& rec : QUERY_RECS)
+    {
+        thumb_remove_files(thumb_file_path(rec));
+        const auto base = rec.substr(0, rec.find_last_of('.'));
+        for(const char* ext : {".nts", ".nts.db", ".nts.db-wal", ".nts.db-shm", ".db", ".db-wal", ".db-shm"})
+            std::filesystem::remove(base + ext);
+    }
 }
 
 void test_r_thumb_maker::setup() { _whack(); }
@@ -30,7 +50,7 @@ void test_r_thumb_maker::teardown() { _whack(); }
 
 namespace
 {
-// A recorder as the maker sees it: its cameras, each one's newest key frame, a clock.
+// A recorder as the maker sees it: its cameras, each one's newest key frame, its recordings, a clock.
 struct fake_recorder
 {
     int64_t now {T0};
@@ -39,15 +59,29 @@ struct fake_recorder
     map<string, int64_t> key_ts {{"cam-a", T0}, {"cam-b", T0 + 7}};
     string failing;      // a camera whose picture can't be made
     int encoded {0};
-    double days {0.1};   // what each camera's recording holds
+    // Every recording: one that has filled (it writes over its oldest video, so its oldest frame moves on with the
+    // clock) and holds span_days; or one that hasn't, whose oldest frame stays at `born`.
+    bool filled {true};
+    double span_days {0.1};
+    int64_t born {T0 - 3600000};
+    uint64_t file_bytes {100ULL << 20};
+    int64_t bps {0};     // what the stream brings; 0 for not known
+    int recording_asked {0};
     uint64_t disk_size {500ULL << 30};
     uint64_t disk_free {100ULL << 30};
     int disk_asked {0};
+    // Called as the maker takes the list of cameras, after the list is made: what happens during a pass.
+    function<void()> on_list;
 
     r_thumb_maker_deps deps()
     {
         r_thumb_maker_deps d;
-        d.cameras = [this]() { return cams; };
+        d.cameras = [this]() {
+            auto list = cams;
+            if(on_list)
+                on_list();
+            return list;
+        };
         d.key_frame = [this](const string& id) {
             r_nullable<r_live_key_frame> out;
             auto it = key_ts.find(id);
@@ -66,7 +100,15 @@ struct fake_recorder
             ++encoded;
             return vector<uint8_t>(9000, (uint8_t)(kf.ts & 0xff));
         };
-        d.retention_days = [this](const string&) { return days; };
+        d.recording = [this](const string&) {
+            ++recording_asked;
+            r_thumb_recording rec;
+            rec.file_bytes = file_bytes;
+            rec.newest_ms = now;
+            rec.oldest_ms = filled ? now - (int64_t)(span_days * 86400000.0) : born;
+            return rec;
+        };
+        d.bitrate = [this](const string&) { return bps; };
         d.disk = [this](const string&, uint64_t& size, uint64_t& free) { ++disk_asked; size = disk_size; free = disk_free; };
         d.now_ms = [this]() { return now; };
         return d;
@@ -84,6 +126,11 @@ struct fake_recorder
 size_t held(const string& rec)
 {
     return read_thumbnails(thumb_file_path(rec), 0, T0 * 2, 0, 100000).size();
+}
+
+uint64_t size_for(double days)
+{
+    return thumb_file_bytes(thumb_blocks_for_days(days));
 }
 }
 
@@ -123,7 +170,7 @@ void test_r_thumb_maker::test_no_new_key_frame_no_picture()
     RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
     RTF_ASSERT_EQUAL(held(RECS[1]), 2u);
     RTF_ASSERT_EQUAL(r.encoded, 3);   // not even decoded
-    // A camera with no key frame yet: nothing, and no strip made for it.
+    // A camera with no key frame yet: nothing.
     r.key_ts.erase("cam-a");
     r.pass(20000);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
@@ -152,13 +199,14 @@ void test_r_thumb_maker::test_a_camera_that_stops_recording_is_let_go()
     fake_recorder r;
     r_thumb_maker maker(r.deps());
     RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    RTF_ASSERT(maker.has_open("cam-a"));
     // cam-a is removed: its strip is closed (its files can go), and cam-b carries on.
     r.cams.erase(r.cams.begin());
     r.pass(20000);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
-    for(const auto& f : thumb_file_siblings(thumb_file_path(RECS[0])))
-        if(r_fs::file_exists(f))
-            r_fs::remove_file(f);
+    RTF_ASSERT(!maker.has_open("cam-a"));
+    RTF_ASSERT(maker.has_open("cam-b"));
+    RTF_ASSERT(thumb_remove_files(thumb_file_path(RECS[0])));
     // Added again: a new strip, and a picture at once, not an interval later.
     r.cams.insert(r.cams.begin(), {"cam-a", RECS[0]});
     r.pass(2000);
@@ -166,7 +214,50 @@ void test_r_thumb_maker::test_a_camera_that_stops_recording_is_let_go()
     RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
 }
 
-// A camera's recordings are cleared (or its retention changed) while it goes on recording: the files are deleted and the
+// Whatever stops a camera's stream may delete its files next, and an open file can't be deleted on Windows: the
+// recorder says so, and the strip is closed before that returns, with no pass in between.
+void test_r_thumb_maker::test_a_released_camera_is_closed_at_once()
+{
+    fake_recorder r;
+    r_thumb_maker maker(r.deps());
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    RTF_ASSERT(maker.has_open("cam-a"));
+    maker.release("cam-a");
+    RTF_ASSERT(!maker.has_open("cam-a"));
+    RTF_ASSERT(maker.has_open("cam-b"));
+    // A camera never heard of, or released twice: nothing.
+    maker.release("cam-a");
+    maker.release("cam-nope");
+    // Its files go (a retention change), and the camera records again: a new strip, from its starting size.
+    RTF_ASSERT(thumb_remove_files(thumb_file_path(RECS[0])));
+    r.pass(20000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    RTF_ASSERT(maker.has_open("cam-a"));
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(thumb_file_path(RECS[0])), size_for(r_thumb_maker::STARTER_DAYS));
+    RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
+}
+
+// A pass that took its list of cameras before the release doesn't open the strip again behind it.
+void test_r_thumb_maker::test_a_camera_released_during_a_pass_is_left_alone_by_it()
+{
+    fake_recorder r;
+    r_thumb_maker maker(r.deps());
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    // The stream stops as the pass begins: the list it holds still names cam-a.
+    r.on_list = [&]() { maker.release("cam-a"); };
+    r.pass(20000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT(!maker.has_open("cam-a"));
+    RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
+    // Still recording after all (a reconnect): the next pass has it again, in the strip it had.
+    r.on_list = nullptr;
+    r.pass(20000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    RTF_ASSERT(maker.has_open("cam-a"));
+    RTF_ASSERT_EQUAL(held(RECS[0]), 2u);
+}
+
+// A camera's recordings are cleared while it goes on recording and nobody said so: the files are deleted and the
 // camera never leaves the list. The next picture goes into a new strip, not into the deleted one.
 void test_r_thumb_maker::test_a_strip_deleted_under_it_is_made_again()
 {
@@ -183,23 +274,231 @@ void test_r_thumb_maker::test_a_strip_deleted_under_it_is_made_again()
     RTF_ASSERT_EQUAL(held(RECS[1]), 2u);
 }
 
-// A camera with no strip gets one the size of its recording's days, whole, when the disk keeps its margin after it.
-void test_r_thumb_maker::test_a_strip_is_made_at_its_full_size_when_there_is_room()
+// A strip starts at a day of pictures, at once. A recording that has filled holds what it will hold: once two looks
+// have seen that, its strip is made again for that span, with no bitrate asked, and its pictures go over into it.
+void test_r_thumb_maker::test_a_filled_recordings_strip_is_sized_for_its_span()
 {
     fake_recorder r;
-    r.days = 2.0;
+    r.cams.pop_back();
+    r.span_days = 2.0;
+    r.bps = 0;
     r_thumb_maker maker(r.deps());
-    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
     const auto path = thumb_file_path(RECS[0]);
-    RTF_ASSERT(r_fs::file_exists(path));
-    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), thumb_file_bytes(thumb_blocks_for_days(2.0)));
-    // The same size after more pictures: it doesn't grow.
+    // One look can't tell a filled recording from a new one: the starting size, and a picture already.
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(r_thumb_maker::STARTER_DAYS));
+    RTF_ASSERT_EQUAL(size_for(r_thumb_maker::STARTER_DAYS), (uint64_t)65536 + 43ULL * 1024 * 1024);
     r.pass(20000);
-    maker.run_once();
-    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), thumb_file_bytes(thumb_blocks_for_days(2.0)));
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    r.pass(20000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL(r.recording_asked, 1);
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(r_thumb_maker::STARTER_DAYS));
+    // The second look, a minute after the first: its oldest frame has moved on. Two days.
+    r.pass(20000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL(r.recording_asked, 2);
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(2.0));
+    RTF_ASSERT(maker.has_open("cam-a"));
+    // Every picture so far is in the new strip.
+    RTF_ASSERT_EQUAL(held(RECS[0]), 4u);
+    RTF_ASSERT_EQUAL(read_thumbnails(path, 0, T0 * 2).front().ts_ms, T0);
+    // The same size after more pictures: it doesn't grow, and it isn't made again.
+    for(int i = 0; i < 30; ++i)
+    {
+        r.pass(20000);
+        RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    }
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(2.0));
+    RTF_ASSERT_EQUAL(held(RECS[0]), 34u);
+    // After its first twenty minutes the recording is looked at once an hour, not once a minute.
+    for(int i = 0; i < 60; ++i)
+    {
+        r.pass(20000);
+        maker.run_once();
+    }
+    const int asked = r.recording_asked;
+    for(int i = 0; i < 90; ++i)
+    {
+        r.pass(20000);
+        maker.run_once();
+    }
+    RTF_ASSERT(r.recording_asked <= asked + 1);
     // The margin: 2 GiB at least, 5% of a disk when that is more.
     RTF_ASSERT_EQUAL(r_thumb_maker::room_needed(100, 10ULL << 30), 100 + (2ULL << 30));
     RTF_ASSERT_EQUAL(r_thumb_maker::room_needed(100, 400ULL << 30), 100 + (20ULL << 30));
+}
+
+// A new camera's recording hasn't filled: its strip stays at its starting size until ten minutes of recording give a
+// mean bitrate, and is then sized from the file's size over that mean, never from a stream's first seconds.
+void test_r_thumb_maker::test_a_new_cameras_strip_waits_for_ten_minutes_of_bitrate()
+{
+    fake_recorder r;
+    r.cams.pop_back();
+    r.filled = false;
+    r.born = T0;
+    // A stream's first seconds are a key frame: ten times its real rate. Then 100 KB/s into a file of 3 days of that.
+    r.file_bytes = 100000ULL * 86400 * 3;
+    r.bps = 1000000;
+    r_thumb_maker maker(r.deps());
+    const auto path = thumb_file_path(RECS[0]);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    r.bps = 100000;
+    int64_t waited = 0;
+    for(; waited + 10000 < r_thumb_maker::SAMPLE_MS; waited += 10000)
+    {
+        r.pass(10000);
+        maker.run_once();
+        RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(r_thumb_maker::STARTER_DAYS));
+    }
+    const size_t before = held(RECS[0]);
+    RTF_ASSERT(before >= 29u);
+    r.pass(20000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    // 61 samples, one of them ten times too high: 3 days comes out as 2.6, not as 0.3.
+    const auto blocks = thumb_blocks_of_file(path);
+    RTF_ASSERT(blocks >= thumb_blocks_for_days(2.5) && blocks <= thumb_blocks_for_days(2.7));
+    RTF_ASSERT_EQUAL(held(RECS[0]), before + 1);
+    // Sized once: the mean going on to change (busy hours, at four times the rate) doesn't move it again, not even
+    // after the day a strip just made again is left alone for.
+    r.bps = 400000;
+    r.pass(r_thumb_maker::RECHECK_MS);
+    for(int i = 0; i < 4 * 180; ++i)
+    {
+        r.pass(20000);
+        maker.run_once();
+    }
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(path), blocks);
+}
+
+void test_r_thumb_maker::test_the_days_a_strip_is_sized_for()
+{
+    const int64_t TEN_MIN = r_thumb_maker::SAMPLE_MS;
+    const uint64_t FILE = 100000ULL * 86400 * 7;   // 7 days at 100 KB/s
+    // Filled: the span, whatever the bitrate says, even a quiet one.
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(true, 14.0, FILE, 100000.0, TEN_MIN, 60), 14.0);
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(true, 14.0, FILE, 100.0, TEN_MIN, 60), 14.0);
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(true, 14.0, 0, 0.0, 0, 0), 14.0);
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(true, 0.0, FILE, 100000.0, TEN_MIN, 60), 0.0);
+    // Not filled: nothing until ten minutes and enough samples of bitrate.
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, FILE, 100000.0, TEN_MIN - 1, 60), 0.0);
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, FILE, 100000.0, TEN_MIN, r_thumb_maker::SAMPLES_MIN - 1), 0.0);
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, FILE, 0.0, TEN_MIN, 60), 0.0);
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, 0, 100000.0, TEN_MIN, 60), 0.0);
+    // Then the file over the mean.
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, FILE, 100000.0, TEN_MIN, 60), 7.0);
+    // A quiet ten minutes reads low: never 60 days for it, 30 at most.
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, FILE, 1000.0, TEN_MIN, 60), r_thumb_maker::ESTIMATE_MAX_DAYS);
+    RTF_ASSERT(r_thumb_maker::ESTIMATE_MAX_DAYS < (double)THUMB_MAX_DAYS);
+    // And never less than the recording already holds.
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 9.0, FILE, 200000.0, TEN_MIN, 60), 9.0);
+    RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 40.0, FILE, 1000.0, TEN_MIN, 60), 40.0);
+
+    // The wrong size for a filled recording: more than half again off, either way.
+    const auto blocks = [](double days) { return thumb_blocks_for_days(days); };
+    RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(10.0), 10.0));
+    RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(10.0), 14.0));
+    RTF_ASSERT(r_thumb_maker::wrong_size(blocks(10.0), 16.0));
+    RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(10.0), 7.0));
+    RTF_ASSERT(r_thumb_maker::wrong_size(blocks(10.0), 6.0));
+    // A span past the 60 days a strip may hold is not a reason to make a 60-day strip again.
+    RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(60.0), 200.0));
+    RTF_ASSERT(!r_thumb_maker::wrong_size(0, 10.0));
+    RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(10.0), 0.0));
+}
+
+// A strip sized from an estimate is put right once its recording has filled, when it is well off. Its newest pictures
+// go over into the new strip, as many as CARRY_MAX.
+void test_r_thumb_maker::test_a_strip_far_from_its_filled_recordings_span_is_made_again()
+{
+    fake_recorder r;
+    r.cams.pop_back();
+    r.filled = false;
+    r.born = T0;
+    r.file_bytes = 100000ULL * 86400 * 3;
+    r.bps = 100000;
+    r_thumb_maker maker(r.deps());
+    const auto path = thumb_file_path(RECS[0]);
+    for(int64_t waited = 0; waited <= r_thumb_maker::SAMPLE_MS + 20000; waited += 10000)
+    {
+        maker.run_once();
+        r.pass(10000);
+    }
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(3.0));
+    // A strip just made again is left alone for a day, whatever is learned meanwhile.
+    RTF_ASSERT(r_thumb_maker::RECHECK_MS > 2 * r_thumb_maker::SETTLED_WATCH_MS);
+    r.pass(r_thumb_maker::RECHECK_MS);
+    // A day and hours on and still not filled: it stays as it is, though the span is nothing like 3 days yet.
+    for(int i = 0; i < 5 * 180; ++i)
+    {
+        r.pass(20000);
+        maker.run_once();
+    }
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(3.0));
+    const size_t before = held(RECS[0]);
+    RTF_ASSERT(before > 900u);
+    // It fills, holding under five hours: the camera's real bitrate was many times the ten minutes'.
+    // Within two hourly looks the strip is made again, at the day a strip is for at least.
+    r.filled = true;
+    r.span_days = 0.2;
+    int passes = 0;
+    for(; passes < 2 * 180 + 2 && (uint64_t)r_fs::file_size(path) != size_for(1.0); ++passes)
+    {
+        r.pass(20000);
+        maker.run_once();
+    }
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
+    RTF_ASSERT(maker.has_open("cam-a"));
+    // Its newest 600 pictures went over, and the pass's own picture after them.
+    auto kept = read_thumbnails(path, 0, T0 * 2, 0, 100000);
+    RTF_ASSERT_EQUAL(kept.size(), r_thumb_maker::CARRY_MAX + 1);
+    RTF_ASSERT_EQUAL(kept.back().ts_ms, r.key_ts["cam-a"]);
+    RTF_ASSERT_EQUAL(kept.front().ts_ms, r.key_ts["cam-a"] - (int64_t)r_thumb_maker::CARRY_MAX * 20000);
+    // A recording that comes to hold a little more (a quieter week) leaves the strip alone.
+    r.span_days = 1.3;
+    for(int i = 0; i < 2 * 180 + 2; ++i)
+    {
+        r.pass(20000);
+        maker.run_once();
+    }
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
+    RTF_ASSERT_EQUAL(held(RECS[0]), r_thumb_maker::CARRY_MAX + 1 + 2 * 180 + 2);
+}
+
+// A bigger strip is only made with the room for it (the old one's room counted as coming back); without, it stays.
+void test_r_thumb_maker::test_a_strip_is_not_made_bigger_without_the_room()
+{
+    fake_recorder r;
+    r.cams.pop_back();
+    r.span_days = 4.0;
+    r_thumb_maker maker(r.deps());
+    const auto path = thumb_file_path(RECS[0]);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
+    // The recording holds 4 days, as the second look finds, on a disk with only its margin free.
+    r.span_days = 4.0;
+    r.disk_size = 100ULL << 30;
+    r.disk_free = (5ULL << 30) + (64ULL << 20);
+    for(int i = 0; i < 2 * 180 + 2; ++i)
+    {
+        r.pass(20000);
+        maker.run_once();
+    }
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
+    RTF_ASSERT(maker.has_open("cam-a"));
+    const size_t kept = held(RECS[0]);
+    RTF_ASSERT(kept > 300u);
+    // Room comes: at the next daily look it is made again at 4 days.
+    r.disk_free = 50ULL << 30;
+    for(int i = 0; i < 180; ++i)
+    {
+        r.pass(20000);
+        maker.run_once();
+    }
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
+    r.pass(r_thumb_maker::RECHECK_MS);
+    maker.run_once();
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(4.0));
 }
 
 // A disk without the room: no strip, no pictures, one look a day, and the cameras that have strips carry on. With the
@@ -229,18 +528,29 @@ void test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day()
     RTF_ASSERT_EQUAL(r_thumb_maker::RECHECK_MS, (int64_t)24 * 60 * 60 * 1000);
 }
 
-// How many days a camera's recording holds isn't known until its bitrate is measured: no strip is sized on a guess.
-void test_r_thumb_maker::test_no_strip_until_the_recordings_days_are_known()
+// A strip file left broken (power lost as it was being made) never opens. After three tries it is deleted and made
+// again, and the camera has its pictures; it isn't retried for ever.
+void test_r_thumb_maker::test_a_strip_file_that_never_opens_is_made_again()
 {
     fake_recorder r;
-    r.days = 0.0;
+    r.cams.pop_back();
+    const auto path = thumb_file_path(RECS[0]);
+    const vector<uint8_t> junk(4096, 0x5a);
+    r_fs::write_file(junk.data(), junk.size(), path);
     r_thumb_maker maker(r.deps());
-    RTF_ASSERT_EQUAL(maker.run_once(), 0u);
-    RTF_ASSERT(!r_fs::file_exists(thumb_file_path(RECS[0])));
-    RTF_ASSERT_EQUAL(r.disk_asked, 0);
-    r.days = 1.0;
-    r.pass(20000);
-    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    for(int tries = 1; tries <= r_thumb_maker::OPEN_FAILURES_MAX; ++tries)
+    {
+        RTF_ASSERT_EQUAL(maker.run_once(), 0u);
+        RTF_ASSERT(!maker.has_open("cam-a"));
+        // Still the broken file until the last try.
+        RTF_ASSERT_EQUAL(r_fs::file_exists(path), tries < r_thumb_maker::OPEN_FAILURES_MAX);
+        r.pass(r_thumb_maker::RETRY_AFTER_MS);
+    }
+    // Made again at its starting size, and written to.
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(r_thumb_maker::STARTER_DAYS));
+    RTF_ASSERT(maker.has_open("cam-a"));
+    RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
 }
 
 void test_r_thumb_maker::test_it_starts_and_stops()
@@ -251,6 +561,103 @@ void test_r_thumb_maker::test_it_starts_and_stops()
     maker.start();   // a second start is the same thread
     maker.stop();
     maker.stop();
-    // Stopped: nothing runs on its own, and a look by hand still works.
+    // Stopped: nothing runs on its own, and a look by hand still works; so does a release.
     RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    maker.release("cam-a");
+    RTF_ASSERT(!maker.has_open("cam-a"));
+}
+
+namespace
+{
+// A recording whose video runs from first_ms to last_ms (a key frame at each end).
+void make_recording(const string& rec, int64_t first_ms, int64_t last_ms)
+{
+    r_storage_file::allocate(rec, 65536, 40);
+    r_storage_file sf(rec);
+    r_nullable<string> vp;
+    vp.set_value(string(""));
+    auto wc = sf.create_write_context("h264", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
+    const vector<uint8_t> frame(64, 0x41);
+    sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), true, first_ms, 0);
+    sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), true, last_ms, last_ms - first_ms);
+}
+
+// A strip beside it with n pictures, 20 s apart from first_ms.
+void make_strip(const string& rec, int64_t first_ms, int n)
+{
+    const auto path = thumb_file_path(rec);
+    r_thumb_storage_file::allocate(path, 64);
+    r_thumb_storage_file f(path);
+    const vector<uint8_t> jpeg(2000, 0x7e);
+    for(int i = 0; i < n; ++i)
+        f.write(first_ms + (int64_t)i * 20000, jpeg.data(), jpeg.size());
+}
+}
+
+// What /thumbnails answers from: never a picture from before the recording's oldest frame, where the camera's strip
+// begins, and whether the span holds more than one answer does.
+void test_r_thumb_maker::test_the_query_clips_to_the_recording_and_says_where_the_strip_begins()
+{
+    const int64_t now = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t base = now - 5 * 3600000LL;
+    const auto at = [](int64_t ms) { return r_time_utils::epoch_millis_to_tp(ms); };
+
+    // cam-a: the strip still holds five pictures from before what is left of the recording.
+    make_recording(QUERY_RECS[0], base, base + 600000);
+    make_strip(QUERY_RECS[0], base - 100000, 20);
+    // cam-b: the recording is older than its strip (video from before strips were kept), and the strip is long.
+    make_recording(QUERY_RECS[1], base, base + 4 * 3600000LL);
+    make_strip(QUERY_RECS[1], base + 200000, 700);
+    // cam-c: no strip at all.
+    make_recording(QUERY_RECS[2], base, base + 600000);
+
+    r_fs::mkdir(QUERY_TOP);
+    r_disco::r_devices devices(QUERY_TOP);
+    devices.start();
+    const char* ids[] = {"cam-a", "cam-b", "cam-c"};
+    for(int i = 0; i < 3; ++i)
+    {
+        r_disco::r_camera cam;
+        cam.id = ids[i];
+        cam.state = "assigned";
+        cam.record_file_path.set_value(QUERY_RECS[i]);
+        devices.save_camera(cam);
+    }
+
+    // cam-a: only the pictures of video that is still there, and the strip is said to begin with the recording.
+    auto a = query_get_thumbnails(QUERY_TOP, devices, "cam-a", at(base - 3600000), at(now), 0);
+    RTF_ASSERT_EQUAL(a.pictures.size(), 15u);
+    RTF_ASSERT_EQUAL(a.pictures.front().ts_ms, base);
+    RTF_ASSERT_EQUAL(a.strip_from_ms, base);
+    RTF_ASSERT(!a.more);
+    // A span of its own inside that.
+    auto part = query_get_thumbnails(QUERY_TOP, devices, "cam-a", at(base + 40000), at(base + 100000), 0);
+    RTF_ASSERT_EQUAL(part.pictures.size(), 4u);
+    RTF_ASSERT_EQUAL(part.strip_from_ms, base);
+
+    // cam-b: the strip begins after the recording does. A span before that is empty, and strip_from says why.
+    auto early = query_get_thumbnails(QUERY_TOP, devices, "cam-b", at(base), at(base + 100000), 0);
+    RTF_ASSERT(early.pictures.empty());
+    RTF_ASSERT_EQUAL(early.strip_from_ms, base + 200000);
+    // The whole span holds more than one answer: its oldest 600, and that there are more.
+    auto b = query_get_thumbnails(QUERY_TOP, devices, "cam-b", at(base), at(now), 0);
+    RTF_ASSERT_EQUAL(b.pictures.size(), (size_t)THUMB_READ_MAX);
+    RTF_ASSERT_EQUAL(b.pictures.front().ts_ms, base + 200000);
+    RTF_ASSERT(b.more);
+    // Exactly what fits is not "more"; nor is a thinned read that fits.
+    auto fits = query_get_thumbnails(QUERY_TOP, devices, "cam-b", at(base), at(base + 200000 + 599 * 20000), 0);
+    RTF_ASSERT_EQUAL(fits.pictures.size(), (size_t)THUMB_READ_MAX);
+    RTF_ASSERT(!fits.more);
+    auto thinned = query_get_thumbnails(QUERY_TOP, devices, "cam-b", at(base), at(now), 60000);
+    RTF_ASSERT_EQUAL(thinned.pictures.size(), 234u);
+    RTF_ASSERT(!thinned.more);
+
+    // cam-c: no strip. Nothing, and 0 for where it begins.
+    auto c = query_get_thumbnails(QUERY_TOP, devices, "cam-c", at(base), at(now), 0);
+    RTF_ASSERT(c.pictures.empty());
+    RTF_ASSERT_EQUAL(c.strip_from_ms, (int64_t)0);
+    RTF_ASSERT(!c.more);
+
+    RTF_ASSERT_THROWS(query_get_thumbnails(QUERY_TOP, devices, "cam-nope", at(base), at(now), 0), r_not_found_exception);
+    devices.stop();
 }

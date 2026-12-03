@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,6 +27,15 @@ struct r_thumb_camera
     std::string record_file_path;
 };
 
+// A camera's recording as a strip is sized from it: its file's size, and the times of its oldest and newest frames
+// (ms; 0 while it has none).
+struct r_thumb_recording
+{
+    uint64_t file_bytes {0};
+    int64_t oldest_ms {0};
+    int64_t newest_ms {0};
+};
+
 // What the maker asks of the recorder.
 struct r_thumb_maker_deps
 {
@@ -35,8 +45,10 @@ struct r_thumb_maker_deps
     std::function<r_utils::r_nullable<r_live_key_frame>(const std::string& camera_id)> key_frame;
     // That key frame as a small JPEG (one frame decoded, in software); empty when it can't be made.
     std::function<std::vector<uint8_t>(const r_live_key_frame&)> jpeg;
-    // How many days of video the camera's recording holds (its file's size over its bitrate); 0 while that isn't known.
-    std::function<double(const std::string& camera_id)> retention_days;
+    // A camera's recording file and the span of video in it. Not cheap (the file's index is read): asked now and then.
+    std::function<r_thumb_recording(const std::string& camera_id)> recording;
+    // The bytes a second the camera's stream is bringing now, measured over a few seconds; 0 while that isn't known.
+    std::function<int64_t(const std::string& camera_id)> bitrate;
     // The disk a path is on: its size and its free space, in bytes.
     std::function<void(const std::string& path, uint64_t& size, uint64_t& free)> disk;
     // Now, in ms. Any clock that only goes forward.
@@ -48,10 +60,28 @@ struct r_thumb_maker_deps
 // the streams' own: a picture is one frame's decode, and the streams never wait for it. A camera whose strip can't be
 // written (a full disk) is left alone for a while and tried again; it never stops the others.
 //
-// A camera with no strip yet (a new camera, or a recorder just upgraded) gets one sized to its recording's days
-// (r_storage::thumb_blocks_for_days), allocated whole, and only when the disk keeps a margin free after it: the larger
-// of MARGIN_MIN_BYTES and MARGIN_SHARE of the disk. With less room the camera has no strip (its thumbnails are read
-// from the recording as before), one line says so, and it is looked at again after RECHECK_MS.
+// A camera with no strip (a new camera, or a recorder just upgraded) gets one at once, allocated whole, and only when
+// the disk keeps a margin free after it: the larger of MARGIN_MIN_BYTES and MARGIN_SHARE of the disk. With less room
+// the camera has no strip (its thumbnails are read from the recording as before), one line says so, and it is looked at
+// again after RECHECK_MS.
+//
+// How big a strip is:
+//  - It starts at STARTER_DAYS of pictures, whatever the camera: nothing is known of its recording yet, and a stream's
+//    first seconds (which begin with a key frame) say nothing true of its bitrate.
+//  - A recording that has filled (it is writing over its oldest video: its oldest frame moves on between two looks)
+//    holds exactly the span from its oldest frame to its newest. Its strip is for that span. This is every camera of
+//    a recorder that has run for a while, a just-upgraded one included, within minutes, and no bitrate is needed.
+//  - A recording that hasn't filled yet (a new camera) is sized from the file's size over the camera's mean bitrate,
+//    the maker's own mean over at least SAMPLE_MS of recording. A quiet ten minutes would still read low, so this
+//    estimate is never more than ESTIMATE_MAX_DAYS (and never less than the span the recording already holds). Only a
+//    strip still at its starting size is sized this way: once sized, an estimate never moves it again.
+//  - When such a recording later fills, its real span is known, and a strip more than RESIZE_FACTOR off it is put right.
+//  A strip is only made again when it is more than RESIZE_FACTOR off, either way, and when the disk has the room (the
+//  old strip's room counted). The newest CARRY_MAX pictures go over into the new one; older ones are lost, and the
+//  timeline reads those from the recording. After one, the size is left alone for RECHECK_MS.
+//
+// A camera's strip is closed the moment the recorder says so (release): whatever stops a camera's stream may delete or
+// move its files next, and an open file can't be deleted on Windows.
 class r_thumb_maker final
 {
 public:
@@ -65,8 +95,34 @@ public:
     // A camera that got no strip for want of room is looked at again after this long.
     static constexpr int64_t RECHECK_MS = 24LL * 60 * 60 * 1000;
 
+    // The camera's bitrate is sampled this often, and a mean of at least this long sizes a strip.
+    static constexpr int64_t SAMPLE_EVERY_MS = 10 * 1000;
+    static constexpr int64_t SAMPLE_MS = 10 * 60 * 1000;
+    static constexpr int64_t SAMPLES_MIN = 30;
+    // The recording is looked at this often for the first WATCH_CLOSELY_MS a camera is known, and this often after.
+    static constexpr int64_t WATCH_MS = 60 * 1000;
+    static constexpr int64_t WATCH_CLOSELY_MS = 2 * SAMPLE_MS;
+    static constexpr int64_t SETTLED_WATCH_MS = 60 * 60 * 1000;
+    // A new strip is for this many days of pictures, until its camera's recording says more.
+    static constexpr double STARTER_DAYS = 1.0;
+    // When a strip is made again, this many of its newest pictures go over into the new one.
+    static constexpr size_t CARRY_MAX = 600;
+    // A strip sized from an estimate (a recording that hasn't filled) is for at most this many days.
+    static constexpr double ESTIMATE_MAX_DAYS = 30.0;
+    // A strip this many times bigger or smaller than its filled recording's span is made again.
+    static constexpr double RESIZE_FACTOR = 1.5;
+    // A strip file that can't be opened this many times running is deleted and made again.
+    static constexpr int OPEN_FAILURES_MAX = 3;
+
     // The room a disk of `disk_size` bytes must have free for a strip of `strip_bytes` to be made on it.
     R_API static uint64_t room_needed(uint64_t strip_bytes, uint64_t disk_size);
+
+    // The days a camera's strip should be for, or 0 while that can't be said yet (see the rule above). `span_days`: the
+    // recording's oldest frame to its newest. `mean_bps` over `sampled_ms` and `samples`: the maker's own measure.
+    R_API static double strip_days(bool filled, double span_days, uint64_t file_bytes, double mean_bps, int64_t sampled_ms, int64_t samples);
+
+    // Whether a strip of `strip_blocks` is the wrong size for a filled recording that holds `span_days`.
+    R_API static bool wrong_size(uint32_t strip_blocks, double span_days);
 
     R_API explicit r_thumb_maker(r_thumb_maker_deps deps);
     R_API ~r_thumb_maker() noexcept;
@@ -81,6 +137,15 @@ public:
     // tick; public for the tests.
     R_API size_t run_once();
 
+    // The camera's strip is closed now, before this returns, and everything known of the camera is dropped: its stream
+    // has stopped (suspended, removed, changed), and its files may be deleted, moved or made again next. The pass under
+    // way leaves the camera alone; a camera still recording, or recording again, is picked up afresh at the next pass.
+    // Any thread. Not to be called holding a lock the maker's deps take.
+    R_API void release(const std::string& camera_id);
+
+    // Whether the camera's strip is open here (for the tests).
+    R_API bool has_open(const std::string& camera_id);
+
 private:
     struct camera_state
     {
@@ -88,12 +153,35 @@ private:
         std::string thumb_path;
         int64_t last_try_ms {-1};     // when a picture was last due and looked at
         int64_t retry_at_ms {0};      // after a failure: not before this
+        int open_failures {0};        // times running the file couldn't be opened
+        // The recording, as last looked at.
+        int64_t watch_at_ms {0};      // the next look
+        int64_t first_oldest_ms {0};  // its oldest frame at the first look
+        bool filled {false};          // the oldest frame has moved on since: it writes over itself
+        double span_days {0.0};
+        uint64_t file_bytes {0};
+        // The stream's bitrate, sampled.
+        int64_t sample_at_ms {0};
+        int64_t sample_first_ms {-1};
+        double bps_sum {0.0};
+        int64_t samples {0};
+        // The strip's size is looked at again (made again if wrong) not before this.
+        int64_t resize_at_ms {0};
+        int64_t since_ms {-1};        // when the camera was first seen
     };
 
     void _loop();
+    void _watch(camera_state& st, const std::string& camera_id, int64_t now);
+    // Makes the camera's strip at its starting size if the disk has the room. True when the file is there after.
+    bool _make(camera_state& st, const std::string& camera_id, int64_t now);
+    void _resize(camera_state& st, const std::string& camera_id, int64_t now);
 
     r_thumb_maker_deps _deps;
+    // _cameras and _let_go, and every strip file: held for one camera's work at a time, so release waits for no more.
+    std::mutex _state_lock;
     std::map<std::string, camera_state> _cameras;
+    // Cameras released since the pass under way took its list: it leaves them alone.
+    std::set<std::string> _let_go;
     std::thread _thread;
     std::mutex _lock;
     std::condition_variable _cv;

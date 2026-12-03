@@ -92,6 +92,12 @@ private:
 R_API std::vector<r_thumbnail> read_thumbnails(const std::string& thumb_path, int64_t start_ms, int64_t end_ms,
                                                int64_t every_ms = 0, size_t max_count = THUMB_READ_MAX);
 
+// How many blocks an existing strip file has (from its size); 0 for no file.
+R_API uint32_t thumb_blocks_of_file(const std::string& thumb_path);
+
+// Deletes a strip's files (it must not be open here). Returns false when one of them couldn't be deleted.
+R_API bool thumb_remove_files(const std::string& thumb_path);
+
 // The time of the oldest picture the strip holds (ms), or 0 for no strip or an empty one. A recording has video from
 // before its strip was first kept: a reader asks the strip from here on, and the recording itself before it.
 R_API int64_t thumb_oldest_ts(const std::string& thumb_path);

@@ -48,6 +48,34 @@ uint64_t r_storage::thumb_file_bytes(uint32_t blocks)
     return 65536ULL + (uint64_t)blocks * THUMB_BLOCK_SIZE;
 }
 
+uint32_t r_storage::thumb_blocks_of_file(const string& thumb_path)
+{
+    if(!r_fs::file_exists(thumb_path))
+        return 0;
+    const uint64_t size = r_fs::file_size(thumb_path);
+    return size > 65536ULL ? (uint32_t)((size - 65536ULL) / THUMB_BLOCK_SIZE) : 0;
+}
+
+bool r_storage::thumb_remove_files(const string& thumb_path)
+{
+    bool all = true;
+    for(const auto& f : thumb_file_siblings(thumb_path))
+    {
+        try
+        {
+            if(r_fs::file_exists(f))
+                r_fs::remove_file(f);
+        }
+        catch(const exception&)
+        {
+            all = false;
+        }
+        if(r_fs::file_exists(f))
+            all = false;
+    }
+    return all;
+}
+
 void r_thumb_storage_file::allocate(const string& thumb_path, uint32_t blocks)
 {
     if(r_fs::file_exists(thumb_path))

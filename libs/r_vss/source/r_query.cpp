@@ -839,7 +839,13 @@ r_vss::thumbnails r_vss::query_get_thumbnails(const string& top_dir, r_devices& 
         return out;
     }
 
-    out.pictures = read_thumbnails(thumb_path, start_ms, end_ms, every_ms < 0 ? 0 : every_ms);
+    // One more than an answer holds, to know whether the span has more.
+    out.pictures = read_thumbnails(thumb_path, start_ms, end_ms, every_ms < 0 ? 0 : every_ms, THUMB_READ_MAX + 1);
+    if(out.pictures.size() > THUMB_READ_MAX)
+    {
+        out.pictures.resize(THUMB_READ_MAX);
+        out.more = true;
+    }
     return out;
 }
 

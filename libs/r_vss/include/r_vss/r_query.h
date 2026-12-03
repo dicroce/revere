@@ -127,10 +127,13 @@ R_API std::vector<r_storage::r_metadata_entry> query_get_analytics(const std::st
 // frame. `strip_from_ms` is where the strip's pictures begin (the later of the strip's oldest picture and the
 // recording's oldest frame), or 0 for a camera with no strip: a recording has video from before its strip was kept,
 // and an empty answer for a time before this means "no strip then", not "nothing recorded".
+// `more`: the span holds more pictures than one answer's THUMB_READ_MAX; these are its oldest, and the rest are asked
+// for from after the last of these (or with a wider every_ms).
 struct thumbnails
 {
     std::vector<r_storage::r_thumbnail> pictures;
     int64_t strip_from_ms {0};
+    bool more {false};
 };
 R_API thumbnails query_get_thumbnails(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, int64_t every_ms);
 

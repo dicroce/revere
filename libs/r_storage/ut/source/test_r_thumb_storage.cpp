@@ -283,3 +283,26 @@ void test_r_thumb_storage::test_several_pictures_pack_into_one_body_and_back()
     RTF_ASSERT_EQUAL(unpack_thumbnails(body.data(), body.size() - 1).size(), 2u);
     RTF_ASSERT_EQUAL(unpack_thumbnails(body.data(), 12 + 100 + 5).size(), 1u);
 }
+
+// A strip's size is read back from its file (to see whether it is still the right one), and its files are deleted as
+// one: the strip, its catalog and the catalog's journals.
+void test_r_thumb_storage::test_a_strips_blocks_are_read_back_and_its_files_removed()
+{
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), 0u);
+    RTF_ASSERT(thumb_remove_files(STRIP));   // nothing there: nothing to do
+    r_thumb_storage_file::allocate(STRIP, thumb_blocks_for_days(2.0));
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), thumb_blocks_for_days(2.0));
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), 85u);   // 2 days x 4320 pictures x 10 KB, in 1 MiB blocks
+    {
+        r_thumb_storage_file f(STRIP);
+        _fill(f, 3);
+    }
+    size_t there = 0;
+    for(const auto& f : thumb_file_siblings(STRIP))
+        there += r_fs::file_exists(f) ? 1 : 0;
+    RTF_ASSERT(there >= 2u);
+    RTF_ASSERT(thumb_remove_files(STRIP));
+    for(const auto& f : thumb_file_siblings(STRIP))
+        RTF_ASSERT(!r_fs::file_exists(f));
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), 0u);
+}
