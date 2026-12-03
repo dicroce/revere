@@ -22,8 +22,8 @@ SUITES: list[dict] = [
         "description": "Starts six fake ONVIF cameras and proves that streams, discovery and every fault control work. No recorder. About 90 seconds.",
         "params": [
         {"name": "real_clips", "label": "Use real clips (detections)", "type": "bool", "default": False,
-         "help": "Some fake cameras play recorded footage kept on this machine (not in the repository), and the check also confirms the recorder reports what is in it. "
-                 "Skipped, with a note, when no clips are installed."}],
+         "help": "One fake camera plays recorded footage kept on this machine (not in the repository) instead of the synthetic picture, and its streams are checked as usual. "
+                 "This check has no recorder, so nothing is detected here; the Recording check confirms the detections. Left alone, with a note, when no clips are installed."}],
     },
     {
         "name": "discovery",

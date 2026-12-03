@@ -52,8 +52,8 @@ def load(folder: pathlib.Path | None = None) -> tuple[list[Clip], str]:
             seconds = float(entry.get("seconds", 0))
         except (KeyError, TypeError, ValueError):
             continue
-        if path.parent != folder:  # a name inside the folder, not a path out of it
-            continue
+        if path.parent != folder or '"' in path.name:
+            continue  # a name inside the folder, not a path out of it; a quote would end the pipeline's quoted file name
         if not path.is_file():
             missing.append(path.name)
         elif classes:

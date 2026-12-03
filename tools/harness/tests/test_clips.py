@@ -1,4 +1,7 @@
 import json
+import types
+
+import pytest
 
 from revere_harness import clips
 from revere_harness.camera import CameraSpec
@@ -21,9 +24,10 @@ def test_clips_come_from_the_manifest_and_a_missing_file_is_left_out(tmp_path):
         {"file": "01.mp4", "expected_classes": ["person", "car"], "seconds": 30},
         {"file": "gone.mp4", "expected_classes": ["cat"]},
         {"file": "../escape.mp4", "expected_classes": ["cat"]},
-    ])
+        {"file": 'say "hi".mp4', "expected_classes": ["cat"]},
+    ], files=("01.mp4", 'say "hi".mp4'))
     found, why = clips.load(folder)
-    assert why == "" and [c.path.name for c in found] == ["01.mp4"]
+    assert why == "" and [c.path.name for c in found] == ["01.mp4"]   # no gone file, no way out of the folder, no quote in the name
     assert found[0].expected_classes == ("person", "car") and found[0].seconds == 30
 
 
@@ -77,3 +81,57 @@ def test_a_bare_list_manifest_is_accepted_too(tmp_path):
     (tmp_path / "manifest.json").write_text(json.dumps([{"file": "01.mp4", "expected_classes": ["cat"], "seconds": 39.1}]))
     found, why = clips.load(tmp_path)
     assert why == "" and found[0].expected_classes == ("cat",)
+
+
+def test_the_substream_plays_the_clip_too():
+    # A recorder may move motion detection to the substream, so it must not keep the synthetic picture.
+    import pathlib
+    main = (pathlib.Path(clips.__file__).parent / "fakecam" / "__main__.py").read_text()
+    assert "clip=clip," in main and 'clip if p["token"] == "main"' not in main
+
+
+def test_a_clip_that_loops_keeps_the_running_time_rising(tmp_path):
+    gi = pytest.importorskip("gi")
+    gi.require_version("Gst", "1.0")
+    from gi.repository import GLib, Gst
+    Gst.init(None)
+    from revere_harness.fakecam import rtsp
+    needed = ("openh264enc", "mp4mux", "decodebin", "rtph264pay", "input-selector")
+    if any(Gst.ElementFactory.find(n) is None for n in needed):
+        pytest.skip("GStreamer lacks " + ", ".join(n for n in needed if Gst.ElementFactory.find(n) is None))
+    clip = tmp_path / "tiny.mp4"
+    maker = Gst.parse_launch(f"videotestsrc num-buffers=15 ! video/x-raw,width=320,height=180,framerate=10/1 ! openh264enc "
+                             f"! h264parse ! mp4mux ! filesink location={clip}")
+    maker.set_state(Gst.State.PLAYING)
+    maker.get_bus().timed_pop_filtered(10 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+    maker.set_state(Gst.State.NULL)
+
+    launch = rtsp.launch_string("h264", "none", 320, 180, 10, 300, "clip", clip=str(clip))
+    pipe = Gst.parse_launch(launch.strip()[1:-1] + " pay0. ! fakesink sync=false")
+    selector = pipe.get_by_name(rtsp.SELECTOR)
+    selector.set_property("active-pad", selector.get_static_pad("sink_4"))
+    seen, segment = [], {}
+
+    def on_event(pad, info):
+        if info.get_event().type == Gst.EventType.SEGMENT:
+            segment["s"] = info.get_event().parse_segment().copy()
+        return Gst.PadProbeReturn.OK
+
+    def on_buffer(pad, info):
+        buf = info.get_buffer()
+        if "s" in segment and buf.pts != Gst.CLOCK_TIME_NONE:
+            seen.append(segment["s"].to_running_time(Gst.Format.TIME, buf.pts) / Gst.SECOND)
+        return Gst.PadProbeReturn.OK
+
+    pay = pipe.get_by_name("pay0").get_static_pad("src")
+    pay.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, on_event)
+    pay.add_probe(Gst.PadProbeType.BUFFER, on_buffer)
+    server = rtsp.RtspServer.__new__(rtsp.RtspServer)
+    server._loop_clip(types.SimpleNamespace(get_element=lambda: pipe))
+    loop = GLib.MainLoop()
+    pipe.set_state(Gst.State.PLAYING)
+    GLib.timeout_add_seconds(6, loop.quit)   # a clip of 1.5 s plays about four times
+    loop.run()
+    pipe.set_state(Gst.State.NULL)
+    assert len(seen) > 6 and max(seen) > 3.0           # it went round more than once
+    assert all(b >= a for a, b in zip(seen, seen[1:]))  # and the time never stepped back
