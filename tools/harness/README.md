@@ -112,7 +112,7 @@ The stress suite runs one scenario per run, chosen with the `scenario` parameter
 | :--- | :--- |
 | `many_cameras` | Records from N cameras for the given minutes and checks every camera every 15 seconds |
 | `soak` | Is the same as many_cameras, meant for long durations |
-| `reconnect_storm` | Unplugs every camera for 30 seconds and plugs them back, again and again, and checks all recover and each shows one gap per cycle |
+| `reconnect_storm` | Unplugs every camera for 30 seconds and plugs them back, then lets them stream for 65 seconds (so the recorder does not treat them as flapping and slow its retries), again and again, and checks all recover and each shows one gap per cycle |
 | `add_remove` | Adds and removes every camera in a loop and checks none is left assigned |
 | `api_hammer` | Runs parallel clients sending a mix of valid requests, bad requests and a wrong token, and checks the answers and that recording continues |
 | `disk_full` | Puts the recorder's data on a 96 MB tmpfs and adds cameras until one is refused, then checks the refusal is clean and the cameras that fit keep recording |

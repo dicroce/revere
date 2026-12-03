@@ -365,3 +365,23 @@ def test_a_run_without_quiet_moments_is_judged_on_its_second_half(monkeypatch):
     rig, calls, skipped = _finishing_rig([], monkeypatch)
     rig.finish()
     assert calls == [("second half", None)] and "150 s" in skipped[0]
+
+
+def test_every_storm_cycle_streams_past_the_recorders_short_session_mark(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from revere_harness.suites import stress
+
+    sleeps, events = [], []
+    monkeypatch.setattr(stress.time, "sleep", lambda s: sleeps.append(s))
+    cam = SimpleNamespace(unplug=lambda: events.append("unplug"), plug=lambda: events.append("plug"))
+    ctx = SimpleNamespace(reporter=SimpleNamespace(note=lambda t: None, metric=lambda *a, **k: None),
+                          sampler=SimpleNamespace(elapsed=lambda: 0.0))
+    run = SimpleNamespace(step=lambda n: nullcontext(), check=lambda ok, msg: None)
+    rig = stress._Rig(run, ctx)
+    rig.need_recording = lambda: None
+    rig.cams, rig.ids = [cam], {}
+    rig.wait_recording = lambda names, timeout: ([], 3.0)
+    rig.api = SimpleNamespace(contents=lambda *a, **k: [])
+    stress._reconnect_storm(rig, 0.05)
+    assert sleeps[:2] == [stress.STORM_DOWN, stress.STORM_STREAM] and stress.STORM_STREAM >= 65.0
