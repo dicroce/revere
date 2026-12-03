@@ -28,6 +28,12 @@ RECOVERY_TIMEOUT = 120.0
 # sessions are shorter than its 60 s long-session mark (2, 4, 8 ... up to 60 s), so a storm that dropped sooner would measure
 # that wait growing instead of how fast cameras reconnect.
 STORM_STREAM = 65.0
+# What a picture at a recorded time may take: the app gives up at 6 s (lantern STILL_WAIT_MS), the cloud plugin asks the
+# recorder for at least 10 s whatever it passes (query.cpp SNAPSHOT_FLOOR_MS) and answers nothing after that, and this
+# run gives up on a request at 20 s.
+APP_WAIT_S = 6.0
+PLUGIN_FLOOR_S = 10.0
+REQUEST_CAP_S = 20.0
 DISK_MB = 96
 ADD_WORKERS = 4          # cameras added at once; the recorder measures this many in parallel
 SLOW_ADD_SECONDS = 10.0  # a camera taking longer than this to add (counting one worker's share) is worth saying so
@@ -565,10 +571,11 @@ def _still_phase(rig: _Rig, in_flight: int, seconds: float, window: tuple, h265:
             # A time on the timeline's step inside what was recorded (the newest few seconds are still being written).
             span = max(1, int((end_dt - start_dt).total_seconds()) - 10)
             at = start_dt + timedelta(seconds=5 + rng.randrange(0, span))
-            query = {"camera_id": rig.ids[name], "start_time": _iso(at), "width": 640, "height": 360}
+            # As the plugin asks: a width and no height.
+            query = {"camera_id": rig.ids[name], "start_time": _iso(at), "width": 640, "height": 0}
             began_at = time.monotonic()
             try:
-                status, body = api.request("GET", "/jpg", query=query, timeout=20.0)
+                status, body = api.request("GET", "/jpg", query=query, timeout=REQUEST_CAP_S)
                 outcome = "ok" if status == 200 and body[:2] == b"\xff\xd8" else "none"
             except ApiError:
                 outcome = "none"
@@ -616,6 +623,7 @@ def _still_phase(rig: _Rig, in_flight: int, seconds: float, window: tuple, h265:
         "in_flight": in_flight, "seconds": round(time.monotonic() - started, 1),
         "ok": len(ok), "none": sum(1 for *_, o in samples if o == "none"), "errors": sum(1 for *_, o in samples if o == "error"),
         "per_second": round(len(ok) / max(seconds, 1), 1),
+        "over_app_wait": sum(1 for t in ok if t > APP_WAIT_S), "over_plugin_floor": sum(1 for t in ok if t > PLUGIN_FLOOR_S),
         "p50_ms": round(_percentile(ok, 0.5) * 1000), "p95_ms": round(_percentile(ok, 0.95) * 1000),
         "max_ms": round(max(ok, default=0) * 1000),
         "h265_p50_ms": round(_percentile(on_h265, 0.5) * 1000), "h265_p95_ms": round(_percentile(on_h265, 0.95) * 1000),
@@ -625,11 +633,11 @@ def _still_phase(rig: _Rig, in_flight: int, seconds: float, window: tuple, h265:
 
 
 def _still_table(results: list[dict], codecs: str) -> str:
-    head = ("| in flight | pictures/s | p50 ms | p95 ms | max ms | H.265 p50/p95 ms | none | errors | "
+    head = ("| in flight | pictures/s | p50 ms | p95 ms | max ms | H.265 p50/p95 ms | over 6 s (app gives up) | over 10 s (plugin fails) | none | no answer in 20 s | "
             "ingest lag max ms | lagging looks | gaps | recorder CPU mean/max % |\n"
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     rows = [f"| {r['in_flight'] or 'none (baseline)'} | {r['per_second']} | {r['p50_ms']} | {r['p95_ms']} | {r['max_ms']} | "
-            f"{r['h265_p50_ms']}/{r['h265_p95_ms']} | {r['none']} | {r['errors']} | {r['ingest_lag_max_ms']} | "
+            f"{r['h265_p50_ms']}/{r['h265_p95_ms']} | {r['over_app_wait']} | {r['over_plugin_floor']} | {r['none']} | {r['errors']} | {r['ingest_lag_max_ms']} | "
             f"{r['lagging_looks']}/{r['looks']} | {r['gaps']} | {r['cpu_mean']}/{r['cpu_max']} |" for r in results]
     return f"Cameras: {codecs}\n\n" + head + "\n" + "\n".join(rows)
 
