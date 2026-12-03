@@ -152,6 +152,29 @@ void r_devices::save_camera(const r_camera& camera)
     }
 }
 
+map<string, r_camera_talk> r_devices::get_talk_capabilities()
+{
+    r_devices_cmd cmd;
+    cmd.type = GET_TALK_CAPABILITIES;
+    return _db_work_q.post(cmd).get().talk;
+}
+
+void r_devices::set_talk_capability(const string& camera_id, const r_camera_talk& talk)
+{
+    try
+    {
+        r_devices_cmd cmd;
+        cmd.type = SET_TALK_CAPABILITY;
+        cmd.id = camera_id;
+        cmd.talk = talk;
+        _db_work_q.post(cmd).wait();
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
+    }
+}
+
 void r_devices::remove_camera(const r_camera& camera)
 {
     try
@@ -436,6 +459,16 @@ void r_devices::_entry_point()
                     auto conn = _open_db(_top_dir);
                     cmd.second.set_value(_get_credentials(conn, cmd.first.id));
                 }
+                else if(cmd.first.type == GET_TALK_CAPABILITIES)
+                {
+                    auto conn = _open_db(_top_dir);
+                    cmd.second.set_value(_get_talk_capabilities(conn));
+                }
+                else if(cmd.first.type == SET_TALK_CAPABILITY)
+                {
+                    auto conn = _open_db(_top_dir);
+                    cmd.second.set_value(_set_talk_capability(conn, cmd.first.id, cmd.first.talk));
+                }
                 else R_THROW(("Unknown work q command."));
             }
             catch(...)
@@ -616,6 +649,18 @@ void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
     // either set. Adding only what's missing makes each step safe to repeat, and
     // the version only ever moves forward.
     auto current_version = _get_db_version(conn);
+
+    // Each camera's talk capability, found when it was paired (r_camera_talk). Its own table, not columns of cameras:
+    // a camera is saved whole (REPLACE), by whoever holds a copy, and a copy read before the capability was found
+    // would wipe it.
+    conn.exec("CREATE TABLE IF NOT EXISTS camera_talk ("
+                  "camera_id TEXT PRIMARY KEY NOT NULL, "
+                  "can_talk INTEGER NOT NULL, "
+                  "probe_key TEXT NOT NULL, "
+                  "codec TEXT, "
+                  "rate INTEGER, "
+                  "found_time INTEGER"
+              ");");
 
     r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
         auto existing = _camera_columns(conn);
@@ -1098,8 +1143,55 @@ r_devices_cmd_result r_devices::_remove_camera(const r_sqlite_conn& conn, const 
         auto stmt = conn.prepare("DELETE FROM cameras WHERE id=?;");
         stmt.bind(1, camera.id);
         stmt.exec_no_result();
+        auto talk = conn.prepare("DELETE FROM camera_talk WHERE camera_id=?;");
+        talk.bind(1, camera.id);
+        talk.exec_no_result();
     });
 
+    return r_devices_cmd_result();
+}
+
+r_devices_cmd_result r_devices::_get_talk_capabilities(const r_sqlite_conn& conn) const
+{
+    r_devices_cmd_result result;
+    for(auto& row : conn.exec("SELECT camera_id, can_talk, probe_key, codec, rate FROM camera_talk;"))
+    {
+        auto get = [&](const char* col) {
+            auto it = row.find(col);
+            return (it == row.end() || it->second.is_null()) ? string() : it->second.value();
+        };
+        r_camera_talk t;
+        t.can = s_to_int(get("can_talk"));
+        // Kept encrypted, as the cameras' credentials are: it's made of the camera's login. One that won't decrypt
+        // (another machine's key) is left out, so the camera is asked again.
+        try
+        {
+            t.probe_key = _decrypt_credential(get("probe_key"));
+        }
+        catch(const std::exception&)
+        {
+            continue;
+        }
+        t.codec = get("codec");
+        auto rate = get("rate");
+        t.rate = rate.empty() ? 0 : s_to_int(rate);
+        result.talk[get("camera_id")] = t;
+    }
+    return result;
+}
+
+r_devices_cmd_result r_devices::_set_talk_capability(const r_sqlite_conn& conn, const string& id, const r_camera_talk& talk) const
+{
+    r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
+        auto stmt = conn.prepare("REPLACE INTO camera_talk(camera_id, can_talk, probe_key, codec, rate, found_time) "
+                                 "VALUES(?, ?, ?, ?, ?, unixepoch());");
+        stmt.bind(1, id);
+        stmt.bind(2, talk.can);
+        stmt.bind(3, _encrypt_credential(talk.probe_key));
+        stmt.bind(4, talk.codec);
+        stmt.bind(5, talk.rate);
+        stmt.exec_no_result();
+    });
     return r_devices_cmd_result();
 }
 

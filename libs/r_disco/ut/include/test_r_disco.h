@@ -41,6 +41,7 @@ public:
       TEST(test_r_disco::test_substream_saved_and_loaded);
       TEST(test_r_disco::test_camera_kind);
       TEST(test_r_disco::test_camera_kind_saved_and_loaded);
+      TEST(test_r_disco::test_talk_capability_saved_and_loaded);
       TEST(test_r_disco::test_db_upgrade_existing_camera_has_no_kind);
       TEST(test_r_disco::test_press_source_saved_and_loaded);
       TEST(test_r_disco::test_db_upgrade_adds_press_source);
@@ -89,6 +90,7 @@ public:
     void test_substream_saved_and_loaded();
     void test_camera_kind();
     void test_camera_kind_saved_and_loaded();
+    void test_talk_capability_saved_and_loaded();
     void test_db_upgrade_existing_camera_has_no_kind();
     void test_press_source_saved_and_loaded();
     void test_db_upgrade_adds_press_source();

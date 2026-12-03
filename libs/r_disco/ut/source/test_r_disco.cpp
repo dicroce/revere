@@ -1435,6 +1435,56 @@ void test_r_disco::test_camera_kind_saved_and_loaded()
     devices.stop();
 }
 
+void test_r_disco::test_talk_capability_saved_and_loaded()
+{
+    {
+        r_devices devices("top_dir");
+        devices.start();
+        auto c = substream_camera(devices);
+        RTF_ASSERT(devices.get_talk_capabilities().empty());     // not asked yet
+
+        r_camera_talk t;
+        t.can = 1;
+        t.probe_key = "rtsp://10.0.0.5/stream1|admin|x|Reolink Video Doorbell PoE";
+        t.codec = "PCMU";
+        t.rate = 8000;
+        devices.set_talk_capability("cam-1", t);
+        r_camera_talk other;
+        other.can = 0;
+        other.probe_key = "k2";
+        devices.set_talk_capability("cam-2", other);
+
+        // Saving the camera whole (as the UI does, with a copy read before) keeps it.
+        devices.save_camera(c);
+        auto found = devices.get_talk_capabilities();
+        RTF_ASSERT(found.size() == 2);
+        RTF_ASSERT(found["cam-1"].can == 1 && found["cam-1"].codec == "PCMU" && found["cam-1"].rate == 8000);
+        RTF_ASSERT(found["cam-1"].probe_key == t.probe_key);
+        RTF_ASSERT(found["cam-2"].can == 0 && found["cam-2"].codec.empty());
+        devices.stop();
+
+        // The key is made of the login: cameras.db holds it only encrypted.
+        r_db::r_sqlite_conn raw(cameras_db_path(), false);
+        auto rows = raw.exec("SELECT probe_key FROM camera_talk WHERE camera_id='cam-1';");
+        RTF_ASSERT(rows.size() == 1);
+        auto stored = rows.front()["probe_key"].value();
+        RTF_ASSERT(!stored.empty() && stored != t.probe_key);
+        RTF_ASSERT(stored.find("admin") == string::npos);
+        RTF_ASSERT(stored.find("rtsp://") == string::npos);
+    }
+    {
+        // A restart reads it; a removed camera's goes with it.
+        r_devices devices("top_dir");
+        devices.start();
+        RTF_ASSERT(devices.get_talk_capabilities()["cam-1"].can == 1);
+        devices.remove_camera(devices.get_camera_by_id("cam-1").value());
+        auto found = devices.get_talk_capabilities();
+        RTF_ASSERT(found.count("cam-1") == 0);
+        RTF_ASSERT(found.count("cam-2") == 1);
+        devices.stop();
+    }
+}
+
 void test_r_disco::test_press_source_saved_and_loaded()
 {
     r_devices devices("top_dir");
