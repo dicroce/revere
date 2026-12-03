@@ -1,4 +1,5 @@
 
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_utils/r_file.h"
 #include <atomic>
 #include <cstdlib>
@@ -693,6 +694,22 @@ void _delete_camera_files(const r_disco::r_camera& camera)
             catch(const std::exception& e)
             {
                 R_LOG_ERROR("Failed to delete substream file %s: %s", ring_path.c_str(), e.what());
+            }
+        }
+
+        // Its thumbnail strip, with the strip's catalog and journals (r_storage/r_thumb_storage_file.h).
+        for(const auto& thumb_file : r_storage::thumb_file_siblings(r_storage::thumb_file_path(storage_path)))
+        {
+            if(!r_fs::file_exists(thumb_file))
+                continue;
+            try
+            {
+                r_fs::remove_file(thumb_file);
+                R_LOG_INFO("Deleted camera thumbnail file: %s", thumb_file.c_str());
+            }
+            catch(const std::exception& e)
+            {
+                R_LOG_ERROR("Failed to delete thumbnail file %s: %s", thumb_file.c_str(), e.what());
             }
         }
     }

@@ -217,3 +217,28 @@ void test_r_storage_ops::test_deleting_a_camera_takes_its_substream_ring()
     RTF_ASSERT(fs::exists(_from / "back_sub.nts"));
     RTF_ASSERT(fs::exists(_to / "front_sub.nts"));
 }
+
+// A camera's thumbnail strip (<name>.thumbs), its catalog and the catalog's journals go with its other files when they're
+// deleted, and only that camera's.
+void test_r_storage_ops::test_deleting_a_camera_takes_its_thumbnail_strip()
+{
+    auto touch = [](const fs::path& p) { std::ofstream(p.string(), std::ios::binary) << "x"; };
+    fs::create_directories(_from);
+    fs::create_directories(_to);
+    for(const char* name : {"front.nts", "front.thumbs", "front.thumbs.db", "front.thumbs.db-shm", "front.thumbs.db-wal",
+                            "back.nts", "back.thumbs", "back.thumbs.db"})
+        touch(_from / name);
+    touch(_to / "front.thumbs");
+
+    r_disco::r_camera camera;
+    camera.id = "front";
+    camera.record_file_path = (_from / "front.nts").string();
+
+    delete_camera_files(_root.string(), camera);
+
+    for(const char* name : {"front.nts", "front.thumbs", "front.thumbs.db", "front.thumbs.db-shm", "front.thumbs.db-wal"})
+        RTF_ASSERT(!fs::exists(_from / name));
+    for(const char* name : {"back.nts", "back.thumbs", "back.thumbs.db"})
+        RTF_ASSERT(fs::exists(_from / name));
+    RTF_ASSERT(fs::exists(_to / "front.thumbs"));
+}

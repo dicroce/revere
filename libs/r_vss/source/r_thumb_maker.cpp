@@ -1,5 +1,6 @@
 #include "r_vss/r_thumb_maker.h"
 #include "r_utils/r_logger.h"
+#include "r_utils/r_file.h"
 #include <chrono>
 #include <set>
 
@@ -107,6 +108,10 @@ size_t r_thumb_maker::run_once()
             auto kf = _deps.key_frame(cam.camera_id);
             if(kf.is_null() || kf.value().data.empty())
                 continue;
+            // Its files were deleted under it (the camera's recordings were cleared, or its retention changed): the open
+            // strip is one nobody can read any more. A new one.
+            if(st.file && !r_fs::file_exists(thumb_path))
+                st.file.reset();
             if(!st.file)
                 st.file = make_unique<r_thumb_storage_file>(thumb_path);
             // The same key frame as last time (a camera that sends one rarely, or one that stopped): nothing new to keep.

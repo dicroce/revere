@@ -195,6 +195,23 @@ void test_r_thumb_maker::test_a_camera_that_stops_recording_is_let_go()
     RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
 }
 
+// A camera's recordings are cleared (or its retention changed) while it goes on recording: the files are deleted and the
+// camera never leaves the list. The next picture goes into a new strip, not into the deleted one.
+void test_r_thumb_maker::test_a_strip_deleted_under_it_is_made_again()
+{
+    fake_recorder r;
+    r_thumb_maker maker(r.deps());
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    for(const auto& f : thumb_file_siblings(thumb_file_path(RECS[0])))
+        if(r_fs::file_exists(f))
+            r_fs::remove_file(f);
+    r.pass(20000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    RTF_ASSERT(r_fs::file_exists(thumb_file_path(RECS[0])));
+    RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
+    RTF_ASSERT_EQUAL(held(RECS[1]), 2u);
+}
+
 void test_r_thumb_maker::test_it_starts_and_stops()
 {
     fake_recorder r;

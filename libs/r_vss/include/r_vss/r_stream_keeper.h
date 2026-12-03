@@ -14,6 +14,7 @@
 #include "r_vss/r_camera_stats.h"
 #include "r_cameras/r_camera_events.h"
 #include "r_vss/r_detection_pass.h"
+#include "r_vss/r_thumb_maker.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_vss/r_tier_controller.h"
 #include "r_vss/r_tier_outputs.h"
@@ -676,6 +677,8 @@ private:
     // detection. Kept (stopped) after stop() so late transitions are harmless.
     mutable std::mutex _detection_pass_lock;
     std::unique_ptr<r_detection_pass> _detection_pass;
+    // Each recording camera's thumbnail strip, kept by one thread of its own (r_thumb_maker.h).
+    std::unique_ptr<r_thumb_maker> _thumb_maker;
     std::set<std::string> _no_detector_logged;     // tier-3 cameras already warned about, under _detection_pass_lock
 
     // Motion tiers (milestone 5).

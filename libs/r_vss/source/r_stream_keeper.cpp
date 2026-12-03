@@ -334,6 +334,51 @@ void r_stream_keeper::start()
     // Which doorbells can talk: asked in the background.
     _talk->start();
 
+    // Each recording camera's thumbnail strip: a small picture every 20 s from the newest key frame its stream
+    // delivered, so a timeline's pictures are read and not decoded (r_thumb_maker.h).
+    {
+        r_thumb_maker_deps deps;
+        deps.cameras = [this]() {
+            vector<string> ids;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                for(const auto& s : _streams)
+                    ids.push_back(s.first);
+            }
+            vector<r_thumb_camera> out;
+            for(const auto& id : ids)
+            {
+                auto camera = _devices.get_camera_by_id(id);
+                if(camera.is_null() || camera.value().record_file_path.is_null())
+                    continue;
+                out.push_back({id, storage_path(_top_dir, camera.value().record_file_path.value())});
+            }
+            return out;
+        };
+        deps.key_frame = [this](const string& camera_id) {
+            std::shared_ptr<r_recording_context> rc;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    rc = it->second;
+            }
+            return rc ? rc->latest_key_frame() : r_nullable<r_live_key_frame>();
+        };
+        deps.jpeg = [](const r_live_key_frame& kf) {
+            return encode_key_frame_jpg(kf.codec_name, kf.codec_parameters, kf.data, r_storage::THUMB_WIDTH, r_storage::THUMB_WIDTH);
+        };
+        deps.oldest_video_ms = [this](const string& camera_id) -> int64_t {
+            auto first = query_get_first_ts(_top_dir, _devices, camera_id);
+            return first.is_null() ? 0 : r_time_utils::tp_to_epoch_millis(first.value());
+        };
+        deps.now_ms = []() {
+            return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        _thumb_maker = make_unique<r_thumb_maker>(std::move(deps));
+        _thumb_maker->start();
+    }
+
     if(_meph.has_object_detector())
     {
         // Tier 3's parked cars, learnt before a restart.
@@ -454,6 +499,10 @@ bool r_stream_keeper::stop()
     R_LOG_INFO("System plugins stopped");
     // Talks no plugin can close any more, and the asking.
     _talk->stop();
+
+    // The thumbnail strips: its thread reads the streams' key frames, so before they go.
+    if(_thumb_maker)
+        _thumb_maker->stop();
 
     // Now stop the web server so no new HTTP requests are handled.
     R_LOG_INFO("Stopping web server...");

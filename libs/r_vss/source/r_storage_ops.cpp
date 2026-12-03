@@ -1,5 +1,6 @@
 
 #include "r_vss/r_storage_ops.h"
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_vss/r_substream_recorder.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_motion_engine.h"
@@ -79,6 +80,9 @@ void r_vss::delete_camera_files(const string& top_dir, const r_camera& camera)
         _remove_if_exists(nts);
         // The substream's ring beside it (r_substream_recorder.h).
         _remove_if_exists(substream_ring_path(nts));
+        // Its thumbnail strip, with the strip's catalog and journals (r_storage/r_thumb_storage_file.h).
+        for(const auto& f : r_storage::thumb_file_siblings(r_storage::thumb_file_path(nts)))
+            _remove_if_exists(f);
     }
 
     if(!camera.motion_detection_file_path.is_null())
@@ -108,6 +112,10 @@ static vector<pair<string, string>> _storage_file_pairs(const string& top_dir, c
         auto ring = substream_ring_path(p);
         if(r_fs::file_exists(ring))
             files.push_back({ring, std::filesystem::path(ring).filename().string()});
+        // Its thumbnail strip and what nanots keeps beside it, moved with it.
+        for(const auto& f : r_storage::thumb_file_siblings(r_storage::thumb_file_path(p)))
+            if(r_fs::file_exists(f))
+                files.push_back({f, std::filesystem::path(f).filename().string()});
     }
 
     if(!camera.motion_detection_file_path.is_null())

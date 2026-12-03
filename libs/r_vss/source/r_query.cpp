@@ -781,6 +781,36 @@ r_nullable<system_clock::time_point> r_vss::query_get_first_ts(const std::string
     return result;
 }
 
+vector<r_thumbnail> r_vss::query_get_thumbnails(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end, int64_t every_ms)
+{
+    auto maybe_camera = devices.get_camera_by_id(camera_id);
+    if(maybe_camera.is_null())
+        R_STHROW(r_not_found_exception, ("Unknown camera id: %s", camera_id.c_str()));
+
+    if(maybe_camera.value().record_file_path.is_null())
+        R_STHROW(r_not_found_exception, ("Camera has no recording file."));
+
+    auto record_path = _get_storage_path(maybe_camera.value().record_file_path.value(), top_dir);
+    auto start_ms = r_time_utils::tp_to_epoch_millis(start);
+    const auto end_ms = r_time_utils::tp_to_epoch_millis(end);
+
+    // Not from before the recording itself: that video is gone.
+    try
+    {
+        r_storage_file_reader sfr(record_path);
+        auto first_ts = sfr.first_ts();
+        if(!first_ts.is_null() && first_ts.value() > start_ms)
+            start_ms = first_ts.value();
+    }
+    catch(const exception&)
+    {
+        // No recording to read: no pictures of it either.
+        return {};
+    }
+
+    return read_thumbnails(thumb_file_path(record_path), start_ms, end_ms, every_ms < 0 ? 0 : every_ms);
+}
+
 vector<r_camera> r_vss::query_get_cameras(r_devices& devices)
 {
     return devices.get_all_cameras();

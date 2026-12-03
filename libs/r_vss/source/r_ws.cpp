@@ -163,6 +163,7 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/doorbell_mail_login", &r_ws::_post_doorbell_mail_login);
     route(METHOD_POST, "/doorbell_press_test", &r_ws::_post_doorbell_press_test);
     route(METHOD_GET, "/analytics", &r_ws::_get_analytics);
+    route(METHOD_GET, "/thumbnails", &r_ws::_get_thumbnails);
 
     route(METHOD_GET, "/key_frame", &r_ws::_get_key_frame);
     route(METHOD_GET, "/recap", &r_ws::_get_recap);
@@ -1555,6 +1556,53 @@ r_http::r_server_response r_ws::_get_analytics(r_utils::r_socket_base&, const r_
     R_STHROW(r_http_500_exception, ("Failed to query analytics."));
 }
 
+
+// A camera's thumbnail strip for a span, all in one answer (r_storage/r_thumb_storage_file.h): for each picture its time
+// (8 bytes, ms since the epoch, big-endian), its length (4 bytes, big-endian) and its JPEG. every_s thins it to at
+// most one picture per that many seconds, for a wide span. An empty body when there are none.
+r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    try
+    {
+        auto args = request.get_uri().get_get_args();
+
+        if(args.find("camera_id") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing camera_id."));
+
+        if(args.find("start_time") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing start_time."));
+        auto start_tp = request_time(args["start_time"], "start_time");
+
+        if(args.find("end_time") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing end_time."));
+        auto end_tp = request_time(args["end_time"], "end_time");
+
+        int64_t every_s = 0;
+        if(args.find("every_s") != args.end())
+        {
+            const auto& text = args["every_s"];
+            if(text.empty() || text.size() > 6 || text.find_first_not_of("0123456789") != string::npos)
+                R_STHROW(r_http_400_exception, ("every_s must be a whole number of seconds."));
+            every_s = stoll(text);
+        }
+
+        auto pictures = query_get_thumbnails(_top_dir, _devices, args["camera_id"], start_tp, end_tp, every_s * 1000);
+        auto body = r_storage::pack_thumbnails(pictures);
+
+        r_server_response response;
+        response.set_content_type("application/octet-stream");
+        response.set_body(body.size(), body.data());
+        response.add_additional_header("X-Thumbnail-Count", std::to_string(pictures.size()));
+        return response;
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+
+    R_STHROW(r_http_500_exception, ("Failed to read thumbnails."));
+}
 
 static json _press_test_json(const r_press_test& t)
 {

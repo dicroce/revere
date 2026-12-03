@@ -6,6 +6,7 @@
 #include "r_utils/r_nullable.h"
 #include "r_disco/r_devices.h"
 #include "r_storage/r_md_storage_file_reader.h"
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_storage/r_ring.h"
 #include "r_vss/r_display_key_frame.h"
 #include <vector>
@@ -117,6 +118,11 @@ R_API std::vector<segment> query_get_blocks(const std::string& top_dir, r_disco:
 R_API void query_remove_blocks(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 
 R_API std::vector<r_storage::r_metadata_entry> query_get_analytics(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, const r_utils::r_nullable<std::string>& stream_tag = r_utils::r_nullable<std::string>());
+
+// The camera's thumbnail strip between two times (r_storage/r_thumb_storage_file.h), oldest first: at most one picture
+// per every_ms (0 for all) and at most r_storage::THUMB_READ_MAX. Never a picture from before the recording's oldest
+// frame: the strip can hold a block of those until it next gives them back. Empty for a camera with no strip yet.
+R_API std::vector<r_storage::r_thumbnail> query_get_thumbnails(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, int64_t every_ms);
 
 // Streams the (already-interrogated) camera's RTSP for a few seconds to measure
 // its bitrate and grab a snapshot. The camera must already have rtsp_url and

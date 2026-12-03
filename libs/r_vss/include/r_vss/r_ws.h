@@ -200,6 +200,7 @@ private:
     r_http::r_server_response _post_doorbell_press_test(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_analytics(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _get_thumbnails(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_video(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 

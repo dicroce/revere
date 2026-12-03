@@ -1,4 +1,5 @@
 
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_vss/r_camera_stats.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_time_utils.h"
@@ -203,6 +204,9 @@ vector<string> r_vss::camera_storage_files(const string& top_dir, const r_disco:
         auto md = _without_suffix(nts, ".nts") + ".mdnts";
         for(const auto& suffix : {"", ".db", ".db-shm", ".db-wal"})
             candidates.push_back(md + suffix);
+        // Its thumbnail strip (r_storage/r_thumb_storage_file.h).
+        for(const auto& f : r_storage::thumb_file_siblings(r_storage::thumb_file_path(nts)))
+            candidates.push_back(f);
     }
     if(!camera.motion_detection_file_path.is_null())
     {
