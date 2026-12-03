@@ -6,13 +6,6 @@ else()
     project(revere_app)
 endif()
 
-# Generate version header (uses REVERE_VERSION_STRING, REVERE_GIT_REVISION, REVERE_GIT_DESCRIBE from root)
-configure_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/revere_version.h.in
-    ${CMAKE_BINARY_DIR}/generated/revere_version.h
-    @ONLY
-)
-
 include(FetchContent)
 
 # Set RPATH - skip for packaged builds (Flatpak/Snap use standard library paths)

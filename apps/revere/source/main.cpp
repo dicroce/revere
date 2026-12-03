@@ -102,15 +102,12 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "R_32x32.h"
 // R_32x32_png && R_32x32_png_len
 
-#include "revere_version.h"
-
-// Version info (generated from git when CMake configures):
-//   #include "revere_version.h"
-//   REVERE_VERSION      - project version, e.g. "0.0.1" on a tag, "0.0.1-5-ga1b2c3d" after it
-//   REVERE_GIT_REVISION - short git hash, e.g. "a1b2c3d"
-//   REVERE_GIT_DESCRIBE - git describe output, e.g. "v1.0.0-5-ga1b2c3d"
-//   REVERE_BUILD_NUMBER - commits up to HEAD, e.g. 273
-// The build time and "-dirty" are stamped on every build: r_vss/r_build_info.h.
+// Version info, stamped from git on every build (r_vss/r_build_info.h):
+//   r_vss::revere_release_version() - e.g. "0.0.1" on a tag, "0.0.1-5-ga1b2c3d" after it
+//   r_vss::revere_version()         - the same, with "-dirty" for uncommitted changes
+//   r_vss::revere_git_revision()    - short git hash, e.g. "a1b2c3d"
+//   r_vss::revere_git_describe()    - git describe output, e.g. "v1.0.0-5-ga1b2c3d"
+//   r_vss::revere_build_number()    - commits up to HEAD, e.g. 273
 //
 // https://github.com/dicroce/revere/releases/download/v0.0.1/revere-v0.0.1-x86_64-windows-setup.exe
 //                                                            revere-v0.0.1-x86_64-linux.flatpak
@@ -1674,7 +1671,7 @@ void configure_camera_setup_wizard(
                         R_LOG_ERROR("Revere Cloud install didn't start: %s", why.c_str());
                 },
                 [&](){
-                    revere::open_url_in_browser(revere::revere_cloud_download_url(REVERE_VERSION, revere::this_cloud_platform()));
+                    revere::open_url_in_browser(revere::revere_cloud_download_url(r_vss::revere_release_version(), revere::this_cloud_platform()));
                 },
                 [&](const std::string& url){
                     revere::open_url_in_browser(url);
@@ -4539,7 +4536,7 @@ int main(int argc, char** argv)
             plugin_views,
             main_status.is_null() ? string() : main_status.value(),
             overflow_flags != r_vss::r_overflow_type::none,
-            string("Revere ") + REVERE_VERSION,
+            string("Revere ") + r_vss::revere_release_version(),
             s_log_tail,
             main_window_actions,
             main_window_fonts
