@@ -215,6 +215,29 @@ def run(run: Run, ctx: object) -> None:
                     total_len = (contents[-1][1] - contents[0][0]).total_seconds()
                     run.check(total_len >= 10.0, "Segment too short")
 
+            # The recorder keeps a small picture of each camera every 20 s beside its recording.
+            with run.step(f"{spec.name}: its thumbnail strip has pictures of what it recorded"):
+                now = utcnow()
+                contents = api.contents(cam_id, now - timedelta(minutes=30), now)
+                if not contents:
+                    run.skip(f"{spec.name}: no content")
+                pictures = api.thumbnails(cam_id, now - timedelta(minutes=30), now)
+                run.check(len(pictures) >= 1, "no picture in the strip yet")
+                run.check(all(jpeg[:2] == b"\xff\xd8" for _, jpeg in pictures), "a picture is not a JPEG")
+                times = [at for at, _ in pictures]
+                run.check(times == sorted(times), "the pictures are not in time order")
+                first, last = contents[0][0], contents[-1][1]
+                outside = [at for at in times if at < first - timedelta(seconds=1) or at > last + timedelta(seconds=1)]
+                run.check(not outside, f"pictures from outside what was recorded: {outside[:3]}")
+                # Thinned to one a minute at most, and a span before the recording has none.
+                thinned = api.thumbnails(cam_id, now - timedelta(minutes=30), now, every_s=60)
+                run.check(1 <= len(thinned) <= len(pictures), f"thinned to {len(thinned)} of {len(pictures)}")
+                before = api.thumbnails(cam_id, first - timedelta(hours=2), first - timedelta(hours=1))
+                run.check(not before, f"{len(before)} pictures from before the recording began")
+                fpath = Path(api.camera(spec.name).get("record_file_path"))
+                run.check(fpath.with_suffix(".thumbs").exists(), "no .thumbs file beside the recording")
+                ctx.reporter.note(f"{spec.name}: {len(pictures)} pictures, {sum(len(j) for _, j in pictures) // max(1, len(pictures))} bytes each on average")
+
         # 9. Drop tests on cam1
         _need_recording(run, "cam1", cameras_state)
         cam1_obj = cameras_state["cam1"].cam
@@ -355,9 +378,14 @@ def run(run: Run, ctx: object) -> None:
                 run.skip("the recorder returns no events for a window starting before the recording; reported as a finding")
 
         # 12. Remove cam5
+        cam5_strip: list[Path] = []
         with run.step("removing a camera stops its recording"):
             _need_recording(run, "cam5", cameras_state)
             cam5_id = cameras_state["cam5"].camera_id
+            cam5_file = (api.camera("cam5") or {}).get("record_file_path")
+            if cam5_file:
+                strip = Path(cam5_file).with_suffix(".thumbs")
+                cam5_strip = [strip, Path(str(strip) + ".db"), Path(str(strip) + ".db-shm"), Path(str(strip) + ".db-wal")]
             api.remove_camera(cam5_id)
             
             deadline = utcnow().timestamp() + 15.0
@@ -368,6 +396,18 @@ def run(run: Run, ctx: object) -> None:
                 if cam_data and cam_data.get("state") == "discovered":
                     break
                 time.sleep(0.5)
+
+        with run.step("a removed camera's thumbnail strip goes with its files"):
+            _need_recording(run, "cam5", cameras_state)
+            if not cam5_strip:
+                run.skip("cam5's recording file was not known")
+            # The recorder closes the strip within a couple of seconds of the camera leaving.
+            deadline = time.monotonic() + 10.0
+            left = [p for p in cam5_strip if p.exists()]
+            while left and time.monotonic() < deadline:
+                time.sleep(0.5)
+                left = [p for p in cam5_strip if p.exists()]
+            run.check(not left, f"left behind: {[p.name for p in left]}")
 
         # 13. Stop recorder
         with run.step("recorder stops cleanly"):

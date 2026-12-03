@@ -187,6 +187,17 @@ class Api:
         body = {"camera_id": camera_id, "delete_files": delete_files}
         return self.post_json("/remove_camera", body=body)
 
+    def thumbnails(self, camera_id: str, start: datetime.datetime, end: datetime.datetime,
+                   every_s: int | None = None) -> list[tuple[datetime.datetime, bytes]]:
+        """GET /thumbnails: the camera's thumbnail strip for a span, as (time, JPEG) pairs, oldest first."""
+        query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
+        if every_s is not None:
+            query["every_s"] = every_s
+        status, body = self.request("GET", "/thumbnails", query=query)
+        if status != 200:
+            raise ApiError(status, body.decode("utf-8", errors="replace"))
+        return unpack_thumbnails(body)
+
     def contents(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> list[tuple[datetime.datetime, datetime.datetime]]:
         """GET /contents; returns sorted list of (start, end) datetimes."""
         query = {
@@ -226,3 +237,19 @@ def gaps(segments: list[tuple[datetime.datetime, datetime.datetime]]) -> list[tu
         if delta > 0:
             result.append((end_curr, delta))
     return result
+
+
+def unpack_thumbnails(body: bytes) -> list[tuple[datetime.datetime, bytes]]:
+    """A /thumbnails body: for each picture its time (8 bytes, ms since the epoch, big-endian), its length (4 bytes,
+    big-endian) and its JPEG. Stops at a record that is cut short."""
+    out = []
+    at = 0
+    while at + 12 <= len(body):
+        ts_ms = int.from_bytes(body[at:at + 8], "big")
+        size = int.from_bytes(body[at + 8:at + 12], "big")
+        at += 12
+        if size > len(body) - at:
+            break
+        out.append((datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc), body[at:at + size]))
+        at += size
+    return out
