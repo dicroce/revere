@@ -167,7 +167,7 @@ void r_server_response::write_response(r_socket_base& socket, uint64_t timeout_m
 
     if(_body.size() > 0)
     {
-        r_networking::r_send(socket, &_body[0], _body.size(), timeout_millis);
+        r_networking::r_send(socket, _body.data(), _body.size(), timeout_millis);
         if( !socket.valid() )
             R_STHROW( r_http_io_exception, ("Socket invalid."));
     }

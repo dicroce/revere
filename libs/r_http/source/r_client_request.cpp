@@ -83,7 +83,7 @@ void r_client_request::write_request( r_socket_base& socket, uint64_t timeout_mi
     if( (_method == METHOD_POST || _method == METHOD_PATCH || _method == METHOD_PUT) &&
         !r_string_utils::contains(_contentType, "x-www-form-urlencoded") && _body.size() )
     {
-        sent = r_networking::r_send(socket, &_body[0], _body.size(), timeout_millis);
+        sent = r_networking::r_send(socket, _body.data(), _body.size(), timeout_millis);
         if( sent != static_cast<int>(_body.size()) )
             R_STHROW( r_http_io_exception, ("Failed to send request body."));
     }
@@ -125,7 +125,9 @@ void r_client_request::add_header( const std::string& name, const std::string& v
 void r_client_request::set_body( const uint8_t* src, size_t size )
 {
     _body.resize( size );
-    memcpy( &_body[0], src, size );
+    // An empty body has no first byte to point at: nothing to copy.
+    if( size > 0 )
+        memcpy( _body.data(), src, size );
 }
 
 void r_client_request::set_body( const std::string& body )
