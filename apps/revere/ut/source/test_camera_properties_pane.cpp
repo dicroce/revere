@@ -129,9 +129,38 @@ void test_camera_properties_pane::test_choosing_the_smaller_stream_sets_it_up()
     ui.streams.candidates.push_back({"profile_2", "H.264"});
     ui.frame();
     RTF_ASSERT(ui.click_until("sub"));
-    RTF_ASSERT(ui.clicks == vector<string>({"use "}));
+    // (The grid of clicks passes over "Main stream" first, which asks to undo.)
+    RTF_ASSERT(ui.clicks.back() == "set_up " && std::count(ui.clicks.begin(), ui.clicks.end(), "set_up ") == 1);
     ui.streams.sub.sub_mode.set_value("off");
     ui.streams.sub.sub_status.set_value("none: no video");
     ui.frame();
     RTF_ASSERT(ui.record_from == "main");
+}
+
+// Going back to the main stream before saving undoes the setup the choice started, and drops a check still running.
+void test_camera_properties_pane::test_going_back_to_main_undoes_the_setup()
+{
+    streams_state s;
+    streams_note_click(s, "set_up");
+    s.sub.sub_mode.set_value("on");
+    s.sub.sub_status.set_value("ok");
+    s.changed = s.working = true;
+    const auto running = s.attempt;
+    streams_note_click(s, "undo");
+    RTF_ASSERT(s.sub.sub_mode.is_null() && !s.changed && !s.working && s.attempt != running);
+
+    // A stream chosen under Streams afterwards is its own choice: going back to main leaves it.
+    streams_note_click(s, "set_up");
+    streams_note_click(s, "use");
+    s.sub.sub_mode.set_value("on");
+    s.changed = true;
+    streams_note_click(s, "undo");
+    RTF_ASSERT(s.sub.sub_mode.value() == "on" && s.changed);
+
+    pane_ui ui("main", false);
+    ui.streams.candidates.push_back({"profile_2", "H.264"});
+    ui.frame();
+    RTF_ASSERT(ui.click_until("sub"));
+    RTF_ASSERT(ui.click_until("main"));
+    RTF_ASSERT(ui.clicks.back() == "undo ");
 }

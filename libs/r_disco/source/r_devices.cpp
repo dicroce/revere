@@ -607,11 +607,13 @@ const camera_column CAMERA_COLUMNS[] = {
     {14, "record_from", "TEXT"}
 };
 
-const int CAMERA_DB_VERSION = 15;
+const int CAMERA_DB_VERSION = 14;
 
-// Version 15: smaller streams are each camera's own choice. Before it, a switch for the whole computer (saved in
-// config/substreams.json, off unless turned on) kept every camera's choice from taking effect while off.
-const int SUBSTREAM_PER_CAMERA_VERSION = 15;
+// Smaller streams are each camera's own choice. Before that, a switch for the whole computer (saved in
+// config/substreams.json, off unless turned on) kept every camera's choice from taking effect while off. The step that
+// carries that over is marked done in the database by name, not by the version number: a database can already be at the
+// next version from another build.
+const char* const SUBSTREAM_PER_CAMERA_STEP = "substream_per_camera";
 
 bool _substream_switch_was_on(const string& top_dir)
 {
@@ -650,10 +652,15 @@ void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
         }
         // Once, so that nothing changes on upgrade where the switch was off: no camera starts using a smaller
         // stream it was not using. What was found about the stream is kept, for choosing it again.
-        if(current_version < SUBSTREAM_PER_CAMERA_VERSION && !_substream_switch_was_on(_top_dir))
+        conn.exec("CREATE TABLE IF NOT EXISTS applied_steps (name TEXT PRIMARY KEY NOT NULL);");
+        if(conn.exec(string("SELECT name FROM applied_steps WHERE name='") + SUBSTREAM_PER_CAMERA_STEP + "';").empty())
         {
-            conn.exec("UPDATE cameras SET sub_mode='off', sub_analysis=0 WHERE sub_mode='on';");
-            conn.exec("UPDATE cameras SET record_from='main' WHERE record_from='sub';");
+            if(!_substream_switch_was_on(_top_dir))
+            {
+                conn.exec("UPDATE cameras SET sub_mode='off', sub_analysis=0 WHERE sub_mode='on';");
+                conn.exec("UPDATE cameras SET record_from='main' WHERE record_from='sub';");
+            }
+            conn.exec(string("INSERT INTO applied_steps (name) VALUES ('") + SUBSTREAM_PER_CAMERA_STEP + "');");
         }
         if(current_version < CAMERA_DB_VERSION)
             _set_db_version(conn, CAMERA_DB_VERSION);

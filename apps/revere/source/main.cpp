@@ -3609,6 +3609,14 @@ int main(int argc, char** argv)
             auto cid = ui_state.selected_camera_id();
             if(cid.is_null())
                 return;
+            {
+                std::lock_guard<std::mutex> g(streams.m);
+                // A set up while another check runs is ignored below: nothing to remember.
+                if(!(streams.working && op == "set_up"))
+                    revere::streams_note_click(streams, op);
+            }
+            if(op == "undo")
+                return;
             if(op == "analysis")
             {
                 std::lock_guard<std::mutex> g(streams.m);
@@ -3629,16 +3637,17 @@ int main(int argc, char** argv)
             auto maybe_camera = devices.get_camera_by_id(cid.value());
             if(maybe_camera.is_null())
                 return;
-            uint64_t gen = 0;
+            uint64_t gen = 0, attempt = 0;
             {
                 std::lock_guard<std::mutex> g(streams.m);
                 if(streams.working)
                     return;
                 streams.working = true;
                 gen = streams.generation;
+                attempt = ++streams.attempt;
             }
             // Asking the camera and probing its streams takes seconds; off the UI thread.
-            std::thread([&agent, &devices, &streams, camera = maybe_camera.value(), token, gen]() mutable {
+            std::thread([&agent, &devices, &streams, camera = maybe_camera.value(), token, gen, attempt]() mutable {
                 try
                 {
                     auto creds = devices.get_credentials(camera.id);
@@ -3653,7 +3662,7 @@ int main(int argc, char** argv)
                     r_disco::substream_clear(camera, "couldn't ask the camera");
                 }
                 std::lock_guard<std::mutex> g(streams.m);
-                if(streams.generation != gen)
+                if(streams.generation != gen || streams.attempt != attempt)
                     return;
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = true;
@@ -3857,6 +3866,7 @@ int main(int argc, char** argv)
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = false;
                 streams.working = false;
+                streams.set_up_for_record = false;
                 streams.loading = ask;
             }
             if(ask)

@@ -41,7 +41,7 @@ inline const tier_choice* tier_choices(size_t& n)
 // Draws the properties in the space left in the current window and returns what the user chose at the bottom.
 // tier_status says what the camera uses now and why; rtsp_transport is "TCP" or "UDP"; transport_status, when not
 // empty, says the camera is on UDP because it refused TCP; record_from is "main" or "sub", the stream it records from,
-// "Smaller stream" sets the camera's smaller stream up when it isn't (streams_cb "use"); streams is the Streams state
+// "Smaller stream" sets the camera's smaller stream up when it isn't (streams_cb "set_up", and "undo" for going back); streams is the Streams state
 // (see streams_state) and
 // streams_cb(op, token) is called for a click in it: op "off" (use the recording stream), "use" (the smaller stream
 // with that profile token), "find" (look again) or "analysis" (token "1" or "0"). can_sync_time: the camera was found
@@ -262,7 +262,10 @@ camera_properties_result camera_properties_pane(
             d.label("Record from");
             d.gap(2.0f);
             if(d.pill("##record_main", "Main stream", record_from != "sub", true))
+            {
                 record_from = "main";
+                streams_cb(std::string("undo"), std::string());
+            }
             // Already the saved choice when the pane opened (the stream may just be away): it stays choosable, so flipping to Main
             // and back needs no Cancel.
             const bool sub_choosable = record_sub_choosable(sub_state) || session.record_from == "sub";
@@ -271,7 +274,7 @@ camera_properties_result camera_properties_pane(
             {
                 // Not set up yet: find it, test it and (on Save) keep it, as choosing it under Streams does.
                 if(record_from != "sub" && sub_state == record_sub_state::set_up)
-                    streams_cb(std::string("use"), sub_token);
+                    streams_cb(std::string("set_up"), sub_token);
                 record_from = "sub";
             }
             ImGui::EndDisabled();
