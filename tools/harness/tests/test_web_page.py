@@ -233,7 +233,9 @@ try { collectParams({ querySelectorAll: () => [field([])] }); console.log('no er
 def test_a_full_check_run_is_described_by_its_checks():
     from revere_harness import catalog
     defaults = ",".join(p["name"] for p in catalog.FULL_PARTS if p["default"])
-    assert _describe({"suite": "full", "keep": False, "params": {"parts": defaults}})[:2] == ["Full check", "All checks"]
+    assert _describe({"suite": "full", "keep": False, "params": {"parts": defaults}})[:2] == ["Full check", "Default checks"]
+    every = ",".join(p["name"] for p in catalog.FULL_PARTS)
+    assert _describe({"suite": "full", "keep": False, "params": {"parts": every}})[1] == "All checks"
     assert _describe({"suite": "full", "keep": False, "params": {"parts": "smoke,soak"}})[1] == "Smoke, Load: short soak"
     chips = _describe({"suite": "full", "keep": False, "params": {"parts": "smoke", "pre_release": True, "release_name": "0.0.32-rc1"}})
     assert "Pre-release run: yes" in chips and "Release name: 0.0.32-rc1" in chips

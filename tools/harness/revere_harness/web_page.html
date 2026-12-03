@@ -35,6 +35,8 @@ input[type="number"] { width: 5.5rem; }
 .summary { display: flex; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
 .part-row { margin: 0.75rem 0 0.25rem; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 2px; }
 .part-row .part-result { font-weight: 400; color: var(--dim); margin-left: 0.5rem; }
+.param-multi .param-line { display: block; }
+.param-multi .param-line > label:first-child { display: block; margin-bottom: 2px; }
 .multi { display: flex; flex-direction: column; gap: 2px; flex: 1; }
 .multi label { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.85rem; }
 .multi .minutes { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
@@ -196,6 +198,7 @@ function buildParams(suite) {
     let inp;
     if(p.type === 'multi') {
       // One checkbox per choice, with about how long it takes; the total shows under them.
+      group.classList.add('param-multi');
       inp = el('div', 'multi');
       inp.dataset.multi = '1';
       p.choices.forEach(c => {
@@ -307,7 +310,9 @@ function describeSettings(rec, suites) {
     const v = params[p.name];
     if(p.type === 'multi') {
       const picked = String(v).split(',');
-      chips.push(picked.length === p.choices.length || String(v) === p.default ? 'All checks' : picked.map(c => (p.labels && p.labels[c]) || c).join(', '));
+      const same = (a, b) => a.length === b.length && a.every(x => b.includes(x));
+      const isDefault = same(picked, String(p.default).split(','));
+      chips.push(picked.length === p.choices.length ? 'All checks' : isDefault ? 'Default checks' : picked.map(c => (p.labels && p.labels[c]) || c).join(', '));
       return;
     }
     const text = p.type === 'choice' ? ((p.labels && p.labels[v]) || v) : (p.type === 'bool' ? (v ? 'yes' : 'no') : v);
