@@ -8,7 +8,9 @@ from gi.repository import GLib, Gst, GstRtspServer  # noqa: E402
 
 
 SELECTOR = "sel"
-SCENES = {"moving": "sink_0", "static": "sink_1", "scrolling": "sink_2", "noise": "sink_3"}
+CLIP_DECODER = "clipdec"
+CLIP_PACER = "clippace"
+SCENES = {"moving": "sink_0", "static": "sink_1", "scrolling": "sink_2", "noise": "sink_3", "clip": "sink_4"}
 
 
 def launch_string(
@@ -19,6 +21,7 @@ def launch_string(
     fps: int,
     bitrate_kbps: int,
     scene: str,
+    clip: str | None = None,
 ) -> str:
     """Build a GStreamer launch string for the fake camera stream."""
     bits_per_second = bitrate_kbps * 1000
@@ -34,6 +37,10 @@ def launch_string(
         still,
         scrolling,
         noise,
+    ]
+    if clip:
+        pipeline_parts.append(clip_branch(clip, caps))
+    pipeline_parts += [
         f"input-selector name={SELECTOR} sync-streams=false",
         # The running-time stamp is small and changes every frame; tests read it back from recordings.
         "! timeoverlay halignment=left valignment=top font-desc=\"Sans 10\"",
@@ -65,6 +72,14 @@ def launch_string(
         )
 
     return "( " + " ".join(pipeline_parts) + " )"
+
+
+def clip_branch(clip: str, caps: str) -> str:
+    """A recorded clip as one more picture: decoded, brought to the camera's size and rate, paced like a live source."""
+    return (
+        f'filesrc location="{clip}" ! decodebin name={CLIP_DECODER} ! videoconvert ! videoscale ! videorate '
+        f"! {caps} ! identity name={CLIP_PACER} sync=true ! queue ! sel.sink_4"
+    )
 
 
 class RtspServer:
@@ -129,12 +144,52 @@ class RtspServer:
     def _apply_scene(self, media: GstRtspServer.RTSPMedia) -> None:
         selector = media.get_element().get_by_name(SELECTOR)
         if selector is not None:
-            selector.set_property("active-pad", selector.get_static_pad(SCENES[self._scene]))
+            pad = selector.get_static_pad(SCENES[self._scene])
+            if pad is not None:  # the "clip" scene has an input only on a camera given a clip
+                selector.set_property("active-pad", pad)
 
     def _on_media_configure(self, factory: GstRtspServer.RTSPMediaFactory, media: GstRtspServer.RTSPMedia) -> None:
         self._medias.append(media)
         self._apply_scene(media)
+        self._loop_clip(media)
         media.connect("unprepared", self._on_unprepared)
+
+    def _loop_clip(self, media: GstRtspServer.RTSPMedia) -> None:
+        """Start the clip again each time it ends, so the camera never runs dry.
+
+        Only the clip's branch is rewound, and the branch's time is pushed on by the length of what it has played, so the
+        stream's timestamps keep rising from one pass to the next. (Seeking the whole pipeline, or the branch without the
+        offset, starts the running time again from zero: the timestamps a recorder sees would step back every pass.)
+        """
+        pipeline = media.get_element()
+        pacer = pipeline.get_by_name(CLIP_PACER)
+        if pacer is None:
+            return
+        src = pacer.get_static_pad("src")
+        played = {"end": 0, "offset": 0}  # the end of the last frame of this pass, and the time already played before it
+
+        def note_frame(pad: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+            buf = info.get_buffer()
+            if buf is not None and buf.pts != Gst.CLOCK_TIME_NONE:
+                played["end"] = buf.pts + (buf.duration if buf.duration != Gst.CLOCK_TIME_NONE else 0)
+            return Gst.PadProbeReturn.OK
+
+        def at_end(pad: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+            event = info.get_event()
+            if event is None or event.type != Gst.EventType.EOS:
+                return Gst.PadProbeReturn.OK
+            played["offset"] += played["end"]
+            GLib.idle_add(self._rewind, pacer, src, played["offset"])
+            return Gst.PadProbeReturn.DROP  # the end of the clip is not the end of the stream
+
+        src.add_probe(Gst.PadProbeType.BUFFER, note_frame)
+        src.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, at_end)
+
+    @staticmethod
+    def _rewind(pacer: Gst.Element, src: Gst.Pad, offset: int) -> bool:
+        src.set_offset(offset)
+        pacer.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
+        return False  # once
 
     def _on_unprepared(self, media: GstRtspServer.RTSPMedia) -> None:
         if media in self._medias:
