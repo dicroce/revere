@@ -28,9 +28,8 @@ RECOVERY_TIMEOUT = 120.0
 # sessions are shorter than its 60 s long-session mark (2, 4, 8 ... up to 60 s), so a storm that dropped sooner would measure
 # that wait growing instead of how fast cameras reconnect.
 STORM_STREAM = 65.0
-# What a picture at a recorded time may take: the app gives up at 6 s (lantern STILL_WAIT_MS), the cloud plugin asks the
-# recorder for at least 10 s whatever it passes (query.cpp SNAPSHOT_FLOOR_MS) and answers nothing after that, and this
-# run gives up on a request at 20 s.
+# What a picture at a recorded time may take: an app that asks for one gives up at 6 s, a plugin asks the recorder for at
+# least 10 s whatever it passes and answers nothing after that, and this run gives up on a request at 20 s.
 APP_WAIT_S = 6.0
 PLUGIN_FLOOR_S = 10.0
 REQUEST_CAP_S = 20.0
@@ -550,7 +549,7 @@ def _percentile(values: list[float], share: float) -> float:
 
 
 def _still_phase(rig: _Rig, in_flight: int, seconds: float, window: tuple, h265: set[str]) -> dict:
-    """`in_flight` clients asking the recorder for a picture at a recorded time (what the direct link's still_at does),
+    """`in_flight` clients asking the recorder for a picture at a recorded time (what an app's timeline thumbnails do),
     one after another, for `seconds`; with 0, only watching. Returns what it cost and how long each took."""
     api = rig.api
     lock = threading.Lock()
@@ -645,10 +644,10 @@ def _still_table(results: list[dict], codecs: str) -> str:
 def _still_sweep(rig: _Rig, record_seconds: float, params: dict) -> None:
     """Asks the recorder for pictures at recorded times, 1 to 4 at once, while it records, and reports what that costs.
 
-    The direct link's still_at is answered by the recorder's own picture-at-a-time read (GET /jpg with start_time), run
-    by a few threads of the cloud plugin (direct_protocol.h query_threads). The number of pictures in flight is what
-    those threads set, so this sweeps it and shows per-picture time, the recorder's CPU and whether recording kept up.
-    The plugin and the direct link are not in this run; the table is what they would ask of the recorder.
+    An app's picture at a recorded time is answered by the recorder's own picture-at-a-time read (GET /jpg with
+    start_time), run by a few threads of a plugin. The number of pictures in flight is what those threads set, so this
+    sweeps it and shows per-picture time, the recorder's CPU and whether recording kept up. No plugin is in this run;
+    the table is what one would ask of the recorder.
     """
     run, ctx = rig.run, rig.ctx
     levels = [1, 2, 3, 4] if params["inflight"] == "sweep" else [int(params["inflight"])]

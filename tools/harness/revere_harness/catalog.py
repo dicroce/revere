@@ -115,7 +115,7 @@ SUITES.append({
         {"name": "inflight", "label": "Pictures in flight", "type": "choice", "default": "sweep",
          "only_for": {"scenario": ["still_sweep"]},
          "choices": ["sweep", "1", "2", "3", "4"],
-         "help": "In the still_sweep scenario: how many pictures at a recorded time are asked of the recorder at once (the cloud plugin's read threads set this), or sweep to try none, 1, 2, 3 and 4 in turn. Minutes is how long it records before asking.",
+         "help": "In the still_sweep scenario: how many pictures at a recorded time are asked of the recorder at once (a plugin's read threads set this), or sweep to try none, 1, 2, 3 and 4 in turn. Minutes is how long it records before asking.",
          "recommended": {"value": "sweep", "why": "one run gives the whole table, with a baseline of no pictures asked for."}},
         {"name": "phase_seconds", "label": "Seconds per level", "type": "int", "default": 30, "min": 5, "max": 600, "unit": "s",
          "only_for": {"scenario": ["still_sweep"]},
