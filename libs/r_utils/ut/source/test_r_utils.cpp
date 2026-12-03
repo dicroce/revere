@@ -5,6 +5,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/resource.h>
 #endif
 #include "r_utils/r_nullable.h"
 #include <type_traits>
@@ -735,6 +737,74 @@ void test_r_utils::test_socket_wont_block()
     RTF_ASSERT( read_thirteen == true );
 
     t.join();
+}
+
+// A recorder with a few dozen cameras has more than 1024 descriptors open. select() cannot wait on those (FD_SET past the
+// end of its set smashed the stack), so connecting and waiting must work on a descriptor above that.
+// Raises the descriptor limit and opens descriptors up to 1100 so the next sockets get numbers above FD_SETSIZE (1024).
+// When the limit can't be raised it says so on stderr and returns false: a test that quietly checked nothing would
+// look like a pass.
+static bool fill_descriptors_past_select_limit(std::vector<int>& filler, const char* test_name)
+{
+    struct rlimit lim;
+    RTF_ASSERT( getrlimit(RLIMIT_NOFILE, &lim) == 0 );
+    const rlim_t wanted = 1300;
+    if(lim.rlim_cur < wanted)
+    {
+        lim.rlim_cur = (lim.rlim_max < wanted) ? lim.rlim_max : wanted;
+        setrlimit(RLIMIT_NOFILE, &lim);
+        getrlimit(RLIMIT_NOFILE, &lim);
+    }
+    if(lim.rlim_cur < wanted)
+    {
+        fprintf(stderr, "SKIPPED %s: the descriptor limit is %llu and cannot be raised to %llu, so no descriptor above 1024 can be made; "
+                        "this test checked nothing\n", test_name, (unsigned long long)lim.rlim_cur, (unsigned long long)wanted);
+        return false;
+    }
+    for(int fd = ::open("/dev/null", O_RDONLY); fd >= 0; fd = (fd < 1100) ? ::open("/dev/null", O_RDONLY) : -1)
+        filler.push_back(fd);
+    return true;
+}
+
+void test_r_utils::test_socket_with_a_descriptor_past_select_limit()
+{
+    std::vector<int> filler;
+    if(!fill_descriptors_past_select_limit(filler, "test_socket_with_a_descriptor_past_select_limit"))
+        return;
+
+    int port = RTF_NEXT_PORT();
+
+    thread t([&](){
+        r_socket server_sok;
+        server_sok.bind( port );
+        server_sok.listen();
+        auto connected = server_sok.accept();
+        unsigned int val = 13;
+        uint64_t timeout = 5000;
+        if( connected.wait_till_send_wont_block( timeout ) )
+            connected.send( &val, 4 );
+    });
+
+    std::this_thread::sleep_for(std::chrono::microseconds(250000));
+
+    bool read_thirteen = false;
+    {
+        r_socket client_sok;
+        client_sok.connect( "127.0.0.1", port );
+        uint64_t timeout = 5000;
+        if( client_sok.wait_till_recv_wont_block( timeout ) )
+        {
+            unsigned int val = 0;
+            client_sok.recv( &val, 4 );
+            read_thirteen = (val == 13);
+        }
+    }
+
+    t.join();
+    for(int fd : filler)
+        ::close(fd);
+
+    RTF_ASSERT( read_thirteen == true );
 }
 
 // shutdown() from another thread ends a wait_till_recv_wont_block() that has a long timeout, whichever platform: on
@@ -1647,6 +1717,39 @@ void test_r_utils::test_udp_send()
 
         t.join();
     }
+}
+
+// The same limit applies to waiting on a UDP receiver: its socket may be numbered above 1024 in a busy recorder.
+void test_r_utils::test_udp_receive_with_a_descriptor_past_select_limit()
+{
+    std::vector<int> filler;
+    if(!fill_descriptors_past_select_limit(filler, "test_udp_receive_with_a_descriptor_past_select_limit"))
+        return;
+
+    int port = RTF_NEXT_PORT();
+    int val = 0;
+    {
+        r_udp_receiver server( port, DEFAULT_UDP_RECV_BUF_SIZE, ip4_addr_any );
+
+        vector<uint8_t> out(4);
+        r_byte_ptr_rw writer(&out[0], 4);
+        writer.write<int>(42);
+        r_udp_sender client( "127.0.0.1", port );
+        client.send( &out[0], out.size() );
+
+        vector<uint8_t> buffer;
+        int from = 0;
+        if( server.receive( from, buffer, 5000 ) && buffer.size() == 4 )
+        {
+            r_byte_ptr_rw reader(&buffer[0], buffer.size());
+            val = reader.consume<int>();
+        }
+    }
+
+    for(int fd : filler)
+        ::close(fd);
+
+    RTF_ASSERT( val == 42 );
 }
 
 void test_r_utils::test_udp_associated_send()
