@@ -4552,13 +4552,14 @@ int main(int argc, char** argv)
 
         // Revere Cloud was built for an older Revere and its update was found: ask
         // the user once a run, when no other dialog is up. A minimized window asks
-        // when it's shown.
+        // when it's shown. Not while revere may still update it by itself
+        // (auto_updating): then there is nothing to ask, and it ends up installed.
         if(!cloud_update_asked && !camera_setup_wizard.active() &&
            chrono::steady_clock::now() - cloud_update_checked_at >= chrono::seconds(1))
         {
             cloud_update_checked_at = chrono::steady_clock::now();
             auto cloud = streamKeeper.get_cloud_install_status();
-            if(cloud.state == r_vss::r_cloud_state::needs_update && cloud.can_install &&
+            if(cloud.state == r_vss::r_cloud_state::needs_update && cloud.can_install && !cloud.auto_updating &&
                cloud.update_check == r_vss::r_cloud_update_check::available)
             {
                 cloud_update_asked = true;

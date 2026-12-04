@@ -4979,7 +4979,8 @@ r_http::r_server_response r_ws::_post_system_plugin_action(r_utils::r_socket_bas
 //  "download_url": the release page, for builds that can't install it themselves,
 //  "update_check": "not_checked"|"checking"|"available"|"unavailable", for a plugin
 //  that needs updating: "available" means the UI asks the user, and POST updates it,
-//  "update_version": the release the update comes from, "update_detail": why there's none}
+//  "update_version": the release the update comes from, "update_detail": why there's none,
+//  "auto_updating": revere may still update it by itself, or is doing so now: the UI doesn't ask yet}
 // The Plugins page, as both UIs read it. A plugin entry's own settings and status are not here: they stay in
 // /system_plugins and the plugin's own actions.
 static json _plugin_store_json(r_stream_keeper& keeper)
@@ -5163,6 +5164,7 @@ static json _cloud_install_json(const r_cloud_install_status& s)
         {"update_check", cloud_update_check_name(s.update_check)},
         {"update_version", s.update_version},
         {"update_detail", s.update_detail},
+        {"auto_updating", s.auto_updating},
         {"download_url", is_release_version(version) ? "https://github.com/dicroce/revere/releases/tag/v" + version
                                                      : string("https://github.com/dicroce/revere/releases/latest")}
     };
