@@ -301,12 +301,12 @@ void test_r_event_timing::test_snapshot_reports_key_frame_ts()
         RTF_ASSERT(f.write(p));
     }
     frame_ts = 0;
-    auto small = query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 2900), 640, 360, &frame_ts);
-    RTF_ASSERT(!small.empty());
+    auto little = query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 2900), 640, 360, &frame_ts);
+    RTF_ASSERT(!little.empty());
     RTF_ASSERT(frame_ts == base + 4000);
     frame_ts = 0;
     auto large = query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 2900), 1920, 1080, &frame_ts);
-    RTF_ASSERT(!large.empty() && large != small);
+    RTF_ASSERT(!large.empty() && large != little);
     RTF_ASSERT(frame_ts == base + 4000);
     frame_ts = 0;
     RTF_ASSERT(!query_get_jpg(SNAP_TOP, devices, "cam-snap", at(base + 2900), 1920, 1080, &frame_ts).empty());

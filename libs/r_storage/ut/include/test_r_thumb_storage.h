@@ -25,6 +25,7 @@ public:
       TEST(test_r_thumb_storage::test_the_nearest_picture_to_a_time_is_found);
       TEST(test_r_thumb_storage::test_event_pictures_have_a_file_of_their_own_sized_by_days_and_rate);
       TEST(test_r_thumb_storage::test_a_cameras_picture_files_are_counted_together);
+      TEST(test_r_thumb_storage::test_a_strip_shorter_than_its_header_is_never_opened);
     RTF_FIXTURE_END();
 
     virtual ~test_r_thumb_storage() throw() {}
@@ -53,4 +54,5 @@ public:
     void test_the_nearest_picture_to_a_time_is_found();
     void test_event_pictures_have_a_file_of_their_own_sized_by_days_and_rate();
     void test_a_cameras_picture_files_are_counted_together();
+    void test_a_strip_shorter_than_its_header_is_never_opened();
 };

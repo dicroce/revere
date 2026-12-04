@@ -20,10 +20,9 @@ r_thumb_maker::~r_thumb_maker() noexcept
     try { stop(); } catch(...) {}
 }
 
-uint64_t r_thumb_maker::room_needed(uint64_t strip_bytes, uint64_t disk_size)
+uint64_t r_thumb_maker::room_needed(uint64_t strip_bytes)
 {
-    const uint64_t share = disk_size / MARGIN_SHARE;
-    return strip_bytes + (share > MARGIN_MIN_BYTES ? share : MARGIN_MIN_BYTES);
+    return strip_bytes + MARGIN_BYTES;
 }
 
 void r_thumb_maker::start()
@@ -165,13 +164,13 @@ bool r_thumb_maker::_make(camera_state& st, const string& camera_id, int64_t now
     const uint64_t bytes = thumb_file_bytes(blocks);
     uint64_t disk_size = 0, disk_free = 0;
     _deps.disk(st.thumb_path, disk_size, disk_free);
-    if(disk_free < room_needed(bytes, disk_size))
+    if(disk_free < room_needed(bytes))
     {
         st.retry_at_ms = now + RECHECK_MS;
         R_LOG_WARNING("thumbnail strips: camera %s: no strip made: it needs %llu MB and the disk has %llu MB free, of which %llu MB "
                       "are kept clear; its thumbnails are read from the recording, and this is looked at again in a day",
                       camera_id.c_str(), (unsigned long long)(bytes >> 20), (unsigned long long)(disk_free >> 20),
-                      (unsigned long long)((room_needed(bytes, disk_size) - bytes) >> 20));
+                      (unsigned long long)(MARGIN_BYTES >> 20));
         return false;
     }
     // What a strip being made again left when the recorder stopped in the middle of that: the file under its other
@@ -209,7 +208,7 @@ bool r_thumb_maker::_resize_begin(camera_state& st, const string& camera_id, int
     uint64_t disk_size = 0, disk_free = 0;
     _deps.disk(st.thumb_path, disk_size, disk_free);
     // The old strip's room comes back first.
-    if(disk_free + plan.old_bytes < room_needed(plan.bytes, disk_size))
+    if(disk_free + plan.old_bytes < room_needed(plan.bytes))
     {
         R_LOG_WARNING("thumbnail strips: camera %s: its strip holds %llu MB and its recording's %.1f days need %llu MB, which the disk "
                       "has no room for; it stays as it is, and this is looked at again in a day",

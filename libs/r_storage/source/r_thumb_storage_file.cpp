@@ -13,6 +13,14 @@ using namespace std;
 
 namespace
 {
+
+// A strip file there, and at least as long as its header. nanots maps the header whole, and on Windows a file shorter
+// than it (one cut short as it was made) fails the mapping after the file's handles are taken, and they are never let
+// go: the file could then never be deleted, and a broken strip never made again. Such a file isn't handed to nanots.
+bool _whole_enough(const string& thumb_path)
+{
+    return r_fs::file_exists(thumb_path) && (uint64_t)r_fs::file_size(thumb_path) >= (uint64_t)FILE_HEADER_BLOCK_SIZE;
+}
 const char* const THUMB_STREAM = "thumb";
 // nanots keeps a frame whole in one block, behind the block's and the frame's headers.
 const size_t THUMB_FRAME_MAX = THUMB_BLOCK_SIZE - 4096;
@@ -394,6 +402,8 @@ r_thumb_storage_file::r_thumb_storage_file(const string& thumb_path) :
 {
     if(!r_fs::file_exists(thumb_path))
         R_THROW(("No thumbnail strip at %s.", thumb_path.c_str()));
+    if(!_whole_enough(thumb_path))
+        R_THROW(("The thumbnail strip at %s is shorter than its header.", thumb_path.c_str()));
     // Its newest picture, if it is a recent one: a strip opened again after a restart goes on after it. Only the last
     // few minutes are read, not the whole strip.
     try
@@ -460,7 +470,7 @@ int64_t r_thumb_storage_file::last_ts() const
 vector<r_thumbnail> r_storage::read_thumbnails(const string& thumb_path, int64_t start_ms, int64_t end_ms, int64_t every_ms, size_t max_count)
 {
     vector<r_thumbnail> out;
-    if(end_ms < start_ms || max_count == 0 || !r_fs::file_exists(thumb_path))
+    if(end_ms < start_ms || max_count == 0 || !_whole_enough(thumb_path))
         return out;
     try
     {
@@ -518,7 +528,7 @@ vector<r_thumbnail> r_storage::read_thumbnails(const string& thumb_path, int64_t
 
 int64_t r_storage::thumb_oldest_ts(const string& thumb_path)
 {
-    if(!r_fs::file_exists(thumb_path))
+    if(!_whole_enough(thumb_path))
         return 0;
     try
     {
@@ -539,7 +549,7 @@ int64_t r_storage::thumb_oldest_ts(const string& thumb_path)
 
 bool r_storage::nearest_thumbnail(const string& thumb_path, int64_t ts_ms, int64_t within_ms, r_thumbnail& out)
 {
-    if(within_ms < 0 || !r_fs::file_exists(thumb_path))
+    if(within_ms < 0 || !_whole_enough(thumb_path))
         return false;
     bool found = false;
     int64_t best = 0;

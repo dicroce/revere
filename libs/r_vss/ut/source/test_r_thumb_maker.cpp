@@ -299,9 +299,12 @@ void test_r_thumb_maker::test_a_camera_released_during_a_pass_is_left_alone_by_i
 }
 
 // A camera's recordings are cleared while it goes on recording and nobody said so: the files are deleted and the
-// camera never leaves the list. The next picture goes into a new strip, not into the deleted one.
+// camera never leaves the list. The next picture goes into a new strip, not into the deleted one. Not on Windows,
+// where an open file can't be deleted: there the recorder releases a camera's strip before its files go (as
+// test_the_keeper_releases_a_strip_before_its_files_can_go shows), and nothing deletes one under it.
 void test_r_thumb_maker::test_a_strip_deleted_under_it_is_made_again()
 {
+#ifndef _WIN32
     fake_recorder r;
     r_thumb_maker maker(r.deps());
     RTF_ASSERT_EQUAL(maker.run_once(), 2u);
@@ -313,6 +316,7 @@ void test_r_thumb_maker::test_a_strip_deleted_under_it_is_made_again()
     RTF_ASSERT(r_fs::file_exists(thumb_file_path(RECS[0])));
     RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
     RTF_ASSERT_EQUAL(held(RECS[1]), 2u);
+#endif
 }
 
 // A strip starts at a day of pictures, at once. A recording that has filled holds what it will hold: once two looks
@@ -383,9 +387,8 @@ void test_r_thumb_maker::test_a_filled_recordings_strip_is_sized_for_its_span()
         maker.run_once();
     }
     RTF_ASSERT(r.recording_asked <= asked + 1);
-    // The margin: 2 GiB at least, 5% of a disk when that is more.
-    RTF_ASSERT_EQUAL(r_thumb_maker::room_needed(100, 10ULL << 30), 100 + (2ULL << 30));
-    RTF_ASSERT_EQUAL(r_thumb_maker::room_needed(100, 400ULL << 30), 100 + (20ULL << 30));
+    // The margin: 2 GiB, whatever the disk's size.
+    RTF_ASSERT_EQUAL(r_thumb_maker::room_needed(100), 100 + (2ULL << 30));
 }
 
 // A new camera's recording hasn't filled: its strip stays at its starting size until ten minutes of recording give a
@@ -538,7 +541,7 @@ void test_r_thumb_maker::test_a_strip_is_not_made_bigger_without_the_room()
     // The recording holds 4 days, as the second look finds, on a disk with only its margin free.
     r.span_days = 4.0;
     r.disk_size = 100ULL << 30;
-    r.disk_free = (5ULL << 30) + (64ULL << 20);
+    r.disk_free = (2ULL << 30) + (64ULL << 20);
     for(int i = 0; i < 2 * 180 + 2; ++i)
     {
         r.pass(20000);
@@ -572,11 +575,11 @@ void test_r_thumb_maker::test_the_old_strips_room_counts_towards_the_new_one()
     const auto path = thumb_file_path(RECS[0]);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
-    // A 100 GiB disk keeps 5 GiB clear. Free: 20 MiB short of the new strip and the margin, and the old strip is 34 MiB.
+    // 2 GiB is kept clear. Free: 20 MiB short of the new strip and the margin, and the old strip is 34 MiB.
     r.disk_size = 100ULL << 30;
-    r.disk_free = (5ULL << 30) + size_for(4.0) - (20ULL << 20);
-    RTF_ASSERT(r.disk_free < r_thumb_maker::room_needed(size_for(4.0), r.disk_size));
-    RTF_ASSERT(r.disk_free + size_for(1.0) >= r_thumb_maker::room_needed(size_for(4.0), r.disk_size));
+    r.disk_free = (2ULL << 30) + size_for(4.0) - (20ULL << 20);
+    RTF_ASSERT(r.disk_free < r_thumb_maker::room_needed(size_for(4.0)));
+    RTF_ASSERT(r.disk_free + size_for(1.0) >= r_thumb_maker::room_needed(size_for(4.0)));
     r.pass(r_thumb_maker::WATCH_MS);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(4.0));
@@ -588,9 +591,9 @@ void test_r_thumb_maker::test_the_old_strips_room_counts_towards_the_new_one()
 void test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day()
 {
     fake_recorder r;
-    // 5 GiB free on a 100 GiB disk: under the strip's 34 MiB plus the 5 GiB kept clear.
+    // 2 GiB free on a 100 GiB disk: under the strip's 34 MiB plus the 2 GiB kept clear.
     r.disk_size = 100ULL << 30;
-    r.disk_free = 5ULL << 30;
+    r.disk_free = 2ULL << 30;
     r_thumb_maker maker(r.deps());
     RTF_ASSERT_EQUAL(maker.run_once(), 0u);
     RTF_ASSERT(!r_fs::file_exists(thumb_file_path(RECS[0])));
@@ -608,6 +611,19 @@ void test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day()
     RTF_ASSERT_EQUAL(maker.run_once(), 2u);
     RTF_ASSERT(r_fs::file_exists(thumb_file_path(RECS[0])));
     RTF_ASSERT_EQUAL(r_thumb_maker::RECHECK_MS, (int64_t)24 * 60 * 60 * 1000);
+}
+
+// A recorder whose recordings are allocated whole fills its disk by design: a 2.8 TB disk with 33 GB free still gets
+// its strips, the margin being a set amount and not a share of the disk.
+void test_r_thumb_maker::test_a_large_disk_its_recordings_fill_still_gets_strips()
+{
+    fake_recorder r;
+    r.disk_size = 2800ULL * 1000 * 1000 * 1000;
+    r.disk_free = 33ULL * 1000 * 1000 * 1000;
+    r_thumb_maker maker(r.deps());
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    RTF_ASSERT(r_fs::file_exists(thumb_file_path(RECS[0])));
+    RTF_ASSERT(r_fs::file_exists(thumb_file_path(RECS[1])));
 }
 
 // A strip file left broken (power lost as it was being made) never opens. After three tries it is deleted and made
@@ -848,7 +864,9 @@ void test_r_thumb_maker::test_it_starts_and_stops()
     maker.start();   // a second start is the same thread
     maker.stop();
     maker.stop();
-    // Stopped: nothing runs on its own, and a look by hand still works; so does a release.
+    // Stopped: nothing runs on its own, and a look by hand still works; so does a release. The thread may have made a
+    // pass before it stopped, so the look is an interval on, with a new key frame from each camera.
+    r.pass(r_thumb_maker::INTERVAL_MS);
     RTF_ASSERT_EQUAL(maker.run_once(), 2u);
     maker.release("cam-a");
     RTF_ASSERT(!maker.has_open("cam-a"));

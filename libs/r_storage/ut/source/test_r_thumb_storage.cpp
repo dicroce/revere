@@ -754,3 +754,18 @@ void test_r_thumb_storage::test_a_strip_takes_its_name_last()
     }
     RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, T0 * 2).size(), 2u);
 }
+
+// A strip cut short as it was made (power lost) is shorter than its header. It is read as empty and refused for
+// writing without nanots mapping it (on Windows a failed mapping keeps the file's handles), so it can be deleted.
+void test_r_thumb_storage::test_a_strip_shorter_than_its_header_is_never_opened()
+{
+    const vector<uint8_t> junk(4096, 0x5a);
+    r_fs::write_file(junk.data(), junk.size(), STRIP);
+    RTF_ASSERT_THROWS(r_thumb_storage_file f(STRIP), r_utils::r_exception);
+    RTF_ASSERT_EQUAL(thumb_oldest_ts(STRIP), (int64_t)0);
+    RTF_ASSERT(read_thumbnails(STRIP, 0, T0 * 2, 0, 100).empty());
+    r_thumbnail t;
+    RTF_ASSERT(!nearest_thumbnail(STRIP, T0, 60000, t));
+    RTF_ASSERT(thumb_remove_files(STRIP));
+    RTF_ASSERT(!r_fs::file_exists(STRIP));
+}

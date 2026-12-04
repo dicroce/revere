@@ -515,6 +515,20 @@ void test_r_event_pictures::test_a_camera_with_no_file_gets_one_when_there_is_ro
     }
     _whack();
     {
+        // A large disk its recordings fill (allocated whole): 33 GB free of 2.8 TB is room enough, the margin being
+        // 2 GiB whatever the disk's size.
+        fake_recorder rec;
+        rec.disk_size = 2800ULL * 1000 * 1000 * 1000;
+        rec.disk_free = 33ULL * 1000 * 1000 * 1000;
+        r_event_picture_keeper k(rec.deps());
+        an_event(k, T0, 2, 1000);
+        k.run_once();
+        rec.now += GRACE;
+        RTF_ASSERT_EQUAL(k.run_once(), 2u);
+        RTF_ASSERT(k.has_open("cam-a"));
+    }
+    _whack();
+    {
         // Not known, and no room for even a day: none, as for a camera whose days are known.
         fake_recorder rec;
         rec.days = 0.0;
@@ -531,7 +545,7 @@ void test_r_event_pictures::test_a_camera_with_no_file_gets_one_when_there_is_ro
     }
     _whack();
     {
-        // No room: the disk must keep its margin (2 GiB here) free after the file.
+        // No room: the disk must keep its margin (2 GiB) free after the file.
         fake_recorder rec;
         rec.disk_size = 20ULL << 30;
         rec.disk_free = (2ULL << 30) + thumb_file_bytes(event_picture_blocks_for_days(1.0)) - 1;
@@ -928,13 +942,13 @@ void test_r_event_pictures::test_a_kept_picture_is_made_over_for_a_smaller_box()
     RTF_ASSERT(picture_size(jpeg.data(), jpeg.size(), w, h));
     RTF_ASSERT(w == 640 && h == 360);
     // Smaller: scaled down inside the box, as a decoded key frame's snapshot is.
-    auto small = kept_picture_as(webp, 240, 135, false);
-    RTF_ASSERT(picture_format(small.data(), small.size()) == picture_jpeg);
-    RTF_ASSERT(picture_size(small.data(), small.size(), w, h));
+    auto little = kept_picture_as(webp, 240, 135, false);
+    RTF_ASSERT(picture_format(little.data(), little.size()) == picture_jpeg);
+    RTF_ASSERT(picture_size(little.data(), little.size(), w, h));
     RTF_ASSERT(w == 240 && h == 134);
-    RTF_ASSERT(small.size() < jpeg.size());
-    small = kept_picture_as(webp, 320, 320, false);
-    RTF_ASSERT(picture_size(small.data(), small.size(), w, h));
+    RTF_ASSERT(little.size() < jpeg.size());
+    little = kept_picture_as(webp, 320, 320, false);
+    RTF_ASSERT(picture_size(little.data(), little.size(), w, h));
     RTF_ASSERT(w == 320 && h == 180);
     auto small_webp = kept_picture_as(webp, 320, 180, true);
     RTF_ASSERT(picture_format(small_webp.data(), small_webp.size()) == picture_webp);
@@ -947,8 +961,8 @@ void test_r_event_pictures::test_a_kept_picture_is_made_over_for_a_smaller_box()
     RTF_ASSERT(picture_format(from_jpeg.data(), from_jpeg.size()) == picture_webp);
     RTF_ASSERT(picture_size(from_jpeg.data(), from_jpeg.size(), w, h));
     RTF_ASSERT(w == 640 && h == 360);
-    small = kept_picture_as(jpeg, 240, 135, false);
-    RTF_ASSERT(picture_size(small.data(), small.size(), w, h));
+    little = kept_picture_as(jpeg, 240, 135, false);
+    RTF_ASSERT(picture_size(little.data(), little.size(), w, h));
     RTF_ASSERT(w == 240 && h == 134);
     // What isn't a picture can't be made over.
     RTF_ASSERT(kept_picture_as(vector<uint8_t>(500, 0x41), 240, 135, false).empty());
@@ -1031,10 +1045,10 @@ void test_r_event_pictures::test_a_snapshot_at_an_event_pictures_time_is_read_no
     RTF_ASSERT(query_get_webp(TOP, devices, "cam-q", at(base + 108100), 640, 360, &frame_ts) == second);
     RTF_ASSERT_EQUAL(frame_ts, base + 110000);
     // A smaller box, and JPEG: made from it.
-    auto small = query_get_jpg(TOP, devices, "cam-q", at(base + 100000), 240, 135, &frame_ts);
+    auto little = query_get_jpg(TOP, devices, "cam-q", at(base + 100000), 240, 135, &frame_ts);
     uint16_t w = 0, h = 0;
-    RTF_ASSERT(picture_format(small.data(), small.size()) == picture_jpeg);
-    RTF_ASSERT(picture_size(small.data(), small.size(), w, h));
+    RTF_ASSERT(picture_format(little.data(), little.size()) == picture_jpeg);
+    RTF_ASSERT(picture_size(little.data(), little.size(), w, h));
     RTF_ASSERT(w == 240 && h == 134);
     RTF_ASSERT_EQUAL(frame_ts, base + 100000);
     auto jpg = query_get_jpg(TOP, devices, "cam-q", at(base + 110000), 640, 360, &frame_ts);
