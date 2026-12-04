@@ -82,4 +82,8 @@ void test_r_build_info::test_summary()
     RTF_ASSERT(s.find("Revere " + revere_version() + " (build " + to_string(revere_build_number()) + ")") == 0);
     RTF_ASSERT(s.find(revere_build_time()) != string::npos);
     RTF_ASSERT(s.find(revere_git_revision()) != string::npos);
+    // Built by the same CMake run as r_vss, so the configurations match.
+    RTF_ASSERT(revere_build_type() == REVERE_UT_BUILD_TYPE);
+    RTF_ASSERT(s.size() > revere_build_type().size() &&
+               s.compare(s.size() - revere_build_type().size(), string::npos, revere_build_type()) == 0);
 }
