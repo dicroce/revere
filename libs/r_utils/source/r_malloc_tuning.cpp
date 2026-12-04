@@ -16,7 +16,7 @@ int r_utils::r_malloc_tuning::choose_mmap_threshold(const char* own, const char*
         char* end = nullptr;
         errno = 0;
         long long bytes = strtoll(own, &end, 10);
-        if(errno == 0 && *end == '\0' && bytes >= 0 && bytes <= INT_MAX)
+        if(errno == 0 && *end == '\0' && (bytes == 0 || bytes >= MIN_MMAP_THRESHOLD) && bytes <= INT_MAX)
             return static_cast<int>(bytes);
         return DEFAULT_MMAP_THRESHOLD;
     }

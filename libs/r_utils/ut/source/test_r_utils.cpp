@@ -4183,7 +4183,8 @@ void test_r_utils::test_malloc_tuning_choice()
     // Revere's own variable: off, a value, or the default for what isn't a number of bytes.
     RTF_ASSERT(choose_mmap_threshold("0", nullptr, nullptr) == 0);
     RTF_ASSERT(choose_mmap_threshold("1048576", nullptr, nullptr) == 1048576);
-    for(const char* bad : {"off", "-1", "64k", "99999999999999999999", "3000000000"})
+    RTF_ASSERT(choose_mmap_threshold("4096", nullptr, nullptr) == MIN_MMAP_THRESHOLD);
+    for(const char* bad : {"off", "-1", "64k", "99999999999999999999", "3000000000", "1", "4095"})
         RTF_ASSERT(choose_mmap_threshold(bad, nullptr, nullptr) == DEFAULT_MMAP_THRESHOLD);
 
     // glibc's own settings are left in charge, unless revere's variable is set too.

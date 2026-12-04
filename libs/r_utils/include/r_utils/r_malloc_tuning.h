@@ -15,10 +15,12 @@ namespace r_malloc_tuning
 // grew by hundreds of MB that were free but still resident. A fixed threshold sends large blocks to mmap, which
 // returns them to the system when freed.
 constexpr int DEFAULT_MMAP_THRESHOLD = 128 * 1024;
+// A smaller size would send almost every allocation to mmap.
+constexpr int MIN_MMAP_THRESHOLD = 4096;
 
 // The threshold to set, or 0 to leave the allocator as it is.
-//  - own: REVERE_MALLOC_MMAP_THRESHOLD. Unset or empty is the default, "0" turns this off, a number of bytes is used.
-//    Anything else is the default.
+//  - own: REVERE_MALLOC_MMAP_THRESHOLD. Unset or empty is the default, "0" turns this off, a number of bytes from
+//    MIN_MMAP_THRESHOLD up is used. Anything else is the default.
 //  - glibc_var, tunables: MALLOC_MMAP_THRESHOLD_ and GLIBC_TUNABLES. Whoever set glibc's threshold there keeps it.
 // Any argument may be null.
 R_API int choose_mmap_threshold(const char* own, const char* glibc_var, const char* tunables);
