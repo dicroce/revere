@@ -10,11 +10,15 @@ On macOS, or to keep the harness apart from the machine, it runs in a Linux cont
 
 ## Setup
 
-Build Revere first. Then install it to a local folder:
+Build Revere first, as `RelWithDebInfo`, then install it to a local folder:
 
 ```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build
 cmake --install build --prefix build/stage
 ```
+
+Name the build type: without one the repo builds Debug, unoptimised, and the harness's timings, CPU and memory figures then say little about a real recorder. Don't compare figures from Debug and optimised builds.
 
 The harness looks for the recorder in `build/stage/revere` by default. It falls back to `/usr/local/revere`. Use `--revere-dir DIR` to override this path.
 
