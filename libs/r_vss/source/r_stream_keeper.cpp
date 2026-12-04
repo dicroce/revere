@@ -1509,7 +1509,7 @@ bool r_stream_keeper::_keep_best_frame(const string& camera_id, const r_best_fra
             uint64_t disk_size = 0, disk_free = 0;
             const auto slash = path.find_last_of("/\\");
             r_fs::get_fs_usage(slash == string::npos ? string(".") : path.substr(0, slash), disk_size, disk_free);
-            if(disk_free < r_thumb_maker::room_needed(bytes, disk_size))
+            if(disk_free < r_thumb_maker::room_needed(bytes))
             {
                 const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
                 auto said = _best_frames_no_room.find(camera_id);
