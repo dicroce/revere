@@ -876,6 +876,30 @@ void test_r_event_pictures::test_a_kept_picture_is_made_over_for_a_smaller_box()
     RTF_ASSERT(rgb_to_webp(nullptr, 640, 360).empty());
     RTF_ASSERT(rgb_to_webp(rgb.data(), 0, 360).empty());
     RTF_ASSERT(rgb_to_webp(rgb.data(), 1, 360).empty());
+    // The quality asked for is the one a picture is made at: a busy picture is smaller at a lower one, and the
+    // encoder's own quality (75) lies between 30 and 90. The effort changes how it is made, not what it is.
+    vector<uint8_t> busy((size_t)640 * 360 * 3 / 2);
+    uint32_t seed = 12345;
+    for(size_t i = 0; i < busy.size(); ++i)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        // A slope with noise on it, so there is something for a lower quality to leave out.
+        busy[i] = (uint8_t)(((i % 640) / 4) + ((seed >> 24) & 0x3f));
+    }
+    const auto fine = yuv420_to_webp(busy.data(), busy.size(), 640, 360, 90, 2);
+    const auto coarse = yuv420_to_webp(busy.data(), busy.size(), 640, 360, 30, 2);
+    const auto own = yuv420_to_webp(busy.data(), busy.size(), 640, 360, -1, 2);
+    RTF_ASSERT(!fine.empty() && !coarse.empty() && !own.empty());
+    RTF_ASSERT(coarse.size() < own.size());
+    RTF_ASSERT(own.size() < fine.size());
+    RTF_ASSERT(coarse.size() * 5 < fine.size() * 4);
+    for(int effort = 0; effort <= 6; effort += 3)
+    {
+        const auto made = yuv420_to_webp(busy.data(), busy.size(), 640, 360, 70, effort);
+        RTF_ASSERT(picture_format(made.data(), made.size()) == picture_webp);
+        RTF_ASSERT(picture_size(made.data(), made.size(), w, h));
+        RTF_ASSERT(w == 640 && h == 360);
+    }
     // An odd width or height loses its last column or row: the encoder takes even sizes.
     const vector<uint8_t> odd((size_t)641 * 361 * 3, 90);
     const auto evened = rgb_to_webp(odd.data(), 641, 361);

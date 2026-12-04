@@ -382,7 +382,8 @@ void r_stream_keeper::start()
             return rc ? rc->latest_key_frame() : r_nullable<r_live_key_frame>();
         };
         deps.encode = [](const r_live_key_frame& kf) {
-            return encode_key_frame_webp(kf.codec_name, kf.codec_parameters, kf.data, r_storage::THUMB_WIDTH, r_storage::THUMB_WIDTH);
+            return encode_key_frame_webp(kf.codec_name, kf.codec_parameters, kf.data, r_storage::THUMB_WIDTH, r_storage::THUMB_WIDTH,
+                                         r_storage::THUMB_WEBP_QUALITY, r_storage::THUMB_WEBP_EFFORT);
         };
         // The recording a strip is sized from: its file's size, and the span of video in it.
         deps.recording = [this](const string& camera_id) -> r_thumb_recording {
@@ -474,7 +475,8 @@ void r_stream_keeper::start()
             if(ts_ms <= newer_than_ms)
                 return false;
             image = encode_key_frame_webp(kf.value().codec_name, kf.value().codec_parameters, kf.value().data,
-                                          r_storage::THUMB_EVENT_WIDTH, r_storage::THUMB_EVENT_WIDTH);
+                                          r_storage::THUMB_EVENT_WIDTH, r_storage::THUMB_EVENT_WIDTH,
+                                          r_storage::THUMB_EVENT_WEBP_QUALITY, r_storage::THUMB_WEBP_EFFORT);
             return !image.empty();
         };
         deps.encode = [](const uint8_t* rgb, uint16_t w, uint16_t h) { return rgb_to_webp(rgb, w, h); };

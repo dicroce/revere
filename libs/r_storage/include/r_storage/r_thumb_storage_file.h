@@ -28,6 +28,11 @@ constexpr uint16_t THUMB_WIDTH = 320;
 // What a picture is budgeted at for sizing the file: a real camera's 320 px WebP is about 8 KB (a mean of 7.9 KB over
 // 777 of them, 11.6 KB at the 90th percentile), so a day is about 34 MB.
 constexpr uint32_t THUMB_BUDGET_BYTES = 8 * 1024;
+// The budget is a mean, not a limit a picture is held to: the WebP encoder has no rate control, so a picture's size
+// follows from the quality it is made at and what is in it. These are the quality (0 to 100) the mean was measured at,
+// and the encoder's effort (0 fastest to 6 smallest) for every kept picture.
+constexpr int THUMB_WEBP_QUALITY = 65;
+constexpr int THUMB_WEBP_EFFORT = 2;
 constexpr uint32_t THUMB_BLOCK_SIZE = 1024 * 1024;
 constexpr int64_t THUMB_MAX_DAYS = 30;
 // The most pictures one read gives.
@@ -43,8 +48,9 @@ constexpr int64_t THUMB_READ_STEP_MS = 2 * 60 * 60 * 1000;
 // sized for a number of pictures a day (THUMB_EVENT_PER_DAY to start with), so a camera with more motion than that
 // keeps fewer days.
 constexpr uint16_t THUMB_EVENT_WIDTH = 640;
-// What an event picture is budgeted at: a 640 px WebP is about 25 KB.
+// What an event picture is budgeted at, as a mean: a 640 px WebP at THUMB_EVENT_WEBP_QUALITY.
 constexpr uint32_t THUMB_EVENT_BUDGET_BYTES = 25 * 1024;
+constexpr int THUMB_EVENT_WEBP_QUALITY = 55;
 constexpr int64_t THUMB_EVENT_MAX_DAYS = 14;
 constexpr uint32_t THUMB_EVENT_PER_DAY = 2000;
 constexpr uint32_t THUMB_EVENT_PER_DAY_MIN = 250;

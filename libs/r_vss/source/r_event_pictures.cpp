@@ -104,7 +104,8 @@ vector<uint8_t> r_vss::rgb_to_webp(const uint8_t* rgb, uint16_t w, uint16_t h)
         cv::cvtColor(picture(cv::Rect(0, 0, ew, eh)), yuv, cv::COLOR_RGB2YUV_I420);
         if(!yuv.isContinuous())
             yuv = yuv.clone();
-        return yuv420_to_webp(yuv.data, (size_t)yuv.total() * yuv.elemSize(), (uint16_t)ew, (uint16_t)eh);
+        return yuv420_to_webp(yuv.data, (size_t)yuv.total() * yuv.elemSize(), (uint16_t)ew, (uint16_t)eh,
+                              THUMB_EVENT_WEBP_QUALITY, THUMB_WEBP_EFFORT);
     }
     catch(const exception&)
     {

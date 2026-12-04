@@ -278,22 +278,67 @@ vector<uint8_t> r_vss::encode_key_frame_jpg(const string& codec_name, const stri
     R_THROW(("Unable to JPG fail."));
 }
 
-vector<uint8_t> r_vss::yuv420_to_webp(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h)
+vector<uint8_t> r_vss::yuv420_to_webp(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h, int quality, int effort)
 {
     if(yuv == nullptr || w == 0 || h == 0 || (w & 1) || (h & 1) || bytes < (size_t)w * h * 3 / 2)
         return {};
-    r_video_encoder encoder(AV_CODEC_ID_WEBP, 100000, w, h, {1,1}, AV_PIX_FMT_YUV420P, 0, 1, 0, 0);
-    encoder.attach_buffer(yuv, bytes, 0);
-    auto es = encoder.encode();
-    if(es != R_CODEC_STATE_HAS_OUTPUT)
-        es = encoder.flush();
-    if(es != R_CODEC_STATE_HAS_OUTPUT)
+    // Opened here and not through r_video_encoder: the WebP encoder has no rate control (a bit rate means nothing to
+    // it), and takes its quality and its effort as it is opened.
+    const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_WEBP);
+    if(codec == nullptr)
         return {};
-    auto pi = encoder.get();
-    return vector<uint8_t>(pi.data, pi.data + pi.size);
+    AVCodecContext* context = avcodec_alloc_context3(codec);
+    AVFrame* frame = av_frame_alloc();
+    AVPacket* packet = av_packet_alloc();
+    vector<uint8_t> webp;
+    if(context != nullptr && frame != nullptr && packet != nullptr)
+    {
+        context->width = w;
+        context->height = h;
+        context->pix_fmt = AV_PIX_FMT_YUV420P;
+        context->time_base.num = 1;
+        context->time_base.den = 1;
+        if(quality >= 0)
+        {
+            context->flags |= AV_CODEC_FLAG_QSCALE;
+            context->global_quality = (quality > 100 ? 100 : quality) * FF_QP2LAMBDA;
+        }
+        if(effort >= 0)
+            context->compression_level = effort > 6 ? 6 : effort;
+        if(avcodec_open2(context, codec, nullptr) == 0)
+        {
+            // The caller's planes, not copied here: the encoder takes its own copy of a frame it doesn't own.
+            uint8_t* planes = const_cast<uint8_t*>(yuv);
+            frame->format = AV_PIX_FMT_YUV420P;
+            frame->width = w;
+            frame->height = h;
+            frame->pts = 0;
+            frame->data[0] = planes;
+            frame->linesize[0] = w;
+            frame->data[1] = planes + (size_t)w * h;
+            frame->linesize[1] = w / 2;
+            frame->data[2] = frame->data[1] + (size_t)(w / 2) * (h / 2);
+            frame->linesize[2] = w / 2;
+            if(avcodec_send_frame(context, frame) == 0)
+            {
+                int rc = avcodec_receive_packet(context, packet);
+                if(rc == AVERROR(EAGAIN))
+                {
+                    avcodec_send_frame(context, nullptr);
+                    rc = avcodec_receive_packet(context, packet);
+                }
+                if(rc == 0 && packet->data != nullptr && packet->size > 0)
+                    webp.assign(packet->data, packet->data + packet->size);
+            }
+        }
+    }
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    avcodec_free_context(&context);
+    return webp;
 }
 
-vector<uint8_t> r_vss::encode_key_frame_webp(const string& codec_name, const string& codec_parameters, const vector<uint8_t>& data, uint16_t w, uint16_t h)
+vector<uint8_t> r_vss::encode_key_frame_webp(const string& codec_name, const string& codec_parameters, const vector<uint8_t>& data, uint16_t w, uint16_t h, int quality, int effort)
 {
     // Treat w/h as a bounding box; _decode_single_frame rewrites them with the
     // aspect-preserved output dimensions, which the encoder must then match.
@@ -301,7 +346,7 @@ vector<uint8_t> r_vss::encode_key_frame_webp(const string& codec_name, const str
     auto decoded = _decode_single_frame(codec_name, codec_parameters, data, AV_PIX_FMT_YUV420P, ow, oh, true);
     if(decoded)
     {
-        auto webp = yuv420_to_webp(decoded->data(), decoded->size(), ow, oh);
+        auto webp = yuv420_to_webp(decoded->data(), decoded->size(), ow, oh, quality, effort);
         if(!webp.empty())
             return webp;
     }

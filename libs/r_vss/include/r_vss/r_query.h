@@ -50,11 +50,12 @@ struct measured_camera
 // ts: before the first frame it's the first key frame.
 // A key frame as a JPEG that fits w x h (a bounding box: the picture's aspect is kept).
 R_API std::vector<uint8_t> encode_key_frame_jpg(const std::string& codec_name, const std::string& codec_parameters, const std::vector<uint8_t>& data, uint16_t w, uint16_t h);
-// And as a WebP.
-R_API std::vector<uint8_t> encode_key_frame_webp(const std::string& codec_name, const std::string& codec_parameters, const std::vector<uint8_t>& data, uint16_t w, uint16_t h);
+// And as a WebP (quality and effort as yuv420_to_webp's).
+R_API std::vector<uint8_t> encode_key_frame_webp(const std::string& codec_name, const std::string& codec_parameters, const std::vector<uint8_t>& data, uint16_t w, uint16_t h, int quality = -1, int effort = -1);
 // A planar YUV 4:2:0 picture (w and h even) as a WebP: the encoder every WebP here comes from. Empty when it can't
-// be made.
-R_API std::vector<uint8_t> yuv420_to_webp(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h);
+// be made. `quality` is 0 to 100 and `effort` 0 (fastest) to 6 (smallest); under 0, the encoder's own (75 and 4). A
+// still has no bit rate: its size follows from the quality and the picture.
+R_API std::vector<uint8_t> yuv420_to_webp(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h, int quality = -1, int effort = -1);
 
 // The same for a key frame held in memory (a substream's newest), cached like query_get_jpg's by the camera, the
 // frame's ts and the box.
