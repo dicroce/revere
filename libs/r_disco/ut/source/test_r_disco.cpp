@@ -50,6 +50,10 @@ void test_r_disco::teardown()
     }
     if(r_fs::file_exists(db_dir))
         r_fs::rmdir(db_dir);
+    // The old smaller-streams switch the upgrade tests write.
+    auto switch_file = string("top_dir") + PATH_SLASH + "config" + PATH_SLASH + "substreams.json";
+    if(r_fs::file_exists(switch_file))
+        r_fs::remove_file(switch_file);
     // test_camera_move_policy_file's setting, also when an assert stopped it part way.
     auto policy_dir = string("top_dir") + PATH_SLASH + "camera_moves_ut";
     auto policy_file = policy_dir + PATH_SLASH + "config" + PATH_SLASH + "camera_moves.json";
@@ -892,7 +896,7 @@ static string cameras_db_path()
 // versions 2 to 7, then the given extra columns, at the given user_version.
 static void make_cameras_db(int version, const vector<string>& extra_columns, const string& drop = string())
 {
-    r_fs::mkdir(string("top_dir") + PATH_SLASH + "db");
+    r_fs::mkdir_p(string("top_dir") + PATH_SLASH + "db");
     r_db::r_sqlite_conn conn(cameras_db_path(), true);
     conn.exec(
         "CREATE TABLE cameras ("
@@ -1003,6 +1007,60 @@ void test_r_disco::test_db_upgrade_keeps_a_newer_version()
     auto camera = start_and_save_device_info();
     RTF_ASSERT(!camera.is_null());
     RTF_ASSERT_EQUAL(db_version(), 15);
+}
+
+// The camera's substream choice after an upgrade from the given version, with the old computer-wide switch's file as given
+// (none when empty).
+static r_camera upgraded_substream_camera(const string& switch_file, int version = 14)
+{
+    if(r_fs::file_exists(cameras_db_path()))
+        r_fs::remove_file(cameras_db_path());
+    make_cameras_db(version, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "sub_mode TEXT",
+                         "sub_status TEXT", "sub_rtsp_url TEXT", "sub_analysis INTEGER", "record_from TEXT"});
+    {
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET sub_mode='on', sub_status='ok', sub_rtsp_url='rtsp://10.0.0.5/sub', sub_analysis=1, record_from='sub';");
+    }
+    const auto config = string("top_dir") + PATH_SLASH + "config";
+    const auto path = config + PATH_SLASH + "substreams.json";
+    r_fs::mkdir_p(config);
+    if(r_fs::file_exists(path))
+        r_fs::remove_file(path);
+    if(!switch_file.empty())
+        r_fs::atomic_write_file((const uint8_t*)switch_file.c_str(), switch_file.size(), path);
+    return start_and_save_device_info().value();
+}
+
+void test_r_disco::test_db_upgrade_keeps_substreams_unused_where_the_switch_was_off()
+{
+    for(const char* off : {"", "{\"enabled\":false}", "not json"})
+    {
+        auto camera = upgraded_substream_camera(off);
+        RTF_ASSERT(camera.sub_mode.value() == "off");
+        RTF_ASSERT(camera.record_from.value() == "main");
+        RTF_ASSERT(camera.sub_analysis.value() == 0);
+        // What was found about the stream stays, for choosing it again.
+        RTF_ASSERT(camera.sub_status.value() == "ok" && camera.sub_rtsp_url.value() == "rtsp://10.0.0.5/sub");
+    }
+
+    // A database another build has already taken past this version gets the step too.
+    RTF_ASSERT(upgraded_substream_camera("", 15).sub_mode.value() == "off");
+
+    // Once only: a choice made afterwards survives the next start.
+    {
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET sub_mode='on', record_from='sub';");
+    }
+    auto again = start_and_save_device_info().value();
+    RTF_ASSERT(again.sub_mode.value() == "on" && again.record_from.value() == "sub");
+}
+
+void test_r_disco::test_db_upgrade_keeps_substreams_where_the_switch_was_on()
+{
+    auto camera = upgraded_substream_camera("{\"enabled\":true}");
+    RTF_ASSERT(camera.sub_mode.value() == "on");
+    RTF_ASSERT(camera.record_from.value() == "sub");
+    RTF_ASSERT(camera.sub_analysis.value() == 1);
 }
 
 void test_r_disco::test_db_upgrade_twice()

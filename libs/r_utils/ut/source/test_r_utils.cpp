@@ -744,6 +744,21 @@ void test_r_utils::test_socket_wont_block()
 // Raises the descriptor limit and opens descriptors up to 1100 so the next sockets get numbers above FD_SETSIZE (1024).
 // When the limit can't be raised it says so on stderr and returns false: a test that quietly checked nothing would
 // look like a pass.
+// Windows has no such limit to test: a SOCKET is a handle, not a small number, and its select() counts sockets.
+#ifdef IS_WINDOWS
+static bool fill_descriptors_past_select_limit(std::vector<int>&, const char*)
+{
+    return false;
+}
+static void close_descriptors(const std::vector<int>&)
+{
+}
+#else
+static void close_descriptors(const std::vector<int>& filler)
+{
+    for(int fd : filler)
+        ::close(fd);
+}
 static bool fill_descriptors_past_select_limit(std::vector<int>& filler, const char* test_name)
 {
     struct rlimit lim;
@@ -765,6 +780,7 @@ static bool fill_descriptors_past_select_limit(std::vector<int>& filler, const c
         filler.push_back(fd);
     return true;
 }
+#endif
 
 void test_r_utils::test_socket_with_a_descriptor_past_select_limit()
 {
@@ -801,8 +817,7 @@ void test_r_utils::test_socket_with_a_descriptor_past_select_limit()
     }
 
     t.join();
-    for(int fd : filler)
-        ::close(fd);
+    close_descriptors(filler);
 
     RTF_ASSERT( read_thirteen == true );
 }
@@ -1746,8 +1761,7 @@ void test_r_utils::test_udp_receive_with_a_descriptor_past_select_limit()
         }
     }
 
-    for(int fd : filler)
-        ::close(fd);
+    close_descriptors(filler);
 
     RTF_ASSERT( val == 42 );
 }
