@@ -18,6 +18,13 @@ public:
       TEST(test_r_thumb_storage::test_it_is_a_fixed_size_and_writes_over_its_oldest);
       TEST(test_r_thumb_storage::test_a_capped_read_of_a_long_span_gives_the_oldest_and_stops);
       TEST(test_r_thumb_storage::test_several_pictures_pack_into_one_body_and_back);
+      TEST(test_r_thumb_storage::test_a_picture_is_kept_with_why_and_what_it_came_from);
+      TEST(test_r_thumb_storage::test_a_jpegs_size_is_read_from_its_header);
+      TEST(test_r_thumb_storage::test_a_webps_size_is_read_from_its_header);
+      TEST(test_r_thumb_storage::test_what_is_known_of_a_picture_is_said_as_json);
+      TEST(test_r_thumb_storage::test_the_nearest_picture_to_a_time_is_found);
+      TEST(test_r_thumb_storage::test_event_pictures_have_a_file_of_their_own_sized_by_days_and_rate);
+      TEST(test_r_thumb_storage::test_a_cameras_picture_files_are_counted_together);
     RTF_FIXTURE_END();
 
     virtual ~test_r_thumb_storage() throw() {}
@@ -39,4 +46,11 @@ public:
     void test_it_is_a_fixed_size_and_writes_over_its_oldest();
     void test_a_capped_read_of_a_long_span_gives_the_oldest_and_stops();
     void test_several_pictures_pack_into_one_body_and_back();
+    void test_a_picture_is_kept_with_why_and_what_it_came_from();
+    void test_a_jpegs_size_is_read_from_its_header();
+    void test_a_webps_size_is_read_from_its_header();
+    void test_what_is_known_of_a_picture_is_said_as_json();
+    void test_the_nearest_picture_to_a_time_is_found();
+    void test_event_pictures_have_a_file_of_their_own_sized_by_days_and_rate();
+    void test_a_cameras_picture_files_are_counted_together();
 };

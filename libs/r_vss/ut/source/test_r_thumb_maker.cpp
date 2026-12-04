@@ -104,11 +104,11 @@ struct fake_recorder
             out.set_value(kf);
             return out;
         };
-        d.jpeg = [this](const r_live_key_frame& kf) {
+        d.encode = [this](const r_live_key_frame& kf) {
             if(!failing.empty() && key_ts[failing] == kf.ts)
                 throw runtime_error("no room on the disk");
             ++encoded;
-            return vector<uint8_t>(9000, (uint8_t)(kf.ts & 0xff));
+            return vector<uint8_t>(6300, (uint8_t)(kf.ts & 0xff));
         };
         d.recording = [this](const string&) {
             ++recording_asked;
@@ -163,16 +163,35 @@ void test_r_thumb_maker::test_a_picture_a_camera_each_interval()
     RTF_ASSERT_EQUAL(maker.run_once(), 2u);
     RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
     RTF_ASSERT_EQUAL(held(RECS[1]), 1u);
-    // The thread looks every 2 s; nothing is due until the interval has gone by.
-    for(int i = 0; i < 9; ++i)
+    // The thread looks every 2 s; nothing is due until the interval has gone by. Cameras first seen in one look have
+    // their later turns a look apart, so their frames aren't all decoded at the same moment: the second camera's
+    // comes one look before the first's.
+    for(int i = 0; i < 8; ++i)
     {
         r.pass(2000);
         RTF_ASSERT_EQUAL(maker.run_once(), 0u);
     }
     r.pass(2000);
-    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
+    RTF_ASSERT_EQUAL(held(RECS[1]), 2u);
+    r.pass(2000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     RTF_ASSERT_EQUAL(held(RECS[0]), 2u);
     RTF_ASSERT_EQUAL(r.encoded, 4);
+    // And each keeps its own turn from then on, an interval apart.
+    for(int i = 0; i < 8; ++i)
+    {
+        r.pass(2000);
+        RTF_ASSERT_EQUAL(maker.run_once(), 0u);
+    }
+    r.pass(2000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL(held(RECS[1]), 3u);
+    r.pass(2000);
+    RTF_ASSERT_EQUAL(maker.run_once(), 1u);
+    RTF_ASSERT_EQUAL(held(RECS[0]), 3u);
+    RTF_ASSERT_EQUAL(r.encoded, 6);
     // A picture carries its key frame's time, and sits beside the recording.
     auto pictures = read_thumbnails(thumb_file_path(RECS[0]), 0, T0 * 2);
     RTF_ASSERT_EQUAL(pictures[0].ts_ms, T0);
@@ -315,7 +334,7 @@ void test_r_thumb_maker::test_a_filled_recordings_strip_is_sized_for_its_span()
         r_thumb_storage_file::allocate(bigger, thumb_blocks_for_days(2.0));
         {
             r_thumb_storage_file f(bigger);
-            const vector<uint8_t> picture(9000, 7);
+            const vector<uint8_t> picture(6300, 7);
             for(int i = 0; i < 300; ++i)
                 f.write(T0 - (300 - i) * 20000LL, picture.data(), picture.size());
         }
@@ -326,7 +345,7 @@ void test_r_thumb_maker::test_a_filled_recordings_strip_is_sized_for_its_span()
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     RTF_ASSERT(!any_file_of(r_thumb_maker::making_path(path)));
     RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(r_thumb_maker::STARTER_DAYS));
-    RTF_ASSERT_EQUAL(size_for(r_thumb_maker::STARTER_DAYS), (uint64_t)65536 + 43ULL * 1024 * 1024);
+    RTF_ASSERT_EQUAL(size_for(r_thumb_maker::STARTER_DAYS), (uint64_t)65536 + 30ULL * 1024 * 1024);
     r.pass(20000);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     r.pass(20000);
@@ -427,7 +446,7 @@ void test_r_thumb_maker::test_the_days_a_strip_is_sized_for()
     RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, 0, 100000.0, TEN_MIN, 60), 0.0);
     // Then the file over the mean.
     RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, FILE, 100000.0, TEN_MIN, 60), 7.0);
-    // A quiet ten minutes reads low: never 60 days for it, 30 at most.
+    // A quiet ten minutes reads low: never the 30 days a strip may hold for it, 15 at most.
     RTF_ASSERT_EQUAL(r_thumb_maker::strip_days(false, 0.01, FILE, 1000.0, TEN_MIN, 60), r_thumb_maker::ESTIMATE_MAX_DAYS);
     RTF_ASSERT(r_thumb_maker::ESTIMATE_MAX_DAYS < (double)THUMB_MAX_DAYS);
     // And never less than the recording already holds.
@@ -441,8 +460,8 @@ void test_r_thumb_maker::test_the_days_a_strip_is_sized_for()
     RTF_ASSERT(r_thumb_maker::wrong_size(blocks(10.0), 16.0));
     RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(10.0), 7.0));
     RTF_ASSERT(r_thumb_maker::wrong_size(blocks(10.0), 6.0));
-    // A span past the 60 days a strip may hold is not a reason to make a 60-day strip again.
-    RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(60.0), 200.0));
+    // A span past the 30 days a strip may hold is not a reason to make a 30-day strip again.
+    RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(30.0), 200.0));
     RTF_ASSERT(!r_thumb_maker::wrong_size(0, 10.0));
     RTF_ASSERT(!r_thumb_maker::wrong_size(blocks(10.0), 0.0));
 }
@@ -553,7 +572,7 @@ void test_r_thumb_maker::test_the_old_strips_room_counts_towards_the_new_one()
     const auto path = thumb_file_path(RECS[0]);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
-    // A 100 GiB disk keeps 5 GiB clear. Free: 20 MiB short of the new strip and the margin, and the old strip is 43 MiB.
+    // A 100 GiB disk keeps 5 GiB clear. Free: 20 MiB short of the new strip and the margin, and the old strip is 30 MiB.
     r.disk_size = 100ULL << 30;
     r.disk_free = (5ULL << 30) + size_for(4.0) - (20ULL << 20);
     RTF_ASSERT(r.disk_free < r_thumb_maker::room_needed(size_for(4.0), r.disk_size));
@@ -569,7 +588,7 @@ void test_r_thumb_maker::test_the_old_strips_room_counts_towards_the_new_one()
 void test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day()
 {
     fake_recorder r;
-    // 5 GiB free on a 100 GiB disk: under the strip's 43 MiB plus the 5 GiB kept clear.
+    // 5 GiB free on a 100 GiB disk: under the strip's 30 MiB plus the 5 GiB kept clear.
     r.disk_size = 100ULL << 30;
     r.disk_free = 5ULL << 30;
     r_thumb_maker maker(r.deps());
@@ -856,9 +875,9 @@ void make_strip(const string& rec, int64_t first_ms, int n)
     const auto path = thumb_file_path(rec);
     r_thumb_storage_file::allocate(path, 64);
     r_thumb_storage_file f(path);
-    const vector<uint8_t> jpeg(2000, 0x7e);
+    const vector<uint8_t> image(2000, 0x7e);
     for(int i = 0; i < n; ++i)
-        f.write(first_ms + (int64_t)i * 20000, jpeg.data(), jpeg.size());
+        f.write(first_ms + (int64_t)i * 20000, image.data(), image.size());
 }
 }
 

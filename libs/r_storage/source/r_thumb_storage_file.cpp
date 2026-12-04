@@ -1,6 +1,8 @@
 #include "r_storage/r_thumb_storage_file.h"
+#include <cstring>
 #include "r_utils/r_exception.h"
 #include "r_utils/r_file.h"
+#include "r_utils/3rdparty/json/json.h"
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -14,6 +16,217 @@ namespace
 const char* const THUMB_STREAM = "thumb";
 // nanots keeps a frame whole in one block, behind the block's and the frame's headers.
 const size_t THUMB_FRAME_MAX = THUMB_BLOCK_SIZE - 4096;
+// A kept picture's header: this byte (no JPEG or WebP starts with it), the length of what follows it before the image, and
+// then: why (1 byte), the source's width and height (2 bytes each, big-endian), its event's start (8 bytes, ms,
+// big-endian), the length of its classes (1 byte) and the classes.
+const uint8_t THUMB_RECORD_MARK = 0xA7;
+const size_t THUMB_RECORD_FIXED = 14;
+const size_t THUMB_CLASSES_MAX = 200;
+
+string _stem(const string& record_file_path)
+{
+    auto slash = record_file_path.find_last_of("/\\");
+    auto dot = record_file_path.rfind('.');
+    if(dot == string::npos || (slash != string::npos && dot < slash))
+        return record_file_path;
+    return record_file_path.substr(0, dot);
+}
+
+uint32_t _blocks_for_bytes(double bytes)
+{
+    const uint64_t blocks = (uint64_t)((bytes + (double)THUMB_BLOCK_SIZE - 1.0) / (double)THUMB_BLOCK_SIZE);
+    return (uint32_t)(blocks < 2 ? 2 : blocks);
+}
+
+vector<string> _split_classes(const string& classes)
+{
+    vector<string> out;
+    size_t at = 0;
+    while(at <= classes.size())
+    {
+        auto comma = classes.find(',', at);
+        if(comma == string::npos)
+            comma = classes.size();
+        if(comma > at)
+            out.push_back(classes.substr(at, comma - at));
+        at = comma + 1;
+    }
+    return out;
+}
+}
+
+const char* r_storage::thumb_kind_name(r_thumb_kind kind)
+{
+    switch(kind)
+    {
+        case thumb_motion: return "motion";
+        case thumb_event: return "event";
+        default: return "coverage";
+    }
+}
+
+r_picture_format r_storage::picture_format(const uint8_t* image, size_t size)
+{
+    if(image == nullptr)
+        return picture_unknown;
+    if(size >= 2 && image[0] == 0xFF && image[1] == 0xD8)
+        return picture_jpeg;
+    if(size >= 12 && memcmp(image, "RIFF", 4) == 0 && memcmp(image + 8, "WEBP", 4) == 0)
+        return picture_webp;
+    return picture_unknown;
+}
+
+const char* r_storage::picture_mime(r_picture_format format)
+{
+    switch(format)
+    {
+        case picture_webp: return "image/webp";
+        case picture_jpeg: return "image/jpeg";
+        default: return "application/octet-stream";
+    }
+}
+
+bool r_storage::webp_picture_size(const uint8_t* webp, size_t size, uint16_t& width, uint16_t& height)
+{
+    if(picture_format(webp, size) != picture_webp || size < 30)
+        return false;
+    // The first chunk says which kind it is; each keeps its size its own way (all little-endian).
+    const uint8_t* c = webp + 12;
+    uint32_t w = 0, h = 0;
+    if(memcmp(c, "VP8 ", 4) == 0)
+    {
+        // Lossy: a 3 byte frame tag, the start code 9D 01 2A, then 14 bits each (the top 2 are a scale).
+        if(c[11] != 0x9D || c[12] != 0x01 || c[13] != 0x2A)
+            return false;
+        w = (((uint32_t)c[15] << 8) | c[14]) & 0x3FFF;
+        h = (((uint32_t)c[17] << 8) | c[16]) & 0x3FFF;
+    }
+    else if(memcmp(c, "VP8L", 4) == 0)
+    {
+        // Lossless: the signature 2F, then 14 bits of width - 1 and 14 of height - 1.
+        if(c[8] != 0x2F)
+            return false;
+        const uint32_t bits = (uint32_t)c[9] | ((uint32_t)c[10] << 8) | ((uint32_t)c[11] << 16) | ((uint32_t)c[12] << 24);
+        w = (bits & 0x3FFF) + 1;
+        h = ((bits >> 14) & 0x3FFF) + 1;
+    }
+    else if(memcmp(c, "VP8X", 4) == 0)
+    {
+        // Extended: 4 bytes of flags, then 24 bits of width - 1 and 24 of height - 1.
+        w = ((uint32_t)c[12] | ((uint32_t)c[13] << 8) | ((uint32_t)c[14] << 16)) + 1;
+        h = ((uint32_t)c[15] | ((uint32_t)c[16] << 8) | ((uint32_t)c[17] << 16)) + 1;
+    }
+    else
+        return false;
+    if(w == 0 || h == 0 || w > 0xFFFF || h > 0xFFFF)
+        return false;
+    width = (uint16_t)w;
+    height = (uint16_t)h;
+    return true;
+}
+
+bool r_storage::picture_size(const uint8_t* image, size_t size, uint16_t& width, uint16_t& height)
+{
+    switch(picture_format(image, size))
+    {
+        case picture_jpeg: return jpeg_picture_size(image, size, width, height);
+        case picture_webp: return webp_picture_size(image, size, width, height);
+        default: return false;
+    }
+}
+
+bool r_storage::jpeg_picture_size(const uint8_t* jpeg, size_t size, uint16_t& width, uint16_t& height)
+{
+    if(jpeg == nullptr || size < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8)
+        return false;
+    size_t at = 2;
+    while(at + 4 <= size)
+    {
+        if(jpeg[at] != 0xFF)
+            return false;
+        const uint8_t marker = jpeg[at + 1];
+        if(marker == 0xFF)
+        {
+            ++at;   // fill bytes before a marker
+            continue;
+        }
+        // Markers that stand alone, with no length.
+        if(marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7))
+        {
+            at += 2;
+            continue;
+        }
+        const size_t length = ((size_t)jpeg[at + 2] << 8) | jpeg[at + 3];
+        if(length < 2)
+            return false;
+        // A start of frame (any but the three that aren't: tables and arithmetic conditioning).
+        if(marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
+        {
+            if(at + 9 > size)
+                return false;
+            height = (uint16_t)(((uint16_t)jpeg[at + 5] << 8) | jpeg[at + 6]);
+            width = (uint16_t)(((uint16_t)jpeg[at + 7] << 8) | jpeg[at + 8]);
+            return width > 0 && height > 0;
+        }
+        // The picture's data begins: no frame header came before it.
+        if(marker == 0xDA || marker == 0xD9)
+            return false;
+        at += 2 + length;
+    }
+    return false;
+}
+
+vector<uint8_t> r_storage::thumb_record_pack(const r_thumbnail& picture)
+{
+    const string classes = picture.classes.substr(0, THUMB_CLASSES_MAX);
+    vector<uint8_t> out;
+    out.reserve(2 + THUMB_RECORD_FIXED + classes.size() + picture.image.size());
+    out.push_back(THUMB_RECORD_MARK);
+    out.push_back((uint8_t)(THUMB_RECORD_FIXED + classes.size()));
+    out.push_back((uint8_t)picture.kind);
+    out.push_back((uint8_t)(picture.source_width >> 8));
+    out.push_back((uint8_t)picture.source_width);
+    out.push_back((uint8_t)(picture.source_height >> 8));
+    out.push_back((uint8_t)picture.source_height);
+    const uint64_t start = (uint64_t)picture.event_start_ms;
+    for(int shift = 56; shift >= 0; shift -= 8)
+        out.push_back((uint8_t)(start >> shift));
+    out.push_back((uint8_t)classes.size());
+    out.insert(out.end(), classes.begin(), classes.end());
+    out.insert(out.end(), picture.image.begin(), picture.image.end());
+    return out;
+}
+
+bool r_storage::thumb_record_unpack(const uint8_t* data, size_t size, int64_t ts_ms, r_thumbnail& out)
+{
+    if(data == nullptr || size < 2)
+        return false;
+    out = r_thumbnail();
+    out.ts_ms = ts_ms;
+    if(picture_format(data, size) != picture_unknown)
+    {
+        out.image.assign(data, data + size);
+        return true;
+    }
+    if(data[0] != THUMB_RECORD_MARK)
+        return false;
+    const size_t header = data[1];
+    if(header < THUMB_RECORD_FIXED || size <= 2 + header)
+        return false;
+    const uint8_t* h = data + 2;
+    const size_t classes = h[13];
+    if(THUMB_RECORD_FIXED + classes > header)
+        return false;
+    out.kind = h[0] == thumb_motion ? thumb_motion : (h[0] == thumb_event ? thumb_event : thumb_coverage);
+    out.source_width = (uint16_t)(((uint16_t)h[1] << 8) | h[2]);
+    out.source_height = (uint16_t)(((uint16_t)h[3] << 8) | h[4]);
+    uint64_t start = 0;
+    for(int i = 0; i < 8; ++i)
+        start = (start << 8) | h[5 + i];
+    out.event_start_ms = (int64_t)start;
+    out.classes.assign((const char*)h + THUMB_RECORD_FIXED, classes);
+    out.image.assign(data + 2 + header, data + size);
+    return true;
 }
 
 string r_storage::thumb_file_path(const string& record_file_path)
@@ -23,6 +236,51 @@ string r_storage::thumb_file_path(const string& record_file_path)
     if(dot == string::npos || (slash != string::npos && dot < slash))
         return record_file_path + ".thumbs";
     return record_file_path.substr(0, dot) + ".thumbs";
+}
+
+string r_storage::event_pictures_file_path(const string& record_file_path)
+{
+    return _stem(record_file_path) + ".pics";
+}
+
+double r_storage::event_picture_days(double days)
+{
+    if(!(days >= 1.0))
+        return 1.0;
+    return days > (double)THUMB_EVENT_MAX_DAYS ? (double)THUMB_EVENT_MAX_DAYS : days;
+}
+
+uint32_t r_storage::event_picture_blocks_for_days(double days, uint32_t per_day)
+{
+    if(per_day < THUMB_EVENT_PER_DAY_MIN)
+        per_day = THUMB_EVENT_PER_DAY_MIN;
+    if(per_day > THUMB_EVENT_PER_DAY_MAX)
+        per_day = THUMB_EVENT_PER_DAY_MAX;
+    return _blocks_for_bytes(event_picture_days(days) * (double)per_day * (double)THUMB_EVENT_BUDGET_BYTES);
+}
+
+uint32_t r_storage::event_pictures_per_day(uint32_t blocks, double days)
+{
+    const double pictures = (double)blocks * (double)THUMB_BLOCK_SIZE / (double)THUMB_EVENT_BUDGET_BYTES;
+    return (uint32_t)(pictures / event_picture_days(days));
+}
+
+uint64_t r_storage::camera_pictures_bytes_for_days(double days, bool motion_detection)
+{
+    return thumb_bytes_for_days(days) + (motion_detection ? thumb_file_bytes(event_picture_blocks_for_days(days)) : 0ULL);
+}
+
+vector<string> r_storage::camera_picture_files(const string& record_file_path)
+{
+    auto files = thumb_file_siblings(thumb_file_path(record_file_path));
+    for(const auto& f : thumb_file_siblings(event_pictures_file_path(record_file_path)))
+        files.push_back(f);
+    return files;
+}
+
+uint64_t r_storage::camera_pictures_bytes_on_disk(const string& record_file_path)
+{
+    return thumb_bytes_on_disk(thumb_file_path(record_file_path)) + thumb_bytes_on_disk(event_pictures_file_path(record_file_path));
 }
 
 vector<string> r_storage::thumb_file_siblings(const string& thumb_path)
@@ -37,15 +295,29 @@ uint32_t r_storage::thumb_blocks_for_days(double days)
     if(days > (double)THUMB_MAX_DAYS)
         days = (double)THUMB_MAX_DAYS;
     const double pictures = days * 86400.0 / (double)THUMB_INTERVAL_S;
-    const double bytes = pictures * (double)THUMB_BUDGET_BYTES;
-    const uint64_t blocks = (uint64_t)((bytes + (double)THUMB_BLOCK_SIZE - 1.0) / (double)THUMB_BLOCK_SIZE);
-    return (uint32_t)(blocks < 2 ? 2 : blocks);
+    return _blocks_for_bytes(pictures * (double)THUMB_BUDGET_BYTES);
 }
 
 uint64_t r_storage::thumb_file_bytes(uint32_t blocks)
 {
     // nanots keeps a 64 KiB header before its blocks.
     return 65536ULL + (uint64_t)blocks * THUMB_BLOCK_SIZE;
+}
+
+uint64_t r_storage::thumb_bytes_for_days(double days)
+{
+    return thumb_file_bytes(thumb_blocks_for_days(days));
+}
+
+uint64_t r_storage::thumb_bytes_on_disk(const string& thumb_path)
+{
+    uint64_t bytes = 0;
+    for(const auto& f : thumb_file_siblings(thumb_path))
+    {
+        if(r_fs::file_exists(f))
+            bytes += r_fs::file_size(f);
+    }
+    return bytes;
 }
 
 uint32_t r_storage::thumb_blocks_of_file(const string& thumb_path)
@@ -138,23 +410,36 @@ r_thumb_storage_file::~r_thumb_storage_file() noexcept
 {
 }
 
-bool r_thumb_storage_file::write(int64_t ts_ms, const uint8_t* jpeg, size_t size)
+bool r_thumb_storage_file::write(int64_t ts_ms, const uint8_t* image, size_t size)
 {
-    if(jpeg == nullptr || size == 0 || size > THUMB_FRAME_MAX)
+    if(image == nullptr || size == 0)
+        return false;
+    r_thumbnail picture;
+    picture.ts_ms = ts_ms;
+    picture.image.assign(image, image + size);
+    return write(picture);
+}
+
+bool r_thumb_storage_file::write(const r_thumbnail& picture)
+{
+    if(picture.image.empty())
+        return false;
+    const auto record = thumb_record_pack(picture);
+    if(record.size() > THUMB_FRAME_MAX)
         return false;
     lock_guard<mutex> g(_lock);
-    if(ts_ms <= _last_ts)
+    if(picture.ts_ms <= _last_ts)
         return false;
     try
     {
-        _writer->write(*_ctx, jpeg, size, 0, ts_ms);
+        _writer->write(*_ctx, record.data(), record.size(), 0, picture.ts_ms);
     }
     catch(const nanots_exception&)
     {
         // The file wouldn't take it (its times must go forward): not kept.
         return false;
     }
-    _last_ts = ts_ms;
+    _last_ts = picture.ts_ms;
     return true;
 }
 
@@ -200,10 +485,10 @@ vector<r_thumbnail> r_storage::read_thumbnails(const string& thumb_path, int64_t
                             return;
                         if(every_ms > 0 && last_kept != LLONG_MIN && timestamp - last_kept < every_ms)
                             return;
-                        last_kept = timestamp;
                         r_thumbnail t;
-                        t.ts_ms = timestamp;
-                        t.jpeg.assign(data, data + size);
+                        if(!thumb_record_unpack(data, size, timestamp, t))
+                            return;
+                        last_kept = timestamp;
                         out.push_back(std::move(t));
                     });
             }
@@ -244,22 +529,81 @@ int64_t r_storage::thumb_oldest_ts(const string& thumb_path)
     }
 }
 
+bool r_storage::nearest_thumbnail(const string& thumb_path, int64_t ts_ms, int64_t within_ms, r_thumbnail& out)
+{
+    if(within_ms < 0 || !r_fs::file_exists(thumb_path))
+        return false;
+    bool found = false;
+    int64_t best = 0;
+    try
+    {
+        nanots_reader reader(thumb_path);
+        reader.read(THUMB_STREAM, ts_ms - within_ms, NANOTS_SEC_KEY_UNSET, ts_ms + within_ms, INT64_MAX,
+            [&](const uint8_t* data, size_t size, uint32_t, int64_t timestamp, int64_t, int64_t, const string&) {
+                const int64_t off = timestamp > ts_ms ? timestamp - ts_ms : ts_ms - timestamp;
+                if(off > within_ms || (found && off >= best))
+                    return;
+                r_thumbnail t;
+                if(!thumb_record_unpack(data, size, timestamp, t))
+                    return;
+                out = std::move(t);
+                best = off;
+                found = true;
+            });
+    }
+    catch(const nanots_exception&)
+    {
+        // nothing there
+    }
+    return found;
+}
+
+string r_storage::thumbnail_about(const r_thumbnail& picture)
+{
+    nlohmann::json j;
+    j["why"] = thumb_kind_name(picture.kind);
+    uint16_t w = 0, h = 0;
+    if(picture_size(picture.image.data(), picture.image.size(), w, h))
+    {
+        j["w"] = w;
+        j["h"] = h;
+    }
+    if(picture.source_width > 0 && picture.source_height > 0)
+    {
+        j["source_w"] = picture.source_width;
+        j["source_h"] = picture.source_height;
+    }
+    if(picture.kind != thumb_coverage)
+    {
+        if(picture.event_start_ms > 0)
+            j["event_start"] = picture.event_start_ms;
+        auto classes = _split_classes(picture.classes);
+        if(!classes.empty())
+            j["classes"] = classes;
+    }
+    return j.dump();
+}
+
 vector<uint8_t> r_storage::pack_thumbnails(const vector<r_thumbnail>& pictures)
 {
+    vector<uint8_t> out;
     size_t total = 0;
     for(const auto& p : pictures)
-        total += 12 + p.jpeg.size();
-    vector<uint8_t> out;
+        total += 14 + 128 + p.image.size();
     out.reserve(total);
     for(const auto& p : pictures)
     {
         const uint64_t ts = (uint64_t)p.ts_ms;
         for(int shift = 56; shift >= 0; shift -= 8)
             out.push_back((uint8_t)(ts >> shift));
-        const uint32_t n = (uint32_t)p.jpeg.size();
+        const string about = thumbnail_about(p).substr(0, 65535);
+        out.push_back((uint8_t)(about.size() >> 8));
+        out.push_back((uint8_t)about.size());
+        out.insert(out.end(), about.begin(), about.end());
+        const uint32_t n = (uint32_t)p.image.size();
         for(int shift = 24; shift >= 0; shift -= 8)
             out.push_back((uint8_t)(n >> shift));
-        out.insert(out.end(), p.jpeg.begin(), p.jpeg.end());
+        out.insert(out.end(), p.image.begin(), p.image.end());
     }
     return out;
 }
@@ -268,20 +612,53 @@ vector<r_thumbnail> r_storage::unpack_thumbnails(const uint8_t* data, size_t siz
 {
     vector<r_thumbnail> out;
     size_t at = 0;
-    while(data != nullptr && at + 12 <= size)
+    while(data != nullptr && at + 10 <= size)
     {
         uint64_t ts = 0;
         for(int i = 0; i < 8; ++i)
             ts = (ts << 8) | data[at + i];
+        const size_t about_size = ((size_t)data[at + 8] << 8) | data[at + 9];
+        at += 10;
+        if(about_size > size - at || size - at - about_size < 4)
+            break;
+        const string about((const char*)data + at, about_size);
+        at += about_size;
         uint32_t n = 0;
         for(int i = 0; i < 4; ++i)
-            n = (n << 8) | data[at + 8 + i];
-        at += 12;
+            n = (n << 8) | data[at + i];
+        at += 4;
         if(n > size - at)
             break;
         r_thumbnail t;
         t.ts_ms = (int64_t)ts;
-        t.jpeg.assign(data + at, data + at + n);
+        t.image.assign(data + at, data + at + n);
+        try
+        {
+            auto j = nlohmann::json::parse(about, nullptr, false);
+            if(j.is_object())
+            {
+                const string why = j.value("why", string());
+                t.kind = why == "motion" ? thumb_motion : (why == "event" ? thumb_event : thumb_coverage);
+                t.source_width = j.value("source_w", (uint16_t)0);
+                t.source_height = j.value("source_h", (uint16_t)0);
+                t.event_start_ms = j.value("event_start", (int64_t)0);
+                if(j.contains("classes") && j["classes"].is_array())
+                {
+                    for(const auto& c : j["classes"])
+                    {
+                        if(!c.is_string())
+                            continue;
+                        if(!t.classes.empty())
+                            t.classes += ",";
+                        t.classes += c.get<string>();
+                    }
+                }
+            }
+        }
+        catch(const nlohmann::json::exception&)
+        {
+            // What is known of it is in a shape this build doesn't read: the picture is still good.
+        }
         out.push_back(std::move(t));
         at += n;
     }

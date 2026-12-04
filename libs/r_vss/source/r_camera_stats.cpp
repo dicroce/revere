@@ -204,8 +204,8 @@ vector<string> r_vss::camera_storage_files(const string& top_dir, const r_disco:
         auto md = _without_suffix(nts, ".nts") + ".mdnts";
         for(const auto& suffix : {"", ".db", ".db-shm", ".db-wal"})
             candidates.push_back(md + suffix);
-        // Its thumbnail strip (r_storage/r_thumb_storage_file.h).
-        for(const auto& f : r_storage::thumb_file_siblings(r_storage::thumb_file_path(nts)))
+        // Its thumbnail strip and its event pictures (r_storage/r_thumb_storage_file.h).
+        for(const auto& f : r_storage::camera_picture_files(nts))
             candidates.push_back(f);
     }
     if(!camera.motion_detection_file_path.is_null())

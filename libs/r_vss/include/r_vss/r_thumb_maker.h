@@ -43,8 +43,8 @@ struct r_thumb_maker_deps
     std::function<std::vector<r_thumb_camera>()> cameras;
     // A camera's newest key frame as its stream delivered it; null while it has none.
     std::function<r_utils::r_nullable<r_live_key_frame>(const std::string& camera_id)> key_frame;
-    // That key frame as a small JPEG (one frame decoded, in software); empty when it can't be made.
-    std::function<std::vector<uint8_t>(const r_live_key_frame&)> jpeg;
+    // That key frame as a small WebP (one frame decoded, in software); empty when it can't be made.
+    std::function<std::vector<uint8_t>(const r_live_key_frame&)> encode;
     // A camera's recording file and the span of video in it. Not cheap (the file's index is read): asked now and then.
     std::function<r_thumb_recording(const std::string& camera_id)> recording;
     // The bytes a second the camera's stream is bringing now, measured over a few seconds; 0 while that isn't known.
@@ -68,6 +68,10 @@ struct r_thumb_maker_deps
 // again after RECHECK_MS.
 //
 // How big a strip is:
+//  - A camera set up or given a new retention in a dialog (or by the API's equal) has its strip made there, with its
+//    recording file, for the days asked for: the dialog shows the two as one size, and that is the room taken
+//    (r_storage_ops.h allocate_camera_strip). The maker finds that strip and writes into it. What follows is for a
+//    camera that has none: one from before strips were kept, or one whose strip couldn't be made then.
 //  - It starts at STARTER_DAYS of pictures, whatever the camera: nothing is known of its recording yet, and a stream's
 //    first seconds (which begin with a key frame) say nothing true of its bitrate.
 //  - A recording that has filled (it is writing over its oldest video: its oldest frame moves on between two looks)
@@ -115,12 +119,12 @@ public:
     // A new strip is for this many days of pictures, until its camera's recording says more.
     static constexpr double STARTER_DAYS = 1.0;
     // When a strip is made again, this many of its newest pictures go over into the new one: a day's. They are held in
-    // memory meanwhile (about 43 MB at the budgeted size).
+    // memory meanwhile (about 30 MB at the budgeted size).
     static constexpr size_t CARRY_MAX = 86400 / r_storage::THUMB_INTERVAL_S;
     // How long the bitrate samples of a camera whose stream stopped are kept for its return.
     static constexpr int64_t SAMPLES_KEEP_MS = 60 * 60 * 1000;
     // A strip sized from an estimate (a recording that hasn't filled) is for at most this many days.
-    static constexpr double ESTIMATE_MAX_DAYS = 30.0;
+    static constexpr double ESTIMATE_MAX_DAYS = 15.0;
     // A strip this many times bigger or smaller than its filled recording's span is made again.
     static constexpr double RESIZE_FACTOR = 1.5;
     // A strip file that can't be opened this many times running is deleted and made again.
@@ -162,12 +166,16 @@ public:
     // Whether the camera's strip is open here (for the tests).
     R_API bool has_open(const std::string& camera_id);
 
+    // The days of video the camera's recording holds, once it has filled (see above); 0 while that isn't known. What
+    // the camera's other picture file is sized from (r_event_pictures.h). Any thread.
+    R_API double recording_days(const std::string& camera_id);
+
 private:
     struct camera_state
     {
         std::unique_ptr<r_storage::r_thumb_storage_file> file;
         std::string thumb_path;
-        int64_t last_try_ms {-1};     // when a picture was last due and looked at
+        int64_t last_try_ms {-1};     // when a picture was last due and looked at (the first time: set back by its spread)
         int64_t retry_at_ms {0};      // after a failure: not before this
         int open_failures {0};        // times running the file couldn't be opened
         // The recording, as last looked at.
@@ -224,6 +232,8 @@ private:
     // _cameras and _let_go, and every strip file: held for one camera's work at a time, so release waits for no more.
     std::mutex _state_lock;
     std::map<std::string, camera_state> _cameras;
+    // How many cameras have had their first look: each takes the next tick of the interval for its later pictures.
+    size_t _spread {0};
     // Cameras released since the pass under way took its list: it leaves them alone.
     std::set<std::string> _let_go;
     // The bitrate samples of cameras whose stream stopped a little while ago (under _state_lock).

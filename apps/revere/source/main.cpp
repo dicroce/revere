@@ -695,8 +695,8 @@ void _delete_camera_files(const r_disco::r_camera& camera)
             }
         }
 
-        // Its thumbnail strip, with the strip's catalog and journals (r_storage/r_thumb_storage_file.h).
-        for(const auto& thumb_file : r_storage::thumb_file_siblings(r_storage::thumb_file_path(storage_path)))
+        // Its thumbnail strip and its event pictures, with their catalogs and journals (r_storage/r_thumb_storage_file.h).
+        for(const auto& thumb_file : r_storage::camera_picture_files(storage_path))
         {
             if(!r_fs::file_exists(thumb_file))
                 continue;
@@ -827,6 +827,7 @@ struct storage_op_state : r_vss::r_storage_op
     bool delete_confirmed{false};
 
     // Change-retention op: target ring geometry derived from byte_rate + days.
+    bool motion_detection{false};
     double retention_days{0.0};
     int64_t byte_rate{0};
     int64_t new_num_blocks{0};
@@ -906,9 +907,9 @@ static void _do_locate_storage(r_vss::r_stream_keeper& stream_keeper, r_disco::r
     r_vss::storage_locate(_storage_top_dir(), stream_keeper, devices, camera, nts_path, op);
 }
 
-static void _do_change_retention(r_vss::r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, int64_t new_num_blocks, int64_t new_block_size, storage_op_state& op)
+static void _do_change_retention(r_vss::r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, int64_t new_num_blocks, int64_t new_block_size, double retention_days, storage_op_state& op)
 {
-    r_vss::storage_change_retention(_storage_top_dir(), stream_keeper, devices, camera, new_num_blocks, new_block_size, op);
+    r_vss::storage_change_retention(_storage_top_dir(), stream_keeper, devices, camera, new_num_blocks, new_block_size, retention_days, op);
 }
 
 void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup_wizard, r_disco::r_devices& devices, revere_ui_state& ui_state, r_vss::r_stream_keeper& streamKeeper)
@@ -931,7 +932,9 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     uint64_t fs_free = 0;
     r_fs::get_fs_usage(video_path, fs_size, fs_free);
 
-    if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()))
+    // The recording file and the camera's picture files, made together below: what the dialog said it needs.
+    const uint64_t strip_bytes = r_storage::camera_pictures_bytes_for_days(as.continuous_retention_days, as.do_motion_detection);
+    if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()) + strip_bytes)
     {
         as.error_message = "Not enough free space on storage device.";
         camera_setup_wizard.next("error_modal");
@@ -954,6 +957,7 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     camera_setup_wizard.cancel();
 
     r_storage::r_storage_file::allocate(storage_path, as.storage_file_block_size.value(), as.num_storage_file_blocks.value());
+    r_vss::allocate_camera_pictures(storage_path, as.continuous_retention_days, as.do_motion_detection);
 
     // Store full path in file_name so it gets saved to database
     as.file_name = storage_path;
@@ -2021,6 +2025,7 @@ void configure_camera_setup_wizard(
                 "Change retention",
                 s_storage_op.camera_name,
                 s_storage_op.byte_rate,
+                s_storage_op.motion_detection,
                 s_storage_op.retention_days,
                 s_storage_op.delete_confirmed,
                 s_storage_op.new_num_blocks,
@@ -2045,8 +2050,9 @@ void configure_camera_setup_wizard(
                     auto camera = maybe_camera.value();
                     int64_t nb = s_storage_op.new_num_blocks;
                     int64_t bs = s_storage_op.new_block_size;
-                    std::thread([&stream_keeper, &devices, camera, nb, bs](){
-                        _do_change_retention(stream_keeper, devices, camera, nb, bs, s_storage_op);
+                    double days = s_storage_op.retention_days;
+                    std::thread([&stream_keeper, &devices, camera, nb, bs, days](){
+                        _do_change_retention(stream_keeper, devices, camera, nb, bs, days, s_storage_op);
                     }).detach();
                 },
                 [&](){
@@ -3628,6 +3634,7 @@ int main(int argc, char** argv)
                     s_storage_op.camera_id = c.id;
                     s_storage_op.camera_name = c.friendly_name.is_null() ? c.camera_name.value() : c.friendly_name.value();
                     s_storage_op.byte_rate = bps;
+                    s_storage_op.motion_detection = !c.do_motion_detection.is_null() && c.do_motion_detection.value();
                     s_storage_op.retention_days = (cap_days > 0.0) ? cap_days : 1.0;
                     s_storage_op.new_num_blocks = nb;
                     s_storage_op.new_block_size = bs;

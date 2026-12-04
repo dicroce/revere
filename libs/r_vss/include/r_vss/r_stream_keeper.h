@@ -15,6 +15,7 @@
 #include "r_cameras/r_camera_events.h"
 #include "r_vss/r_detection_pass.h"
 #include "r_vss/r_thumb_maker.h"
+#include "r_vss/r_event_pictures.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_vss/r_tier_controller.h"
 #include "r_vss/r_tier_outputs.h"
@@ -178,6 +179,8 @@ struct r_stream_status
 
 // Passes MOG2's events on to the motion plugins, and tells the stream keeper
 // about each one (the tier controller compares them with the camera's own).
+// Each event's frame is also offered to the event picture keeper, once there
+// is one (r_event_pictures.h).
 class r_motion_event_tee final : public r_motion_event_sink
 {
 public:
@@ -189,10 +192,14 @@ public:
     {
     }
 
+    // Any thread; null for none.
+    void set_pictures(r_event_picture_keeper* pictures) { _pictures.store(pictures); }
+
     void post(r_motion_event evt, const std::string& camera_id, int64_t ts,
               const std::vector<uint8_t>& frame_data, uint16_t width, uint16_t height,
               const motion_region& motion_bbox) override
     {
+        _offer(evt, camera_id, ts, frame_data, width, height);
         if(_on_event)
             _on_event(evt, camera_id, ts);
         _next.post(evt, camera_id, ts, frame_data, width, height, motion_bbox);
@@ -203,14 +210,29 @@ public:
               const motion_region& motion_bbox,
               const std::vector<motion_region>& motion_regions) override
     {
+        _offer(evt, camera_id, ts, frame_data, width, height);
         if(_on_event)
             _on_event(evt, camera_id, ts);
         _next.post(evt, camera_id, ts, frame_data, width, height, motion_bbox, motion_regions);
     }
 
 private:
+    void _offer(r_motion_event evt, const std::string& camera_id, int64_t ts,
+                const std::vector<uint8_t>& frame_data, uint16_t width, uint16_t height)
+    {
+        auto pictures = _pictures.load();
+        if(pictures == nullptr)
+            return;
+        // The frames are square letterboxes; one that isn't has no picture to take, but an end still ends its event.
+        static const std::vector<uint8_t> none;
+        const bool square = width == height && width > 0;
+        pictures->offer(camera_id, ts, square ? frame_data : none, square ? width : (uint16_t)0,
+                        evt == motion_event_end ? event_frame_end : (evt == motion_event_update ? event_frame_update : event_frame_start));
+    }
+
     r_motion_event_sink& _next;
     event_fn _on_event;
+    std::atomic<r_event_picture_keeper*> _pictures {nullptr};
 };
 
 enum r_stream_keeper_commands
@@ -338,8 +360,9 @@ public:
     R_API r_tier_status motion_tier_status(const std::string& camera_id) const;
 
     // A camera's motion window opened (started) or closed, at ts_ms: handed to the system plugins that want it
-    // (system_plugin_post_motion). Returns at once.
-    R_API void notify_motion(const std::string& camera_id, bool started, int64_t ts_ms);
+    // (system_plugin_post_motion). Returns at once. With take_picture, a picture of the camera is made for the event
+    // pictures too (r_event_pictures.h take): for a camera nothing here decodes a frame of.
+    R_API void notify_motion(const std::string& camera_id, bool started, int64_t ts_ms, bool take_picture = false);
 
     R_API std::string add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_utils::r_nullable<r_pipeline::r_encoding> video_encoding, r_utils::r_nullable<r_pipeline::r_encoding> audio_encoding);
     R_API void remove_restream_mount(const std::string& path) override;   // and its <path>/opus
@@ -682,6 +705,11 @@ private:
     std::unique_ptr<r_detection_pass> _detection_pass;
     // Each recording camera's thumbnail strip, kept by one thread of its own (r_thumb_maker.h).
     std::unique_ptr<r_thumb_maker> _thumb_maker;
+    // Each motion-detecting camera's event pictures: the frames motion and object detection decoded anyway, kept by one
+    // thread of its own (r_event_pictures.h).
+    std::unique_ptr<r_event_picture_keeper> _event_pictures;
+    // The camera of a stream that is up, as the stream holds it (no read of the cameras database); null for none.
+    r_utils::r_nullable<r_disco::r_camera> _stream_camera(const std::string& camera_id);
     std::set<std::string> _no_detector_logged;     // tier-3 cameras already warned about, under _detection_pass_lock
 
     // Motion tiers (milestone 5).

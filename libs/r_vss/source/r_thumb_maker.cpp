@@ -136,6 +136,13 @@ bool r_thumb_maker::has_open(const string& camera_id)
     return it != _cameras.end() && it->second.file != nullptr;
 }
 
+double r_thumb_maker::recording_days(const string& camera_id)
+{
+    lock_guard<mutex> g(_state_lock);
+    auto it = _cameras.find(camera_id);
+    return it != _cameras.end() && it->second.filled ? it->second.span_days : 0.0;
+}
+
 void r_thumb_maker::_watch(camera_state& st, const string& camera_id, int64_t now)
 {
     if(now < st.watch_at_ms || !_deps.recording)
@@ -246,7 +253,7 @@ void r_thumb_maker::_resize_finish(camera_state& st, const string& camera_id, co
     st.file = make_unique<r_thumb_storage_file>(st.thumb_path);
     size_t kept = 0;
     for(const auto& p : plan.carried)
-        if(st.file->write(p.ts_ms, p.jpeg.data(), p.jpeg.size()))
+        if(st.file->write(p.ts_ms, p.image.data(), p.image.size()))
             ++kept;
     R_LOG_INFO("thumbnail strips: camera %s: %s %.1f days; its strip is made again, %llu MB in place of %llu MB, with its newest %llu pictures",
                camera_id.c_str(), st.filled ? "its recording has filled and holds" : "by its bitrate its recording will hold about", plan.days,
@@ -328,7 +335,13 @@ size_t r_thumb_maker::run_once()
         {
             if(st.last_try_ms >= 0 && now - st.last_try_ms < INTERVAL_MS)
                 continue;
-            st.last_try_ms = now;
+            // A camera's first picture is made at its first look. Its later ones are every INTERVAL_MS from a tick of
+            // its own, each new camera the next one's: cameras that start together (all of them, at a restart) would
+            // otherwise be decoded together every time, one burst of work instead of a steady little.
+            if(st.last_try_ms < 0)
+                st.last_try_ms = now - (int64_t)(_spread++ % (size_t)(INTERVAL_MS / TICK_MS)) * TICK_MS;
+            else
+                st.last_try_ms = now;
 
             auto kf = _deps.key_frame(cam.camera_id);
             if(kf.is_null() || kf.value().data.empty())
@@ -364,7 +377,7 @@ size_t r_thumb_maker::run_once()
                 size_t kept = 0;
                 if(made)
                     for(const auto& p : carry)
-                        if(st.file->write(p.ts_ms, p.jpeg.data(), p.jpeg.size()))
+                        if(st.file->write(p.ts_ms, p.image.data(), p.image.size()))
                             ++kept;
                 if(made)
                     R_LOG_INFO("thumbnail strips: camera %s: its new strip has the newest %llu pictures of the one before",
@@ -407,10 +420,10 @@ size_t r_thumb_maker::run_once()
             // The same key frame as last time (a camera that sends one rarely, or one that stopped): nothing new to keep.
             if(kf.value().ts <= st.file->last_ts())
                 continue;
-            auto jpeg = _deps.jpeg(kf.value());
-            if(jpeg.empty())
+            auto image = _deps.encode(kf.value());
+            if(image.empty())
                 continue;
-            if(st.file->write(kf.value().ts, jpeg.data(), jpeg.size()))
+            if(st.file->write(kf.value().ts, image.data(), image.size()))
                 ++written;
         }
         catch(const exception& e)

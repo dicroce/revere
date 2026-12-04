@@ -1561,9 +1561,12 @@ r_http::r_server_response r_ws::_get_analytics(r_utils::r_socket_base&, const r_
 
 
 // A camera's thumbnail strip for a span, all in one answer (r_storage/r_thumb_storage_file.h): for each picture its time
-// (8 bytes, ms since the epoch, big-endian), its length (4 bytes, big-endian) and its JPEG. every_s thins it to at
-// most one picture per that many seconds, for a wide span. An empty body when there are none. X-Strip-From says where
-// the camera's strip begins, so an empty answer for an older time is known to be "no strip then".
+// (8 bytes, ms since the epoch, big-endian), the length of what is known of it (2 bytes, big-endian) and that as JSON
+// ({"why":"coverage","w":320,"h":180,...}: thumbnail_about), the length of its image (4 bytes, big-endian) and its image
+// (a WebP; a JPEG from a file written before pictures were kept as WebP: its first bytes say which).
+// every_s thins it to at most one picture per that many seconds, for a wide span. An empty body when there are none.
+// X-Strip-From says where the camera's strip begins, so an empty answer for an older time is known to be "no strip
+// then". kind=events gives the camera's event pictures in the same form.
 r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     try
@@ -1590,7 +1593,18 @@ r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r
             every_s = stoll(text);
         }
 
-        auto strip = query_get_thumbnails(_top_dir, _devices, args["camera_id"], start_tp, end_tp, every_s * 1000);
+        // kind=events reads the camera's event pictures (the frames its motion and object detection decoded) in place
+        // of its strip. Each picture says why it was kept either way.
+        bool event_pictures = false;
+        if(args.find("kind") != args.end())
+        {
+            if(args["kind"] == "events")
+                event_pictures = true;
+            else if(args["kind"] != "coverage")
+                R_STHROW(r_http_400_exception, ("kind must be coverage or events."));
+        }
+
+        auto strip = query_get_thumbnails(_top_dir, _devices, args["camera_id"], start_tp, end_tp, every_s * 1000, event_pictures);
         const auto& pictures = strip.pictures;
         auto body = r_storage::pack_thumbnails(pictures);
 
@@ -4616,12 +4630,17 @@ r_http::r_server_response r_ws::_get_storage_info(r_utils::r_socket_base&, const
         int64_t nb = camera.n_record_file_blocks.is_null() ? 0 : camera.n_record_file_blocks.value();
         int64_t bs = camera.record_file_block_size.is_null() ? 0 : camera.record_file_block_size.value();
 
+        // What the camera takes of the disk: its recording file and its picture files (its thumbnail strip and its event
+        // pictures), one size (as the dialogs show).
+        const string record_path = camera.record_file_path.is_null() ? string() : storage_path(_top_dir, camera.record_file_path.value());
+        const int64_t strip_bytes = record_path.empty() ? 0 : (int64_t)r_storage::camera_pictures_bytes_on_disk(record_path);
+
         json j;
         j["camera_id"] = camera.id;
-        j["record_file_path"] = camera.record_file_path.is_null() ? string() : storage_path(_top_dir, camera.record_file_path.value());
+        j["record_file_path"] = record_path;
         j["byte_rate"] = bps;
-        j["file_size"] = nb * bs;
-        j["file_size_text"] = human_readable_file_size((double)(nb * bs));
+        j["file_size"] = nb * bs + strip_bytes;
+        j["file_size_text"] = human_readable_file_size((double)(nb * bs + strip_bytes));
         // The days the file holds at the current bitrate (as the desktop shows).
         j["retention_days"] = (bps > 0 && nb > 0 && bs > 0) ? ((double)(nb * bs) / (double)bps / 86400.0) : 0.0;
 
@@ -4632,8 +4651,11 @@ r_http::r_server_response r_ws::_get_storage_info(r_utils::r_socket_base&, const
             if(bps > 0 && days > 0.0)
             {
                 auto sz = required_file_size_for_retention_hours((int64_t)(days * 24.0), bps);
-                j["new_file_size"] = sz.first * sz.second;
-                j["new_file_size_text"] = human_readable_file_size((double)(sz.first * sz.second));
+                // With the picture files that are made again for the same days.
+                const bool motion = !camera.do_motion_detection.is_null() && camera.do_motion_detection.value();
+                const int64_t new_size = sz.first * sz.second + (int64_t)r_storage::camera_pictures_bytes_for_days(days, motion);
+                j["new_file_size"] = new_size;
+                j["new_file_size_text"] = human_readable_file_size((double)new_size);
             }
         }
 
@@ -4661,7 +4683,8 @@ r_http::r_server_response r_ws::_get_storage_summary(r_utils::r_socket_base&, co
             int64_t nb = camera.n_record_file_blocks.is_null() ? 0 : camera.n_record_file_blocks.value();
             int64_t bs = camera.record_file_block_size.is_null() ? 0 : camera.record_file_block_size.value();
             auto path = storage_path(_top_dir, camera.record_file_path.value());
-            cams.push_back({std::filesystem::u8path(path).parent_path().u8string(), nb * bs, _camera_byte_rate(_stream_keeper, camera.id)});
+            cams.push_back({std::filesystem::u8path(path).parent_path().u8string(), nb * bs, _camera_byte_rate(_stream_keeper, camera.id),
+                            (int64_t)r_storage::camera_pictures_bytes_on_disk(path)});
         }
         auto summary = summarize_storage(cams);
 
@@ -4780,8 +4803,8 @@ r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket
         auto top_dir = _top_dir;
         auto& stream_keeper = _stream_keeper;
         auto& devices = _devices;
-        bool started = _start_storage_op("retention", camera, [top_dir, &stream_keeper, &devices, camera, sz](r_storage_op& op){
-            storage_change_retention(top_dir, stream_keeper, devices, camera, sz.first, sz.second, op);
+        bool started = _start_storage_op("retention", camera, [top_dir, &stream_keeper, &devices, camera, sz, days](r_storage_op& op){
+            storage_change_retention(top_dir, stream_keeper, devices, camera, sz.first, sz.second, days, op);
         });
         if(!started)
             return _json_error(response_bad_request, "Another storage operation is still running.");
