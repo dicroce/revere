@@ -140,7 +140,7 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         // Revere Cloud's earlier install kept its accepted terms in revere_cloud_terms.json: the version of its terms
         // that the catalog's entry numbers 1 (scripts/release/plugin_catalog_entries.json).
         d.legacy_terms = [top_dir](const std::string& id) -> uint32_t {
-            if(id != "revere_cloud")
+            if(id != REVERE_CLOUD_CATALOG_ID)
                 return 0;
             try
             {
@@ -252,11 +252,13 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         }
     }
 
-    // A Revere Cloud built for an older revere wasn't loaded: see whether this
-    // release has its update, so the UIs can offer it.
-    _cloud_install.check_for_update();
     // A plugin built for an older revere that the catalog has an update for is updated now, in the background.
+    // Started before the check below, so there is no moment when the check has found Revere Cloud's update and
+    // the UIs can't yet tell that it is being installed for them (get_cloud_install_status()).
     _plugin_store.auto_update();
+    // A Revere Cloud built for an older revere wasn't loaded: see whether this
+    // release has its update, so the UIs can offer it if it doesn't update by itself.
+    _cloud_install.check_for_update();
 }
 
 r_stream_keeper::~r_stream_keeper() noexcept
@@ -1728,7 +1730,11 @@ std::string r_stream_keeper::get_system_plugin_version(const std::string& plugin
 
 r_cloud_install_status r_stream_keeper::get_cloud_install_status() const
 {
-    return _cloud_install.status();
+    auto s = _cloud_install.status();
+    // Asked here and not inside r_cloud_install: the store asks r_cloud_install for its status while it holds its
+    // own lock (other_install_running), so the two mustn't call each other both ways.
+    s.auto_updating = s.state == r_cloud_state::needs_update && _plugin_store.auto_updating(REVERE_CLOUD_CATALOG_ID);
+    return s;
 }
 
 bool r_stream_keeper::start_cloud_install(const std::string& accepted_terms_version, std::string& why)
