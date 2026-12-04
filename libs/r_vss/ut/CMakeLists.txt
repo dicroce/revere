@@ -99,6 +99,8 @@ add_executable(
     source/test_r_camera_kind.cpp
     include/test_r_record_from.h
     source/test_r_record_from.cpp
+    include/test_r_prune.h
+    source/test_r_prune.cpp
     include/test_r_doorbell_rings.h
     include/test_r_measure_slots.h
     source/test_r_measure_slots.cpp

@@ -351,44 +351,32 @@ r_nullable<int64_t> r_storage_file_reader::last_ts()
     return result;
 }
 
-r_nullable<int64_t> r_storage_file_reader::first_ts()
+// The time of a stream's oldest frame; null when it has none.
+static r_nullable<int64_t> _oldest_in_stream(const std::string& file_name, const std::string& stream_tag)
 {
     r_nullable<int64_t> result;
-    
-    auto base_name = _file_name.substr(0, (_file_name.find_last_of('.')));
-    auto nanots_file_name = base_name + ".nts";
-    
+    auto nanots_file_name = file_name.substr(0, (file_name.find_last_of('.'))) + ".nts";
     try {
-        // Try video stream first
-        nanots_iterator video_iterator(nanots_file_name, "video");
-        if (video_iterator.valid()) {
-            result.set_value(video_iterator->timestamp);
-        }
-        
-        // Check if audio has an earlier timestamp
-        try {
-            nanots_iterator audio_iterator(nanots_file_name, "audio");
-            if (audio_iterator.valid()) {
-                if (result.is_null() || audio_iterator->timestamp < result.value()) {
-                    result.set_value(audio_iterator->timestamp);
-                }
-            }
-        } catch (const nanots_exception&) {
-            // Audio stream doesn't exist, use video result
-        }
-    } catch (const nanots_exception&) {
-        try {
-            // Video stream doesn't exist, try audio only
-            nanots_iterator audio_iterator(nanots_file_name, "audio");
-            if (audio_iterator.valid()) {
-                result.set_value(audio_iterator->timestamp);
-            }
-        } catch (const nanots_exception&) {
-            // No streams exist
-        }
-    }
-    
+        nanots_iterator it(nanots_file_name, stream_tag);
+        if (it.valid())
+            result.set_value(it->timestamp);
+    } catch (const nanots_exception&) {}
     return result;
+}
+
+r_nullable<int64_t> r_storage_file_reader::first_ts()
+{
+    auto video = _oldest_in_stream(_file_name, "video");
+    return video.is_null() ? _oldest_in_stream(_file_name, "audio") : video;
+}
+
+r_nullable<int64_t> r_storage_file_reader::oldest_media_ts()
+{
+    auto video = _oldest_in_stream(_file_name, "video");
+    auto audio = _oldest_in_stream(_file_name, "audio");
+    if (video.is_null())
+        return audio;
+    return (!audio.is_null() && audio.value() < video.value()) ? audio : video;
 }
 
 vector<r_storage_file_reader::frame_data> r_storage_file_reader::_merge_frames(

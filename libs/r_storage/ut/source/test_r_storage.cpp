@@ -49,6 +49,9 @@ static void _whack_files()
         r_fs::remove_file("nanots_test_4mb.nts");
 
     for(auto& f : {"ts_test.nts", "ts_test.db", "ts_test.db-wal", "ts_test.db-shm",
+                   "first_ts_av.nts", "first_ts_av.db", "first_ts_av.db-wal", "first_ts_av.db-shm",
+                   "first_ts_audio.nts", "first_ts_audio.db", "first_ts_audio.db-wal", "first_ts_audio.db-shm",
+                   "first_ts_empty.nts", "first_ts_empty.db", "first_ts_empty.db-wal", "first_ts_empty.db-shm",
                    "av_query_test.nts", "av_query_test.db", "av_query_test.db-wal", "av_query_test.db-shm",
                    "bad_magic_test.nts", "bad_magic_test.db",
                    "gop_past_end_test.nts", "gop_past_end_test.db", "gop_past_end_test.db-wal", "gop_past_end_test.db-shm",
@@ -215,6 +218,43 @@ void test_r_storage::test_r_storage_file_query_key()
 
 // A playback's read (query with ALL): the camera's audio comes back beside the video, from the video's key frame on,
 // and the reply says it has audio.
+void test_r_storage::test_r_storage_file_first_ts_is_videos()
+{
+    const int64_t base = _wall_now_ms() - 60000;
+    r_nullable<string> params;
+    params.set_value(string("params"));
+    vector<uint8_t> frame(64, 0x11);
+
+    // Audio from 30 s before the oldest video, as a full recording keeps it: the first time is the video's.
+    r_storage_file::allocate("first_ts_av.nts", 65536, 10);
+    {
+        r_storage_file sf("first_ts_av.nts");
+        auto awc = sf.create_write_context("pcma", params, R_STORAGE_MEDIA_TYPE_AUDIO);
+        sf.write_frame(awc, R_STORAGE_MEDIA_TYPE_AUDIO, frame.data(), frame.size(), true, base, 0);
+        auto vwc = sf.create_write_context("h264", params, R_STORAGE_MEDIA_TYPE_VIDEO);
+        sf.write_frame(vwc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), true, base + 30000, 0);
+    }
+    r_storage_file_reader av("first_ts_av.nts");
+    RTF_ASSERT(!av.first_ts().is_null());
+    RTF_ASSERT(av.first_ts().value() == base + 30000);
+
+    // No video: the audio's.
+    r_storage_file::allocate("first_ts_audio.nts", 65536, 10);
+    {
+        r_storage_file sf("first_ts_audio.nts");
+        auto awc = sf.create_write_context("pcma", params, R_STORAGE_MEDIA_TYPE_AUDIO);
+        sf.write_frame(awc, R_STORAGE_MEDIA_TYPE_AUDIO, frame.data(), frame.size(), true, base, 0);
+    }
+    r_storage_file_reader audio("first_ts_audio.nts");
+    RTF_ASSERT(!audio.first_ts().is_null());
+    RTF_ASSERT(audio.first_ts().value() == base);
+
+    // Nothing recorded.
+    r_storage_file::allocate("first_ts_empty.nts", 65536, 10);
+    r_storage_file_reader empty("first_ts_empty.nts");
+    RTF_ASSERT(empty.first_ts().is_null());
+}
+
 void test_r_storage::test_r_storage_file_query_all_has_audio()
 {
     r_storage_file::allocate("av_query_test.nts", 65536, 10);
