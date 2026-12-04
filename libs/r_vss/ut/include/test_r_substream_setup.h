@@ -15,6 +15,8 @@ public:
       TEST(test_r_substream_setup::test_a_setup_keeps_what_was_saved_meanwhile);
       TEST(test_r_substream_setup::test_a_recorder_that_stops_saves_and_restarts_nothing);
       TEST(test_r_substream_setup::test_a_change_is_stored_without_holding_up_the_camera_list);
+      TEST(test_r_substream_setup::test_motion_in_it_needs_it_on);
+      TEST(test_r_substream_setup::test_a_saved_change_reads_as_restarting_for_a_while);
       TEST(test_r_substream_setup::test_an_unknown_camera);
     RTF_FIXTURE_END();
 
@@ -34,5 +36,7 @@ public:
     void test_a_setup_keeps_what_was_saved_meanwhile();
     void test_a_recorder_that_stops_saves_and_restarts_nothing();
     void test_a_change_is_stored_without_holding_up_the_camera_list();
+    void test_motion_in_it_needs_it_on();
+    void test_a_saved_change_reads_as_restarting_for_a_while();
     void test_an_unknown_camera();
 };

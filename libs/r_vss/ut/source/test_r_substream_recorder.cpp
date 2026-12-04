@@ -832,6 +832,52 @@ void test_r_substream_recorder::test_motion_on_sub_possible()
     in = _motion_ok(); in.main_key_interval_ms = -1;            RTF_ASSERT(!motion_on_sub_possible(in));
 }
 
+void test_r_substream_recorder::test_motion_source_says_why_it_is_main()
+{
+    // The first thing in the way, as a short code.
+    RTF_ASSERT(motion_on_sub_blocker(_motion_ok()).empty());
+    auto in = _motion_ok(); in.sub_analysis = false;            RTF_ASSERT(motion_on_sub_blocker(in) == "off");
+    in = _motion_ok(); in.sub_in_use = false;                   RTF_ASSERT(motion_on_sub_blocker(in) == "substream_off");
+    in = _motion_ok(); in.sub_fresh = false;                    RTF_ASSERT(motion_on_sub_blocker(in) == "substream_down");
+    in = _motion_ok(); in.do_motion = false;                    RTF_ASSERT(motion_on_sub_blocker(in) == "motion_off");
+    in = _motion_ok(); in.tier_1 = false;                       RTF_ASSERT(motion_on_sub_blocker(in) == "camera_motion");
+    in = _motion_ok(); in.main_w = 0;                           RTF_ASSERT(motion_on_sub_blocker(in) == "size_unknown");
+    in = _motion_ok(); in.sub_w = 704; in.sub_h = 576; in.main_w = 2560; in.main_h = 1440;
+    RTF_ASSERT(motion_on_sub_blocker(in) == "shape");
+    in = _motion_ok(); in.sub_key_interval_ms = 2501;           RTF_ASSERT(motion_on_sub_blocker(in) == "key_frames");
+    in = _motion_ok(); in.sub_key_interval_ms = -1;             RTF_ASSERT(motion_on_sub_blocker(in) == "key_frames");
+    in = _motion_ok(); in.sub_in_use = false; in.tier_1 = false; RTF_ASSERT(motion_on_sub_blocker(in) == "substream_off");
+
+    // A keeper pass: in the smaller stream there is no reason; in main there is one only for a camera set to it.
+    auto view = motion_source_view_of(_motion_ok(), motion_source::sub);
+    RTF_ASSERT(view.from_sub && view.reason.empty());
+    view = motion_source_view_of(_motion_ok(), motion_source::main);       // it can, and hasn't been steady long enough
+    RTF_ASSERT(!view.from_sub && view.reason == "starting");
+    in = _motion_ok(); in.sub_w = 704; in.sub_h = 576; in.main_w = 2560; in.main_h = 1440;
+    view = motion_source_view_of(in, motion_source::main);
+    RTF_ASSERT(!view.from_sub && view.reason == "shape");
+    in = _motion_ok(); in.sub_analysis = false;
+    view = motion_source_view_of(in, motion_source::main);
+    RTF_ASSERT(!view.from_sub && view.reason.empty());
+
+    // As shown for the camera's setting now, which may be newer than the pass.
+    motion_source_view last;
+    last.from_sub = true;
+    RTF_ASSERT(motion_source_shown(true, true, last).from_sub && motion_source_shown(true, true, last).reason.empty());
+    RTF_ASSERT(!motion_source_shown(false, true, last).from_sub && motion_source_shown(false, true, last).reason.empty());    // just turned off
+    last = motion_source_view();
+    RTF_ASSERT(!motion_source_shown(true, true, last).from_sub && motion_source_shown(true, true, last).reason == "starting");  // just turned on
+    last.reason = "shape";
+    RTF_ASSERT(motion_source_shown(true, true, last).reason == "shape");
+    RTF_ASSERT(motion_source_shown(false, true, last).reason.empty());
+    // A camera that isn't being recorded never reads "starting", which would never end; whatever the last pass said.
+    RTF_ASSERT(!motion_source_shown(true, false, motion_source_view()).from_sub);
+    RTF_ASSERT(motion_source_shown(true, false, motion_source_view()).reason == "not_recording");
+    last = motion_source_view(); last.from_sub = true;
+    RTF_ASSERT(!motion_source_shown(true, false, last).from_sub && motion_source_shown(true, false, last).reason == "not_recording");
+    RTF_ASSERT(motion_source_shown(false, false, last).reason.empty());
+}
+
 void test_r_substream_recorder::test_motion_source_governor()
 {
     r_motion_source_governor g;

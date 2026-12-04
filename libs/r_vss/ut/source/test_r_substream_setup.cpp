@@ -52,6 +52,15 @@ substream_change _change(const char* sub_mode, const char* record_from)
     return c;
 }
 
+substream_change _motion(bool in_sub, const char* sub_mode = nullptr)
+{
+    auto c = _change(sub_mode, nullptr);
+    c.sub_analysis.set_value(in_sub);
+    return c;
+}
+
+bool _motion_in_sub(const r_camera& c) { return !c.sub_analysis.is_null() && c.sub_analysis.value() != 0; }
+
 string _from(const r_camera& c) { return c.record_from.is_null() ? string("(unset)") : c.record_from.value(); }
 string _status(const r_camera& c) { return c.sub_status.is_null() ? string("(unset)") : c.sub_status.value(); }
 
@@ -460,6 +469,112 @@ void test_r_substream_setup::test_a_change_is_stored_without_holding_up_the_came
     bool threw = false;
     try { failing.request("cam-1", _change(nullptr, "main")); } catch(const runtime_error&) { threw = true; }
     RTF_ASSERT(threw && !failing.busy("cam-1"));
+}
+
+// Motion found in the smaller stream (sub_analysis): only with a stream that is on and works. Asked alone it never
+// turns one on; asked with "on" it waits for the setup.
+void test_r_substream_setup::test_motion_in_it_needs_it_on()
+{
+    // It works: on and off again are all there is to do, and are asks by themselves.
+    auto works = _camera_with_sub();
+    auto plan = plan_substream_change(works, _motion(true), false);
+    RTF_ASSERT(plan.ok && !plan.set_up && !plan.turn_off);
+    RTF_ASSERT(apply_substream_change(works, plan));
+    RTF_ASSERT(_motion_in_sub(works));
+    RTF_ASSERT(!apply_substream_change(works, plan_substream_change(works, _motion(true), false)));
+    RTF_ASSERT(apply_substream_change(works, plan_substream_change(works, _motion(false), false)));
+    RTF_ASSERT(!_motion_in_sub(works));
+    RTF_ASSERT(substream_on(works) && _from(works) == "(unset)");
+
+    // No stream on: refused, and nothing is set up for it. Off is always allowed, and changes nothing here.
+    auto none = _camera();
+    plan = plan_substream_change(none, _motion(true), false);
+    RTF_ASSERT(!plan.ok && plan.code == "substream_off");
+    RTF_ASSERT(!apply_substream_change(none, plan));
+    plan = plan_substream_change(none, _motion(false), false);
+    RTF_ASSERT(plan.ok && !plan.set_up);
+    RTF_ASSERT(!apply_substream_change(none, plan));
+    RTF_ASSERT(none.sub_analysis.is_null());
+    // One whose stream was turned off has none on either.
+    auto was_on = _camera_with_sub();
+    was_on.sub_mode.set_value("off");
+    RTF_ASSERT(plan_substream_change(was_on, _motion(true), false).code == "substream_off");
+
+    // Not in a stream that is being turned off; a setup under way is busy for this too.
+    RTF_ASSERT(plan_substream_change(works, _motion(true, "off"), false).code == "invalid");
+    RTF_ASSERT(plan_substream_change(works, _motion(true), true).code == "busy");
+
+    // Turning the stream off leaves the choice, so it is there when the stream is turned on again; off with it is
+    // stored.
+    auto chosen = _camera_with_sub();
+    chosen.sub_analysis.set_value(1);
+    auto kept = chosen;
+    RTF_ASSERT(apply_substream_change(kept, plan_substream_change(kept, _change("off", nullptr), false)));
+    RTF_ASSERT(!substream_on(kept) && _motion_in_sub(kept));
+    auto dropped = chosen;
+    RTF_ASSERT(apply_substream_change(dropped, plan_substream_change(dropped, _motion(false, "off"), false)));
+    RTF_ASSERT(!substream_on(dropped) && !_motion_in_sub(dropped));
+
+    // Asked with "on" of a camera that has to be set up: stored only once a stream that works was found.
+    auto c = _camera();
+    plan = plan_substream_change(c, _motion(true, "on"), false);
+    RTF_ASSERT(plan.ok && plan.set_up && plan.sub_analysis.value());
+    RTF_ASSERT(!apply_substream_change(c, plan));
+    RTF_ASSERT(c.sub_analysis.is_null());
+    RTF_ASSERT(_motion_in_sub(substream_pending_view(c, plan)));
+
+    auto probed = c;
+    probed.sub_mode.set_value("on");
+    probed.sub_status.set_value("ok");
+    auto found = c;
+    finish_substream_setup(found, probed, plan);
+    RTF_ASSERT(substream_usable(found) && _motion_in_sub(found));
+
+    substream_clear(probed, "no smaller stream");
+    auto not_found = c;
+    finish_substream_setup(not_found, probed, plan);
+    RTF_ASSERT(!substream_on(not_found) && !_motion_in_sub(not_found));
+
+    // A setup that wasn't asked about motion keeps the camera's choice when it finds a stream, and drops it when
+    // there is none to find motion in.
+    auto on_plan = plan_substream_change(was_on, _change("on", nullptr), false);
+    auto again = was_on;
+    again.sub_status.set_value("none: camera changed the stream");
+    again.sub_analysis.set_value(1);
+    on_plan = plan_substream_change(again, _change("on", nullptr), false);
+    RTF_ASSERT(on_plan.ok && on_plan.set_up && on_plan.sub_analysis.is_null());
+    auto refound = again;
+    auto reprobed = _camera_with_sub();
+    finish_substream_setup(refound, reprobed, on_plan);
+    RTF_ASSERT(substream_usable(refound) && _motion_in_sub(refound));
+    auto lost = again;
+    substream_clear(reprobed, "no smaller stream");
+    finish_substream_setup(lost, reprobed, on_plan);
+    RTF_ASSERT(!_motion_in_sub(lost));
+}
+
+// A change that is saved restarts the camera's recording: for a few seconds after, the camera is starting, not
+// stopped, for whoever reads its status while it has no recording to ask.
+void test_r_substream_setup::test_a_saved_change_reads_as_restarting_for_a_while()
+{
+    recorder r;
+    r.cameras["cam-1"] = _camera_with_sub();
+    r.cameras["cam-1"].id = "cam-1";
+    r_substream_setups setups(r.hooks());
+    const auto before = std::chrono::steady_clock::now();
+    RTF_ASSERT(!setups.restarting("cam-1"));
+
+    // Nothing saved, nothing restarted.
+    RTF_ASSERT(setups.request("cam-1", _motion(false)).ok);
+    RTF_ASSERT(r.restarted.empty() && !setups.restarting("cam-1"));
+
+    RTF_ASSERT(setups.request("cam-1", _motion(true)).ok);
+    RTF_ASSERT(r.restarted.size() == 1);
+    RTF_ASSERT(setups.restarting("cam-1"));
+    RTF_ASSERT(!setups.restarting("cam-2"));
+    // Only for that long.
+    RTF_ASSERT(setups.restarting("cam-1", before + SUBSTREAM_RESTART_GRACE - std::chrono::seconds(1)));
+    RTF_ASSERT(!setups.restarting("cam-1", std::chrono::steady_clock::now() + SUBSTREAM_RESTART_GRACE));
 }
 
 void test_r_substream_setup::test_an_unknown_camera()

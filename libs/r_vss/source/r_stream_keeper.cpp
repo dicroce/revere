@@ -2099,6 +2099,7 @@ void r_stream_keeper::_entry_point()
                     _substream_governor.forget(cmd.first.id);
                     _motion_governor.forget(cmd.first.id);
                     _motion_applied.erase(cmd.first.id);
+                    _motion_views.erase(cmd.first.id);
                     _substreams.erase(cmd.first.id);
                     _frame_feeds.substream_fresh(cmd.first.id, false);
                     _forget_substream_key_frame(cmd.first.id);
@@ -2414,6 +2415,7 @@ void r_stream_keeper::_tend_substreams()
             _substream_governor.forget(it->first);
             _motion_governor.forget(it->first);
             _motion_applied.erase(it->first);
+            _motion_views.erase(it->first);
             it->second->set_feeds_motion(false);
             doomed.push_back(std::move(it->second));
             it = _substreams.erase(it);
@@ -2530,6 +2532,7 @@ void r_stream_keeper::_tend_substreams()
                 c.context->set_motion_from_sub(false);
             }
             _motion_applied[id] = (want == motion_source::sub && have_rec) ? motion_source::sub : motion_source::main;
+            _motion_views[id] = motion_source_view_of(mi, _motion_applied[id]);
         }
     }
 
@@ -2649,6 +2652,11 @@ vector<r_stream_status> r_stream_keeper::_fetch_stream_status() const
                 const auto steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
                 s.sub_away = _sub_record_governor.away(c.first, steady_ms);
                 s.sub_retry_in_ms = _sub_record_governor.retry_in_ms(c.first, steady_ms);
+            }
+            {
+                auto view = _motion_views.find(c.first);
+                if(view != _motion_views.end())
+                    s.motion_view = view->second;
             }
             return s;
         }

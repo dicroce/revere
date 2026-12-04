@@ -4,6 +4,7 @@
 #include "r_disco/r_camera.h"
 #include "r_utils/r_nullable.h"
 #include "r_utils/r_macro.h"
+#include <chrono>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -14,16 +15,18 @@ namespace r_vss
 {
 
 // A camera's smaller stream, changed from elsewhere than this computer's own window (POST /camera_substream): turned
-// on or off, and the stream to record from. Turning it on, or choosing to record from it while it isn't working, sets
-// it up: the camera is asked for its smaller stream, the stream is tested, and what was found is saved. That takes
+// on or off, the stream to record from, and whether motion is found in the smaller stream (sub_analysis). Turning it
+// on, or choosing to record from it while it isn't working, sets it up: the camera is asked for its smaller stream, the stream is tested, and what was found is saved. That takes
 // seconds, so it runs behind the request, which is answered at once; the camera reads as sub_status "pending" until
 // it is done.
 
-// What was asked: sub_mode "on" or "off", record_from "main" or "sub"; either may be left out, not both.
+// What was asked: sub_mode "on" or "off", record_from "main" or "sub", sub_analysis (motion found in the smaller
+// stream); any may be left out, not all.
 struct substream_change
 {
     r_utils::r_nullable<std::string> sub_mode;
     r_utils::r_nullable<std::string> record_from;
+    r_utils::r_nullable<bool> sub_analysis;
 };
 
 // What it comes to for a camera as stored.
@@ -31,7 +34,8 @@ struct substream_change_plan
 {
     // false: nothing is done, and `code` says why: "invalid" (not a change that can be asked), "busy" (a setup is
     // under way for the camera), "no_substream" (the camera can't be asked for one: it was added by its address),
-    // "no_camera".
+    // "substream_off" (motion in the smaller stream was asked of a camera whose smaller stream isn't on and working,
+    // without asking for the stream too), "no_camera".
     bool ok {true};
     std::string code;
     // The smaller stream is turned off. A camera set to record from it goes back to its main stream.
@@ -41,6 +45,9 @@ struct substream_change_plan
     // The stream to record from, when that changes. "sub" with set_up is stored once the setup has found a stream
     // that works, and not at all when it hasn't; anything else is stored at once.
     r_utils::r_nullable<std::string> record_from;
+    // Motion found in the smaller stream, when that was asked. On with set_up is stored once the setup has found a
+    // stream that works, and not at all when it hasn't; anything else is stored at once.
+    r_utils::r_nullable<bool> sub_analysis;
 };
 
 // `busy`: a setup is under way for the camera.
@@ -50,11 +57,11 @@ R_API substream_change_plan plan_substream_change(const r_disco::r_camera& camer
 R_API bool apply_substream_change(r_disco::r_camera& camera, const substream_change_plan& plan);
 
 // When the setup is done: what it found (`probed`, as r_agent::find_camera_substream left it) goes onto `camera`, as
-// stored now, with the plan's record_from when a stream that works was found.
+// stored now, with the plan's record_from and sub_analysis when a stream that works was found.
 R_API void finish_substream_setup(r_disco::r_camera& camera, const r_disco::r_camera& probed, const substream_change_plan& plan);
 
 // The camera as it reads while a setup is under way for it: sub_mode "on", sub_status "pending", and set to record
-// from the stream the setup was asked for.
+// from the stream, and to find motion where, the setup was asked for.
 R_API r_disco::r_camera substream_pending_view(const r_disco::r_camera& camera, const substream_change_plan& plan);
 
 // What r_substream_setups needs from the recorder.
@@ -69,6 +76,10 @@ struct substream_setup_hooks
     // After a save: the camera's recording is started again on its settings as they are now.
     std::function<void(const std::string& camera_id)> changed;
 };
+
+// How long after a change here a camera's recording is taken to be starting again: substream_setup_hooks::changed
+// stops it, and the stream keeper starts it on its next pass, a couple of seconds later.
+constexpr std::chrono::seconds SUBSTREAM_RESTART_GRACE {10};
 
 // The setups under way, one at most for a camera.
 class r_substream_setups final
@@ -91,6 +102,10 @@ public:
     R_API r_disco::r_camera view(const r_disco::r_camera& camera) const;
 
     R_API bool busy(const std::string& camera_id) const;
+
+    // Whether a change made here restarted the camera's recording within SUBSTREAM_RESTART_GRACE before `now`: for
+    // that long the camera may have no recording to ask, and is starting, not stopped.
+    R_API bool restarting(const std::string& camera_id, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
 
     // Returns when no setup is under way.
     R_API void wait();
@@ -115,10 +130,14 @@ private:
     // Joins the setups that are done; the caller holds _m.
     void _reap();
     void _release(const std::string& camera_id);
+    // After hooks.changed, without _m held.
+    void _restarted(const std::string& camera_id);
 
     substream_setup_hooks _hooks;
     mutable std::mutex _m;
     std::map<std::string, setup> _setups;
+    // When each camera's recording was last restarted by a change here.
+    std::map<std::string, std::chrono::steady_clock::time_point> _restarted_at;
     bool _stopped {false};
 };
 

@@ -31,13 +31,29 @@ bool _store_record_from(r_camera& camera, const string& value)
     return now != value;
 }
 
+bool _analysis(const r_camera& camera)
+{
+    return !camera.sub_analysis.is_null() && camera.sub_analysis.value() != 0;
+}
+
+bool _store_analysis(r_camera& camera, bool value)
+{
+    const bool now = _analysis(camera);
+    // An unset one reads as off already.
+    if(!value && camera.sub_analysis.is_null())
+        return false;
+    camera.sub_analysis.set_value(value ? 1 : 0);
+    return now != value;
+}
+
 }
 
 substream_change_plan r_vss::plan_substream_change(const r_camera& camera, const substream_change& change, bool busy)
 {
     const bool has_mode = !change.sub_mode.is_null();
     const bool has_from = !change.record_from.is_null();
-    if(!has_mode && !has_from)
+    const bool has_analysis = !change.sub_analysis.is_null();
+    if(!has_mode && !has_from && !has_analysis)
         return _refused("invalid");
     if(has_mode && change.sub_mode.value() != "on" && change.sub_mode.value() != "off")
         return _refused("invalid");
@@ -46,8 +62,9 @@ substream_change_plan r_vss::plan_substream_change(const r_camera& camera, const
 
     const bool off = has_mode && change.sub_mode.value() == "off";
     const bool from_sub = has_from && change.record_from.value() == "sub";
-    // A camera can't record from a stream that is being turned off.
-    if(off && from_sub)
+    const bool analysis_on = has_analysis && change.sub_analysis.value();
+    // A camera can't record from, or find motion in, a stream that is being turned off.
+    if(off && (from_sub || analysis_on))
         return _refused("invalid");
     if(busy)
         return _refused("busy");
@@ -58,6 +75,9 @@ substream_change_plan r_vss::plan_substream_change(const r_camera& camera, const
         plan.turn_off = true;
         if(has_from || record_from_sub(camera))
             plan.record_from.set_value("main");
+        // Left as it is unless asked: the stream turned on again finds motion where it did.
+        if(has_analysis)
+            plan.sub_analysis.set_value(false);
         return plan;
     }
 
@@ -69,8 +89,13 @@ substream_change_plan r_vss::plan_substream_change(const r_camera& camera, const
             return _refused("no_substream");
         plan.set_up = true;
     }
+    // Motion is found in a smaller stream that is on: asked alone, it doesn't turn one on.
+    if(analysis_on && !on && !substream_usable(camera))
+        return _refused("substream_off");
     if(has_from)
         plan.record_from = change.record_from;
+    if(has_analysis)
+        plan.sub_analysis = change.sub_analysis;
     return plan;
 }
 
@@ -88,14 +113,26 @@ bool r_vss::apply_substream_change(r_camera& camera, const substream_change_plan
     // "sub" waits for a setup to find a stream that works.
     if(!plan.record_from.is_null() && !(plan.set_up && plan.record_from.value() == "sub"))
         changed = _store_record_from(camera, plan.record_from.value()) || changed;
+    // On waits for the setup too.
+    if(!plan.sub_analysis.is_null() && !(plan.set_up && plan.sub_analysis.value()))
+        changed = _store_analysis(camera, plan.sub_analysis.value()) || changed;
     return changed;
 }
 
 void r_vss::finish_substream_setup(r_camera& camera, const r_camera& probed, const substream_change_plan& plan)
 {
+    // What the search found replaces the substream's fields; where motion is found is the camera's own setting, kept
+    // unless there is no stream to find it in (substream_clear turns it off on `probed`).
+    const bool analysis = _analysis(camera);
     substream_copy(probed, camera);
-    if(substream_usable(camera) && !plan.record_from.is_null() && plan.record_from.value() == "sub")
+    if(!substream_usable(camera))
+        return;
+    if(analysis)
+        camera.sub_analysis.set_value(1);
+    if(!plan.record_from.is_null() && plan.record_from.value() == "sub")
         _store_record_from(camera, "sub");
+    if(!plan.sub_analysis.is_null() && plan.sub_analysis.value())
+        _store_analysis(camera, true);
 }
 
 r_camera r_vss::substream_pending_view(const r_camera& camera, const substream_change_plan& plan)
@@ -105,6 +142,8 @@ r_camera r_vss::substream_pending_view(const r_camera& camera, const substream_c
     view.sub_status.set_value("pending");
     if(!plan.record_from.is_null())
         view.record_from = plan.record_from;
+    if(!plan.sub_analysis.is_null())
+        view.sub_analysis.set_value(plan.sub_analysis.value() ? 1 : 0);
     return view;
 }
 
@@ -138,6 +177,19 @@ void r_substream_setups::_release(const string& camera_id)
     auto found = _setups.find(camera_id);
     if(found != _setups.end() && !found->second.worker.joinable())
         _setups.erase(found);
+}
+
+void r_substream_setups::_restarted(const string& camera_id)
+{
+    lock_guard<mutex> g(_m);
+    _restarted_at[camera_id] = chrono::steady_clock::now();
+}
+
+bool r_substream_setups::restarting(const string& camera_id, chrono::steady_clock::time_point now) const
+{
+    lock_guard<mutex> g(_m);
+    auto found = _restarted_at.find(camera_id);
+    return found != _restarted_at.end() && now - found->second < SUBSTREAM_RESTART_GRACE;
 }
 
 void r_substream_setups::wait()
@@ -225,6 +277,7 @@ substream_change_plan r_substream_setups::request(const string& camera_id, const
         {
             _hooks.save_camera(camera);
             _hooks.changed(camera_id);
+            _restarted(camera_id);
         }
     }
     catch(...)
@@ -279,6 +332,7 @@ void r_substream_setups::_run(const string& camera_id, r_camera camera, const su
             finish_substream_setup(now, camera, plan);
             _hooks.save_camera(now);
             _hooks.changed(camera_id);
+            _restarted(camera_id);
             R_LOG_INFO("substream: set up for %s from elsewhere: %s", camera_id.c_str(),
                        now.sub_status.is_null() ? "" : now.sub_status.value().c_str());
         }
