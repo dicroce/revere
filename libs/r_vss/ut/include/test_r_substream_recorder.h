@@ -21,6 +21,7 @@ public:
       TEST(test_r_substream_recorder::test_serves_its_sub_mount);
       TEST(test_r_substream_recorder::test_snapshot_fits);
       TEST(test_r_substream_recorder::test_keeps_its_newest_key_frame_for_snapshots);
+      TEST(test_r_substream_recorder::test_motion_main_size_comes_from_the_running_stream);
       TEST(test_r_substream_recorder::test_key_interval);
       TEST(test_r_substream_recorder::test_motion_on_sub_possible);
       TEST(test_r_substream_recorder::test_motion_source_governor);
@@ -54,6 +55,7 @@ public:
     void test_serves_its_sub_mount();
     void test_snapshot_fits();
     void test_keeps_its_newest_key_frame_for_snapshots();
+    void test_motion_main_size_comes_from_the_running_stream();
     void test_key_interval();
     void test_motion_on_sub_possible();
     void test_motion_source_governor();
