@@ -11,9 +11,9 @@ public:
       TEST(test_r_best_frames::test_a_picture_is_made_only_for_a_frame_among_the_best_held);
       TEST(test_r_best_frames::test_the_record_decides_which_frames_are_kept);
       TEST(test_r_best_frames::test_an_event_with_nothing_held_or_nothing_recorded_keeps_nothing);
-      TEST(test_r_best_frames::test_a_reference_picture_is_due_hourly_and_only_when_quiet);
       TEST(test_r_best_frames::test_a_look_gives_the_larger_picture_from_its_one_decode);
       TEST(test_r_best_frames::test_a_kept_frame_answers_a_smaller_box_by_being_made_over);
+      TEST(test_r_best_frames::test_posting_how_many_best_frames_are_kept);
     RTF_FIXTURE_END();
 
     virtual ~test_r_best_frames() throw() {}
@@ -28,7 +28,7 @@ public:
     void test_a_picture_is_made_only_for_a_frame_among_the_best_held();
     void test_the_record_decides_which_frames_are_kept();
     void test_an_event_with_nothing_held_or_nothing_recorded_keeps_nothing();
-    void test_a_reference_picture_is_due_hourly_and_only_when_quiet();
     void test_a_look_gives_the_larger_picture_from_its_one_decode();
     void test_a_kept_frame_answers_a_smaller_box_by_being_made_over();
+    void test_posting_how_many_best_frames_are_kept();
 };

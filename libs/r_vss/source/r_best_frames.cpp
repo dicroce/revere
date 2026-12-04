@@ -1,4 +1,5 @@
 #include "r_vss/r_best_frames.h"
+#include "r_utils/3rdparty/json/json.h"
 #include <algorithm>
 #include <set>
 
@@ -76,11 +77,16 @@ vector<int64_t> r_vss::best_frame_times(const vector<r_detection>& finds, size_t
     return times;
 }
 
-bool r_vss::reference_due(int64_t now_ms, int64_t last_reference_ms, int64_t last_motion_ms)
+int r_vss::best_frames_post(bool local_token, const string& body, size_t max, size_t& per_event)
 {
-    if(last_reference_ms > 0 && now_ms - last_reference_ms < REFERENCE_EVERY_MS)
-        return false;
-    return last_motion_ms <= 0 || now_ms - last_motion_ms >= REFERENCE_QUIET_MS;
+    if(!local_token)
+        return 403;
+    auto j = nlohmann::json::parse(body, nullptr, false);
+    if(!j.is_object() || !j.contains("per_event") || !j["per_event"].is_number_unsigned() ||
+       j["per_event"].get<uint64_t>() > max)
+        return 400;
+    per_event = (size_t)j["per_event"].get<uint64_t>();
+    return 200;
 }
 
 r_best_frame_keeper::r_best_frame_keeper(r_best_frame_deps deps) :

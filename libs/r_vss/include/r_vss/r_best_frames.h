@@ -31,11 +31,9 @@ R_API bool hero_frame_time(const std::vector<r_detection>& finds, int64_t& ts_ms
 // best find (of two that score the same, the one reported first), `max` of them in all.
 R_API std::vector<int64_t> best_frame_times(const std::vector<r_detection>& finds, size_t max);
 
-// Whether a picture of a camera's empty scene is due: one every REFERENCE_EVERY_MS, and only when the camera has seen
-// no motion for REFERENCE_QUIET_MS. A time of 0 is "never".
-static constexpr int64_t REFERENCE_EVERY_MS = 60LL * 60 * 1000;
-static constexpr int64_t REFERENCE_QUIET_MS = 5LL * 60 * 1000;
-R_API bool reference_due(int64_t now_ms, int64_t last_reference_ms, int64_t last_motion_ms);
+// What POST /best_frames answers: 403 unless the caller holds the local token, 400 unless the body is
+// {"per_event": 0 to max}, else 200 with per_event set to the number asked for.
+R_API int best_frames_post(bool local_token, const std::string& body, size_t max, size_t& per_event);
 
 // One of an event's best frames, as it is kept.
 struct r_best_frame

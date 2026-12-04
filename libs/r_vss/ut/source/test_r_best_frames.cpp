@@ -300,22 +300,23 @@ void test_r_best_frames::test_an_event_with_nothing_held_or_nothing_recorded_kee
     RTF_ASSERT_EQUAL(none.held("cam-a"), 0u);
 }
 
-void test_r_best_frames::test_a_reference_picture_is_due_hourly_and_only_when_quiet()
+void test_r_best_frames::test_posting_how_many_best_frames_are_kept()
 {
-    const int64_t hour = 60LL * 60 * 1000;
-    const int64_t quiet = 5LL * 60 * 1000;
-    RTF_ASSERT_EQUAL(REFERENCE_EVERY_MS, hour);
-    RTF_ASSERT_EQUAL(REFERENCE_QUIET_MS, quiet);
-    // Never taken, never any motion: due.
-    RTF_ASSERT(reference_due(T0, 0, 0));
-    // Taken less than an hour ago: not due, however quiet.
-    RTF_ASSERT(!reference_due(T0, T0 - hour + 1, 0));
-    RTF_ASSERT(reference_due(T0, T0 - hour, 0));
-    // Motion within the last five minutes: not due, however long since the last.
-    RTF_ASSERT(!reference_due(T0, 0, T0 - quiet + 1));
-    RTF_ASSERT(!reference_due(T0, T0 - 3 * hour, T0 - 1000));
-    RTF_ASSERT(reference_due(T0, T0 - 3 * hour, T0 - quiet));
-    RTF_ASSERT(reference_due(T0, 0, T0 - quiet));
+    size_t n = 99;
+    // Only the local token: anyone else is refused before the body is read.
+    RTF_ASSERT_EQUAL(best_frames_post(false, "{\"per_event\": 4}", 12, n), 403);
+    RTF_ASSERT_EQUAL(n, (size_t)99);
+    // 0 to the most, and nothing else.
+    RTF_ASSERT_EQUAL(best_frames_post(true, "{\"per_event\": 13}", 12, n), 400);
+    RTF_ASSERT_EQUAL(best_frames_post(true, "{\"per_event\": -1}", 12, n), 400);
+    RTF_ASSERT_EQUAL(best_frames_post(true, "{\"per_event\": \"4\"}", 12, n), 400);
+    RTF_ASSERT_EQUAL(best_frames_post(true, "{}", 12, n), 400);
+    RTF_ASSERT_EQUAL(best_frames_post(true, "not json", 12, n), 400);
+    RTF_ASSERT_EQUAL(n, (size_t)99);
+    RTF_ASSERT_EQUAL(best_frames_post(true, "{\"per_event\": 12}", 12, n), 200);
+    RTF_ASSERT_EQUAL(n, (size_t)12);
+    RTF_ASSERT_EQUAL(best_frames_post(true, "{\"per_event\": 0}", 12, n), 200);
+    RTF_ASSERT_EQUAL(n, (size_t)0);
 }
 
 // One H.264 key frame of w x h, its parameter sets in band as the recorder stores them: a picture that brightens from

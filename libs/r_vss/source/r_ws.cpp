@@ -5362,13 +5362,17 @@ r_http::r_server_response r_ws::_post_best_frames(r_utils::r_socket_base&, const
 {
     _require_auth(request);
     auto token = _request_token(request);
-    if(token.is_null() || !_auth.is_local_token(token.value()))
+    size_t per_event = 0;
+    switch(best_frames_post(!token.is_null() && _auth.is_local_token(token.value()), request.get_body_as_string(), r_stream_keeper::BEST_FRAMES_MAX, per_event))
+    {
+    case 403:
         return _json_error(response_forbidden, "Only a system plugin sets how many best frames are kept.");
-    auto body = json::parse(request.get_body_as_string(), nullptr, false);
-    if(!body.is_object() || !body.contains("per_event") || !body["per_event"].is_number_unsigned() ||
-       body["per_event"].get<uint64_t>() > r_stream_keeper::BEST_FRAMES_MAX)
+    case 400:
         return _json_error(response_bad_request, "Expected {\"per_event\": 0 to " + std::to_string(r_stream_keeper::BEST_FRAMES_MAX) + "}.");
-    _stream_keeper.set_best_frames((size_t)body["per_event"].get<uint64_t>());
+    default:
+        break;
+    }
+    _stream_keeper.set_best_frames(per_event);
     return _json_reply(json({{"per_event", _stream_keeper.best_frames()}, {"max", r_stream_keeper::BEST_FRAMES_MAX}}));
 }
 
