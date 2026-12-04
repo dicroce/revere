@@ -1,6 +1,7 @@
 
 #include "r_vss/r_motion_event_plugin_host.h"
 #include "r_vss/r_event_timing.h"
+#include "r_vss/r_plugin_manifest.h"
 #include "r_utils/r_dynamic_library.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_logger.h"
@@ -29,6 +30,15 @@ std::string r_vss::motion_plugin_abi_problem(abi_version_func abi_version)
     if (v != R_MOTION_PLUGIN_ABI_VERSION)
         return r_string_utils::format("it was built for motion plugin ABI version %d, and this Revere's is %d; rebuild it with this Revere", v, R_MOTION_PLUGIN_ABI_VERSION);
     return std::string();
+}
+
+std::string r_vss::motion_plugin_load_problem(const std::string& error)
+{
+    // Windows: ERROR_PROC_NOT_FOUND. Linux: "undefined symbol: ...". macOS: "Symbol not found: ...".
+    if (error.find("Windows error code: 127") != std::string::npos || error.find("undefined symbol") != std::string::npos ||
+        error.find("Symbol not found") != std::string::npos || error.find("symbol not found") != std::string::npos)
+        return "it needs a function this Revere's libraries don't have, so it was built for another version of Revere; rebuild it with this Revere";
+    return plugin_load_error_text(error);
 }
 
 r_motion_event_plugin_host::r_motion_event_plugin_host(r_disco::r_devices& devices, const std::string& top_dir, r_stream_keeper& stream_keeper)
@@ -63,8 +73,17 @@ r_motion_event_plugin_host::r_motion_event_plugin_host(r_disco::r_devices& devic
                 {
                     try
                     {
-                        // Load the dynamic library
-                        auto lib = std::make_unique<r_dynamic_library>(entry.path().string());
+                        // Load the dynamic library. One that doesn't open is left out, and revere goes on.
+                        std::unique_ptr<r_dynamic_library> lib;
+                        try
+                        {
+                            lib = std::make_unique<r_dynamic_library>(entry.path().string());
+                        }
+                        catch(const std::exception& e)
+                        {
+                            R_LOG_ERROR("Motion plugin %s not loaded: %s", filename.c_str(), motion_plugin_load_problem(e.what()).c_str());
+                            continue;
+                        }
 
                         // Before anything else is called: a plugin built against other
                         // headers would use the host's objects with the wrong layout.

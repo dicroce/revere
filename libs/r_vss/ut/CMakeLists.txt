@@ -198,11 +198,11 @@ target_compile_definitions(r_vss_ut PRIVATE
     R_VSS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../source"
 )
 
-# What r_vss/r_build_info.h should report, from the root CMakeLists.
+# Where test_r_build_info asks git what r_vss/r_build_info.h should report: the
+# source tree, and git (empty without one: the test then checks only the shapes).
 target_compile_definitions(r_vss_ut PRIVATE
-    EXPECTED_VERSION="${REVERE_VERSION_STRING}"
-    EXPECTED_BUILD_NUMBER=${REVERE_BUILD_NUMBER}
-    EXPECTED_GIT_REVISION="${REVERE_GIT_REVISION}"
+    REVERE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    REVERE_GIT_EXECUTABLE="${GIT_EXECUTABLE}"
 )
 
 target_include_directories(

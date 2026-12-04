@@ -14,6 +14,7 @@ public:
       TEST(test_r_md_writers::test_two_recording_contexts_in_a_row_share_one_segment);
       TEST(test_r_md_writers::test_removing_a_camera_whose_stream_is_down_closes_its_writer_first);
       TEST(test_r_md_writers::test_a_dead_stream_reconnect_keeps_the_writer);
+      TEST(test_r_md_writers::test_a_lag_reconnect_keeps_the_writer);
     RTF_FIXTURE_END();
 
     virtual ~test_r_md_writers() throw() {}
@@ -31,4 +32,5 @@ public:
     void test_two_recording_contexts_in_a_row_share_one_segment();
     void test_removing_a_camera_whose_stream_is_down_closes_its_writer_first();
     void test_a_dead_stream_reconnect_keeps_the_writer();
+    void test_a_lag_reconnect_keeps_the_writer();
 };

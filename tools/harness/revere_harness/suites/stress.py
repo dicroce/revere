@@ -37,6 +37,7 @@ DISK_MB = 96
 ADD_WORKERS = 4          # cameras added at once; the recorder measures this many in parallel
 SLOW_ADD_SECONDS = 10.0  # a camera taking longer than this to add (counting one worker's share) is worth saying so
 SETTLE_SECONDS = 10.0     # after the last camera is removed, before the recorder is judged to be at rest
+MIN_CYCLES = 3           # growth is judged at the quiet moment after each cycle and needs three, however short the run
 
 
 class _Rig:
@@ -406,7 +407,7 @@ def _add_remove(rig: _Rig, seconds: float) -> None:
         started = time.monotonic()
         rig.load_started = rig.ctx.sampler.elapsed()
         cycles, adds, removes, errors = 0, 0, 0, []
-        while time.monotonic() - started < seconds:
+        while time.monotonic() - started < seconds or cycles < MIN_CYCLES:
             cycles += 1
             ids = {}
             for cam in rig.cams:

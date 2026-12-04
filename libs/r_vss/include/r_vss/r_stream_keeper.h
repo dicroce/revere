@@ -271,9 +271,12 @@ public:
     // The reconnect step of the keeper's pass, over `streams` (its own, with _streams_mutex held): each stream that died,
     // or fell too far behind live, is taken out into `doomed`, to be started again on a later pass. A reconnect keeps the
     // camera's analytics writer (r_md_writers). Cameras whose substream should be given up go in substreams_to_give_up.
+    // `lagging` says whether a stream is too far behind live to keep (and may reconnect now); without one, the keeper's
+    // own lag watchdog says. For the keeper and its tests.
     R_API void reap_reconnects(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, int64_t now_steady_ms,
                                std::vector<std::shared_ptr<r_recording_context>>& doomed,
-                               std::vector<std::string>& substreams_to_give_up);
+                               std::vector<std::string>& substreams_to_give_up,
+                               const std::function<bool(const std::string&, const r_recording_context&)>& lagging = nullptr);
 
     // Camera-reported event spans since since_ms (ONVIF, shadow mode); empty
     // for a camera that isn't recording or has no subscription.

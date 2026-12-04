@@ -223,11 +223,12 @@ def test_add_remove_follows_each_added_camera_and_marks_each_removal(tmp_path, m
     clock = __import__("itertools").count(1000, 7)
     ctx.sampler.elapsed = lambda: float(next(clock))
     try:
-        stress._add_remove(rig, 0.01)
+        stress._add_remove(rig, 0.0)
     finally:
         rig.stop_everything()
     assert rig.lanes is not None and sorted(rig.lanes._names) == []
-    assert len(rig.settled_times) >= 1 and rig.settled_times == sorted(rig.settled_times)   # one quiet moment per cycle
+    # One quiet moment per cycle, and at least three however short the run, or growth could not be judged.
+    assert len(rig.settled_times) == 3 and rig.settled_times == sorted(rig.settled_times)
     assert ("cam001", "removed") in faults and ("cam002", "removed") in faults
 
 

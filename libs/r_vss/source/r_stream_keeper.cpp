@@ -222,7 +222,11 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
     // Plugins may talk to doorbells (r_system_plugin.h's talk functions).
     _talk = std::make_unique<r_talk_manager>(
         [this](const string& camera_id) { return _devices.get_camera_by_id(camera_id); },
-        [this]() { return _devices.get_all_cameras(); });
+        // Only the cameras assigned here are asked: a discovered one nobody added isn't streaming, and may not answer.
+        [this]() { return _devices.get_assigned_cameras(); });
+    // Whether each camera can talk is asked once, when it's paired, and kept with it (cameras.db's camera_talk).
+    _talk->set_store([this]() { return _devices.get_talk_capabilities(); },
+                     [this](const string& id, const r_disco::r_camera_talk& t) { _devices.set_talk_capability(id, t); });
     _system_plugin_host.set_talk_manager(_talk.get());
     // Plugins may read cameras' frames (r_system_plugin.h): from the cameras recording here.
     _system_plugin_host.set_frame_source(&_frame_feeds, [this](const string& camera_id) {
@@ -333,7 +337,7 @@ void r_stream_keeper::start()
 
     _rtsp_server_th = thread(&r_stream_keeper::_rtsp_server_entry_point, this);
 
-    // Which doorbells can talk: asked in the background.
+    // Which cameras can talk (doorbells, and cameras with a speaker): asked in the background.
     _talk->start();
 
     if(_meph.has_object_detector())
@@ -1294,7 +1298,8 @@ bool r_stream_keeper::is_recording(const string& id)
 
 void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, int64_t now_steady_ms,
                                       std::vector<std::shared_ptr<r_recording_context>>& doomed,
-                                      std::vector<std::string>& substreams_to_give_up)
+                                      std::vector<std::string>& substreams_to_give_up,
+                                      const std::function<bool(const std::string&, const r_recording_context&)>& lagging)
 {
     for(auto it = streams.begin(); !_stopping && it != streams.end();)
     {
@@ -1332,7 +1337,7 @@ void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_re
             doomed.push_back(it->second);
             it = streams.erase(it);
         }
-        else if(_lag_reconnect(it->first, *it->second))
+        else if(lagging ? lagging(it->first, *it->second) : _lag_reconnect(it->first, *it->second))
         {
             _reconnects.record(it->first);
             _frame_feeds.camera_restarted(it->first);

@@ -290,6 +290,16 @@ jobs:
             "${extra[@]}" \
             -d "$libdir" \
             -p "@executable_path/../libs/"
+          # dylibbundler gathers only what something in the app links. A revere
+          # library that only a system plugin loads (r_crypto, for the Apple Home
+          # plugin) is left in Contents/MacOS, which is emptied of dylibs below,
+          # so copy it. dylibbundler has already rewritten its load paths.
+          for lib in "$macos"/libr_*.dylib; do
+            [ -f "$lib" ] || continue
+            if [ ! -e "$libdir/$(basename "$lib")" ]; then
+              cp -v "$lib" "$libdir/"
+            fi
+          done
           echo "=== bundled libs ==="; ls -la "$libdir" | head -40 || true
 
       # Vision.app needs the same treatment as Revere.app: the CMake install

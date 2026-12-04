@@ -4,7 +4,7 @@ name: Build & Release Windows
 #   - push of a v* tag  -> build AND publish a (draft, prerelease) GitHub Release
 #   - workflow_dispatch -> build only (for testing); no release is created
 #
-# NOTE: the in-app "Download Revere Cloud" URL embeds REVERE_VERSION, which only
+# NOTE: the in-app "Download Revere Cloud" URL embeds revere_release_version(), which only
 # resolves to a clean X.Y.Z when HEAD is exactly on a v* tag. workflow_dispatch
 # runs off a branch, so installers built that way are named with the short git
 # hash (revere-v<hash>-...) — fine for testing, but real cloud-download links

@@ -38,6 +38,8 @@ add_executable(
     source/test_x11_errors.cpp
     include/test_camera_properties_pane.h
     source/test_camera_properties_pane.cpp
+    include/test_scope_end.h
+    source/test_scope_end.cpp
 )
 
 target_include_directories(
