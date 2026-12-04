@@ -16,6 +16,7 @@
 #include "r_vss/r_detection_pass.h"
 #include "r_vss/r_thumb_maker.h"
 #include "r_vss/r_event_pictures.h"
+#include "r_vss/r_best_frames.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_vss/r_tier_controller.h"
 #include "r_vss/r_tier_outputs.h"
@@ -282,6 +283,13 @@ public:
     // (SUBSTREAM_SNAPSHOT_MAX_AGE_MS); null when the camera has none. Callable from any thread.
     R_API r_utils::r_nullable<r_live_key_frame> latest_substream_key_frame(const std::string& camera_id) const;
 
+
+    // How many of each event's best frames are kept at full size (r_best_frames.h); 0, as it starts, keeps none. Set by
+    // whatever has the events described by a model, which then reads them with /jpg at the times of what was found.
+    // Not remembered over a restart. Any thread.
+    R_API void set_best_frames(size_t per_event);
+    R_API size_t best_frames() const;
+    static constexpr size_t BEST_FRAMES_MAX = 12;
 
     R_API bool is_recording(const std::string& id);
     // What is_recording() answers, on the caller's thread: a stream up, or (for a camera no longer assigned) its analytics
@@ -708,6 +716,20 @@ private:
     // Each motion-detecting camera's event pictures: the frames motion and object detection decoded anyway, kept by one
     // thread of its own (r_event_pictures.h).
     std::unique_ptr<r_event_picture_keeper> _event_pictures;
+    // Each event's best frames at full size (r_best_frames.h), for a recorder whose events are described by a model:
+    // off until set_best_frames says how many an event keeps. Only of cameras object detection looks at here (tier 3).
+    std::unique_ptr<r_best_frame_keeper> _best_frames;
+    // One write to a best-frame file at a time, and none while a camera's files are let go (_release_best_frames).
+    std::mutex _best_frames_file_lock;
+    // When each camera was last said to have no room for its file (steady ms), so it is said once a day.
+    std::map<std::string, int64_t> _best_frames_no_room;
+    // Keeps one frame in the camera's best-frame file, making the file first when the disk has room for it.
+    bool _keep_best_frame(const std::string& camera_id, const r_best_frame& frame);
+    // The longer side of the larger picture a look at the camera also makes; 0 when its best frames aren't kept.
+    uint16_t _best_frame_edge(const std::string& camera_id);
+    // What is held of the camera is dropped, and a frame of its being written is written before this returns: what
+    // stops a camera's stream may delete or move its files next.
+    void _release_best_frames(const std::string& camera_id);
     // The camera of a stream that is up, as the stream holds it (no read of the cameras database); null for none.
     r_utils::r_nullable<r_disco::r_camera> _stream_camera(const std::string& camera_id);
     std::set<std::string> _no_detector_logged;     // tier-3 cameras already warned about, under _detection_pass_lock

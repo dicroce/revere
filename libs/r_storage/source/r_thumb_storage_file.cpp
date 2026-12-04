@@ -243,6 +243,11 @@ string r_storage::event_pictures_file_path(const string& record_file_path)
     return _stem(record_file_path) + ".pics";
 }
 
+string r_storage::best_frames_file_path(const string& record_file_path)
+{
+    return _stem(record_file_path) + ".best";
+}
+
 double r_storage::event_picture_days(double days)
 {
     if(!(days >= 1.0))
@@ -275,12 +280,15 @@ vector<string> r_storage::camera_picture_files(const string& record_file_path)
     auto files = thumb_file_siblings(thumb_file_path(record_file_path));
     for(const auto& f : thumb_file_siblings(event_pictures_file_path(record_file_path)))
         files.push_back(f);
+    for(const auto& f : thumb_file_siblings(best_frames_file_path(record_file_path)))
+        files.push_back(f);
     return files;
 }
 
 uint64_t r_storage::camera_pictures_bytes_on_disk(const string& record_file_path)
 {
-    return thumb_bytes_on_disk(thumb_file_path(record_file_path)) + thumb_bytes_on_disk(event_pictures_file_path(record_file_path));
+    return thumb_bytes_on_disk(thumb_file_path(record_file_path)) + thumb_bytes_on_disk(event_pictures_file_path(record_file_path)) +
+           thumb_bytes_on_disk(best_frames_file_path(record_file_path));
 }
 
 vector<string> r_storage::thumb_file_siblings(const string& thumb_path)
