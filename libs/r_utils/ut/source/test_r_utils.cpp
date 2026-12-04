@@ -18,6 +18,7 @@
 #include "r_utils/r_exception.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_file_lock.h"
+#include "r_utils/r_malloc_tuning.h"
 #include "r_utils/r_instance_lock.h"
 #include "r_utils/r_app_instance.h"
 #include "r_utils/r_direct_file.h"
@@ -4169,4 +4170,24 @@ void test_r_utils::test_next_port_skips_a_port_in_use()
     if(bound)
         RTF_ASSERT(second != first + 1);
 #endif
+}
+
+void test_r_utils::test_malloc_tuning_choice()
+{
+    using namespace r_utils::r_malloc_tuning;
+
+    // Nothing set: the default. Other tunables don't count as a threshold.
+    RTF_ASSERT(choose_mmap_threshold(nullptr, nullptr, nullptr) == DEFAULT_MMAP_THRESHOLD);
+    RTF_ASSERT(choose_mmap_threshold("", "", "glibc.malloc.arena_max=4") == DEFAULT_MMAP_THRESHOLD);
+
+    // Revere's own variable: off, a value, or the default for what isn't a number of bytes.
+    RTF_ASSERT(choose_mmap_threshold("0", nullptr, nullptr) == 0);
+    RTF_ASSERT(choose_mmap_threshold("1048576", nullptr, nullptr) == 1048576);
+    for(const char* bad : {"off", "-1", "64k", "99999999999999999999", "3000000000"})
+        RTF_ASSERT(choose_mmap_threshold(bad, nullptr, nullptr) == DEFAULT_MMAP_THRESHOLD);
+
+    // glibc's own settings are left in charge, unless revere's variable is set too.
+    RTF_ASSERT(choose_mmap_threshold(nullptr, "262144", nullptr) == 0);
+    RTF_ASSERT(choose_mmap_threshold(nullptr, nullptr, "glibc.malloc.mmap_threshold=262144") == 0);
+    RTF_ASSERT(choose_mmap_threshold("1048576", "262144", nullptr) == 1048576);
 }
