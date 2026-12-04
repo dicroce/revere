@@ -567,19 +567,19 @@ bool r_event_picture_keeper::_open(camera_state& st, const string& camera_id, in
                 // the same, or its first events' pictures would be let go. For the most days the disk has room for;
                 // _resize puts it right from what the camera writes, by when the days are mostly known.
                 days = (double)THUMB_EVENT_MAX_DAYS;
-                while(days > 1.0 && disk_free < r_thumb_maker::room_needed(thumb_file_bytes(event_picture_blocks_for_days(days)), disk_size))
+                while(days > 1.0 && disk_free < r_thumb_maker::room_needed(thumb_file_bytes(event_picture_blocks_for_days(days))))
                     days -= 1.0;
             }
             const uint32_t blocks = event_picture_blocks_for_days(days);
             const uint64_t bytes = thumb_file_bytes(blocks);
-            if(disk_free < r_thumb_maker::room_needed(bytes, disk_size))
+            if(disk_free < r_thumb_maker::room_needed(bytes))
             {
                 st.retry_at_ms = now + RECHECK_MS;
                 R_LOG_WARNING("event pictures: camera %s: no file made: it needs %llu MB and the disk has %llu MB free, of which "
                               "%llu MB are kept clear; its event pictures are decoded from the recording, and this is looked at "
                               "again in a day",
                               camera_id.c_str(), (unsigned long long)(bytes >> 20), (unsigned long long)(disk_free >> 20),
-                              (unsigned long long)((r_thumb_maker::room_needed(bytes, disk_size) - bytes) >> 20));
+                              (unsigned long long)(r_thumb_maker::MARGIN_BYTES >> 20));
                 return false;
             }
             // A catalog or a catalog's journal left under this name would be read as the new file's.
@@ -620,7 +620,7 @@ void r_event_picture_keeper::_resize(camera_state& st, const string& camera_id, 
     const uint64_t old_bytes = thumb_bytes_on_disk(st.path);
     uint64_t disk_size = 0, disk_free = 0;
     _deps.disk(st.path, disk_size, disk_free);
-    if(disk_free + old_bytes < r_thumb_maker::room_needed(bytes, disk_size))
+    if(disk_free + old_bytes < r_thumb_maker::room_needed(bytes))
     {
         R_LOG_INFO("event pictures: camera %s: its file stays at %llu MB: %llu MB would fit what it writes, and the disk hasn't the room",
                    camera_id.c_str(), (unsigned long long)(old_bytes >> 20), (unsigned long long)(bytes >> 20));

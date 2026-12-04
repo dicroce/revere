@@ -63,7 +63,7 @@ struct r_thumb_maker_deps
 // written (a full disk) is left alone for a while and tried again; it never stops the others.
 //
 // A camera with no strip (a new camera, or a recorder just upgraded) gets one at once, allocated whole, and only when
-// the disk keeps a margin free after it: the larger of MARGIN_MIN_BYTES and MARGIN_SHARE of the disk. With less room
+// the disk keeps MARGIN_BYTES free after it. With less room
 // the camera has no strip (its thumbnails are read from the recording as before), one line says so, and it is looked at
 // again after RECHECK_MS.
 //
@@ -102,9 +102,9 @@ public:
     // After a strip couldn't be opened or written, how long its camera is left alone.
     static constexpr int64_t RETRY_AFTER_MS = 10 * 60 * 1000;
     static constexpr int64_t TICK_MS = 2000;
-    // The free space left on the disk after a strip is made, at least: 2 GiB, or 5% of the disk if that is more.
-    static constexpr uint64_t MARGIN_MIN_BYTES = 2ULL * 1024 * 1024 * 1024;
-    static constexpr uint64_t MARGIN_SHARE = 20;   // one part in this many
+    // The free space left on the disk after a strip is made. A set amount, not a share of the disk: a recorder whose
+    // recordings are allocated whole fills its disk by design, and has only a few GB free however large the disk is.
+    static constexpr uint64_t MARGIN_BYTES = 2ULL * 1024 * 1024 * 1024;
     // A camera that got no strip for want of room is looked at again after this long.
     static constexpr int64_t RECHECK_MS = 24LL * 60 * 60 * 1000;
 
@@ -131,7 +131,7 @@ public:
     static constexpr int OPEN_FAILURES_MAX = 3;
 
     // The room a disk of `disk_size` bytes must have free for a strip of `strip_bytes` to be made on it.
-    R_API static uint64_t room_needed(uint64_t strip_bytes, uint64_t disk_size);
+    R_API static uint64_t room_needed(uint64_t strip_bytes);
 
     // The days a camera's strip should be for, or 0 while that can't be said yet (see the rule above). `span_days`: the
     // recording's oldest frame to its newest. `mean_bps` over `sampled_ms` and `samples`: the maker's own measure.
