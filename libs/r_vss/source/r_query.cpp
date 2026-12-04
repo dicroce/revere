@@ -977,6 +977,20 @@ void r_vss::query_remove_blocks(const std::string& top_dir, r_devices& devices, 
     r_storage_file::remove_blocks(file_name, r_time_utils::tp_to_epoch_millis(start), r_time_utils::tp_to_epoch_millis(end));
 }
 
+void r_vss::query_remove_audio_blocks(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end)
+{
+    auto maybe_camera = devices.get_camera_by_id(camera_id);
+    if(maybe_camera.is_null())
+        R_STHROW(r_not_found_exception, ("Unknown camera id: %s", camera_id.c_str()));
+
+    if(maybe_camera.value().record_file_path.is_null())
+        R_STHROW(r_not_found_exception, ("Camera has no recording file."));
+
+    auto file_name = _get_storage_path(maybe_camera.value().record_file_path.value(), top_dir);
+
+    r_storage_file::remove_audio_blocks(file_name, r_time_utils::tp_to_epoch_millis(start), r_time_utils::tp_to_epoch_millis(end));
+}
+
 vector<r_metadata_entry> r_vss::query_get_analytics(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end, const r_nullable<string>& stream_tag)
 {
     vector<r_metadata_entry> result;

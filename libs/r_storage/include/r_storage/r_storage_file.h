@@ -95,6 +95,8 @@ public:
     }
 
     R_API static size_t remove_blocks(const std::string& file_name, int64_t start_ts, int64_t end_ts);
+    // The same for the audio stream alone: frees its blocks lying wholly in [start_ts, end_ts].
+    R_API static void remove_audio_blocks(const std::string& file_name, int64_t start_ts, int64_t end_ts);
 
     R_API static void allocate(const std::string& file_name, size_t block_size, size_t num_blocks);
 

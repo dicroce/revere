@@ -11,6 +11,10 @@ using namespace std;
 using namespace std::chrono;
 
 static const chrono::minutes PRUNE_CHUNK_SIZE{15};
+// How often a camera's older audio is looked over; an audio block takes about an hour to fill.
+static const chrono::minutes AUDIO_PRUNE_INTERVAL{10};
+// Kept either side of a motion event, as for video.
+static const chrono::seconds MOTION_MARGIN{30};
 
 r_prune::r_prune(const std::string& top_dir, r_disco::r_devices& devices) :
     _running(false),
@@ -92,6 +96,8 @@ void r_prune::_entry_point()
                     }
                     else
                     {
+                        _prune_audio(ps.camera.id, first_ts.value(), retention_cutoff);
+
                         auto it = _prune_hwm.find(ps.camera.id);
                         if(it != _prune_hwm.end())
                             ps.cursor = max(first_ts.value(), it->second - PRUNE_CHUNK_SIZE);
@@ -174,6 +180,36 @@ void r_prune::_entry_point()
     }
 }
 
+// A block is only freed when it lies wholly in the span given, and an audio block lasts far longer than the spans the
+// pass below works in, so audio gets its own pass over everything older than the cutoff. A block goes when no motion
+// falls in it, or when it's older than the oldest video, so there is nothing left to play it with. One holding motion
+// is kept, as that motion's video is.
+void r_prune::_prune_audio(const std::string& camera_id, system_clock::time_point oldest, system_clock::time_point cutoff)
+{
+    auto last = _audio_pruned.find(camera_id);
+    if(last != _audio_pruned.end() && steady_clock::now() - last->second < AUDIO_PRUNE_INTERVAL)
+        return;
+    _audio_pruned[camera_id] = steady_clock::now();
+
+    auto remove = [&](system_clock::time_point from, system_clock::time_point to){
+        if(from < to)
+            query_remove_audio_blocks(_top_dir, _devices, camera_id, from, to);
+    };
+
+    auto first_video = query_get_first_ts(_top_dir, _devices, camera_id);
+    if(!first_video.is_null())
+        remove(oldest, (std::min)(cutoff, first_video.value() - milliseconds(1)));
+
+    // The spans between motion events.
+    auto from = oldest;
+    for(auto& event : query_get_motion_events(_top_dir, _devices, camera_id, oldest, cutoff + MOTION_MARGIN))
+    {
+        remove(from, (std::min)(cutoff, event.start - MOTION_MARGIN));
+        from = (std::max)(from, event.end + MOTION_MARGIN);
+    }
+    remove(from, cutoff);
+}
+
 void r_prune::_update_cameras()
 {
     auto cameras = query_get_cameras(_devices);
@@ -197,6 +233,7 @@ void r_prune::_update_cameras()
             if(!_ps.is_null() && _ps.value().camera.id == it->id)
                 _ps.clear();
             _prune_hwm.erase(it->id);
+            _audio_pruned.erase(it->id);
             it = _cameras.erase(it);
         }
         else ++it;
