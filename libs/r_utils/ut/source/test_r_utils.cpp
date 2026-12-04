@@ -278,6 +278,19 @@ void test_r_utils::test_stack_trace_is_cheap()
     RTF_ASSERT(s.find("[base 0x") != std::string::npos);
 }
 
+// What test_stack_trace_concurrent's traces name. Outside a lambda, not static
+// and not inlined: on Linux and macOS a trace's names come from dladdr(), which
+// on Linux sees only exported symbols.
+#ifdef IS_WINDOWS
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void r_utils_ut_concurrent_throw()
+{
+    R_THROW(("concurrent"));
+}
+
 // Exceptions are thrown on many threads at once. On Windows the trace goes
 // through DbgHelp, which is single-threaded; unserialized SymInitialize /
 // SymCleanup pairs corrupted the heap (0xc0000374) in production.
@@ -290,10 +303,10 @@ void test_r_utils::test_stack_trace_concurrent()
         threads.emplace_back([&](){
             for(int i = 0; i < 100; ++i)
             {
-                try { R_THROW(("concurrent")); }
+                try { r_utils_ut_concurrent_throw(); }
                 catch(const r_exception& ex)
                 {
-                    if(std::string(ex.what()).find("test_stack_trace_concurrent") != std::string::npos)
+                    if(std::string(ex.what()).find("r_utils_ut_concurrent_throw") != std::string::npos)
                         ++named;
                 }
             }
@@ -3208,6 +3221,10 @@ struct logger_file_scope
 {
     string dir;
     string saved_dir, saved_prefix;
+#ifdef IS_LINUX
+    bool saved_sandboxed {false};
+    bool set_flatpak_id {false};
+#endif
 
     logger_file_scope(const string& name)
     {
@@ -3217,6 +3234,15 @@ struct logger_file_scope
         dir = (std::filesystem::temp_directory_path() / ("r_logger_ut_" + name + "_" + to_string(getpid()))).string();
         std::filesystem::remove_all(dir);
         r_logger::set_log_file_retry_interval(chrono::milliseconds(0));
+#ifdef IS_LINUX
+        // Linux writes a log file only when sandboxed, which install_logger
+        // reads from the environment.
+        saved_sandboxed = st->is_sandboxed;
+        st->is_sandboxed = true;
+        set_flatpak_id = getenv("FLATPAK_ID") == nullptr;
+        if(set_flatpak_id)
+            setenv("FLATPAK_ID", "r_utils_ut", 1);
+#endif
     }
     ~logger_file_scope()
     {
@@ -3226,6 +3252,11 @@ struct logger_file_scope
         st->log_dir = saved_dir;
         st->log_prefix = saved_prefix;
         st->approx_bytes_logged = 0;
+#ifdef IS_LINUX
+        st->is_sandboxed = saved_sandboxed;
+        if(set_flatpak_id)
+            unsetenv("FLATPAK_ID");
+#endif
         chmod(dir.c_str(), 0700);
         std::filesystem::remove_all(dir);
     }
@@ -3257,9 +3288,6 @@ void test_r_utils::test_logger_rotation_survives_failed_open()
     logger_file_scope scope("rotate");
     std::filesystem::create_directories(scope.dir);
     auto st = r_logger::get_logger_state();
-#ifdef IS_LINUX
-    st->is_sandboxed = true;
-#endif
     r_logger::install_logger(scope.dir, "t_");
     R_LOG_INFO("rotate-test before");
 
@@ -3276,9 +3304,6 @@ void test_r_utils::test_logger_rotation_survives_failed_open()
     RTF_ASSERT(scope.read("t_1.txt").find("rotate-test after") != string::npos);
     RTF_ASSERT(scope.read("t_0.txt").find("rotate-test after") == string::npos);
     RTF_ASSERT(st->approx_bytes_logged < 1024);
-#ifdef IS_LINUX
-    st->is_sandboxed = false;
-#endif
 #endif
 }
 
@@ -3290,9 +3315,6 @@ void test_r_utils::test_logger_install_survives_missing_dir()
 #if defined(IS_MACOS) || defined(IS_LINUX)
     logger_file_scope scope("missing");
     auto st = r_logger::get_logger_state();
-#ifdef IS_LINUX
-    st->is_sandboxed = true;
-#endif
     bool threw = false;
     try
     {
@@ -3311,9 +3333,6 @@ void test_r_utils::test_logger_install_survives_missing_dir()
     RTF_ASSERT(text.find("[2 log line(s) not written here") != string::npos);
     RTF_ASSERT(text.find("missing-test back") != string::npos);
     RTF_ASSERT(text.find("missing-test one") == string::npos);
-#ifdef IS_LINUX
-    st->is_sandboxed = false;
-#endif
 #endif
 }
 
@@ -3326,9 +3345,6 @@ void test_r_utils::test_logger_write_error_retried()
     logger_file_scope scope("werr");
     std::filesystem::create_directories(scope.dir);
     auto st = r_logger::get_logger_state();
-#ifdef IS_LINUX
-    st->is_sandboxed = true;
-#endif
     r_logger::install_logger(scope.dir, "t_");
     R_LOG_INFO("werr-test first");
 
@@ -3350,9 +3366,6 @@ void test_r_utils::test_logger_write_error_retried()
     RTF_ASSERT(text.find("[1 log line(s) not written here") != string::npos);
     RTF_ASSERT(text.find("werr-test again") != string::npos);
     RTF_ASSERT(text.find("not written here") < text.find("werr-test again"));
-#ifdef IS_LINUX
-    st->is_sandboxed = false;
-#endif
 #endif
 }
 #else
