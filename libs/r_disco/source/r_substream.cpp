@@ -67,6 +67,16 @@ r_substream_choice r_disco::find_substream(
     return choice;
 }
 
+pair<uint16_t, uint16_t> r_disco::recorded_picture_size(const r_camera& camera)
+{
+    if(record_from_sub(camera) && !camera.sub_width.is_null() && !camera.sub_height.is_null() &&
+       camera.sub_width.value() > 0 && camera.sub_height.value() > 0)
+        return {(uint16_t)camera.sub_width.value(), (uint16_t)camera.sub_height.value()};
+    if(camera.video_codec.is_null() || camera.video_codec_parameters.is_null())
+        return {0, 0};
+    return main_picture_size(camera.video_codec.value(), camera.video_codec_parameters.value());
+}
+
 pair<uint16_t, uint16_t> r_disco::main_picture_size(const string& codec, const string& parameters)
 {
     try

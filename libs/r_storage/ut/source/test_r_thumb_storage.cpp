@@ -194,24 +194,24 @@ void test_r_thumb_storage::test_no_strip_reads_as_nothing()
 // A strip is made whole, at the size of its camera's days of recording, and is never bigger: it can't fill the disk.
 void test_r_thumb_storage::test_it_is_a_fixed_size_and_writes_over_its_oldest()
 {
-    // The size: a day of pictures at one every 20 s and 7 KB each is 30 blocks of 1 MiB (about 30 MB); at least a day's,
+    // The size: a day of pictures at one every 20 s and 8 KB each is 34 blocks of 1 MiB (about 34 MB); at least a day's,
     // at most 30 days'.
-    RTF_ASSERT_EQUAL(thumb_blocks_for_days(1.0), 30u);
-    RTF_ASSERT_EQUAL(thumb_blocks_for_days(30.0), 886u);
-    RTF_ASSERT_EQUAL(thumb_blocks_for_days(0.1), 30u);
-    RTF_ASSERT_EQUAL(thumb_blocks_for_days(0.0), 30u);
-    RTF_ASSERT_EQUAL(thumb_blocks_for_days(-3.0), 30u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(1.0), 34u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(30.0), 1013u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(0.1), 34u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(0.0), 34u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(-3.0), 34u);
     RTF_ASSERT_EQUAL(thumb_blocks_for_days(30.0), thumb_blocks_for_days(400.0));
-    RTF_ASSERT_EQUAL(thumb_blocks_for_days(30.1), 886u);
-    RTF_ASSERT(thumb_blocks_for_days(29.0) < 886u);
+    RTF_ASSERT_EQUAL(thumb_blocks_for_days(30.1), 1013u);
+    RTF_ASSERT(thumb_blocks_for_days(29.0) < 1013u);
     RTF_ASSERT_EQUAL(thumb_file_bytes(30), (uint64_t)65536 + 30ull * 1024 * 1024);
     RTF_ASSERT_EQUAL(THUMB_MAX_DAYS, (int64_t)30);
     // What a strip for a recording's days takes of the disk: its blocks and nanots' header. The dialogs add it to the
     // recording file's size.
-    RTF_ASSERT_EQUAL(thumb_bytes_for_days(1.0), thumb_file_bytes(30));
+    RTF_ASSERT_EQUAL(thumb_bytes_for_days(1.0), thumb_file_bytes(34));
     RTF_ASSERT_EQUAL(thumb_bytes_for_days(7.0), thumb_file_bytes(thumb_blocks_for_days(7.0)));
-    RTF_ASSERT_EQUAL(thumb_bytes_for_days(0.0), thumb_file_bytes(30));
-    RTF_ASSERT_EQUAL(thumb_bytes_for_days(90.0), thumb_file_bytes(886));
+    RTF_ASSERT_EQUAL(thumb_bytes_for_days(0.0), thumb_file_bytes(34));
+    RTF_ASSERT_EQUAL(thumb_bytes_for_days(90.0), thumb_file_bytes(1013));
     RTF_ASSERT_EQUAL(thumb_bytes_on_disk("no_such_camera.thumbs"), (uint64_t)0);
 
     // Allocated whole, and the same size however much is written.
@@ -648,7 +648,7 @@ void test_r_thumb_storage::test_a_strips_blocks_are_read_back_and_its_files_remo
     RTF_ASSERT(thumb_remove_files(STRIP));   // nothing there: nothing to do
     r_thumb_storage_file::allocate(STRIP, thumb_blocks_for_days(2.0));
     RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), thumb_blocks_for_days(2.0));
-    RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), 60u);   // 2 days x 4320 pictures x 7 KB, in 1 MiB blocks
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(STRIP), 68u);   // 2 days x 4320 pictures x 8 KB, in 1 MiB blocks
     {
         r_thumb_storage_file f(STRIP);
         _fill(f, 3);

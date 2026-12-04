@@ -275,6 +275,40 @@ void test_r_substream::test_copy_takes_only_the_substream()
     RTF_ASSERT(to.sub_rtsp_url.is_null());
 }
 
+// A camera with a smaller stream records main unless it is set to record the smaller one: the recording's picture
+// size is main's, whichever stream its motion is found in.
+void test_r_substream::test_the_recordings_picture_size_is_the_recorded_streams()
+{
+    const string params = "sprop-parameter-sets=Z2QACqzZRifmwFqAgICgAAB9IAAXcAHiRLLA,aOvjyyLA";
+    const auto main_size = main_picture_size("H264", params);
+    RTF_ASSERT(main_size.first > 0 && main_size.second > 0);
+
+    r_camera camera;
+    RTF_ASSERT(recorded_picture_size(camera) == (std::pair<uint16_t, uint16_t>(0, 0)));
+    camera.video_codec.set_value("H264");
+    camera.video_codec_parameters.set_value(params);
+    RTF_ASSERT(recorded_picture_size(camera) == main_size);
+
+    // A smaller stream that is on (its motion may be found there): still main's.
+    camera.sub_mode.set_value("on");
+    camera.sub_status.set_value("ok");
+    camera.sub_width.set_value(640);
+    camera.sub_height.set_value(368);
+    camera.sub_analysis.set_value(1);
+    RTF_ASSERT(recorded_picture_size(camera) == main_size);
+
+    // Set to record the smaller stream: its size; main's again when the smaller one's isn't known.
+    camera.record_from.set_value("sub");
+    RTF_ASSERT(recorded_picture_size(camera) == (std::pair<uint16_t, uint16_t>(640, 368)));
+    camera.sub_height.set_value(0);
+    RTF_ASSERT(recorded_picture_size(camera) == main_size);
+    camera.sub_height = r_utils::r_nullable<int>();
+    RTF_ASSERT(recorded_picture_size(camera) == main_size);
+    camera.record_from.set_value("main");
+    camera.sub_height.set_value(368);
+    RTF_ASSERT(recorded_picture_size(camera) == main_size);
+}
+
 // The camera moved: the same stream at a new address is followed; a changed codec or size drops it, with the reason.
 void test_r_substream::test_follow_keeps_the_same_stream()
 {

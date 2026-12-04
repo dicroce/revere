@@ -25,8 +25,9 @@ namespace r_storage
 
 constexpr int64_t THUMB_INTERVAL_S = 20;
 constexpr uint16_t THUMB_WIDTH = 320;
-// What a picture is budgeted at for sizing the file: a 320 px WebP is about 7 KB, so a day is about 30 MB.
-constexpr uint32_t THUMB_BUDGET_BYTES = 7 * 1024;
+// What a picture is budgeted at for sizing the file: a real camera's 320 px WebP is about 8 KB (a mean of 7.9 KB over
+// 777 of them, 11.6 KB at the 90th percentile), so a day is about 34 MB.
+constexpr uint32_t THUMB_BUDGET_BYTES = 8 * 1024;
 constexpr uint32_t THUMB_BLOCK_SIZE = 1024 * 1024;
 constexpr int64_t THUMB_MAX_DAYS = 30;
 // The most pictures one read gives.

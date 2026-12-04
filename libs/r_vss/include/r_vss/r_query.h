@@ -61,7 +61,9 @@ R_API std::vector<uint8_t> yuv420_to_webp(const uint8_t* yuv, size_t bytes, uint
 R_API std::vector<uint8_t> jpg_from_live_key_frame(const std::string& camera_id, const r_live_key_frame& key_frame, uint16_t w, uint16_t h);
 
 // A snapshot asked for at a time is answered from the camera's event pictures (r_storage/r_thumb_storage_file.h) when
-// one was taken within this of it: the same moment, with no key frame read or decoded.
+// one was taken within this of it: the same moment, with no key frame read or decoded. A box the kept picture can't
+// answer gets that picture's own key frame decoded, so a time is answered with the same frame at every size. A time
+// that is a strip picture's own is answered with its own key frame, whatever is kept near it.
 constexpr int64_t KEPT_PICTURE_NEAR_MS = 2000;
 
 // Whether a kept picture of picture_w x picture_h, made from a frame of source_w x source_h (0: not known), is all a

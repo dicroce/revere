@@ -365,17 +365,26 @@ namespace
 
 // A picture of the camera at ts from its event pictures (r_storage/r_thumb_storage_file.h), in the (w,h) box: one taken
 // within KEPT_PICTURE_NEAR_MS of it, when the box asks for no more than it has. Empty for none: the caller decodes.
+// A time that is a strip picture's own is a key frame's own time, and that frame is its answer: a picture kept of
+// another frame near it is not, so one who shows a strip picture and asks for its time gets the frame it shows.
 vector<uint8_t> _kept_picture(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point ts,
-                              uint16_t w, uint16_t h, bool webp, int64_t* frame_ts)
+                              uint16_t w, uint16_t h, bool webp, int64_t* frame_ts, int64_t& near_ms)
 {
+    near_ms = 0;
     try
     {
-        const string path = event_pictures_file_path(_recording_path(top_dir, devices, camera_id));
+        const string recording = _recording_path(top_dir, devices, camera_id);
+        const string path = event_pictures_file_path(recording);
         if(!r_fs::file_exists(path))
             return {};
+        const int64_t ts_ms = r_time_utils::tp_to_epoch_millis(ts);
         r_thumbnail picture;
-        if(!nearest_thumbnail(path, r_time_utils::tp_to_epoch_millis(ts), KEPT_PICTURE_NEAR_MS, picture))
+        if(!nearest_thumbnail(path, ts_ms, KEPT_PICTURE_NEAR_MS, picture))
             return {};
+        r_thumbnail own;
+        if(picture.ts_ms != ts_ms && nearest_thumbnail(thumb_file_path(recording), ts_ms, 0, own))
+            return {};
+        near_ms = picture.ts_ms;
         uint16_t pw = 0, ph = 0;
         if(!picture_size(picture.image.data(), picture.image.size(), pw, ph) ||
            !kept_picture_fits(pw, ph, picture.source_width, picture.source_height, w, h))
@@ -399,13 +408,25 @@ vector<uint8_t> _kept_picture(const string& top_dir, r_devices& devices, const s
 
 }
 
+namespace
+{
+// The time whose key frame answers a picture asked for at ts and decoded: the time of the event picture kept near it
+// (near_ms, 0 for none) when there is one that couldn't answer the box, so that a time is answered with the same
+// frame at every size. One who shows the small picture and then asks for the large one sees nothing move.
+system_clock::time_point _frame_time(system_clock::time_point ts, int64_t near_ms)
+{
+    return near_ms > 0 ? r_time_utils::epoch_millis_to_tp(near_ms) : ts;
+}
+}
+
 vector<uint8_t> r_vss::query_get_jpg(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t w, uint16_t h, int64_t* frame_ts)
 {
-    auto kept = _kept_picture(top_dir, devices, camera_id, ts, w, h, false, frame_ts);
+    int64_t near_ms = 0;
+    auto kept = _kept_picture(top_dir, devices, camera_id, ts, w, h, false, frame_ts, near_ms);
     if(!kept.empty())
         return kept;
 
-    auto kf = _find_key_frame(top_dir, devices, camera_id, ts);
+    auto kf = _find_key_frame(top_dir, devices, camera_id, _frame_time(ts, near_ms));
     if(frame_ts)
         *frame_ts = kf.ts;
 
@@ -675,11 +696,12 @@ void r_vss::query_update_camera_properties(const string& top_dir, r_devices& dev
 
 vector<uint8_t> r_vss::query_get_webp(const string& top_dir, r_devices& devices, const string& camera_id, chrono::system_clock::time_point ts, uint16_t w, uint16_t h, int64_t* frame_ts)
 {
-    auto kept = _kept_picture(top_dir, devices, camera_id, ts, w, h, true, frame_ts);
+    int64_t near_ms = 0;
+    auto kept = _kept_picture(top_dir, devices, camera_id, ts, w, h, true, frame_ts, near_ms);
     if(!kept.empty())
         return kept;
 
-    auto kf = _find_key_frame(top_dir, devices, camera_id, ts);
+    auto kf = _find_key_frame(top_dir, devices, camera_id, _frame_time(ts, near_ms));
     if(frame_ts)
         *frame_ts = kf.ts;
 

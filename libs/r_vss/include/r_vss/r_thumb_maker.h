@@ -119,7 +119,7 @@ public:
     // A new strip is for this many days of pictures, until its camera's recording says more.
     static constexpr double STARTER_DAYS = 1.0;
     // When a strip is made again, this many of its newest pictures go over into the new one: a day's. They are held in
-    // memory meanwhile (about 30 MB at the budgeted size).
+    // memory meanwhile (about 34 MB at the budgeted size).
     static constexpr size_t CARRY_MAX = 86400 / r_storage::THUMB_INTERVAL_S;
     // How long the bitrate samples of a camera whose stream stopped are kept for its return.
     static constexpr int64_t SAMPLES_KEEP_MS = 60 * 60 * 1000;

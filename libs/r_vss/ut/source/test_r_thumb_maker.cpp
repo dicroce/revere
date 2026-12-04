@@ -345,7 +345,7 @@ void test_r_thumb_maker::test_a_filled_recordings_strip_is_sized_for_its_span()
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     RTF_ASSERT(!any_file_of(r_thumb_maker::making_path(path)));
     RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(r_thumb_maker::STARTER_DAYS));
-    RTF_ASSERT_EQUAL(size_for(r_thumb_maker::STARTER_DAYS), (uint64_t)65536 + 30ULL * 1024 * 1024);
+    RTF_ASSERT_EQUAL(size_for(r_thumb_maker::STARTER_DAYS), (uint64_t)65536 + 34ULL * 1024 * 1024);
     r.pass(20000);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     r.pass(20000);
@@ -572,7 +572,7 @@ void test_r_thumb_maker::test_the_old_strips_room_counts_towards_the_new_one()
     const auto path = thumb_file_path(RECS[0]);
     RTF_ASSERT_EQUAL(maker.run_once(), 1u);
     RTF_ASSERT_EQUAL((uint64_t)r_fs::file_size(path), size_for(1.0));
-    // A 100 GiB disk keeps 5 GiB clear. Free: 20 MiB short of the new strip and the margin, and the old strip is 30 MiB.
+    // A 100 GiB disk keeps 5 GiB clear. Free: 20 MiB short of the new strip and the margin, and the old strip is 34 MiB.
     r.disk_size = 100ULL << 30;
     r.disk_free = (5ULL << 30) + size_for(4.0) - (20ULL << 20);
     RTF_ASSERT(r.disk_free < r_thumb_maker::room_needed(size_for(4.0), r.disk_size));
@@ -588,7 +588,7 @@ void test_r_thumb_maker::test_the_old_strips_room_counts_towards_the_new_one()
 void test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day()
 {
     fake_recorder r;
-    // 5 GiB free on a 100 GiB disk: under the strip's 30 MiB plus the 5 GiB kept clear.
+    // 5 GiB free on a 100 GiB disk: under the strip's 34 MiB plus the 5 GiB kept clear.
     r.disk_size = 100ULL << 30;
     r.disk_free = 5ULL << 30;
     r_thumb_maker maker(r.deps());

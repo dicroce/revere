@@ -471,9 +471,42 @@ void test_r_event_pictures::test_a_camera_with_no_file_gets_one_when_there_is_ro
 {
     const auto path = event_pictures_file_path(REC);
     {
-        // Its recording's days aren't known yet: no file, and the pictures are let go.
+        // Its recording's days are known: a file for those days at the starting rate.
+        fake_recorder rec;
+        rec.days = 1.0;
+        r_event_picture_keeper k(rec.deps());
+        an_event(k, T0, 2, 1000);
+        k.run_once();
+        rec.now += GRACE;
+        RTF_ASSERT_EQUAL(k.run_once(), 2u);
+        RTF_ASSERT(k.has_open("cam-a"));
+        RTF_ASSERT_EQUAL(thumb_blocks_of_file(path), event_picture_blocks_for_days(1.0));
+        RTF_ASSERT_EQUAL(kept().size(), 2u);
+    }
+    _whack();
+    {
+        // Not known yet: a file at once all the same, so the first event's pictures are kept, for the most days the
+        // disk has room for (two here, of the fourteen it would be with room for all).
         fake_recorder rec;
         rec.days = 0.0;
+        rec.disk_size = 20ULL << 30;
+        rec.disk_free = (2ULL << 30) + thumb_file_bytes(event_picture_blocks_for_days(2.0));
+        r_event_picture_keeper k(rec.deps());
+        an_event(k, T0, 2, 1000);
+        k.run_once();
+        rec.now += GRACE;
+        RTF_ASSERT_EQUAL(k.run_once(), 2u);
+        RTF_ASSERT(k.has_open("cam-a"));
+        RTF_ASSERT_EQUAL(thumb_blocks_of_file(path), event_picture_blocks_for_days(2.0));
+        RTF_ASSERT_EQUAL(kept().size(), 2u);
+    }
+    _whack();
+    {
+        // Not known, and no room for even a day: none, as for a camera whose days are known.
+        fake_recorder rec;
+        rec.days = 0.0;
+        rec.disk_size = 20ULL << 30;
+        rec.disk_free = (2ULL << 30) + thumb_file_bytes(event_picture_blocks_for_days(1.0)) - 1;
         r_event_picture_keeper k(rec.deps());
         an_event(k, T0, 2, 1000);
         k.run_once();
@@ -482,16 +515,6 @@ void test_r_event_pictures::test_a_camera_with_no_file_gets_one_when_there_is_ro
         RTF_ASSERT(!r_fs::file_exists(path));
         RTF_ASSERT(!k.has_open("cam-a"));
         RTF_ASSERT_EQUAL(k.waiting("cam-a"), 0u);
-
-        // Known: a file for those days at the starting rate.
-        rec.days = 1.0;
-        an_event(k, T0 + 10000, 2, 1000);
-        k.run_once();
-        rec.now += GRACE;
-        RTF_ASSERT_EQUAL(k.run_once(), 2u);
-        RTF_ASSERT(k.has_open("cam-a"));
-        RTF_ASSERT_EQUAL(thumb_blocks_of_file(path), event_picture_blocks_for_days(1.0));
-        RTF_ASSERT_EQUAL(kept().size(), 2u);
     }
     _whack();
     {

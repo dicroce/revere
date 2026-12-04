@@ -43,7 +43,9 @@ struct r_event_picture_deps
     std::function<std::string(const std::string& camera_id)> record_file_path;
     // The days of video the camera's recording holds once it has filled; 0 while that isn't known.
     std::function<double(const std::string& camera_id)> days;
-    // The size of the frames the camera's motion is found in, as they come from the camera; 0 by 0 when not known.
+    // The size of the pictures in the camera's recording, which a picture asked for at a time is decoded from; 0 by 0
+    // when not known. A kept picture answers a box only when it is as large as that would give, so this is not the
+    // size of the frames motion is found in: those may come from the camera's smaller stream while main is recorded.
     std::function<std::pair<uint16_t, uint16_t>(const std::string& camera_id)> source_size;
     // The newest key frame the camera's stream delivered, as a picture THUMB_EVENT_WIDTH wide (one frame decoded, in
     // software): its time and the picture. False when there is none or it can't be made, and when it is no newer
@@ -74,9 +76,10 @@ struct r_event_picture_deps
 //
 // The file is fixed in size and allocated whole. A camera set up in a dialog has it made there with its recording, at
 // THUMB_EVENT_PER_DAY pictures a day for the days asked for (at most THUMB_EVENT_MAX_DAYS). A camera with none gets
-// one here when its first picture is due, sized the same once its recording's days are known (or after
-// DAYS_WAIT_MS, for the most days), and only when the disk keeps the strip maker's margin free after it. With less
-// room it keeps none, one line says so, and it is looked at again after RECHECK_MS.
+// one here when its first picture is due, sized the same for its recording's days. While those aren't known (a
+// recording says so only once it has filled) it is for the most days the disk has room for, so the first events'
+// pictures are kept too. Either way only when the disk keeps the strip maker's margin free after it: with less room
+// it keeps none, one line says so, and it is looked at again after RECHECK_MS.
 //
 // After MEASURE_MS of pictures the file is sized again from what the camera really writes a day, with HEADROOM, between
 // THUMB_EVENT_PER_DAY_MIN and THUMB_EVENT_PER_DAY_MAX pictures a day at the budget: only when it is more than
@@ -100,7 +103,6 @@ public:
     static constexpr int64_t FOUND_NEAR_MS = 1000;
     static constexpr int64_t RETRY_AFTER_MS = 10 * 60 * 1000;
     static constexpr int64_t RECHECK_MS = 24LL * 60 * 60 * 1000;
-    static constexpr int64_t DAYS_WAIT_MS = 30 * 60 * 1000;
     static constexpr int64_t MEASURE_MS = 3LL * 24 * 60 * 60 * 1000;
     static constexpr double HEADROOM = 1.25;
     static constexpr double RESIZE_FACTOR = 1.5;
@@ -190,7 +192,6 @@ private:
         int64_t last_written_ms {0};
         int64_t last_key_ms {0};          // the key frame a picture was last made of on purpose
         int64_t retry_at_ms {0};
-        int64_t since_ms {-1};
         // What it has written, for sizing the file again.
         int64_t measure_since_ms {-1};
         uint64_t measured_bytes {0};

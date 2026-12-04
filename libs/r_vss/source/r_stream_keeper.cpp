@@ -445,26 +445,19 @@ void r_stream_keeper::start()
             return storage_path(_top_dir, camera.value().record_file_path.value());
         };
         deps.days = [this](const string& camera_id) { return _thumb_maker ? _thumb_maker->recording_days(camera_id) : 0.0; };
+        // The recording's picture size, also for a camera whose motion is found in its smaller stream: a picture kept
+        // from that stream must not pass for one as large as the recording gives.
         deps.source_size = [this](const string& camera_id) -> std::pair<uint16_t, uint16_t> {
-            bool from_sub = false;
             r_nullable<r_disco::r_camera> camera;
             {
                 std::lock_guard<std::mutex> lock(_streams_mutex);
                 auto it = _streams.find(camera_id);
                 if(it != _streams.end())
-                {
-                    from_sub = it->second->motion_from_sub();
                     camera.set_value(it->second->camera());
-                }
             }
             if(camera.is_null())
                 return {0, 0};
-            const auto& cam = camera.value();
-            if(from_sub && !cam.sub_width.is_null() && !cam.sub_height.is_null())
-                return {(uint16_t)cam.sub_width.value(), (uint16_t)cam.sub_height.value()};
-            if(cam.video_codec.is_null() || cam.video_codec_parameters.is_null())
-                return {0, 0};
-            return r_disco::main_picture_size(cam.video_codec.value(), cam.video_codec_parameters.value());
+            return r_disco::recorded_picture_size(camera.value());
         };
         deps.key_frame_picture = [this](const string& camera_id, int64_t newer_than_ms, int64_t& ts_ms, vector<uint8_t>& image) {
             std::shared_ptr<r_recording_context> rc;

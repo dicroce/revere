@@ -262,8 +262,6 @@ void r_event_picture_keeper::found(const string& camera_id, int64_t ts_ms, const
     const int64_t now = _deps.now_ms();
     lock_guard<mutex> g(_state_lock);
     auto& st = _cameras[camera_id];
-    if(st.since_ms < 0)
-        st.since_ms = now;
     waiting_picture* best = nullptr;
     int64_t best_off = 0;
     for(auto& w : st.waiting)
@@ -381,8 +379,6 @@ size_t r_event_picture_keeper::run_once(bool everything)
             continue;
         lock_guard<mutex> g(_state_lock);
         auto& st = _cameras[f.camera_id];
-        if(st.since_ms < 0)
-            st.since_ms = now;
         _take(st, f, std::move(image), now);
     }
 
@@ -561,17 +557,20 @@ bool r_event_picture_keeper::_open(camera_state& st, const string& camera_id, in
         if(!r_fs::file_exists(st.path))
         {
             double days = _deps.days ? _deps.days(camera_id) : 0.0;
-            if(!(days > 0.0))
+            const bool known = days > 0.0;
+            uint64_t disk_size = 0, disk_free = 0;
+            _deps.disk(st.path, disk_size, disk_free);
+            if(!known)
             {
-                // Its recording's days aren't known yet: soon they are, for a recording that has filled.
-                if(now - st.since_ms < DAYS_WAIT_MS)
-                    return false;
+                // Its recording's days aren't known yet (a recording says so only once it has filled): a file now all
+                // the same, or its first events' pictures would be let go. For the most days the disk has room for;
+                // _resize puts it right from what the camera writes, by when the days are mostly known.
                 days = (double)THUMB_EVENT_MAX_DAYS;
+                while(days > 1.0 && disk_free < r_thumb_maker::room_needed(thumb_file_bytes(event_picture_blocks_for_days(days)), disk_size))
+                    days -= 1.0;
             }
             const uint32_t blocks = event_picture_blocks_for_days(days);
             const uint64_t bytes = thumb_file_bytes(blocks);
-            uint64_t disk_size = 0, disk_free = 0;
-            _deps.disk(st.path, disk_size, disk_free);
             if(disk_free < r_thumb_maker::room_needed(bytes, disk_size))
             {
                 st.retry_at_ms = now + RECHECK_MS;
@@ -585,8 +584,9 @@ bool r_event_picture_keeper::_open(camera_state& st, const string& camera_id, in
             // A catalog or a catalog's journal left under this name would be read as the new file's.
             thumb_remove_files(st.path);
             r_thumb_storage_file::allocate(st.path, blocks);
-            R_LOG_INFO("event pictures: camera %s: a file for %.0f days of pictures, %llu MB", camera_id.c_str(),
-                       event_picture_days(days), (unsigned long long)(bytes >> 20));
+            R_LOG_INFO("event pictures: camera %s: a file for %.0f days of pictures, %llu MB%s", camera_id.c_str(),
+                       event_picture_days(days), (unsigned long long)(bytes >> 20),
+                       known ? "" : " (how many days its recording holds isn't known yet: the most there is room for, up to 14)");
         }
         st.file = make_unique<r_thumb_storage_file>(st.path);
     }
