@@ -58,21 +58,21 @@ string r_vss::view_mount_path(const string& label, const string& main_mount, con
     return friendly_mount_path(label);
 }
 
-bool r_vss::substream_usable(const r_camera& camera, bool computer_on)
+bool r_vss::substream_usable(const r_camera& camera)
 {
-    return computer_on && r_disco::substream_on(camera) && !camera.sub_status.is_null() && camera.sub_status.value() == "ok";
+    return r_disco::substream_on(camera) && !camera.sub_status.is_null() && camera.sub_status.value() == "ok";
 }
 
-bool r_vss::recording_from_sub(const r_camera& camera, bool computer_on, bool away)
+bool r_vss::recording_from_sub(const r_camera& camera, bool away)
 {
-    return !away && r_disco::record_from_sub(camera) && substream_usable(camera, computer_on) &&
+    return !away && r_disco::record_from_sub(camera) && substream_usable(camera) &&
            !camera.sub_rtsp_url.is_null() && !camera.sub_rtsp_url.value().empty();
 }
 
-r_camera r_vss::recording_camera(const r_camera& camera, bool computer_on, bool away)
+r_camera r_vss::recording_camera(const r_camera& camera, bool away)
 {
     auto c = camera;
-    if(!recording_from_sub(camera, computer_on, away))
+    if(!recording_from_sub(camera, away))
         return c;
     c.rtsp_url = camera.sub_rtsp_url;
     c.video_codec = camera.sub_video_codec;
@@ -87,18 +87,18 @@ r_camera r_vss::recording_camera(const r_camera& camera, bool computer_on, bool 
     return c;
 }
 
-bool r_vss::substream_in_use(const r_camera& camera, bool computer_on)
+bool r_vss::substream_in_use(const r_camera& camera)
 {
-    return substream_usable(camera, computer_on) && !recording_from_sub(camera, computer_on);
+    return substream_usable(camera) && !recording_from_sub(camera);
 }
 
-vector<string> r_vss::cameras_on_the_wrong_stream(const map<string, bool>& running, const vector<r_camera>& cameras, bool computer_on, const set<string>& away)
+vector<string> r_vss::cameras_on_the_wrong_stream(const map<string, bool>& running, const vector<r_camera>& cameras, const set<string>& away)
 {
     vector<string> wrong;
     for(const auto& c : cameras)
     {
         auto it = running.find(c.id);
-        if(it != running.end() && it->second != recording_from_sub(c, computer_on, away.count(c.id) > 0))
+        if(it != running.end() && it->second != recording_from_sub(c, away.count(c.id) > 0))
             wrong.push_back(c.id);
     }
     return wrong;
@@ -179,19 +179,19 @@ void r_sub_record_governor::forget(const string& camera_id)
     _cameras.erase(camera_id);
 }
 
-string r_vss::lag_flag_message(const r_camera& camera, bool computer_on)
+string r_vss::lag_flag_message(const r_camera& camera)
 {
     // Already recording from the smaller stream: it is the stream that can't be carried, and only a better link helps.
-    if(recording_from_sub(camera, computer_on))
+    if(recording_from_sub(camera))
         return "network can't keep up with this stream: use a wired link";
-    if(substream_usable(camera, computer_on))
+    if(substream_usable(camera))
         return "network can't keep up with this stream: record from the substream in the camera's properties, or use a wired link";
     return LAG_FLAG_MESSAGE;
 }
 
-bool r_vss::substream_wanted(const r_camera& camera, bool computer_on)
+bool r_vss::substream_wanted(const r_camera& camera)
 {
-    return substream_in_use(camera, computer_on) && !camera.sub_rtsp_url.is_null() && !camera.sub_rtsp_url.value().empty() && !camera.record_file_path.is_null();
+    return substream_in_use(camera) && !camera.sub_rtsp_url.is_null() && !camera.sub_rtsp_url.value().empty() && !camera.record_file_path.is_null();
 }
 
 string r_vss::substream_mount_path(const r_camera& camera)
