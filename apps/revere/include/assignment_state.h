@@ -56,7 +56,7 @@ struct assignment_state
     // measured, and kept if the box on the name step stays ticked. sub_can_ask is false for a camera added by its
     // RTSP address, which can't be asked over ONVIF; then the box isn't shown.
     bool sub_can_ask {false};
-    bool use_substream {true};
+    bool use_substream {false};
     r_disco::r_camera sub_found;   // only its sub_* fields mean anything
     std::string sub_line;          // what the name step says under the box
 

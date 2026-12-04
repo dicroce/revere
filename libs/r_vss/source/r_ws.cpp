@@ -568,7 +568,7 @@ r_http::r_server_response r_ws::_get_jpg(r_utils::r_socket_base&, const r_http::
                 {
                     auto sub_kf = _stream_keeper.latest_substream_key_frame(args["camera_id"]);
                     auto maybe_camera = sub_kf.is_null() ? r_nullable<r_disco::r_camera>() : _devices.get_camera_by_id(args["camera_id"]);
-                    if(!maybe_camera.is_null() && _stream_keeper.substreams_enabled() && r_disco::substream_on(maybe_camera.value()))
+                    if(!maybe_camera.is_null() && r_disco::substream_on(maybe_camera.value()))
                     {
                         const auto& cam = maybe_camera.value();
                         auto main_size = (cam.video_codec.is_null() || cam.video_codec_parameters.is_null()) ?
@@ -937,7 +937,7 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"episodes", il.episodes},
                     {"lag_reconnects_1h", sit->second.lag_reconnects_1h},
                     {"falling_behind", sit->second.falling_behind},
-                    {"message", sit->second.falling_behind ? lag_flag_message(sit->second.camera, _stream_keeper.substreams_enabled()) : string()}
+                    {"message", sit->second.falling_behind ? lag_flag_message(sit->second.camera) : string()}
                 };
                 const auto& mt = sit->second.motion_tier;
                 motion_tier = {
@@ -1016,7 +1016,7 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"onvif_protocol", (c.onvif_protocol.is_null())?"":c.onvif_protocol.value()},
                     // The substream (r_camera::sub_*): sub_mode "on" or "off", sub_status "ok",
                     // "pending" or "none:<reason>"; "" / 0 when unknown.
-                    {"sub_mode", (_stream_keeper.substreams_enabled() && r_disco::substream_on(c))?"on":"off"},
+                    {"sub_mode", r_disco::substream_on(c)?"on":"off"},
                     {"sub_status", (c.sub_status.is_null())?"":c.sub_status.value()},
                     {"sub_profile", (c.sub_onvif_profile_token.is_null())?"":c.sub_onvif_profile_token.value()},
                     {"sub_codec", (c.sub_video_codec.is_null())?"":c.sub_video_codec.value()},
@@ -1046,13 +1046,13 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     // "camera" or "doorbell" (r_disco::camera_kind): what it was set to, or what its model says.
                     {"kind", r_disco::camera_kind(c)},
                     // Which stream it records from, as it was set: "main" or "sub". "sub" only takes effect while
-                    // record_from_available (the camera's smaller stream works and smaller streams are on here).
+                    // record_from_available (the camera's smaller stream works).
                     {"record_from", r_disco::record_from_sub(c) ? "sub" : "main"},
-                    {"record_from_available", substream_usable(c, _stream_keeper.substreams_enabled())},
+                    {"record_from_available", substream_usable(c)},
                     // "sub" while it records from the smaller stream, "main" otherwise: set to "sub" with the smaller
                     // stream away, it records from main (and says so below) and goes back when the stream does.
-                    {"record_from_effective", recording_from_sub(c, _stream_keeper.substreams_enabled(), sub_away) ? "sub" : "main"},
-                    {"record_from_note", !(r_disco::record_from_sub(c) && !recording_from_sub(c, _stream_keeper.substreams_enabled(), sub_away)) ? string() :
+                    {"record_from_effective", recording_from_sub(c, sub_away) ? "sub" : "main"},
+                    {"record_from_note", !(r_disco::record_from_sub(c) && !recording_from_sub(c, sub_away)) ? string() :
                         (sub_away ? string("Set to record from the smaller stream, which isn't delivering video: recording from the main stream, and trying the smaller one again in about ") +
                                         to_string((sub_retry_in_ms + 59999) / 60000) + " minutes." :
                                     string("Set to record from the smaller stream, which isn't available now: recording from the main stream."))},
@@ -1856,12 +1856,7 @@ r_http::r_server_response r_ws::_get_video(r_utils::r_socket_base&, const r_http
         if(args.find("stream") != args.end())
         {
             if(args["stream"] == "sub")
-            {
-                // Smaller streams are off for this computer until they're turned on in Settings: nothing is recorded.
-                if(!_stream_keeper.substreams_enabled())
-                    throw r_utils::r_not_found_exception("Smaller streams are off.");
                 substream = true;
-            }
             else if(args["stream"] != "main")
                 R_STHROW(r_http_400_exception, ("Unknown stream: %s", args["stream"].c_str()));
         }
@@ -4268,10 +4263,10 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
             if(!req["record_from"].is_string())
                 R_STHROW(r_http_400_exception, ("record_from must be main or sub."));
             record_from.set_value(req["record_from"].get<string>());
-            // Also needs smaller streams to be on for this computer (query_update_camera_properties checks the camera).
+            // The substream has to be usable now (query_update_camera_properties checks the camera).
             auto maybe_camera = _devices.get_camera_by_id(camera_id);
             if(!maybe_camera.is_null() && record_from.value() == "sub" && !r_disco::record_from_sub(maybe_camera.value()) &&
-               !substream_usable(maybe_camera.value(), _stream_keeper.substreams_enabled()))
+               !substream_usable(maybe_camera.value()))
                 R_STHROW(r_http_400_exception, ("The camera's smaller stream isn't available, so it can't record from it."));
         }
 

@@ -21,7 +21,6 @@
 #include "r_vss/r_restart_backoff.h"
 #include "r_vss/r_lag_watchdog.h"
 #include "r_vss/r_keep_awake.h"
-#include "r_vss/r_substream_setting.h"
 #include "r_vss/r_teardown_queue.h"
 #include "r_vss/r_network_watch.h"
 #include "r_vss/r_frame_tap.h"
@@ -472,11 +471,6 @@ public:
     // "Keep this computer awake": the setting, the OS request and power events.
     R_API r_keep_awake& keep_awake() { return _keep_awake; }
 
-    // Whether this computer uses its cameras' smaller streams at all (off until turned on in Settings; see
-    // r_substream_setting). Off, nothing records or serves a smaller stream and every consumer uses main.
-    R_API bool substreams_enabled() const { return _substream_setting.enabled(); }
-    R_API void set_substreams_enabled(bool enabled) { _substream_setting.set_enabled(enabled); }
-
     // Live restreaming state management (owned by r_stream_keeper for safe cleanup)
     R_API void add_live_restreaming_state(GstRTSPMedia* media, std::shared_ptr<live_restreaming_state> lrs) override;
     R_API void remove_live_restreaming_state(GstRTSPMedia* media) override;
@@ -656,7 +650,6 @@ private:
     std::atomic<bool> _restart_requested {false};
     std::atomic<bool> _can_restart {false};
     r_keep_awake _keep_awake;
-    r_substream_setting _substream_setting;
     r_ws _ws;
     r_prune _prune;
 
