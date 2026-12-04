@@ -443,6 +443,19 @@ void test_r_event_pictures::test_an_end_with_no_picture_and_an_event_cut_at_its_
     pictures = kept();
     RTF_ASSERT_EQUAL(pictures[5].ts_ms, T0 + 20000);
     RTF_ASSERT_EQUAL(pictures[5].event_start_ms, 0);
+
+    // Such an update is its event's first frame and is kept as one, even half a second after a picture written (where
+    // a later frame of an event is passed over).
+    k.offer("cam-a", T0 + 21000, letterbox(640, 360, 3), 640, event_frame_update);
+    k.offer("cam-a", T0 + 23000, letterbox(640, 360, 4), 640, event_frame_end);
+    k.run_once();
+    rec.now += GRACE;
+    RTF_ASSERT_EQUAL(k.run_once(), 2u);
+    pictures = kept();
+    RTF_ASSERT_EQUAL(pictures.size(), 9u);
+    RTF_ASSERT_EQUAL(pictures[7].ts_ms, T0 + 21000);
+    RTF_ASSERT_EQUAL(pictures[7].event_start_ms, 0);
+    RTF_ASSERT_EQUAL(pictures[8].ts_ms, T0 + 23000);
 }
 
 void test_r_event_pictures::test_an_event_that_never_ends_is_written_all_the_same()
