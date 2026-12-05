@@ -1,6 +1,7 @@
 #include "test_r_storage_ops.h"
 #include "r_vss/r_storage_ops.h"
 #include "r_vss/r_substream_recorder.h"
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_disco/r_camera.h"
 #include <chrono>
 #include <filesystem>
@@ -216,4 +217,75 @@ void test_r_storage_ops::test_deleting_a_camera_takes_its_substream_ring()
     RTF_ASSERT(fs::exists(_from / "back.nts"));
     RTF_ASSERT(fs::exists(_from / "back_sub.nts"));
     RTF_ASSERT(fs::exists(_to / "front_sub.nts"));
+}
+
+// A camera's thumbnail strip (<name>.thumbs), its catalog and the catalog's journals go with its other files when they're
+// deleted, and only that camera's.
+void test_r_storage_ops::test_deleting_a_camera_takes_its_thumbnail_strip()
+{
+    auto touch = [](const fs::path& p) { std::ofstream(p.string(), std::ios::binary) << "x"; };
+    fs::create_directories(_from);
+    fs::create_directories(_to);
+    for(const char* name : {"front.nts", "front.thumbs", "front.thumbs.db", "front.thumbs.db-shm", "front.thumbs.db-wal",
+                            "back.nts", "back.thumbs", "back.thumbs.db"})
+        touch(_from / name);
+    touch(_to / "front.thumbs");
+
+    r_disco::r_camera camera;
+    camera.id = "front";
+    camera.record_file_path = (_from / "front.nts").string();
+
+    delete_camera_files(_root.string(), camera);
+
+    for(const char* name : {"front.nts", "front.thumbs", "front.thumbs.db", "front.thumbs.db-shm", "front.thumbs.db-wal"})
+        RTF_ASSERT(!fs::exists(_from / name));
+    for(const char* name : {"back.nts", "back.thumbs", "back.thumbs.db"})
+        RTF_ASSERT(fs::exists(_from / name));
+    RTF_ASSERT(fs::exists(_to / "front.thumbs"));
+}
+
+// The setup and retention dialogs show one size, the recording file and its thumbnail strip, and the strip is made with
+// the recording for the same days: the size shown is the room taken.
+void test_r_storage_ops::test_a_strip_is_made_beside_the_recording_for_the_days_asked()
+{
+    using namespace r_storage;
+    const auto nts = (_from / "front.nts").string();
+    const auto strip = _from / "front.thumbs";
+
+    RTF_ASSERT(allocate_camera_strip(nts, thumb_blocks_for_days(2.0)));
+    RTF_ASSERT(fs::exists(strip));
+    RTF_ASSERT_EQUAL((uint64_t)fs::file_size(strip), thumb_bytes_for_days(2.0));
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file(strip.string()), thumb_blocks_for_days(2.0));
+
+    // One that is there is left as it is: its pictures are not lost to a second asking.
+    RTF_ASSERT(allocate_camera_strip(nts, thumb_blocks_for_days(1.0)));
+    RTF_ASSERT_EQUAL((uint64_t)fs::file_size(strip), thumb_bytes_for_days(2.0));
+
+    // No recording, no size, or a folder that isn't there: no strip, said so, and nothing thrown.
+    RTF_ASSERT(!allocate_camera_strip("", thumb_blocks_for_days(1.0)));
+    RTF_ASSERT(!allocate_camera_strip((_from / "back.nts").string(), 0));
+    RTF_ASSERT(!fs::exists(_from / "back.thumbs"));
+    RTF_ASSERT(!allocate_camera_strip((_root / "no_such_folder" / "side.nts").string(), thumb_blocks_for_days(1.0)));
+
+    // A camera's picture files together, as the dialogs count them: the strip, and with motion detection its event
+    // pictures at their starting size.
+    const auto quiet = (_from / "quiet.nts").string();
+    RTF_ASSERT(allocate_camera_pictures(quiet, 1.0, false));
+    RTF_ASSERT(fs::exists(_from / "quiet.thumbs"));
+    RTF_ASSERT(!fs::exists(_from / "quiet.pics"));
+    RTF_ASSERT_EQUAL(camera_pictures_bytes_on_disk(quiet), thumb_bytes_on_disk((_from / "quiet.thumbs").string()));
+
+    const auto busy = (_from / "busy.nts").string();
+    RTF_ASSERT(allocate_camera_pictures(busy, 1.0, true));
+    RTF_ASSERT(fs::exists(_from / "busy.thumbs"));
+    RTF_ASSERT(fs::exists(_from / "busy.pics"));
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file((_from / "busy.pics").string()), event_picture_blocks_for_days(1.0));
+    RTF_ASSERT_EQUAL((uint64_t)fs::file_size(_from / "busy.thumbs") + (uint64_t)fs::file_size(_from / "busy.pics"),
+                     camera_pictures_bytes_for_days(1.0, true));
+    // One that is there is left as it is.
+    RTF_ASSERT(allocate_camera_event_pictures(busy, 2));
+    RTF_ASSERT_EQUAL(thumb_blocks_of_file((_from / "busy.pics").string()), event_picture_blocks_for_days(1.0));
+    RTF_ASSERT(!allocate_camera_event_pictures("", 4));
+    RTF_ASSERT(!allocate_camera_event_pictures(busy, 0));
+    RTF_ASSERT(!allocate_camera_pictures((_root / "no_such_folder" / "side.nts").string(), 1.0, true));
 }

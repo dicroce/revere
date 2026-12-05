@@ -12,6 +12,7 @@
 #include "r_vss/r_storage_ops.h"
 #include "r_disco/r_substream.h"
 #include "r_vss/r_query.h"
+#include "r_storage/r_storage_file_reader.h"
 #include "r_utils/r_exception.h"
 #include "r_utils/r_std_utils.h"
 #include "r_utils/r_functional.h"
@@ -322,6 +323,16 @@ void r_stream_keeper::set_system_plugin_api_result_cb(std::function<void(const s
     _system_plugin_host.set_api_result_fn(std::move(fn));
 }
 
+r_nullable<r_disco::r_camera> r_stream_keeper::_stream_camera(const string& camera_id)
+{
+    r_nullable<r_disco::r_camera> camera;
+    std::lock_guard<std::mutex> lock(_streams_mutex);
+    auto it = _streams.find(camera_id);
+    if(it != _streams.end())
+        camera.set_value(it->second->camera());
+    return camera;
+}
+
 void r_stream_keeper::start()
 {
     if(_running)
@@ -341,6 +352,146 @@ void r_stream_keeper::start()
 
     // Which cameras can talk (doorbells, and cameras with a speaker): asked in the background.
     _talk->start();
+
+    // Each recording camera's thumbnail strip: a small picture every 20 s from the newest key frame its stream
+    // delivered, so a timeline's pictures are read and not decoded (r_thumb_maker.h).
+    {
+        r_thumb_maker_deps deps;
+        // The cameras are the streams' own records of them, not read from the cameras database: this is asked every
+        // tick, and each read of that database opens and closes it (its shared-memory file is made and deleted, 32 KB
+        // of writes a time). A camera whose recording moves has its stream started again, with the new record.
+        deps.cameras = [this]() {
+            vector<r_thumb_camera> out;
+            std::lock_guard<std::mutex> lock(_streams_mutex);
+            for(const auto& s : _streams)
+            {
+                const auto camera = s.second->camera();
+                if(camera.record_file_path.is_null())
+                    continue;
+                out.push_back({s.first, storage_path(_top_dir, camera.record_file_path.value())});
+            }
+            return out;
+        };
+        deps.key_frame = [this](const string& camera_id) {
+            std::shared_ptr<r_recording_context> rc;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    rc = it->second;
+            }
+            return rc ? rc->latest_key_frame() : r_nullable<r_live_key_frame>();
+        };
+        deps.encode = [](const r_live_key_frame& kf) {
+            return encode_key_frame_webp(kf.codec_name, kf.codec_parameters, kf.data, r_storage::THUMB_WIDTH, r_storage::THUMB_WIDTH,
+                                         r_storage::THUMB_WEBP_QUALITY, r_storage::THUMB_WEBP_EFFORT);
+        };
+        // The recording a strip is sized from: its file's size, and the span of video in it.
+        deps.recording = [this](const string& camera_id) -> r_thumb_recording {
+            r_thumb_recording out;
+            const auto maybe_camera = _stream_camera(camera_id);
+            if(maybe_camera.is_null())
+                return out;
+            const auto& camera = maybe_camera.value();
+            if(camera.record_file_path.is_null() || camera.n_record_file_blocks.is_null() || camera.record_file_block_size.is_null())
+                return out;
+            const int64_t bytes = camera.n_record_file_blocks.value() * camera.record_file_block_size.value();
+            out.file_bytes = bytes > 0 ? (uint64_t)bytes : 0;
+            try
+            {
+                r_storage::r_storage_file_reader reader(storage_path(_top_dir, camera.record_file_path.value()));
+                auto first = reader.first_ts();
+                auto last = reader.last_ts();
+                if(!first.is_null() && !last.is_null())
+                {
+                    out.oldest_ms = first.value();
+                    out.newest_ms = last.value();
+                }
+            }
+            catch(const std::exception&)
+            {
+                // No recording to read yet: nothing is known of its span.
+            }
+            return out;
+        };
+        deps.bitrate = [this](const string& camera_id) -> int64_t {
+            std::shared_ptr<r_recording_context> rc;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    rc = it->second;
+            }
+            return rc ? (int64_t)rc->bytes_per_second() : 0;
+        };
+        deps.disk = [](const string& path, uint64_t& size, uint64_t& free) {
+            auto slash = path.find_last_of("/\\");
+            r_fs::get_fs_usage(slash == string::npos ? string(".") : path.substr(0, slash), size, free);
+        };
+        deps.now_ms = []() {
+            return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        _thumb_maker = make_unique<r_thumb_maker>(std::move(deps));
+        _thumb_maker->start();
+    }
+
+    // Each motion-detecting camera's event pictures: the frames its motion and object detection decoded anyway, kept
+    // at 640 px so a picture asked for at one of those times is read and not decoded again (r_event_pictures.h).
+    {
+        r_event_picture_deps deps;
+        // Asked for every frame and picture, so from the streams' own records of their cameras, as the strip maker's.
+        deps.record_file_path = [this](const string& camera_id) -> string {
+            const auto camera = _stream_camera(camera_id);
+            if(camera.is_null() || camera.value().record_file_path.is_null())
+                return string();
+            return storage_path(_top_dir, camera.value().record_file_path.value());
+        };
+        deps.days = [this](const string& camera_id) { return _thumb_maker ? _thumb_maker->recording_days(camera_id) : 0.0; };
+        // The recording's picture size, also for a camera whose motion is found in its smaller stream: a picture kept
+        // from that stream must not pass for one as large as the recording gives.
+        deps.source_size = [this](const string& camera_id) -> std::pair<uint16_t, uint16_t> {
+            r_nullable<r_disco::r_camera> camera;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    camera.set_value(it->second->camera());
+            }
+            if(camera.is_null())
+                return {0, 0};
+            return r_disco::recorded_picture_size(camera.value());
+        };
+        deps.key_frame_picture = [this](const string& camera_id, int64_t newer_than_ms, int64_t& ts_ms, vector<uint8_t>& image) {
+            std::shared_ptr<r_recording_context> rc;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    rc = it->second;
+            }
+            auto kf = rc ? rc->latest_key_frame() : r_nullable<r_live_key_frame>();
+            if(kf.is_null() || kf.value().data.empty())
+                return false;
+            ts_ms = kf.value().ts;
+            if(ts_ms <= newer_than_ms)
+                return false;
+            image = encode_key_frame_webp(kf.value().codec_name, kf.value().codec_parameters, kf.value().data,
+                                          r_storage::THUMB_EVENT_WIDTH, r_storage::THUMB_EVENT_WIDTH,
+                                          r_storage::THUMB_EVENT_WEBP_QUALITY, r_storage::THUMB_WEBP_EFFORT);
+            return !image.empty();
+        };
+        deps.encode = [](const uint8_t* rgb, uint16_t w, uint16_t h) { return rgb_to_webp(rgb, w, h); };
+        deps.disk = [](const string& path, uint64_t& size, uint64_t& free) {
+            auto slash = path.find_last_of("/\\");
+            r_fs::get_fs_usage(slash == string::npos ? string(".") : path.substr(0, slash), size, free);
+        };
+        deps.now_ms = []() {
+            return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        _event_pictures = make_unique<r_event_picture_keeper>(std::move(deps));
+        _event_pictures->start();
+        _motion_tee.set_pictures(_event_pictures.get());
+    }
 
     if(_meph.has_object_detector())
     {
@@ -385,6 +536,9 @@ void r_stream_keeper::start()
                 return out;
             },
             [this](const string& camera_id, const r_letterboxed_frame& frame, vector<r_detection>& out) {
+                // A frame decoded for this look: its picture is kept too.
+                if(_event_pictures)
+                    _event_pictures->offer(camera_id, frame.ts, frame.rgb, frame.size, event_frame_look);
                 return _meph.detect_objects(camera_id, frame.ts, frame.rgb, frame.size, frame.size, out);
             },
             [this](const string& camera_id) -> string { return _camera_name(camera_id); },
@@ -462,6 +616,14 @@ bool r_stream_keeper::stop()
     R_LOG_INFO("System plugins stopped");
     // Talks no plugin can close any more, and the asking.
     _talk->stop();
+
+    // The thumbnail strips: its thread reads the streams' key frames, so before they go.
+    if(_thumb_maker)
+        _thumb_maker->stop();
+    // And the event pictures: no more frames are offered, and what waits is written.
+    _motion_tee.set_pictures(nullptr);
+    if(_event_pictures)
+        _event_pictures->stop();
 
     // Now stop the web server so no new HTTP requests are handled.
     R_LOG_INFO("Stopping web server...");
@@ -708,9 +870,13 @@ void r_stream_keeper::_publish_camera_states(const vector<r_stream_status>& stat
     }
 }
 
-void r_stream_keeper::notify_motion(const string& camera_id, bool started, int64_t ts_ms)
+void r_stream_keeper::notify_motion(const string& camera_id, bool started, int64_t ts_ms, bool take_picture)
 {
     _system_plugin_host.notify_motion(camera_id, started, ts_ms);
+    // A camera whose motion and classes are all its own has no frame decoded for them: its event's first and last
+    // pictures are made on purpose. (Tier 3's are the frames object detection looks at.)
+    if(take_picture && _event_pictures)
+        _event_pictures->take(camera_id, ts_ms, started ? event_frame_start : event_frame_end);
 }
 
 vector<r_cameras::r_camera_span> r_stream_keeper::camera_spans(const string& camera_id, int64_t since_ms)
@@ -874,6 +1040,13 @@ void r_stream_keeper::_on_mog2_event(r_motion_event evt, const string& camera_id
 void r_stream_keeper::_on_detection_bus(void* userdata, const r_detection& det, int64_t)
 {
     auto sk = static_cast<r_stream_keeper*>(userdata);
+    // What object detection found in a frame is noted with that frame's picture (a camera's own report has no frame).
+    if(sk->_event_pictures && det.source.empty())
+        sk->_event_pictures->found(det.camera_id, det.ts, det.class_name);
+    // A camera's own report of a person, a vehicle or an animal, when nothing here looks at its video: a picture of
+    // that moment is made on purpose.
+    else if(sk->_event_pictures && is_camera_report(det) && sk->motion_tier(det.camera_id) == motion_tier_2)
+        sk->_event_pictures->take(det.camera_id, det.ts, event_frame_update, det.class_name);
     std::lock_guard<std::mutex> g(sk->_tier_lock);
     sk->_tiers.yolo_detection(det.camera_id, det.class_name, det.ts, det.source);
 }
@@ -1360,6 +1533,13 @@ bool r_stream_keeper::recording_now(const string& id)
         std::lock_guard<std::mutex> lock(_streams_mutex);
         recording = _streams.find(id) != _streams.end();
     }
+    // Not recording: its thumbnail strip is closed before this says so. The keeper's own thread closes it a moment after
+    // it takes the stream out of the list, and a caller that deletes the camera's files on this answer may get here in
+    // that moment.
+    if(!recording && _thumb_maker)
+        _thumb_maker->release(id);
+    if(!recording && _event_pictures)
+        _event_pictures->release(id);
     // A camera no longer assigned, whose stream was down, may still have its analytics writer: this can be answered
     // before the pass that lets it go (release_except). Its files are deleted once this says false (removing a camera
     // with its files), so it is let go here, and until the last holder (a context still being torn down) closes it, the
@@ -1996,7 +2176,16 @@ void r_stream_keeper::_entry_point()
                 // what was open has ended.
                 _settle_camera_events();
                 for(auto& rc : doomed)
+                {
+                    // Its thumbnail strip is closed now: a camera removed or changed may have its files deleted as soon
+                    // as it no longer counts as recording, and an open file can't be deleted on Windows. (Outside
+                    // _streams_mutex: the strips' worker takes that under its own lock.)
+                    if(_thumb_maker)
+                        _thumb_maker->release(rc->camera().id);
+                    if(_event_pictures)
+                        _event_pictures->release(rc->camera().id);
                     _teardowns.push(rc->camera().id, _display_name(rc->camera()), rc);
+                }
                 doomed.clear();
                 _warn_stuck_teardowns();
                 for(auto& id : substreams_to_give_up)
@@ -2117,6 +2306,13 @@ void r_stream_keeper::_entry_point()
                     // Its analytics writer goes with the context below, before the ack, like the context's own files:
                     // the caller may move or delete the .mdnts next.
                     _md_writers.release(cmd.first.id);
+
+                    // And its thumbnail strip, closed before the ack for the same reason: the caller may delete, move
+                    // or re-create the camera's files next, the strip among them.
+                    if(_thumb_maker)
+                        _thumb_maker->release(cmd.first.id);
+                    if(_event_pictures)
+                        _event_pictures->release(cmd.first.id);
 
                     if(rc)
                     {

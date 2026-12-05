@@ -65,6 +65,11 @@ R_API r_substream_choice find_substream(
 // don't say.
 R_API std::pair<uint16_t, uint16_t> main_picture_size(const std::string& codec, const std::string& parameters);
 
+// The size of the pictures in the camera's recording: its smaller stream's when it is set to record from that (and
+// the size is known), main's otherwise; 0 x 0 when not known. Not the size of the frames its motion is found in,
+// which may be the smaller stream's while main is recorded.
+R_API std::pair<uint16_t, uint16_t> recorded_picture_size(const r_camera& camera);
+
 // Records a found substream on the camera: sub_mode "on", sub_status "ok", and the profile, address, codec and size
 // the camera's settings show. codec, parameters and timebase are the substream's, from its SDP.
 R_API void substream_set(

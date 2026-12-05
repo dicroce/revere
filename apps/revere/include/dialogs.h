@@ -5,6 +5,7 @@
 #include "main_window.h"
 #include "rtsp_source_camera_config.h"
 #include "streams_state.h"
+#include "r_storage/r_thumb_storage_file.h"
 #include <initializer_list>
 
 // The desktop app's dialogs, on one frame so they share a look: a fixed
@@ -1208,7 +1209,10 @@ void retention_modal(
     auto sz_info = r_storage::required_file_size_for_retention_hours((int64_t)(as.continuous_retention_days * 24.0), as.byte_rate);
     as.num_storage_file_blocks.set_value(sz_info.first);
     as.storage_file_block_size.set_value(sz_info.second);
-    auto human = r_storage::human_readable_file_size((double)(as.num_storage_file_blocks.value() * as.storage_file_block_size.value()));
+    // The recording file and the camera's picture files (its thumbnail strip, and with motion detection its event
+    // pictures), which are made with it for the same days: one number.
+    auto human = r_storage::human_readable_file_size((double)(as.num_storage_file_blocks.value() * as.storage_file_block_size.value())
+                                                     + (double)r_storage::camera_pictures_bytes_for_days(as.continuous_retention_days, as.do_motion_detection));
     d.body("Needs " + human + " of disk space.");
     d.gap(4.0f);
     d.body(keep_awake_text::wizard_line);
@@ -1301,6 +1305,7 @@ void change_retention_modal(
     const std::string& name,
     const std::string& camera_name,
     int64_t byte_rate,
+    bool motion_detection,
     double& retention_days,
     bool& confirm_delete,
     int64_t& out_num_blocks,
@@ -1354,7 +1359,9 @@ void change_retention_modal(
             auto sz = r_storage::required_file_size_for_retention_hours((int64_t)(retention_days * 24.0), byte_rate);
             out_num_blocks = sz.first;
             out_block_size = sz.second;
-            d.body("New file size: " + r_storage::human_readable_file_size((double)(out_num_blocks * out_block_size)) + ".");
+            // The recording file and the camera's picture files, which are made again with it for the same days.
+            d.body("New file size: " + r_storage::human_readable_file_size((double)(out_num_blocks * out_block_size)
+                                                                           + (double)r_storage::camera_pictures_bytes_for_days(retention_days, motion_detection)) + ".");
         }
 
         d.gap(6.0f);

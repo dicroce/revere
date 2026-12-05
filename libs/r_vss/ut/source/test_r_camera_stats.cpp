@@ -115,15 +115,18 @@ void test_r_camera_stats::test_camera_storage_files()
     _write(base + ".mdnts", 200);
     _write(base + ".mdnts.db", 30);
     _write(base + "_motion.mdb", 4);
-    // No .mdnts.db-wal, _motion.db: skipped.
+    // Its thumbnail strip and the strip's catalog count too.
+    _write(base + ".thumbs", 50000);
+    _write(base + ".thumbs.db", 600);
+    // No .mdnts.db-wal, _motion.db, .thumbs.db-wal: skipped.
 
     auto files = camera_storage_files("unused", cam);
-    RTF_ASSERT_EQUAL(files.size(), (size_t)4);
+    RTF_ASSERT_EQUAL(files.size(), (size_t)6);
     RTF_ASSERT_EQUAL(files[0], base + ".nts");
     uint64_t total = 0;
     for(const auto& f : files)
         total += r_fs::file_size(f);
-    RTF_ASSERT_EQUAL(total, (uint64_t)1234);
+    RTF_ASSERT_EQUAL(total, (uint64_t)51834);
 
     for(const auto& f : files)
         r_fs::remove_file(f);
