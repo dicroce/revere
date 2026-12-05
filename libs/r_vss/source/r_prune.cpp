@@ -82,7 +82,8 @@ void r_prune::_entry_point()
                     prune_state ps;
                     ps.camera = _cameras.front();
 
-                    auto first_ts = query_get_first_ts(_top_dir, _devices, ps.camera.id);
+                    // The oldest of either stream: audio from before the oldest video has to be freed too.
+                    auto first_ts = query_get_oldest_media_ts(_top_dir, _devices, ps.camera.id);
                     auto retention_cutoff = now - chrono::hours(ps.camera.min_continuous_recording_hours.value());
 
                     if(first_ts.is_null() || first_ts.value() >= retention_cutoff)
