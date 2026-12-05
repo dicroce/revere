@@ -32,7 +32,7 @@ r_detection found(int64_t ts, float w, float h, float confidence, const string& 
     return d;
 }
 
-bool near(double a, double b) { return fabs(a - b) < 1e-9; }
+bool nearly(double a, double b) { return fabs(a - b) < 1e-9; }
 
 struct fake_store
 {
@@ -66,18 +66,18 @@ struct fake_store
 void test_r_best_frames::test_a_find_scores_by_its_box_and_its_confidence()
 {
     // A box a quarter of the frame each way is a sixteenth of it.
-    RTF_ASSERT(near(detection_score(found(T0, 160, 160, 0.8f)), 0.0625 * (double)0.8f));
+    RTF_ASSERT(nearly(detection_score(found(T0, 160, 160, 0.8f)), 0.0625 * (double)0.8f));
     // Twice the box at half the confidence scores the same.
-    RTF_ASSERT(near(detection_score(found(T0, 320, 160, 0.4f)), detection_score(found(T0, 160, 160, 0.8f))));
+    RTF_ASSERT(nearly(detection_score(found(T0, 320, 160, 0.4f)), detection_score(found(T0, 160, 160, 0.8f))));
     // No box (a class the camera reported itself has none, and no confidence): the confidence alone.
-    RTF_ASSERT(near(detection_score(found(T0, 0, 0, 0.5f)), (double)0.5f));
-    RTF_ASSERT(near(detection_score(found(T0, 0, 0, 0.0f)), 0.0));
+    RTF_ASSERT(nearly(detection_score(found(T0, 0, 0, 0.5f)), (double)0.5f));
+    RTF_ASSERT(nearly(detection_score(found(T0, 0, 0, 0.0f)), 0.0));
     // A box turned inside out is no box.
-    RTF_ASSERT(near(detection_score(found(T0, -50, 100, 0.5f)), (double)0.5f));
+    RTF_ASSERT(nearly(detection_score(found(T0, -50, 100, 0.5f)), (double)0.5f));
 
     // A frame's score is its best find's.
-    RTF_ASSERT(near(frame_score({found(T0, 64, 64, 0.9f), found(T0, 320, 320, 0.6f), found(T0, 32, 32, 0.99f)}), 0.25 * (double)0.6f));
-    RTF_ASSERT(near(frame_score({}), 0.0));
+    RTF_ASSERT(nearly(frame_score({found(T0, 64, 64, 0.9f), found(T0, 320, 320, 0.6f), found(T0, 32, 32, 0.99f)}), 0.25 * (double)0.6f));
+    RTF_ASSERT(nearly(frame_score({}), 0.0));
 }
 
 void test_r_best_frames::test_an_events_best_frame_times_are_ranked_by_each_times_best_find()
@@ -119,8 +119,8 @@ void test_r_best_frames::test_the_hero_is_the_most_confident_finds_frame_and_is_
     // Finds with no confidence (a camera's own reports): the first.
     RTF_ASSERT(hero_frame_time({found(T0 + 9000, 0, 0, 0.0f), found(T0 + 9500, 0, 0, 0.0f)}, hero));
     RTF_ASSERT_EQUAL(hero, T0 + 9000);
-    RTF_ASSERT(near(frame_confidence(finds), (double)0.95f));
-    RTF_ASSERT(near(frame_confidence({}), 0.0));
+    RTF_ASSERT(nearly(frame_confidence(finds), (double)0.95f));
+    RTF_ASSERT(nearly(frame_confidence({}), 0.0));
 
     // Held while the event lasts though four frames score higher: the most confident so far never makes room.
     fake_store s;
@@ -254,8 +254,8 @@ void test_r_best_frames::test_the_record_decides_which_frames_are_kept()
     RTF_ASSERT_EQUAL(b.rank, 1);
     RTF_ASSERT_EQUAL(c.ts_ms, T0 + 3000);
     RTF_ASSERT_EQUAL(c.rank, 0);
-    RTF_ASSERT(near(c.score, 0.25 * (double)0.8f));
-    RTF_ASSERT(near(b.score, 0.125 * (double)0.8f));
+    RTF_ASSERT(nearly(c.score, 0.25 * (double)0.8f));
+    RTF_ASSERT(nearly(b.score, 0.125 * (double)0.8f));
     RTF_ASSERT_EQUAL(c.classes, string("person,dog"));
     RTF_ASSERT_EQUAL(b.classes, string("car"));
     RTF_ASSERT(a.jpeg == (vector<uint8_t>{0xff, 0xd8, 1}));
@@ -365,10 +365,10 @@ void test_r_best_frames::test_a_look_gives_the_larger_picture_from_its_one_decod
     RTF_ASSERT(yuvj420p_to_jpg(with.large->data(), 100, 1920, 1080).empty());
 
     // A frame smaller than the edge is given at its own size, never made bigger.
-    const auto small = decode_letterboxed_key_frame("h264", "", _key_frame(1280, 720), 640, r_storage::BEST_FRAME_EDGE);
-    RTF_ASSERT(small.large != nullptr);
-    RTF_ASSERT_EQUAL(small.large_w, (uint16_t)1280);
-    RTF_ASSERT_EQUAL(small.large_h, (uint16_t)720);
+    const auto small_frame = decode_letterboxed_key_frame("h264", "", _key_frame(1280, 720), 640, r_storage::BEST_FRAME_EDGE);
+    RTF_ASSERT(small_frame.large != nullptr);
+    RTF_ASSERT_EQUAL(small_frame.large_w, (uint16_t)1280);
+    RTF_ASSERT_EQUAL(small_frame.large_h, (uint16_t)720);
 }
 
 void test_r_best_frames::test_a_kept_frame_answers_a_smaller_box_by_being_made_over()
