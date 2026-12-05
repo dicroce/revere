@@ -49,6 +49,14 @@ struct r_best_frame
     std::string classes;
 };
 
+// One event of a camera's motion, for r_best_frame_keeper::ended: its bounds and the finds its record keeps.
+struct r_best_frame_event
+{
+    int64_t start_ms {0};
+    int64_t end_ms {0};
+    std::vector<r_detection> record;
+};
+
 struct r_best_frame_deps
 {
     // Keeps a frame of the camera's. False when it couldn't be kept. An event's frames come oldest first.
@@ -91,6 +99,10 @@ public:
     // The camera's event, from start_ms to end_ms, is over, and `record` is the finds its record keeps: the best of
     // the held frames are kept (deps.keep), oldest first, and the rest dropped. Returns how many were kept.
     R_API size_t ended(const std::string& camera_id, int64_t start_ms, int64_t end_ms, const std::vector<r_detection>& record);
+
+    // The same for a motion written as several events (r_vss::split_event): the frames held for the motion are shared
+    // out, each event choosing its best from those found in its own record. Returns how many were kept in all.
+    R_API size_t ended(const std::string& camera_id, const std::vector<r_best_frame_event>& events);
 
     // What is held for the camera is dropped (its stream stopped, or its event came to nothing).
     R_API void drop(const std::string& camera_id);

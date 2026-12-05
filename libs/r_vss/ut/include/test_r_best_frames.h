@@ -14,6 +14,7 @@ public:
       TEST(test_r_best_frames::test_a_look_gives_the_larger_picture_from_its_one_decode);
       TEST(test_r_best_frames::test_a_kept_frame_answers_a_smaller_box_by_being_made_over);
       TEST(test_r_best_frames::test_posting_how_many_best_frames_are_kept);
+      TEST(test_r_best_frames::test_a_motion_split_into_events_gives_each_its_own_best_frames);
     RTF_FIXTURE_END();
 
     virtual ~test_r_best_frames() throw() {}
@@ -31,4 +32,5 @@ public:
     void test_a_look_gives_the_larger_picture_from_its_one_decode();
     void test_a_kept_frame_answers_a_smaller_box_by_being_made_over();
     void test_posting_how_many_best_frames_are_kept();
+    void test_a_motion_split_into_events_gives_each_its_own_best_frames();
 };

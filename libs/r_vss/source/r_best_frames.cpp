@@ -187,6 +187,11 @@ bool r_best_frame_keeper::looked(const string& camera_id, int64_t ts_ms, double 
 
 size_t r_best_frame_keeper::ended(const string& camera_id, int64_t start_ms, int64_t end_ms, const vector<r_detection>& record)
 {
+    return ended(camera_id, {r_best_frame_event{start_ms, end_ms, record}});
+}
+
+size_t r_best_frame_keeper::ended(const string& camera_id, const vector<r_best_frame_event>& events)
+{
     vector<held_frame> frames;
     size_t per_event = 0;
     {
@@ -199,42 +204,49 @@ size_t r_best_frame_keeper::ended(const string& camera_id, int64_t start_ms, int
             _held.erase(it);
         }
     }
-    if(per_event == 0 || frames.empty() || record.empty() || !_deps.keep)
+    if(per_event == 0 || frames.empty() || !_deps.keep)
         return 0;
 
-    const auto times = best_frame_times(record, per_event);
-    vector<r_best_frame> chosen;
-    for(size_t rank = 0; rank < times.size(); ++rank)
-    {
-        auto held = find_if(frames.begin(), frames.end(), [&](const held_frame& f) { return f.ts_ms == times[rank]; });
-        if(held == frames.end())
-            continue;
-        r_best_frame b;
-        b.ts_ms = held->ts_ms;
-        b.jpeg = std::move(held->jpeg);
-        b.rank = (int)rank;
-        b.event_start_ms = start_ms;
-        b.event_end_ms = end_ms;
-        // What the record says of the frame: its score, and what was found in it.
-        for(const auto& d : record)
-        {
-            if(d.ts != b.ts_ms)
-                continue;
-            b.score = max(b.score, detection_score(d));
-            if(d.class_name.empty())
-                continue;
-            const string listed = "," + b.classes + ",";
-            if(listed.find("," + d.class_name + ",") == string::npos)
-                b.classes += (b.classes.empty() ? "" : ",") + d.class_name;
-        }
-        chosen.push_back(std::move(b));
-    }
-    sort(chosen.begin(), chosen.end(), [](const r_best_frame& a, const r_best_frame& b) { return a.ts_ms < b.ts_ms; });
-
     size_t kept = 0;
-    for(const auto& b : chosen)
-        if(_deps.keep(camera_id, b))
-            ++kept;
+    for(const auto& event : events)
+    {
+        const int64_t start_ms = event.start_ms, end_ms = event.end_ms;
+        const auto& record = event.record;
+        if(record.empty())
+            continue;
+        const auto times = best_frame_times(record, per_event);
+        vector<r_best_frame> chosen;
+        for(size_t rank = 0; rank < times.size(); ++rank)
+        {
+            auto held = find_if(frames.begin(), frames.end(), [&](const held_frame& f) { return f.ts_ms == times[rank]; });
+            if(held == frames.end())
+                continue;
+            r_best_frame b;
+            b.ts_ms = held->ts_ms;
+            b.jpeg = std::move(held->jpeg);
+            b.rank = (int)rank;
+            b.event_start_ms = start_ms;
+            b.event_end_ms = end_ms;
+            // What the record says of the frame: its score, and what was found in it.
+            for(const auto& d : record)
+            {
+                if(d.ts != b.ts_ms)
+                    continue;
+                b.score = max(b.score, detection_score(d));
+                if(d.class_name.empty())
+                    continue;
+                const string listed = "," + b.classes + ",";
+                if(listed.find("," + d.class_name + ",") == string::npos)
+                    b.classes += (b.classes.empty() ? "" : ",") + d.class_name;
+            }
+            chosen.push_back(std::move(b));
+        }
+        sort(chosen.begin(), chosen.end(), [](const r_best_frame& a, const r_best_frame& b) { return a.ts_ms < b.ts_ms; });
+
+        for(const auto& b : chosen)
+            if(_deps.keep(camera_id, b))
+                ++kept;
+    }
     return kept;
 }
 

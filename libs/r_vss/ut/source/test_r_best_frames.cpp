@@ -393,3 +393,36 @@ void test_r_best_frames::test_a_kept_frame_answers_a_smaller_box_by_being_made_o
     RTF_ASSERT(r_storage::picture_size(smaller.data(), smaller.size(), w, h) && w == 1600 && h == 900);
     RTF_ASSERT(smaller.size() < jpeg.size());
 }
+
+void test_r_best_frames::test_a_motion_split_into_events_gives_each_its_own_best_frames()
+{
+    // A person at the start of the motion and a cat 85 s later: two events, each choosing from the frames of its own
+    // finds and carrying its own bounds.
+    fake_store s;
+    r_best_frame_keeper k(s.deps());
+    k.set(1);
+    k.looked("cam-a", T0 + 1000, 0.5, s.picture(1));
+    k.looked("cam-a", T0 + 86000, 0.4, s.picture(2));
+    k.looked("cam-a", T0 + 90000, 0.3, s.picture(3));
+    vector<r_best_frame_event> events = {
+        {T0, T0 + 6000, {found(T0 + 1000, 320, 320, 0.9f)}},
+        {T0 + 81000, T0 + 95000, {found(T0 + 86000, 64, 64, 0.6f, "cat"), found(T0 + 90000, 320, 320, 0.9f, "cat")}},
+    };
+    RTF_ASSERT_EQUAL(k.ended("cam-a", events), 2u);
+    RTF_ASSERT_EQUAL(k.held("cam-a"), 0u);
+    RTF_ASSERT_EQUAL(s.kept.size(), 2u);
+    RTF_ASSERT_EQUAL(s.kept[0].second.ts_ms, T0 + 1000);
+    RTF_ASSERT_EQUAL(s.kept[0].second.event_start_ms, T0);
+    RTF_ASSERT_EQUAL(s.kept[0].second.event_end_ms, T0 + 6000);
+    RTF_ASSERT(s.kept[0].second.classes == "person");
+    // The cat's own best (its surest find), not the frame held at the higher score.
+    RTF_ASSERT_EQUAL(s.kept[1].second.ts_ms, T0 + 90000);
+    RTF_ASSERT_EQUAL(s.kept[1].second.event_start_ms, T0 + 81000);
+    RTF_ASSERT_EQUAL(s.kept[1].second.event_end_ms, T0 + 95000);
+    RTF_ASSERT(s.kept[1].second.classes == "cat");
+    // An event with an empty record keeps nothing, and the others still do.
+    s.kept.clear();
+    k.looked("cam-a", T0 + 1000, 0.5, s.picture(4));
+    RTF_ASSERT_EQUAL(k.ended("cam-a", {{T0, T0 + 6000, {}}, {T0 + 81000, T0 + 95000, {found(T0 + 1000, 320, 320, 0.9f)}}}), 1u);
+    RTF_ASSERT_EQUAL(s.kept[0].second.event_start_ms, T0 + 81000);
+}
