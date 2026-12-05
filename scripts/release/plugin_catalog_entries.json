@@ -10,7 +10,10 @@
       "terms_url": "https://revere.video/terms",
       "terms_version": 1,
       "asset": "cloud",
-      "file": "revere_cloud_system_plugin"
+      "file": "revere_cloud_system_plugin",
+      "data": [
+        "config/revere_cloud_cfg.json"
+      ]
     },
     {
       "id": "revere_homekit",
@@ -19,10 +22,14 @@
       "description": "Show your cameras in the Apple Home app on your iPhone, iPad and Mac, on your home network. Video goes straight from this computer to your Apple devices on your home network.",
       "source": "closed",
       "beta": true,
+      "held": true,
       "terms_url": "https://revere.video/terms",
       "terms_version": 1,
       "asset": "homekit",
-      "file": "revere_homekit_system_plugin"
+      "file": "revere_homekit_system_plugin",
+      "data": [
+        "homekit"
+      ]
     }
   ]
 }

@@ -68,3 +68,31 @@ def test_unknown_suites_and_missing_values_say_nothing():
 def test_stress_minutes_under_the_growth_threshold(value, expected):
     p = {"scenario": "soak", "cameras": 8, "minutes": value, "resolution": "640x360", "fps": 10, "bitrate_kbps": 800, "clients": 8}
     assert any("2.5 minutes" in w for w in catalog.warnings("stress", p)) is expected
+
+
+def test_every_parameter_has_a_default_and_the_form_hints_are_sound():
+    for suite in catalog.SUITES:
+        names = {p["name"] for p in suite["params"]}
+        for p in suite["params"]:
+            assert "default" in p
+            for other, values in p.get("only_for", {}).items():
+                other_param = next(q for q in suite["params"] if q["name"] == other)
+                assert other in names and set(values) <= set(other_param["choices"])
+            if "labels" in p:
+                assert set(p["labels"]) == set(p["choices"])
+            if "choice_help" in p:
+                assert set(p["choice_help"]) == set(p["choices"])
+
+
+def test_a_whole_number_setting_refuses_a_fraction():
+    for bad in (8.5, "8.5", float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            catalog.validate("stress", {"cameras": bad})
+    assert catalog.validate("stress", {"cameras": 8.0})["cameras"] == 8
+    assert catalog.validate("stress", {"cameras": "9"})["cameras"] == 9
+
+
+def test_a_missing_value_is_reported_as_required_not_as_none():
+    for empty in (None, ""):
+        with pytest.raises(ValueError, match="'cameras' is required"):
+            catalog.validate("stress", {"cameras": empty})

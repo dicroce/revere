@@ -87,12 +87,20 @@ class Reporter:
     def set_status(self, text: str) -> None:
         self.status_text = text
 
+    def progress(self, text: str) -> None:
+        """Where a long step has got to ("added 22 of 40 cameras"). Shown beside the step on the page, not kept as a note."""
+        self._event("progress", text=redact(text))
+
     def note(self, text: str) -> None:
         redacted_text = redact(text)
         self.console.print(f"  [dim]note:[/dim] {escape(redacted_text)}", highlight=False)
         self._event("note", text=redacted_text)
 
-    def run_finished(self, results: list[StepResult], report_path: pathlib.Path) -> None:
+    def run_finished(self, results: list[StepResult], report_path: pathlib.Path,
+                     counts: tuple[int, int, int] | None = None) -> None:
+        """counts is (passed, failed, skipped) when they are not this reporter's own, as for a full check."""
+        if counts is not None:
+            self.passed_count, self.failed_count, self.skipped_count = counts
         elapsed_str = self._elapsed()
 
         table = Table(title=f"{self.suite}: finished")
@@ -112,7 +120,38 @@ class Reporter:
         self._event("run_finished", passed=self.passed_count, failed=self.failed_count, skipped=self.skipped_count, exit_code=exit_code)
 
     def sample(self, row: dict) -> None:
-        self._event("sample", label=row.get("label"), cpu_percent=row.get("cpu_percent"), rss_mb=row.get("rss_mb"), threads=row.get("threads"), fds=row.get("fds"))
+        self._event("sample", label=row.get("label"), cpu_percent=row.get("cpu_percent"), rss_mb=row.get("rss_mb"), threads=row.get("threads"), fds=row.get("fds"),
+                    busiest=row.get("busiest"), busiest_cpu=row.get("busiest_cpu"), count=row.get("count"))
+
+    def fault(self, camera: str, action: str) -> None:
+        """The harness did something to a camera on purpose; down is True while it is cut off, None for a slow link."""
+        from revere_harness.lanes import fault_down
+        self._event("fault", camera=camera, action=action, down=fault_down(action))
+
+    def streams(self, changed: dict) -> None:
+        """The recorder's view of the cameras whose state just changed: {camera: {receiving, failed}}."""
+        self._event("streams", cameras=changed)
+
+    def metric(self, name: str, value: float, unit: str = "") -> None:
+        """A number worth comparing between runs (a reconnect time, say)."""
+        self._event("metric", name=name, value=value, unit=unit)
+
+    def part_started(self, part: str, title: str, index: int, total: int) -> None:
+        self.console.print(f"[bold]Part {index} of {total}:[/bold] {escape(title)}", highlight=False)
+        self._event("part_started", part=part, title=title, index=index, total=total)
+
+    def part_finished(self, part: str, passed: int, failed: int, skipped: int, seconds: float) -> None:
+        self._event("part_finished", part=part, passed=passed, failed=failed, skipped=skipped, seconds=round(seconds, 1))
+
+    def forward(self, record: dict) -> None:
+        """Write an event from another run's feed as it was, keeping its time (a full check shows its parts' events)."""
+        if self._events_path is None:
+            return
+        with self._events_lock:
+            if self._events_file is None:
+                self._events_file = open(self._events_path, "a")
+            self._events_file.write(json.dumps(record) + "\n")
+            self._events_file.flush()
 
     def snapshot(self, file: str, caption: str) -> None:
         redacted_caption = redact(caption)

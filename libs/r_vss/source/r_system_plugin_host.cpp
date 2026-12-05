@@ -1,20 +1,87 @@
 
 #include "r_vss/r_system_plugin_host.h"
 #include "r_vss/r_frame_feeds.h"
+#include "r_vss/r_talk_manager.h"
+#include <set>
 #include <algorithm>
+#include "r_utils/3rdparty/json/json.h"
 #include <cstddef>
 #include <mutex>
 #include <map>
 #include "r_vss/r_motion_event_plugin_host.h"
 #include "r_utils/r_dynamic_library.h"
 #include "r_utils/r_file.h"
+#include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_logger.h"
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 
 using namespace r_vss;
 using namespace r_utils;
 namespace fs = std::filesystem;
+
+namespace
+{
+
+// An id for the log: at most 64 printable ASCII characters, or "?" for anything else.
+std::string _log_id(const nlohmann::json& v)
+{
+    if(!v.is_string())
+        return "?";
+    auto s = v.get<std::string>();
+    if(s.empty() || s.size() > 64)
+        return "?";
+    for(unsigned char ch : s)
+        if(ch < 0x20 || ch > 0x7e)
+            return "?";
+    return s;
+}
+
+const char* const SETUP_KINDS[] = {"set", "do", "add", "edit", "remove"};
+
+bool _is_setup_change(const nlohmann::json& j)
+{
+    for(auto k : SETUP_KINDS)
+        if(j.contains(k))
+            return true;
+    return false;
+}
+
+// What the log says of an action. One from a status message is its id, as the plugin offered it. A JSON one (a setup
+// change, or the cloud's) is its kind and ids only: what it sets, the camera and the item, never a value.
+std::string _describe_action(const std::string& action)
+{
+    auto j = nlohmann::json::parse(action, nullptr, false);
+    if(!j.is_object())
+    {
+        // The first 64 characters, any that aren't printable ASCII as '?'.
+        std::string s = action.substr(0, 64);
+        for(auto& ch : s)
+            if((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7e)
+                ch = '?';
+        return action.size() > 64 ? s + "..." : s;
+    }
+    std::string s;
+    for(auto k : {"set", "do", "add", "edit", "remove", "action"})
+        if(j.contains(k))
+            s += std::string(s.empty() ? "" : " ") + k + " " + _log_id(j[k]);
+    if(s.empty())
+        s = "a JSON action";
+    for(auto k : {"camera", "item"})
+        if(j.contains(k))
+            s += std::string(" ") + k + " " + _log_id(j[k]);
+    if(j.contains("from"))
+        s += " from " + _log_id(j["from"]);
+    return s;
+}
+
+int64_t _steady_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+}
 
 // C API function pointer types
 typedef const char* (*get_system_plugin_guid_func)();
@@ -57,10 +124,71 @@ struct r_system_plugin_host::frame_api
     std::function<bool(const std::string&)> camera_recording;
     std::string guid;
     r_system_plugin_host_api table {};
+    // The host, for the plugin-state calls; it outlives its plugins' tables.
+    r_system_plugin_host* owner {nullptr};
     // The plugin's feeds by handle. next() holds its own reference while it reads, so an
     // unsubscribe from another thread meanwhile only drops the map's: the last one frees it.
     std::mutex lock;
     std::map<r_frame_subscription*, std::shared_ptr<r_frame_subscription>> subs;
+    // Talking to cameras (version 5): the manager, and the plugin's open talks, closed when it stops.
+    r_talk_manager* talk {nullptr};
+    std::set<uint64_t> talks;
+
+    static int talk_capable(void* host, const char* camera_id)
+    {
+        auto api = static_cast<frame_api*>(host);
+        if(!api->talk || !camera_id)
+            return 0;
+        return api->talk->talk_capable(camera_id);
+    }
+
+    static r_talk_handle talk_open(void* host, const char* camera_id, int* error)
+    {
+        auto api = static_cast<frame_api*>(host);
+        int why = R_TALK_UNAVAILABLE;
+        uint64_t id = 0;
+        if(api->talk && camera_id)
+            id = api->talk->open(camera_id, why);
+        if(id == 0)
+        {
+            if(error)
+                *error = why;
+            return nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> g(api->lock);
+            api->talks.insert(id);
+        }
+        if(error)
+            *error = 0;
+        // The handle is the talk's id (never 0), not a pointer to anything.
+        return reinterpret_cast<r_talk_handle>(static_cast<uintptr_t>(id));
+    }
+
+    static int talk_push(void* host, r_talk_handle handle, const char* codec, int rate, const uint8_t* data, size_t size)
+    {
+        auto api = static_cast<frame_api*>(host);
+        auto id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+        {
+            std::lock_guard<std::mutex> g(api->lock);
+            if(!api->talk || !codec || api->talks.count(id) == 0)
+                return R_TALK_ENDED_CLOSED;
+        }
+        return api->talk->push(id, codec, rate, data, size);
+    }
+
+    static void talk_close(void* host, r_talk_handle handle)
+    {
+        auto api = static_cast<frame_api*>(host);
+        auto id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+        {
+            std::lock_guard<std::mutex> g(api->lock);
+            if(api->talks.erase(id) == 0)
+                return;
+        }
+        if(api->talk)
+            api->talk->close(id);
+    }
 
     static r_frame_subscription_handle subscribe(void* host, const char* camera_id, const char* stream, uint32_t media, size_t max_queued_bytes)
     {
@@ -134,6 +262,50 @@ struct r_system_plugin_host::frame_api
         return 1;
     }
 
+    // Copies json into buf as snprintf does and returns its full length.
+    static int copy_out(const std::string& json, char* buf, size_t capacity)
+    {
+        if(buf && capacity > 0)
+        {
+            const size_t n = (std::min)(json.size(), capacity - 1);
+            memcpy(buf, json.data(), n);
+            buf[n] = '\0';
+        }
+        return (int)json.size();
+    }
+
+    static int set_plugin_state(void* host, const char* state_json)
+    {
+        auto api = static_cast<frame_api*>(host);
+        if(!api || !api->owner || !state_json || api->guid.empty())
+            return -1;
+        // A plugin that is disabled, or stopping, has no state to tell: what it says is not true of it now.
+        if(!api->owner->_may_publish_state(api->guid))
+            return -1;
+        const int r = api->owner->_states.set(api->guid, state_json);
+        if(r != 0)
+            R_LOG_WARNING("System plugin %s: its state was refused (not a JSON object, or over %zu bytes); the last one stays", api->guid.c_str(), r_plugin_states::MAX_STATE_BYTES);
+        return r;
+    }
+
+    static int get_plugin_states(void* host, char* buf, size_t capacity)
+    {
+        auto api = static_cast<frame_api*>(host);
+        if(!api || !api->owner || api->guid != PLUGIN_STATES_READER_GUID)
+            return -1;
+        return copy_out(api->owner->_states.json(), buf, capacity);
+    }
+
+    static int plugin_action(void* host, const char* plugin_guid, const char* action_json, char* result, size_t capacity)
+    {
+        auto api = static_cast<frame_api*>(host);
+        if(!api || !api->owner)
+            return -1;
+        if(api->guid != PLUGIN_STATES_READER_GUID)
+            return copy_out("{\"error\":\"not allowed\",\"ok\":false}", result, capacity);
+        return copy_out(api->owner->plugin_action(plugin_guid ? plugin_guid : "", action_json ? action_json : ""), result, capacity);
+    }
+
     static void unsubscribe(void* host, r_frame_subscription_handle sub)
     {
         auto api = static_cast<frame_api*>(host);
@@ -170,6 +342,15 @@ void r_system_plugin_host::_give_frames(plugin_info& p)
     api->table.next_frame = &frame_api::next;
     api->table.unsubscribe = &frame_api::unsubscribe;
     api->table.subscribe_frames_from = &frame_api::subscribe_from;
+    api->talk = _talk;
+    api->table.talk_capable = &frame_api::talk_capable;
+    api->table.talk_open = &frame_api::talk_open;
+    api->table.talk_push = &frame_api::talk_push;
+    api->table.talk_close = &frame_api::talk_close;
+    api->table.set_plugin_state = &frame_api::set_plugin_state;
+    api->table.get_plugin_states = &frame_api::get_plugin_states;
+    api->table.plugin_action = &frame_api::plugin_action;
+    api->owner = this;
     p.frames = api;
     try
     {
@@ -179,6 +360,12 @@ void r_system_plugin_host::_give_frames(plugin_info& p)
     {
         R_LOG_ERROR("Error giving system plugin %s its host functions: %s", p.name.c_str(), e.what());
     }
+}
+
+void r_system_plugin_host::set_talk_manager(r_talk_manager* talk)
+{
+    std::lock_guard<std::mutex> g(_ops_lock);
+    _talk = talk;
 }
 
 void r_system_plugin_host::set_frame_source(r_frame_feeds* feeds, std::function<bool(const std::string&)> camera_recording)
@@ -334,7 +521,7 @@ r_system_plugin_host::r_system_plugin_host(const std::string& top_dir, const r_s
                 if (fs::exists(fs::path(plugin_uninstall_marker_path(entry.path().string())), mec))
                 {
                     std::string why;
-                    if (remove_uninstalled_system_plugin(entry.path().string(), why))
+                    if (remove_uninstalled_system_plugin(entry.path().string(), why, _top_dir))
                         R_LOG_INFO("Uninstalled system plugin %s", entry.path().string().c_str());
                     else R_LOG_ERROR("System plugin %s was uninstalled, so it isn't loaded, but it couldn't be deleted (%s). Revere tries again at its next start.",
                                      entry.path().string().c_str(), why.c_str());
@@ -432,6 +619,20 @@ bool r_system_plugin_host::_load(const std::string& path, std::string& why)
     auto api_check = check_plugin_api(path, R_SYSTEM_PLUGIN_API_VERSION);
     if (!api_check.ok())
         return refuse(api_check);
+
+    // What can be set on it (r_plugin_setup.h), from its manifest, also before it's opened: changes are checked
+    // against it, so one whose setup is malformed isn't loaded.
+    std::shared_ptr<const r_plugin_setup> setup;
+    {
+        std::string setup_why;
+        if (!read_plugin_setup(path, setup, setup_why))
+        {
+            r_plugin_check_result check;
+            check.status = r_plugin_check::malformed;
+            check.detail = setup_why;
+            return refuse(check);
+        }
+    }
 
     try
     {
@@ -536,6 +737,20 @@ bool r_system_plugin_host::_load(const std::string& path, std::string& why)
             plugin_guid,
             plugin_version
         };
+        // Read once here, on the host's own thread, so a plugin's set_plugin_state never has to ask it (_may_publish_state).
+        try
+        {
+            _note_enabled(plugin_guid, enabled_func(plugin_handle));
+        }
+        catch(const std::exception&)
+        {
+            _note_enabled(plugin_guid, false);
+        }
+        // The plugin that may read every plugin's state and ask for actions is picked by the GUID it gives. A build that
+        // requires signed plugins only loads what its keys signed, so only the cloud's can give it; one that doesn't would
+        // take any plugin's word.
+        if(plugin_guid == PLUGIN_STATES_READER_GUID && !_require_signed)
+            R_LOG_WARNING("System plugin %s claims the GUID that may read every plugin's state and run actions on them, and this build doesn't require signed plugins: nothing checks that it is the cloud's.", plugin_name.c_str());
         p.set_host_api_func = set_host_api_func;
         p.post_motion_func = post_motion_func;
         p.camera_state_func = camera_state_func;
@@ -543,6 +758,7 @@ bool r_system_plugin_host::_load(const std::string& path, std::string& why)
         if (post_motion_func || camera_state_func || doorbell_ring_func)
             p.notifier = std::make_shared<r_plugin_notifier>();
         p.path = path;
+        p.setup = setup;
 
         // Wired up before anything else can see it.
         if (set_api_result_cb_func && _api_result_fn)
@@ -677,6 +893,30 @@ r_system_plugin_host::~r_system_plugin_host()
     // Stop and destroy all plugins
     stop_all();
 
+    auto close_feeds_and_talks = [this](plugin_info& p) {
+        // Feeds a plugin never unsubscribed: closed when it stopped, freed now.
+        if(p.frames)
+        {
+            std::lock_guard<std::mutex> g(p.frames->lock);
+            for(auto& sub : p.frames->subs)
+                if(_feeds)
+                    _feeds->unsubscribe(sub.second->id);
+            p.frames->subs.clear();
+        }
+        // Talks it never closed: closed now.
+        if(p.frames)
+        {
+            std::set<uint64_t> talks;
+            {
+                std::lock_guard<std::mutex> g(p.frames->lock);
+                talks.swap(p.frames->talks);
+            }
+            if(p.frames->talk)
+                for(auto id : talks)
+                    p.frames->talk->close(id);
+        }
+    };
+
     for(auto& p : _plugins)
     {
         // A call that never returned (stop_all() gave up on it) is still inside the plugin: its code must stay loaded
@@ -691,14 +931,7 @@ r_system_plugin_host::~r_system_plugin_host()
         {
             R_LOG_ERROR("System plugin %s did not return from a call; it is left loaded.", p.name.c_str());
             p.library.release();
-            if(p.frames)
-            {
-                std::lock_guard<std::mutex> g(p.frames->lock);
-                for(auto& sub : p.frames->subs)
-                    if(_feeds)
-                        _feeds->unsubscribe(sub.second->id);
-                p.frames->subs.clear();
-            }
+            close_feeds_and_talks(p);
             continue;
         }
         if (p.plugin_handle && p.destroy_func)
@@ -712,15 +945,7 @@ r_system_plugin_host::~r_system_plugin_host()
                 R_LOG_ERROR("Error destroying system plugin %s: %s", p.name.c_str(), e.what());
             }
         }
-        // Feeds a plugin never unsubscribed: closed when it stopped, freed now.
-        if(p.frames)
-        {
-            std::lock_guard<std::mutex> g(p.frames->lock);
-            for(auto& sub : p.frames->subs)
-                if(_feeds)
-                    _feeds->unsubscribe(sub.second->id);
-            p.frames->subs.clear();
-        }
+        close_feeds_and_talks(p);
     }
     std::lock_guard<std::mutex> g(_list_lock);
     _plugins.clear();
@@ -775,6 +1000,8 @@ void r_system_plugin_host::stop_all()
                 R_LOG_ERROR("Error stopping system plugin %s: %s", p->name.c_str(), e.what());
             }
         }
+        // Stopped (and about to be unloaded, when the host is going): its state is no longer true.
+        _states.remove(p->guid);
     }
     // A plugin stopping unsubscribes its feeds; any left are closed, so a next_frame
     // on them returns -1 at once. They're freed when the plugin is destroyed.
@@ -790,8 +1017,131 @@ std::vector<std::string> r_system_plugin_host::get_loaded_plugins() const
     return plugin_names;
 }
 
-bool r_vss::remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why)
+static std::string _lower(std::string s)
 {
+    for (auto& c : s)
+        c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+bool r_vss::plugin_data_path_ok(const std::string& path, const std::string& plugin_id)
+{
+    if (plugin_id.empty() || path.empty() || path.size() > 200 || path.front() == '/' || path.back() == '/')
+        return false;
+    if (path.find_first_of(":\\") != std::string::npos)
+        return false;
+    for (unsigned char c : path)
+        if (c < 0x20 || c == 0x7f)
+            return false;
+    std::vector<std::string> names;
+    size_t start = 0;
+    while (start <= path.size())
+    {
+        auto end = path.find('/', start);
+        auto name = path.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        // Windows drops a trailing dot or space, so "a. " is "a": refused, whatever the platform.
+        if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ')
+            return false;
+        names.push_back(name);
+        if (end == std::string::npos)
+            break;
+        start = end + 1;
+    }
+    const auto id = _lower(plugin_id);
+    std::string bare = id;
+    if (bare.compare(0, 7, "revere_") == 0 && bare.size() > 7)
+        bare = bare.substr(7);
+    const auto first = _lower(names[0]);
+    // Revere's own top-level names are never a plugin's folder, whatever its id strips to ("revere_config" is "config").
+    static const char* const reserved[] = {"config", "system_plugins", "video", "logs", "secret", "entitlements", "exports"};
+    bool first_reserved = false;
+    for (const auto* r : reserved)
+        first_reserved = first_reserved || first == r;
+    if (!first_reserved && (first == id || first == bare))
+        return true;
+    // One file of the shared config folder, named for the plugin.
+    return names.size() == 2 && first == "config" && _lower(names[1]).compare(0, id.size() + 1, id + "_") == 0;
+}
+
+std::string r_vss::uninstall_mark_text(const r_uninstall_mark& mark)
+{
+    nlohmann::json j = {{"id", mark.id}, {"was_enabled", mark.was_enabled}, {"data", mark.data}};
+    return j.dump() + "\n";
+}
+
+r_uninstall_mark r_vss::read_uninstall_mark(const std::string& plugin_path)
+{
+    r_uninstall_mark m;
+    try
+    {
+        auto bytes = r_fs::read_file(plugin_uninstall_marker_path(plugin_path));
+        auto j = nlohmann::json::parse(std::string(bytes.begin(), bytes.end()), nullptr, false);
+        if (!j.is_object())
+            return m;
+        if (j.contains("id") && j["id"].is_string())
+            m.id = j["id"].get<std::string>();
+        if (j.contains("was_enabled") && j["was_enabled"].is_boolean())
+            m.was_enabled = j["was_enabled"].get<bool>();
+        // Only paths that are the plugin's own: an old mark, or one with no id, has none to delete.
+        if (j.contains("data") && j["data"].is_array())
+        {
+            for (const auto& d : j["data"])
+                if (d.is_string() && plugin_data_path_ok(d.get<std::string>(), m.id))
+                    m.data.push_back(d.get<std::string>());
+        }
+    }
+    catch (const std::exception&)
+    {
+    }
+    return m;
+}
+
+bool r_vss::remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why, const std::string& top_dir)
+{
+    // Read first: the mark goes last, and what it lists is deleted before it.
+    auto mark = read_uninstall_mark(plugin_path);
+    // Its data first, so a failure keeps the plugin's files and its mark and the next start tries again. Only paths
+    // that stay under the data folder, whatever the mark says.
+    if (!top_dir.empty())
+    {
+        std::error_code root_ec;
+        const auto root = fs::weakly_canonical(fs::path(top_dir), root_ec);
+        for (const auto& rel : mark.data)
+        {
+            if (!plugin_data_path_ok(rel, mark.id))
+                continue;
+            const auto target = fs::path(top_dir) / fs::path(rel);
+            auto inside = [](const fs::path& under, const fs::path& p) {
+                auto r = under.generic_string();
+                auto q = p.generic_string();
+                if (!r.empty() && r.back() != '/')
+                    r += '/';
+                return q.size() >= r.size() && q.compare(0, r.size(), r) == 0;
+            };
+            // A symlinked folder could lead out: where the path really is must stay inside the plugin's own folder (the
+            // first name), which itself must really be inside the data folder. A one-name path is that folder, whose parent
+            // must be the data folder. (The last name may itself be a link: removing it removes the link, not its target.)
+            std::error_code pec, oec;
+            const auto parent = fs::weakly_canonical(target.parent_path(), pec);
+            const auto first_dir = rel.substr(0, rel.find('/'));
+            const bool one_name = first_dir == rel;
+            const auto own = fs::weakly_canonical(fs::path(top_dir) / first_dir, oec);
+            const bool stays = !root_ec && !pec && !oec && (one_name ? inside(root, parent / "x")
+                                                                    : inside(root, own / "x") && inside(own, parent / "x"));
+            if (!stays)
+            {
+                R_LOG_WARNING("Uninstall: %s is not inside the plugin's own folder once its folders are resolved; not deleted", rel.c_str());
+                continue;
+            }
+            std::error_code dec;
+            fs::remove_all(target, dec);
+            if (dec)
+            {
+                why = "couldn't delete " + rel + ": " + dec.message();
+                return false;
+            }
+        }
+    }
     // The manifest first: without it a release build won't load what's left.
     for (const auto& path : {plugin_manifest_path(plugin_path), plugin_signature_path(plugin_path), plugin_path})
     {
@@ -838,7 +1188,7 @@ bool r_system_plugin_host::can_uninstall(const std::string& plugin_name) const
     return !_uninstallable_path(plugin_name).empty();
 }
 
-bool r_system_plugin_host::mark_for_uninstall(const std::string& plugin_name, std::string& why)
+bool r_system_plugin_host::mark_for_uninstall(const std::string& plugin_name, std::string& why, const r_uninstall_mark& info)
 {
     auto path = _uninstallable_path(plugin_name);
     if (path.empty())
@@ -848,7 +1198,7 @@ bool r_system_plugin_host::mark_for_uninstall(const std::string& plugin_name, st
     }
     try
     {
-        const std::string mark = "uninstall\n";
+        const std::string mark = uninstall_mark_text(info);
         r_fs::atomic_write_file((const uint8_t*)mark.data(), mark.size(), plugin_uninstall_marker_path(path));
     }
     catch (const std::exception& e)
@@ -886,12 +1236,38 @@ void r_system_plugin_host::set_plugin_enabled(const std::string& plugin_name, bo
         {
             p->set_enabled_func(p->plugin_handle, enabled);
             R_LOG_INFO("Set plugin %s enabled=%s", plugin_name.c_str(), enabled ? "true" : "false");
+            _note_enabled(p->guid, enabled);
+            // Disabled, it has nothing to say: what it said before is gone from the states (and the version moves).
+            if(!enabled)
+                _states.remove(p->guid);
         }
         catch (const std::exception& e)
         {
             R_LOG_ERROR("Error setting enabled state for plugin %s: %s", plugin_name.c_str(), e.what());
         }
     }
+}
+
+void r_system_plugin_host::_note_enabled(const std::string& guid, bool enabled)
+{
+    std::lock_guard<std::mutex> g(_enabled_lock);
+    _enabled_by_guid[guid] = enabled;
+}
+
+// Whether the plugin with this GUID may have a state: it is loaded and on, and the host isn't stopping. It never calls the
+// plugin: this runs inside the plugin's own set_plugin_state, which may hold a lock its enabled export takes.
+bool r_system_plugin_host::_may_publish_state(const std::string& guid)
+{
+    return _plugin_on(guid);
+}
+
+bool r_system_plugin_host::_plugin_on(const std::string& guid)
+{
+    if(!_dispatch_gate->is_open())
+        return false;
+    std::lock_guard<std::mutex> g(_enabled_lock);
+    auto it = _enabled_by_guid.find(guid);
+    return it != _enabled_by_guid.end() && it->second;
 }
 
 bool r_system_plugin_host::run_plugin_action(const std::string& plugin_name, const std::string& action)
@@ -902,14 +1278,174 @@ bool r_system_plugin_host::run_plugin_action(const std::string& plugin_name, con
     try
     {
         p->action_func(p->plugin_handle, action.c_str());
-        R_LOG_INFO("Ran plugin %s action %s", plugin_name.c_str(), action.c_str());
+        R_LOG_INFO("Ran plugin %s action %s", plugin_name.c_str(), _describe_action(action).c_str());
         return true;
     }
     catch (const std::exception& e)
     {
-        R_LOG_ERROR("Error running plugin %s action %s: %s", plugin_name.c_str(), action.c_str(), e.what());
+        R_LOG_ERROR("Error running plugin %s action %s: %s", plugin_name.c_str(), _describe_action(action).c_str(), e.what());
         return false;
     }
+}
+
+bool r_system_plugin_host::queue_plugin_action(const std::string& plugin_name, const std::string& action)
+{
+    auto p = _find(plugin_name);
+    if(!p || !p->plugin_handle || !p->action_func)
+        return false;
+    std::lock_guard<std::mutex> g(_action_lock);
+    _queued_actions.emplace_back(plugin_name, action);
+    return true;
+}
+
+size_t r_system_plugin_host::run_queued_plugin_actions()
+{
+    std::vector<std::pair<std::string, std::string>> queued;
+    {
+        std::lock_guard<std::mutex> g(_action_lock);
+        queued.swap(_queued_actions);
+    }
+    // Run without the lock: an action may take a while, and a request meanwhile only joins the next batch.
+    for(const auto& a : queued)
+        run_plugin_action(a.first, a.second);
+    return queued.size();
+}
+
+// The caller's thread is not the UI's, and system_plugin_action is only ever called from it (r_system_plugin.h), so the
+// action is queued for it (queue_plugin_action) and the answer says it was queued, not that it ran.
+std::string r_system_plugin_host::plugin_action(const std::string& plugin_guid, const std::string& action_json)
+{
+    auto fail = [](const std::string& why) {
+        nlohmann::json j = {{"ok", false}, {"error", why}};
+        return j.dump();
+    };
+    // The action is a JSON object ({"set": ..., "value": ...}), as the contract has it. It comes through this call from the
+    // cloud, not from the plugin's own panel, and says so: "from" is "remote", whatever the caller put there, so a plugin can
+    // tell it from a button and keep what's only for the recorder's own screen to itself.
+    auto j = nlohmann::json::parse(action_json, nullptr, false);
+    if(!j.is_object())
+        return fail("the action isn't a JSON object");
+
+    std::string name;
+    bool has_action = false, has_setup = false;
+    for(auto p : _snapshot())
+        if(p->guid == plugin_guid && p->plugin_handle)
+        {
+            name = p->name;
+            has_action = p->action_func != nullptr;
+            has_setup = p->setup != nullptr;
+            break;
+        }
+    if(name.empty())
+        return fail("no such plugin");
+    if(!has_action)
+        return fail("the plugin takes no actions");
+
+    // A setup change to a plugin that declares its setup is checked against it (change_plugin_setup), which says where it
+    // came from.
+    if(has_setup && _is_setup_change(j))
+    {
+        j.erase("from");
+        auto r = change_plugin_setup(name, j.dump(), true);
+        return r.queued ? "{\"ok\":true}" : fail(r.error);
+    }
+
+    // Anything else passes as before: any action to a plugin that declares no setup, and for now one that isn't a setup
+    // change to a plugin that does (the cloud's older shapes).
+    j["from"] = "remote";
+    const auto action = j.dump();
+    if(!queue_plugin_action(name, action))
+        return fail("the action could not be queued");
+    return "{\"ok\":true}";
+}
+
+r_plugin_setup_result r_system_plugin_host::change_plugin_setup(const std::string& plugin_name, const std::string& change_json, bool from_cloud)
+{
+    r_plugin_setup_result r;
+    auto p = _find(plugin_name);
+    if(!p || !p->plugin_handle || !p->action_func)
+    {
+        r.status = 404;
+        r.error = "no such plugin";
+        return r;   // not logged: the name is the caller's, not a plugin's
+    }
+    auto refused = [&](int status, const std::string& why) {
+        r.status = status;
+        r.error = why;
+        R_LOG_WARNING("Plugin %s: a setup change %s was refused: %s", plugin_name.c_str(), from_cloud ? "from the cloud" : "from this recorder", why.c_str());
+        return r;
+    };
+    if(!p->setup)
+        return refused(404, "the plugin declares no setup");
+    if(!_plugin_on(p->guid))
+        return refused(409, "the plugin is off");
+    if(!_setup_change_allowed(plugin_name, from_cloud))
+        return refused(429, "too many changes at once; try again in a moment");
+
+    r_setup_context context;
+    context.state_json = _states.get(p->guid);
+    context.camera_exists = [this](const std::string& camera_id) { return _camera_known(camera_id); };
+    context.from_cloud = from_cloud;
+    auto c = check_setup_change(*p->setup, change_json, context);
+    if(!c.ok)
+        return refused(400, c.error);
+
+    // Where it came from is the host's to say, never the caller's.
+    auto message = nlohmann::json::parse(c.message, nullptr, false);
+    if(!message.is_object())
+        return refused(400, "the change couldn't be written again");
+    message["from"] = from_cloud ? "remote" : "local";
+    if(!queue_plugin_action(plugin_name, message.dump()))
+        return refused(404, "the plugin takes no actions");
+
+    R_LOG_INFO("Plugin %s: queued setup change %s %s", plugin_name.c_str(), c.log_text().c_str(), from_cloud ? "from the cloud" : "from this recorder");
+    r.queued = true;
+    r.status = 200;
+    return r;
+}
+
+std::string r_system_plugin_host::get_plugin_setup(const std::string& plugin_name) const
+{
+    auto p = _find(plugin_name);
+    if(!p || !p->setup)
+        return {};
+    nlohmann::json j;
+    j["name"] = plugin_name;
+    j["setup_api"] = plugin_api_name(p->setup->api);
+    j["understood"] = p->setup->understood;
+    j["setup"] = nlohmann::json::parse(p->setup->json, nullptr, false);
+    auto state = _states.get(p->guid);
+    j["state"] = state.empty() ? nlohmann::json(nullptr) : nlohmann::json::parse(state, nullptr, false);
+    return j.dump();
+}
+
+void r_system_plugin_host::set_camera_lookup(std::function<bool(const std::string&)> camera_exists)
+{
+    _camera_exists = std::move(camera_exists);
+}
+
+bool r_system_plugin_host::_camera_known(const std::string& camera_id)
+{
+    if(_camera_exists)
+        return _camera_exists(camera_id);
+    std::lock_guard<std::mutex> g(_state_lock);
+    return _camera_states.count(camera_id) > 0;
+}
+
+// At most SETUP_CHANGES_PER_WINDOW changes in any SETUP_CHANGE_WINDOW_MS from each side, refused ones included: a page
+// or a cloud sending changes in a loop can't flood the plugin's UI-thread queue. The cloud and this recorder's own
+// screens are counted apart, so changes arriving in a loop from one don't get the other's refused.
+bool r_system_plugin_host::_setup_change_allowed(const std::string& plugin_name, bool from_cloud)
+{
+    const auto now = _steady_ms();
+    std::lock_guard<std::mutex> g(_setup_lock);
+    auto& times = _setup_changes[plugin_name][from_cloud ? 1 : 0];
+    while(!times.empty() && now - times.front() >= SETUP_CHANGE_WINDOW_MS)
+        times.pop_front();
+    if(times.size() >= SETUP_CHANGES_PER_WINDOW)
+        return false;
+    times.push_back(now);
+    return true;
 }
 
 std::string r_system_plugin_host::get_plugin_status(const std::string& plugin_name) const

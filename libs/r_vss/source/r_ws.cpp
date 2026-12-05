@@ -2,6 +2,8 @@
 #include "r_vss/r_substream_recorder.h"
 #include "r_disco/r_substream.h"
 #include "r_vss/r_ws.h"
+#include "r_vss/r_plugin_action_request.h"
+#include "r_vss/r_plugin_setup_request.h"
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
 #include "r_vss/r_storage_summary.h"
@@ -55,6 +57,45 @@ using namespace std;
 using namespace std::chrono;
 using namespace std::placeholders;
 using json = nlohmann::json;
+
+// What a smaller-stream setup asked for from elsewhere does here (r_substream_setup.h): it asks the camera with its
+// saved credentials, as the camera's properties do, saves what it found, and starts the camera's recording again.
+static substream_setup_hooks _substream_setup_hooks(r_devices& devices, r_agent& agent, r_stream_keeper& stream_keeper)
+{
+    substream_setup_hooks hooks;
+    hooks.get_camera = [&devices](const string& camera_id) { return devices.get_camera_by_id(camera_id); };
+    hooks.find = [&devices, &agent](r_camera& camera) {
+        auto creds = devices.get_credentials(camera.id);
+        pair<uint16_t, uint16_t> size {0, 0};
+        if(!camera.video_codec.is_null() && !camera.video_codec_parameters.is_null())
+            size = r_disco::main_picture_size(camera.video_codec.value(), camera.video_codec_parameters.value());
+        agent.find_camera_substream(camera, creds.first, creds.second, size.first, size.second);
+    };
+    hooks.save_camera = [&devices](const r_camera& camera) { devices.save_camera(camera); };
+    hooks.changed = [&stream_keeper](const string& camera_id) { stream_keeper.bounce(camera_id); };
+    return hooks;
+}
+
+// A camera's smaller stream as a reply carries it: what /cameras says of it. sub_away: the stream isn't delivering
+// video just now (the stream keeper's status), so the recording is from the main stream meanwhile. motion: where the
+// keeper last found its motion; recording: the camera is being recorded, or is starting again after a change.
+static json _substream_state_json(const r_camera& c, bool sub_away, const motion_source_view& motion, bool recording)
+{
+    const bool analysis = !c.sub_analysis.is_null() && c.sub_analysis.value() != 0;
+    const auto found = motion_source_shown(analysis, recording, motion);
+    return json{
+        {"sub_mode", r_disco::substream_on(c) ? "on" : "off"},
+        {"sub_status", c.sub_status.is_null() ? "" : c.sub_status.value()},
+        {"sub_profile", c.sub_onvif_profile_token.is_null() ? "" : c.sub_onvif_profile_token.value()},
+        {"record_from", r_disco::record_from_sub(c) ? "sub" : "main"},
+        {"record_from_effective", recording_from_sub(c, sub_away) ? "sub" : "main"},
+        // Set to find motion in the smaller stream (r_camera::sub_analysis); where it is found now, and for a camera
+        // set to the smaller stream whose motion is found in main, a short code for why (motion_source_view).
+        {"sub_analysis", analysis},
+        {"analysis_effective", found.from_sub ? "sub" : "main"},
+        {"analysis_reason", found.reason}
+    };
+}
 
 // The camera with this id: 404 for one this recorder doesn't have, rather than an empty answer.
 static r_camera _camera_or_404(r_devices& devices, const string& camera_id)
@@ -161,6 +202,7 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/doorbell_mail_login", &r_ws::_post_doorbell_mail_login);
     route(METHOD_POST, "/doorbell_press_test", &r_ws::_post_doorbell_press_test);
     route(METHOD_GET, "/analytics", &r_ws::_get_analytics);
+    route(METHOD_GET, "/thumbnails", &r_ws::_get_thumbnails);
 
     route(METHOD_GET, "/key_frame", &r_ws::_get_key_frame);
     route(METHOD_GET, "/recap", &r_ws::_get_recap);
@@ -192,11 +234,16 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/configure_camera", &r_ws::_post_configure_camera);
     route(METHOD_POST, "/remove_camera", &r_ws::_post_remove_camera);
     route(METHOD_POST, "/update_camera_properties", &r_ws::_post_update_camera_properties);
+    route(METHOD_POST, "/camera_substream", &r_ws::_post_camera_substream);
     route(METHOD_POST, "/forget_camera", &r_ws::_post_forget_camera);
     route(METHOD_POST, "/camera_move_confirm", &r_ws::_post_camera_move_confirm);
     route(METHOD_POST, "/camera_move_dismiss", &r_ws::_post_camera_move_dismiss);
+    route(METHOD_POST, "/camera_address_confirm", &r_ws::_post_camera_address_confirm);
     route(METHOD_GET, "/camera_move_policy", &r_ws::_get_camera_move_policy);
     route(METHOD_POST, "/camera_move_policy", &r_ws::_post_camera_move_policy);
+    route(METHOD_GET, "/audio_policy", &r_ws::_get_audio_policy);
+    route(METHOD_POST, "/audio_policy", &r_ws::_post_audio_policy);
+    route(METHOD_POST, "/audio_policy_release", &r_ws::_post_audio_policy_release);
     route(METHOD_GET, "/discovery_status", &r_ws::_get_discovery_status);
     route(METHOD_POST, "/add_rtsp_camera", &r_ws::_post_add_rtsp_camera);
     route(METHOD_GET, "/storage_info", &r_ws::_get_storage_info);
@@ -207,8 +254,17 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/storage_op_cancel", &r_ws::_post_storage_op_cancel);
     route(METHOD_GET, "/system_plugins", &r_ws::_get_system_plugins);
     route(METHOD_POST, "/system_plugin_enabled", &r_ws::_post_system_plugin_enabled);
+    route(METHOD_POST, "/system_plugin_action", &r_ws::_post_system_plugin_action);
+    route(METHOD_GET, "/system_plugin_setup", &r_ws::_get_system_plugin_setup);
+    route(METHOD_POST, "/system_plugin_setup", &r_ws::_post_system_plugin_setup);
     route(METHOD_GET, "/revere_cloud_install", &r_ws::_get_revere_cloud_install);
     route(METHOD_POST, "/revere_cloud_install", &r_ws::_post_revere_cloud_install);
+    route(METHOD_GET, "/plugin_store", &r_ws::_get_plugin_store);
+    route(METHOD_POST, "/plugin_store/open", &r_ws::_post_plugin_store_open);
+    route(METHOD_POST, "/plugin_store/install", &r_ws::_post_plugin_store_install);
+    route(METHOD_POST, "/plugin_store/remove", &r_ws::_post_plugin_store_remove);
+    route(METHOD_POST, "/plugin_store/undo", &r_ws::_post_plugin_store_undo);
+    route(METHOD_POST, "/plugin_store/restart", &r_ws::_post_plugin_store_restart);
     route(METHOD_GET, "/keep_awake", &r_ws::_get_keep_awake);
     route(METHOD_POST, "/keep_awake", &r_ws::_post_keep_awake);
 
@@ -240,6 +296,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     _devices(devices),
     _agent(agent),
     _stream_keeper(stream_keeper),
+    _substream_setups(_substream_setup_hooks(devices, agent, stream_keeper)),
     // Plain HTTP is always loopback only: this machine's web UI, vision, the
     // MCP bridge and plugins. HTTPS is loopback only too unless the user has
     // turned on remote access, in which case it listens on every interface so
@@ -322,7 +379,8 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     _export_th = thread(&r_ws::_export_entry_point, this);
 
     _measure_running = true;
-    _measure_th = thread(&r_ws::_measure_entry_point, this);
+    for(size_t i = 0; i < MEASURE_WORKERS; ++i)
+        _measure_ths.emplace_back(&r_ws::_measure_entry_point, this);
 }
 
 r_ws::~r_ws()
@@ -339,9 +397,15 @@ void r_ws::stop()
     }
     if(_measure_running.exchange(false))
     {
-        _measure_q.wake();
-        _measure_th.join();
+        // Workers poll with a timeout and look at _measure_running, so no wake-up can be lost between them.
+        for(auto& th : _measure_ths)
+            th.join();
+        _measure_ths.clear();
     }
+    // A smaller-stream setup under way saves and restarts nothing from here on; the one that already began to is
+    // waited for while the stream keeper's thread, which serves its restart, is still running.
+    _substream_setups.stop();
+
     // A storage operation runs to its end (only a move's copy can stop early);
     // its suspend/resume are served by the stream keeper's thread, which is
     // still running here.
@@ -550,7 +614,7 @@ r_http::r_server_response r_ws::_get_jpg(r_utils::r_socket_base&, const r_http::
                 {
                     auto sub_kf = _stream_keeper.latest_substream_key_frame(args["camera_id"]);
                     auto maybe_camera = sub_kf.is_null() ? r_nullable<r_disco::r_camera>() : _devices.get_camera_by_id(args["camera_id"]);
-                    if(!maybe_camera.is_null() && _stream_keeper.substreams_enabled() && r_disco::substream_on(maybe_camera.value()))
+                    if(!maybe_camera.is_null() && r_disco::substream_on(maybe_camera.value()))
                     {
                         const auto& cam = maybe_camera.value();
                         auto main_size = (cam.video_codec.is_null() || cam.video_codec_parameters.is_null()) ?
@@ -804,7 +868,7 @@ r_http::r_server_response r_ws::_get_contents(r_utils::r_socket_base&, const r_h
 
 // Which build this is, and which recorder, for the web UI, the cloud plugin and support:
 //   {"version": "0.0.31-dirty", "build_number": 273, "build_time": "2026-10-15T20:01:02Z",
-//    "git_revision": "abc1234", "recorder_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+//    "git_revision": "abc1234", "build_type": "Release", "recorder_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
 //    "plugins": [{"name": "...", "version": "0.9.2"}]}
 // A plugin that doesn't report its version has "version": null. recorder_id
 // (r_utils/r_recorder_id.h) is null if it couldn't be kept. It identifies
@@ -825,6 +889,7 @@ r_http::r_server_response r_ws::_get_version(r_utils::r_socket_base&, const r_ht
             {"build_number", revere_build_number()},
             {"build_time", revere_build_time()},
             {"git_revision", revere_git_revision()},
+            {"build_type", revere_build_type()},
             {"recorder_id", _recorder_id.empty() ? json(nullptr) : json(_recorder_id)},
             {"plugins", plugins}
         };
@@ -858,8 +923,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
         json j;
         j["cameras"] = json::array();
 
-        for(auto c : cameras)
+        for(auto stored : cameras)
         {
+            // While its smaller stream is being set up from elsewhere, the camera reads as that: sub_status "pending".
+            auto c = _substream_setups.view(stored);
             bool do_motion_detection = (c.do_motion_detection.is_null())?false:c.do_motion_detection.value();
             auto src = _camera_source_info(_top_dir, c);
             const auto& res = src.resolution;
@@ -870,6 +937,12 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             std::string sub_mount;
             std::string id_mount;
             std::string sub_id_mount;
+            bool sub_away = false;
+            int64_t sub_retry_in_ms = 0;
+            motion_source_view motion_view;
+            // Being recorded (a status that isn't a failure), or starting again after a change made from elsewhere.
+            bool recording_now = _substream_setups.restarting(c.id);
+            const bool sub_analysis_on = !c.sub_analysis.is_null() && c.sub_analysis.value() != 0;
             bool stream_failed = false;
             int64_t storage_write_lag_ms = 0;
             int64_t storage_timeline_lag_ms = 0;
@@ -882,6 +955,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             {
                 receiving_video = sit->second.receiving_video;
                 sub_fresh = sit->second.sub_fresh;
+                sub_away = sit->second.sub_away;
+                motion_view = sit->second.motion_view;
+                recording_now = recording_now || !sit->second.failed;
+                sub_retry_in_ms = sit->second.sub_retry_in_ms;
                 mount = sit->second.mount;
                 sub_mount = sit->second.sub_mount;
                 id_mount = sit->second.id_mount;
@@ -915,7 +992,7 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"episodes", il.episodes},
                     {"lag_reconnects_1h", sit->second.lag_reconnects_1h},
                     {"falling_behind", sit->second.falling_behind},
-                    {"message", sit->second.falling_behind ? LAG_FLAG_MESSAGE : ""}
+                    {"message", sit->second.falling_behind ? lag_flag_message(sit->second.camera) : string()}
                 };
                 const auto& mt = sit->second.motion_tier;
                 motion_tier = {
@@ -931,6 +1008,13 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
 
             // An address change for this camera, held (waiting for the user, or
             // to be followed) or followed; null when none.
+            // A different device answers at the camera's address (r_disco/r_address_check.h): the camera is stopped
+            // until a person confirms it is theirs (POST /camera_address_confirm with this since_ms); null when not.
+            json address_check = nullptr;
+            auto check_n = _devices.get_address_check(c.id);
+            if(!check_n.is_null())
+                address_check = {{"ipv4", check_n.value().ipv4}, {"since_ms", check_n.value().since_ms},
+                                 {"message", r_disco::address_check_message()}};
             json camera_move = nullptr;
             auto move_n = _devices.get_camera_move(c.id);
             if(!move_n.is_null())
@@ -987,14 +1071,20 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"onvif_protocol", (c.onvif_protocol.is_null())?"":c.onvif_protocol.value()},
                     // The substream (r_camera::sub_*): sub_mode "on" or "off", sub_status "ok",
                     // "pending" or "none:<reason>"; "" / 0 when unknown.
-                    {"sub_mode", (_stream_keeper.substreams_enabled() && r_disco::substream_on(c))?"on":"off"},
+                    {"sub_mode", r_disco::substream_on(c)?"on":"off"},
                     {"sub_status", (c.sub_status.is_null())?"":c.sub_status.value()},
                     {"sub_profile", (c.sub_onvif_profile_token.is_null())?"":c.sub_onvif_profile_token.value()},
                     {"sub_codec", (c.sub_video_codec.is_null())?"":c.sub_video_codec.value()},
                     {"sub_width", (c.sub_width.is_null())?0:c.sub_width.value()},
                     {"sub_height", (c.sub_height.is_null())?0:c.sub_height.value()},
-                    // Motion is found in the smaller stream (r_camera::sub_analysis).
-                    {"sub_analysis", !c.sub_analysis.is_null() && c.sub_analysis.value() != 0},
+                    // Set to find motion in the smaller stream (r_camera::sub_analysis). That is the setting: where
+                    // motion is found now is analysis_effective, "main" or "sub", and analysis_reason says why it is
+                    // main for a camera set to the smaller stream ("" otherwise): "substream_off", "substream_down",
+                    // "motion_off", "camera_motion", "size_unknown", "shape", "key_frames" (motion_on_sub_blocker), or
+                    // "starting" while the smaller stream proves steady (seconds), or "not_recording".
+                    {"sub_analysis", sub_analysis_on},
+                    {"analysis_effective", motion_source_shown(sub_analysis_on, recording_now, motion_view).from_sub ? "sub" : "main"},
+                    {"analysis_reason", motion_source_shown(sub_analysis_on, recording_now, motion_view).reason},
                     // The substream ring got a frame within the last few seconds (r_substream_recorder::fresh):
                     // /video?stream=sub has live video.
                     {"sub_fresh", sub_fresh},
@@ -1011,14 +1101,29 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"camera_events", camera_events},
                     // An address change (r_disco/r_camera_move.h): held or followed; null when none.
                     {"camera_move", camera_move},
+                    {"address_check", address_check},
                     // "auto", "1", "2" or "3": where motion and object classes come from.
                     {"motion_tier_setting", (c.motion_tier.is_null())?"auto":c.motion_tier.value()},
                     // "camera" or "doorbell" (r_disco::camera_kind): what it was set to, or what its model says.
                     {"kind", r_disco::camera_kind(c)},
+                    // Which stream it records from, as it was set: "main" or "sub". "sub" only takes effect while
+                    // record_from_available (the camera's smaller stream works).
+                    {"record_from", r_disco::record_from_sub(c) ? "sub" : "main"},
+                    {"record_from_available", substream_usable(c)},
+                    // "sub" while it records from the smaller stream, "main" otherwise: set to "sub" with the smaller
+                    // stream away, it records from main (and says so below) and goes back when the stream does.
+                    {"record_from_effective", recording_from_sub(c, sub_away) ? "sub" : "main"},
+                    {"record_from_note", !(r_disco::record_from_sub(c) && !recording_from_sub(c, sub_away)) ? string() :
+                        (sub_away ? string("Set to record from the smaller stream, which isn't delivering video: recording from the main stream, and trying the smaller one again in about ") +
+                                        to_string((sub_retry_in_ms + 59999) / 60000) + " minutes." :
+                                    string("Set to record from the smaller stream, which isn't available now: recording from the main stream."))},
                     // What a person set it to; null until someone chooses.
                     {"kind_setting", c.kind.is_null() ? json(nullptr) : json(c.kind.value())},
                     // A doorbell's press source (r_disco::camera_press_source): "onvif" or "reolink_email".
                     {"press_source", r_disco::camera_press_source(c)},
+                    // Whether a person can talk through it (its ONVIF backchannel, r_talk_manager.h): true or false,
+                    // or null until revere has asked it.
+                    {"talk", [&]() { auto t = _stream_keeper.talk_capable(c.id); return t < 0 ? json(nullptr) : json(t == 1); }()},
                     // The tier in use now and why; null while not recording.
                     {"motion_tier", motion_tier},
                     // How far its frames reach us behind live; null while not recording.
@@ -1515,6 +1620,75 @@ r_http::r_server_response r_ws::_get_analytics(r_utils::r_socket_base&, const r_
 }
 
 
+// A camera's thumbnail strip for a span, all in one answer (r_storage/r_thumb_storage_file.h): for each picture its time
+// (8 bytes, ms since the epoch, big-endian), the length of what is known of it (2 bytes, big-endian) and that as JSON
+// ({"why":"coverage","w":320,"h":180,...}: thumbnail_about), the length of its image (4 bytes, big-endian) and its image
+// (a WebP; a JPEG from a file written before pictures were kept as WebP: its first bytes say which).
+// every_s thins it to at most one picture per that many seconds, for a wide span. An empty body when there are none.
+// X-Strip-From says where the camera's strip begins, so an empty answer for an older time is known to be "no strip
+// then". kind=events gives the camera's event pictures in the same form.
+r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    try
+    {
+        auto args = request.get_uri().get_get_args();
+
+        if(args.find("camera_id") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing camera_id."));
+
+        if(args.find("start_time") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing start_time."));
+        auto start_tp = request_time(args["start_time"], "start_time");
+
+        if(args.find("end_time") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing end_time."));
+        auto end_tp = request_time(args["end_time"], "end_time");
+
+        int64_t every_s = 0;
+        if(args.find("every_s") != args.end())
+        {
+            const auto& text = args["every_s"];
+            if(text.empty() || text.size() > 6 || text.find_first_not_of("0123456789") != string::npos)
+                R_STHROW(r_http_400_exception, ("every_s must be a whole number of seconds."));
+            every_s = stoll(text);
+        }
+
+        // kind=events reads the camera's event pictures (the frames its motion and object detection decoded) in place
+        // of its strip. Each picture says why it was kept either way.
+        bool event_pictures = false;
+        if(args.find("kind") != args.end())
+        {
+            if(args["kind"] == "events")
+                event_pictures = true;
+            else if(args["kind"] != "coverage")
+                R_STHROW(r_http_400_exception, ("kind must be coverage or events."));
+        }
+
+        auto strip = query_get_thumbnails(_top_dir, _devices, args["camera_id"], start_tp, end_tp, every_s * 1000, event_pictures);
+        const auto& pictures = strip.pictures;
+        auto body = r_storage::pack_thumbnails(pictures);
+
+        r_server_response response;
+        response.set_content_type("application/octet-stream");
+        response.add_additional_header("X-Thumbnail-Count", std::to_string(pictures.size()));
+        // Where this camera's strip begins (ms since the epoch), 0 for a camera with none: before it, an empty answer
+        // means no strip was kept then, and the picture is asked of the recording (/jpg) instead.
+        response.add_additional_header("X-Strip-From", std::to_string(strip.strip_from_ms));
+        // 1 when the span holds more pictures than one answer does (these are its oldest), else 0.
+        response.add_additional_header("X-Thumbnail-More", strip.more ? "1" : "0");
+        // None in the span is an empty body, not an error.
+        response.set_body(std::move(body));
+        return response;
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+
+    R_STHROW(r_http_500_exception, ("Failed to read thumbnails."));
+}
+
 static json _press_test_json(const r_press_test& t)
 {
     json sources = json::array();
@@ -1812,12 +1986,7 @@ r_http::r_server_response r_ws::_get_video(r_utils::r_socket_base&, const r_http
         if(args.find("stream") != args.end())
         {
             if(args["stream"] == "sub")
-            {
-                // Smaller streams are off for this computer until they're turned on in Settings: nothing is recorded.
-                if(!_stream_keeper.substreams_enabled())
-                    throw r_utils::r_not_found_exception("Smaller streams are off.");
                 substream = true;
-            }
             else if(args["stream"] != "main")
                 R_STHROW(r_http_400_exception, ("Unknown stream: %s", args["stream"].c_str()));
         }
@@ -3596,6 +3765,9 @@ r_http::r_server_response r_ws::_post_imaging(r_utils::r_socket_base&, const r_h
     if(maybe_camera.is_null())
         return failure(response_not_found, "unknown_camera", "No camera with that id.");
     auto camera = maybe_camera.value();
+    // Held for a different device at its address: its login is not sent there (r_disco/r_address_check.h).
+    if(!_devices.get_address_check(camera_id).is_null())
+        return failure(response_conflict, "address_held", "A different device answers at this camera's address, so its login is not sent there until you confirm it is your camera.");
     if(camera.ipv4.is_null() || camera.xaddrs.is_null())
         return failure(response_not_implemented, "no_onvif", "This camera wasn't found by ONVIF discovery, so its picture can't be set.");
 
@@ -3685,6 +3857,9 @@ r_http::r_server_response r_ws::_post_ptz(r_utils::r_socket_base&, const r_http:
     if(maybe_camera.is_null())
         return failure(response_not_found, "unknown_camera", "No camera with that id.");
     auto camera = maybe_camera.value();
+    // Held for a different device at its address: its login is not sent there (r_disco/r_address_check.h).
+    if(!_devices.get_address_check(camera_id).is_null())
+        return failure(response_conflict, "address_held", "A different device answers at this camera's address, so its login is not sent there until you confirm it is your camera.");
 
     // A camera added by its RTSP URL has no ONVIF address to send PTZ to.
     if(camera.ipv4.is_null() || camera.xaddrs.is_null())
@@ -3811,6 +3986,9 @@ r_http::r_server_response r_ws::_get_ptz_view_frame(r_utils::r_socket_base&, con
 
     if(_devices.get_camera_by_id(camera_id).is_null())
         R_STHROW(r_http_404_exception, ("No camera with that id."));
+    // Held for a different device at its address: no picture from it (and nothing is asked of it).
+    if(!_devices.get_address_check(camera_id).is_null())
+        R_STHROW(r_http_404_exception, ("That camera isn't recording."));
 
     auto result = _stream_keeper.ptz_view_frame(camera_id, long_edge, after);
     if(result.is_null())
@@ -3844,6 +4022,9 @@ r_http::r_server_response r_ws::_get_measure_camera(r_utils::r_socket_base&, con
         if(args.find("camera_id") == args.end())
             R_STHROW(r_http_400_exception, ("Missing camera_id."));
         _camera_or_404(_devices, args["camera_id"]);
+        // Held for a different device at its address: nothing is measured there (its login would be sent).
+        if(!_devices.get_address_check(args["camera_id"]).is_null())
+            R_STHROW(r_http_400_exception, ("A different device answers at this camera's address; confirm it is your camera first."));
 
         measure_job job;
         job.camera_id = args["camera_id"];
@@ -3881,11 +4062,34 @@ void r_ws::_measure_entry_point()
 {
     while(true)
     {
-        auto item = _measure_q.poll();
+        auto item = _measure_q.poll(milliseconds(500));
         if(item.is_null())
-            break;
+        {
+            if(!_measure_running)
+                break;
+            continue;
+        }
 
         auto job_id = item.value();
+
+        // One camera at a time: a job for a camera that is being measured goes back in the queue and waits its turn.
+        string camera_id;
+        bool busy = false;
+        {
+            lock_guard<mutex> lock(_measure_mutex);
+            auto job = _measure_jobs.find(job_id);
+            if(job != _measure_jobs.end())
+            {
+                camera_id = job->second.camera_id;
+                busy = !_measuring_cameras.claim(camera_id);
+            }
+        }
+        if(busy)
+        {
+            _measure_q.post(job_id);
+            this_thread::sleep_for(milliseconds(200));
+            continue;
+        }
 
         try
         {
@@ -3903,6 +4107,7 @@ void r_ws::_measure_entry_point()
             }
         }
 
+        _measuring_cameras.release(camera_id);
         lock_guard<mutex> lock(_measure_mutex);
         auto it = _measure_results.find(job_id);
         if(it != _measure_results.end())
@@ -4099,6 +4304,26 @@ r_http::r_server_response r_ws::_post_configure_camera(r_utils::r_socket_base&, 
         j["camera_id"] = camera_id;
         j["status"] = "assigned";
 
+        // use_substream: also set up the camera's smaller stream (as POST /camera_substream with sub_mode "on" does),
+        // behind this reply. Off unless asked. "substream" says it was started ("pending"), or why it wasn't.
+        // The camera is added by now: anything but true leaves it be, and a setup that couldn't be started is said
+        // here, not as this request's failure.
+        if(req.contains("use_substream") && req["use_substream"].is_boolean() && req["use_substream"].get<bool>())
+        {
+            try
+            {
+                substream_change change;
+                change.sub_mode.set_value("on");
+                auto plan = _substream_setups.request(camera_id, change);
+                j["substream"] = !plan.ok ? plan.code : (plan.set_up ? "pending" : "ok");
+            }
+            catch(const std::exception& ex)
+            {
+                R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+                j["substream"] = "failed";
+            }
+        }
+
         r_server_response response;
         response.set_content_type("text/json");
         response.set_body(j.dump());
@@ -4181,7 +4406,21 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
             press_source.set_value(req["press_source"].get<string>());
         }
 
-        query_update_camera_properties(_top_dir, _devices, camera_id, do_motion, do_prune, min_hours, motion_tier, kind, press_source);
+        // "main" or "sub": which stream it records from; left as it is when absent.
+        r_nullable<string> record_from;
+        if(req.contains("record_from"))
+        {
+            if(!req["record_from"].is_string())
+                R_STHROW(r_http_400_exception, ("record_from must be main or sub."));
+            record_from.set_value(req["record_from"].get<string>());
+            // The substream has to be usable now (query_update_camera_properties checks the camera).
+            auto maybe_camera = _devices.get_camera_by_id(camera_id);
+            if(!maybe_camera.is_null() && record_from.value() == "sub" && !r_disco::record_from_sub(maybe_camera.value()) &&
+               !substream_usable(maybe_camera.value()))
+                R_STHROW(r_http_400_exception, ("The camera's smaller stream isn't available, so it can't record from it."));
+        }
+
+        query_update_camera_properties(_top_dir, _devices, camera_id, do_motion, do_prune, min_hours, motion_tier, kind, press_source, record_from);
 
         // Restart the recording context so the new settings take effect live —
         // the poll loop only re-applies stream-config changes, not these.
@@ -4202,6 +4441,91 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
         R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
     }
     R_STHROW(r_http_500_exception, ("Failed to update camera properties."));
+}
+
+// A camera's smaller stream, from elsewhere than this computer's own window (the cloud plugin, for the app and the
+// portal): body {camera_id, sub_mode?: "on" | "off", record_from?: "main" | "sub", sub_analysis?: true | false}, at
+// least one of the three. sub_analysis (find motion in the smaller stream) is for a smaller stream that is on. Turning
+// it on, or choosing to record from it while it isn't working, sets it up (r_substream_setup.h) behind this reply:
+// the camera then reads sub_status "pending" here and in /cameras, and "ok" or "none: <reason>" once that is done.
+// Turning it off puts a camera that records from it back on its main stream. Nothing else about the camera changes.
+// The reply is {"ok": true, "state": {sub_mode, sub_status, sub_profile, record_from, record_from_effective,
+// sub_analysis, analysis_effective, analysis_reason}} or
+// {"ok": false, "code": "no_camera" | "busy" | "no_substream"}; a body that asks for nothing it can do is a 400.
+r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+
+    string camera_id;
+    substream_change change;
+    bool bad_analysis = false;
+    try
+    {
+        auto req = request_json(request.get_body_as_string());
+        if(req.contains("camera_id") && req["camera_id"].is_string())
+            camera_id = req["camera_id"].get<string>();
+        if(req.contains("sub_analysis"))
+        {
+            if(req["sub_analysis"].is_boolean())
+                change.sub_analysis.set_value(req["sub_analysis"].get<bool>());
+            else bad_analysis = true;
+        }
+        if(req.contains("sub_mode"))
+            change.sub_mode.set_value(req["sub_mode"].is_string() ? req["sub_mode"].get<string>() : string());
+        if(req.contains("record_from"))
+            change.record_from.set_value(req["record_from"].is_string() ? req["record_from"].get<string>() : string());
+    }
+    catch(const std::exception&)
+    {
+    }
+    if(camera_id.empty())
+        R_STHROW(r_http_400_exception, ("Missing camera_id."));
+    const char* const ASK = "Give sub_mode (on or off), record_from (main or sub), sub_analysis (true or false), or several; not off with sub or with sub_analysis true.";
+    if(bad_analysis)
+        R_STHROW(r_http_400_exception, ("%s", ASK));
+
+    json j;
+    try
+    {
+        auto plan = _substream_setups.request(camera_id, change);
+        if(!plan.ok && plan.code == "invalid")
+            R_STHROW(r_http_400_exception, ("%s", ASK));
+        j["ok"] = plan.ok;
+        if(!plan.ok)
+            j["code"] = plan.code;
+        else
+        {
+            auto camera = _devices.get_camera_by_id(camera_id);
+            if(!camera.is_null())
+            {
+                // As /cameras has it: a smaller stream that is away records from main meanwhile.
+                bool sub_away = false;
+                motion_source_view motion_view;
+                for(auto& status : _stream_keeper.fetch_stream_status())
+                {
+                    if(status.camera.id == camera_id)
+                    {
+                        sub_away = status.sub_away;
+                        motion_view = status.motion_view;
+                    }
+                }
+                // The change just made started its recording again, or left it as it was: either way it isn't
+                // "not_recording" on that account.
+                j["state"] = _substream_state_json(_substream_setups.view(camera.value()), sub_away, motion_view, true);
+            }
+        }
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+        j = json{{"ok", false}, {"code", "failed"}};
+    }
+
+    r_server_response response;
+    response.set_content_type("text/json");
+    response.set_body(j.dump());
+    return response;
 }
 
 r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
@@ -4279,6 +4603,55 @@ r_http::r_server_response r_ws::_answer_camera_move(const r_http::r_server_reque
             j["code"] = "no_move";
         else if(answer == r_disco::move_answer::moved_again)
             j["code"] = "moved_again";
+    }
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+        j = {{"ok", false}, {"code", "failed"}};
+    }
+
+    r_server_response response;
+    response.set_content_type("text/json");
+    response.set_body(j.dump());
+    return response;
+}
+
+// A person's answer to a camera held because a different device answers at its address (r_disco/r_address_check.h):
+// that it is theirs. Body {camera_id, since_ms}, since_ms being the one the hold was shown with. The reply is
+// {"ok": true} or {"ok": false, "code": "no_hold" | "changed" | "failed"}.
+r_http::r_server_response r_ws::_post_camera_address_confirm(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+
+    string camera_id;
+    int64_t since_ms = 0;
+    bool have_since = false;
+    try
+    {
+        auto req = request_json(request.get_body_as_string());
+        if(req.contains("camera_id") && req["camera_id"].is_string())
+            camera_id = req["camera_id"].get<string>();
+        if(req.contains("since_ms") && req["since_ms"].is_number_integer())
+        {
+            since_ms = req["since_ms"].get<int64_t>();
+            have_since = true;
+        }
+    }
+    catch(const std::exception&)
+    {
+    }
+    if(camera_id.empty() || !have_since)
+        R_STHROW(r_http_400_exception, ("Missing camera_id or since_ms."));
+
+    json j;
+    try
+    {
+        auto answer = _agent.confirm_address_check(camera_id, since_ms);
+        j["ok"] = answer == r_disco::address_answer::ok;
+        if(answer == r_disco::address_answer::no_hold)
+            j["code"] = "no_hold";
+        else if(answer == r_disco::address_answer::changed)
+            j["code"] = "changed";
     }
     catch(const std::exception& ex)
     {
@@ -4417,12 +4790,17 @@ r_http::r_server_response r_ws::_get_storage_info(r_utils::r_socket_base&, const
         int64_t nb = camera.n_record_file_blocks.is_null() ? 0 : camera.n_record_file_blocks.value();
         int64_t bs = camera.record_file_block_size.is_null() ? 0 : camera.record_file_block_size.value();
 
+        // What the camera takes of the disk: its recording file and its picture files (its thumbnail strip and its event
+        // pictures), one size (as the dialogs show).
+        const string record_path = camera.record_file_path.is_null() ? string() : storage_path(_top_dir, camera.record_file_path.value());
+        const int64_t strip_bytes = record_path.empty() ? 0 : (int64_t)r_storage::camera_pictures_bytes_on_disk(record_path);
+
         json j;
         j["camera_id"] = camera.id;
-        j["record_file_path"] = camera.record_file_path.is_null() ? string() : storage_path(_top_dir, camera.record_file_path.value());
+        j["record_file_path"] = record_path;
         j["byte_rate"] = bps;
-        j["file_size"] = nb * bs;
-        j["file_size_text"] = human_readable_file_size((double)(nb * bs));
+        j["file_size"] = nb * bs + strip_bytes;
+        j["file_size_text"] = human_readable_file_size((double)(nb * bs + strip_bytes));
         // The days the file holds at the current bitrate (as the desktop shows).
         j["retention_days"] = (bps > 0 && nb > 0 && bs > 0) ? ((double)(nb * bs) / (double)bps / 86400.0) : 0.0;
 
@@ -4433,8 +4811,11 @@ r_http::r_server_response r_ws::_get_storage_info(r_utils::r_socket_base&, const
             if(bps > 0 && days > 0.0)
             {
                 auto sz = required_file_size_for_retention_hours((int64_t)(days * 24.0), bps);
-                j["new_file_size"] = sz.first * sz.second;
-                j["new_file_size_text"] = human_readable_file_size((double)(sz.first * sz.second));
+                // With the picture files that are made again for the same days.
+                const bool motion = !camera.do_motion_detection.is_null() && camera.do_motion_detection.value();
+                const int64_t new_size = sz.first * sz.second + (int64_t)r_storage::camera_pictures_bytes_for_days(days, motion);
+                j["new_file_size"] = new_size;
+                j["new_file_size_text"] = human_readable_file_size((double)new_size);
             }
         }
 
@@ -4462,7 +4843,8 @@ r_http::r_server_response r_ws::_get_storage_summary(r_utils::r_socket_base&, co
             int64_t nb = camera.n_record_file_blocks.is_null() ? 0 : camera.n_record_file_blocks.value();
             int64_t bs = camera.record_file_block_size.is_null() ? 0 : camera.record_file_block_size.value();
             auto path = storage_path(_top_dir, camera.record_file_path.value());
-            cams.push_back({std::filesystem::u8path(path).parent_path().u8string(), nb * bs, _camera_byte_rate(_stream_keeper, camera.id)});
+            cams.push_back({std::filesystem::u8path(path).parent_path().u8string(), nb * bs, _camera_byte_rate(_stream_keeper, camera.id),
+                            (int64_t)r_storage::camera_pictures_bytes_on_disk(path)});
         }
         auto summary = summarize_storage(cams);
 
@@ -4581,8 +4963,8 @@ r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket
         auto top_dir = _top_dir;
         auto& stream_keeper = _stream_keeper;
         auto& devices = _devices;
-        bool started = _start_storage_op("retention", camera, [top_dir, &stream_keeper, &devices, camera, sz](r_storage_op& op){
-            storage_change_retention(top_dir, stream_keeper, devices, camera, sz.first, sz.second, op);
+        bool started = _start_storage_op("retention", camera, [top_dir, &stream_keeper, &devices, camera, sz, days](r_storage_op& op){
+            storage_change_retention(top_dir, stream_keeper, devices, camera, sz.first, sz.second, days, op);
         });
         if(!started)
             return _json_error(response_bad_request, "Another storage operation is still running.");
@@ -4672,6 +5054,21 @@ static string _qr_svg(const string& text)
                                   span, span, span, span, path.c_str());
 }
 
+// A qr line carries its code drawn as "qr_svg"; so does one in a list row's detail, however deep the lists go.
+static void _add_qr_svg(json& line)
+{
+    if(!line.is_object())
+        return;
+    if(line.contains("qr") && line["qr"].is_string())
+        line["qr_svg"] = _qr_svg(line["qr"].get<string>());
+    if(!line.contains("list") || !line["list"].is_object() || !line["list"].contains("rows") || !line["list"]["rows"].is_array())
+        return;
+    for(auto& row : line["list"]["rows"])
+        if(row.is_object() && row.contains("detail") && row["detail"].is_array())
+            for(auto& d : row["detail"])
+                _add_qr_svg(d);
+}
+
 // The system plugins, as the desktop's Plugins section shows them:
 //   {"plugins": [{"name", "display_name", "version", "enabled",
 //                 "status": {"label", "tone"} or null, "lines": [...]}]}
@@ -4692,6 +5089,8 @@ r_http::r_server_response r_ws::_get_system_plugins(r_utils::r_socket_base&, con
             p["display_name"] = "";
             p["version"] = _stream_keeper.get_system_plugin_version(name);
             p["enabled"] = _stream_keeper.is_system_plugin_enabled(name);
+            // Whether it declares settings (GET /system_plugin_setup has them): the page offers its Settings.
+            p["has_setup"] = !_stream_keeper.get_system_plugin_setup(name).empty();
             p["status"] = nullptr;
             p["lines"] = json::array();
 
@@ -4719,8 +5118,7 @@ r_http::r_server_response r_ws::_get_system_plugins(r_utils::r_socket_base&, con
                     {
                         if(!line.is_object())
                             continue;
-                        if(line.contains("qr") && line["qr"].is_string())
-                            line["qr_svg"] = _qr_svg(line["qr"].get<string>());
+                        _add_qr_svg(line);
                         p["lines"].push_back(line);
                     }
                 }
@@ -4764,6 +5162,60 @@ r_http::r_server_response r_ws::_post_system_plugin_enabled(r_utils::r_socket_ba
     R_STHROW(r_http_500_exception, ("Failed to set the plugin's enabled state."));
 }
 
+// A plugin's setup and state, for its settings screen (r_plugin_setup_request.h).
+r_http::r_server_response r_ws::_get_system_plugin_setup(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    try
+    {
+        plugin_setup_host host;
+        host.setup = [&](const string& name) { return _stream_keeper.get_system_plugin_setup(name); };
+        return get_system_plugin_setup(request, _auth, host);
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+    R_STHROW(r_http_500_exception, ("Failed to read the plugin's setup."));
+}
+
+// A change to a plugin's setup from this recorder's web UI: one of its own screens (r_plugin_setup_request.h).
+r_http::r_server_response r_ws::_post_system_plugin_setup(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    try
+    {
+        plugin_setup_host host;
+        host.change = [&](const string& name, const string& change) { return _stream_keeper.change_system_plugin_setup(name, change); };
+        return post_system_plugin_setup(request, _auth, host);
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+    R_STHROW(r_http_500_exception, ("Failed to change the plugin's setup."));
+}
+
+// A plugin's action, as pressing its button or radio row in the desktop's panel does (r_plugin_action_request.h).
+r_http::r_server_response r_ws::_post_system_plugin_action(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    try
+    {
+        plugin_action_host host;
+        host.loaded = [&] { return _stream_keeper.get_loaded_system_plugins(); };
+        host.status_message = [&](const string& name) { return _stream_keeper.get_system_plugin_status_message(name); };
+        // Not run here: system_plugin_action is called on the UI thread only, which picks this up.
+        host.run = [&](const string& name, const string& action) { return _stream_keeper.queue_system_plugin_action(name, action); };
+        return post_system_plugin_action(request, _auth, host);
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+    R_STHROW(r_http_500_exception, ("Failed to run the plugin's action."));
+}
+
 // {"state": "not_installed"|"installing"|"installed"|"needs_update"|"failed_check",
 //  "detail", "can_install", "terms_accepted", "terms_url", "terms_version",
 //  "error_kind" ("" or plugin_install_name(), or "load_failed"), "error_detail",
@@ -4771,7 +5223,175 @@ r_http::r_server_response r_ws::_post_system_plugin_enabled(r_utils::r_socket_ba
 //  "download_url": the release page, for builds that can't install it themselves,
 //  "update_check": "not_checked"|"checking"|"available"|"unavailable", for a plugin
 //  that needs updating: "available" means the UI asks the user, and POST updates it,
-//  "update_version": the release the update comes from, "update_detail": why there's none}
+//  "update_version": the release the update comes from, "update_detail": why there's none,
+//  "auto_updating": revere may still update it by itself, or is doing so now: the UI doesn't ask yet}
+// The Plugins page, as both UIs read it. A plugin entry's own settings and status are not here: they stay in
+// /system_plugins and the plugin's own actions.
+static json _plugin_store_json(r_stream_keeper& keeper)
+{
+    auto s = keeper.plugin_store().status();
+    json entries = json::array();
+    for(const auto& e : s.entries)
+    {
+        auto stem = filesystem::u8path(e.entry.file).stem().u8string();
+        string name(stem.begin(), stem.end());
+        json j = {
+            {"id", e.entry.id},
+            {"type", e.entry.type == r_catalog_entry_type::link ? "link" : "plugin"},
+            {"name", e.entry.name},
+            {"description", e.entry.description},
+            {"source", e.entry.source == r_catalog_source::closed ? "closed" : "open"},
+            {"beta", e.entry.beta},
+            {"terms_url", e.entry.terms_url},
+            {"terms_version", e.entry.terms_version},
+            {"needs_terms", e.needs_terms},
+            {"url", e.entry.url},
+            {"plugin_name", name},
+            {"state", e.entry.type == r_catalog_entry_type::link ? "link" : plugin_state_name(e.state)},
+            {"state_detail", e.state_detail},
+            {"installed_version", e.installed_version},
+            {"installing", e.installing},
+            {"error_kind", e.error_kind},
+            {"error_text", e.error_kind.empty() ? string() : store_error_text(e.error_kind)},
+            {"error_detail", e.error_detail},
+            {"can_install", e.can_install},
+            {"can_update", e.can_update},
+            {"can_remove", e.can_remove},
+            {"can_undo", e.can_undo},
+            {"update_blocked", e.update_blocked},
+            {"removes_settings", !e.entry.data.empty()}
+        };
+        entries.push_back(j);
+    }
+    auto not_running = keeper.plugin_store().not_running();
+    return json{
+        {"load", store_load_name(s.load)},
+        {"unavailable_kind", s.unavailable_kind},
+        {"unavailable_text", s.load == r_store_load::unavailable ? store_unavailable_text(s.unavailable_kind) : string()},
+        {"unavailable_detail", s.unavailable_detail},
+        {"release_version", s.release_version},
+        {"dev_warning", s.dev_warning},
+        {"can_install_build", s.can_install_build},
+        {"restart_needed", s.restart_needed},
+        {"can_restart", keeper.can_restart()},
+        {"auto_updated", s.auto_updated},
+        {"not_running", not_running},
+        {"entries", entries}
+    };
+}
+
+// The local token is a system plugin's: a plugin must not be able to install or remove plugins, so the routes that change
+// what runs refuse it, and a POST never reads the session cookie (r_web_password::request_token), so a page on another
+// site can't post here either. Only a signed-in person's Bearer token gets through.
+static bool _from_a_person(r_ws_auth& auth, const r_nullable<string>& token)
+{
+    return !token.is_null() && !auth.is_local_token(token.value());
+}
+
+r_http::r_server_response r_ws::_get_plugin_store(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    return _json_reply(_plugin_store_json(_stream_keeper));
+}
+
+r_http::r_server_response r_ws::_post_plugin_store_open(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    // The page was opened (or Try again): the only thing that fetches the catalog.
+    _stream_keeper.plugin_store().open();
+    return _json_reply(_plugin_store_json(_stream_keeper), response_accepted);
+}
+
+// {"id": "...", "accept_terms_version": 2} for an install; {"id": "..."} for the rest.
+static bool _store_request(const r_http::r_server_request& request, string& id, uint32_t& terms)
+{
+    auto body = request.get_body_as_string();
+    auto req = body.empty() ? json::object() : json::parse(body, nullptr, false);
+    if(!req.is_object() || !req.contains("id") || !req["id"].is_string())
+        return false;
+    if(req.contains("accept_terms_version") && !req["accept_terms_version"].is_number_unsigned())
+        return false;
+    id = req["id"].get<string>();
+    terms = req.contains("accept_terms_version") ? (uint32_t)req["accept_terms_version"].get<uint64_t>() : 0;
+    return true;
+}
+
+r_http::r_server_response r_ws::_post_plugin_store_install(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!_from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person installs plugins.");
+    string id, why;
+    uint32_t terms = 0;
+    if(!_store_request(request, id, terms))
+        return _json_error(response_bad_request, "Expected {\"id\": \"...\", \"accept_terms_version\": 2}.");
+    auto status = _stream_keeper.plugin_store().status();
+    bool known = false;
+    for(const auto& e : status.entries)
+        known = known || e.entry.id == id;
+    if(!known)
+        return _json_error(response_not_found, "No plugin '" + id + "' is offered.");
+    if(!_stream_keeper.plugin_store().install(id, terms, why))
+        return _json_error(response_bad_request, why);
+    return _json_reply(_plugin_store_json(_stream_keeper), response_accepted);
+}
+
+r_http::r_server_response r_ws::_post_plugin_store_remove(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!_from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person removes plugins.");
+    string id, why;
+    uint32_t terms = 0;
+    if(!_store_request(request, id, terms))
+        return _json_error(response_bad_request, "Expected {\"id\": \"...\"}.");
+    auto status = _stream_keeper.plugin_store().status();
+    bool known = false;
+    for(const auto& e : status.entries)
+        known = known || e.entry.id == id;
+    if(!known)
+        return _json_error(response_not_found, "No plugin '" + id + "' is offered.");
+    if(!_stream_keeper.plugin_store().remove(id, why))
+        return _json_error(response_bad_request, why);
+    return _json_reply(_plugin_store_json(_stream_keeper));
+}
+
+r_http::r_server_response r_ws::_post_plugin_store_undo(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!_from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person changes plugins.");
+    string id, why;
+    uint32_t terms = 0;
+    if(!_store_request(request, id, terms))
+        return _json_error(response_bad_request, "Expected {\"id\": \"...\"}.");
+    auto status = _stream_keeper.plugin_store().status();
+    bool known = false;
+    for(const auto& e : status.entries)
+        known = known || e.entry.id == id;
+    if(!known)
+        return _json_error(response_not_found, "No plugin '" + id + "' is offered.");
+    if(!_stream_keeper.plugin_store().undo_remove(id, why))
+        return _json_error(response_bad_request, why);
+    return _json_reply(_plugin_store_json(_stream_keeper));
+}
+
+// "Restart now" on a pending removal: asks the program's main loop to restart revere (the desktop app, as for an
+// uninstall; headless under systemd, which starts it again).
+r_http::r_server_response r_ws::_post_plugin_store_restart(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!_from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person restarts Revere.");
+    if(!_stream_keeper.can_restart())
+        return _json_error(response_bad_request, "This Revere can't restart itself: restart it from its service.");
+    if(!_stream_keeper.plugin_store().status().restart_needed)
+        return _json_error(response_bad_request, "Nothing is waiting for a restart.");
+    R_LOG_INFO("Plugins: a restart was asked for from the web UI");
+    _stream_keeper.request_restart();
+    return _json_reply(json{{"restarting", true}}, response_accepted);
+}
+
 static json _cloud_install_json(const r_cloud_install_status& s)
 {
     auto version = revere_version();
@@ -4788,6 +5408,7 @@ static json _cloud_install_json(const r_cloud_install_status& s)
         {"update_check", cloud_update_check_name(s.update_check)},
         {"update_version", s.update_version},
         {"update_detail", s.update_detail},
+        {"auto_updating", s.auto_updating},
         {"download_url", is_release_version(version) ? "https://github.com/dicroce/revere/releases/tag/v" + version
                                                      : string("https://github.com/dicroce/revere/releases/latest")}
     };
@@ -4851,6 +5472,51 @@ r_http::r_server_response r_ws::_get_camera_move_policy(r_utils::r_socket_base&,
 {
     _require_auth(request);
     return _json_reply(_camera_move_policy_reply(_agent.follow_unverified_moves()));
+}
+
+// Whether each camera's audio is recorded (r_audio_policy.h): {"default_audio": bool, "cameras": {"<id>": bool}}. Set
+// by the cloud plugin from the organization's, the site's and each camera's settings, as a whole each time, and kept
+// in config/audio.json for when the cloud is out of reach. A camera whose audio turns off or on starts its stream
+// again, so its next segment follows. Anyone signed in may read it. Once the cloud plugin (the local token) has set
+// it, the computer is cloud-managed and a person signed in can't change it (audio_policy_set_allowed): an
+// organization may turn audio off for legal reasons. The plugin also reads it back and sets it again if it ever
+// differs from the cloud's. With no cloud, a person signed in sets it.
+r_http::r_server_response r_ws::_get_audio_policy(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    return _json_reply(json::parse(audio_policy_json(_stream_keeper.audio_policy())));
+}
+
+r_http::r_server_response r_ws::_post_audio_policy(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    auto token = _request_token(request);
+    bool local = !token.is_null() && _auth.is_local_token(token.value());
+    if(!audio_policy_set_allowed(_stream_keeper.audio_policy(), local))
+    {
+        R_LOG_WARNING("Audio: refused a change to the audio policy from a signed-in session; Revere Cloud manages it");
+        return _json_error(response_forbidden, "Audio is set by Revere Cloud, in the organization's settings.");
+    }
+    auto policy = parse_audio_policy(request.get_body_as_string());
+    if(policy.is_null())
+        return _json_error(response_bad_request, "Expected {\"default_audio\": true|false, \"cameras\": {\"<camera id>\": true|false}}.");
+    auto kept = audio_policy_as_set(policy.value(), local);
+    _stream_keeper.set_audio_policy(kept);
+    return _json_reply(json::parse(audio_policy_json(kept)));
+}
+
+// The cloud plugin, signing out or unpaired, lets go of the audio policy: the same values, which a person signed in
+// may change again. Only the local token; anyone else gets 403.
+r_http::r_server_response r_ws::_post_audio_policy_release(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    auto token = _request_token(request);
+    if(token.is_null() || !_auth.is_local_token(token.value()))
+        return _json_error(response_forbidden, "Only Revere Cloud can release its audio policy.");
+    if(_stream_keeper.audio_policy().cloud_managed)
+        R_LOG_INFO("Audio: Revere Cloud released the audio policy; this computer manages it again");
+    _stream_keeper.release_audio_policy();
+    return _json_reply(json::parse(audio_policy_json(_stream_keeper.audio_policy())));
 }
 
 // {"replies_blocked": bool, "warning": "..."}: whether discovery's replies look blocked (r_discovery_health), and what

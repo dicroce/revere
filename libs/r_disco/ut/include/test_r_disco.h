@@ -7,6 +7,11 @@ public:
     RTF_FIXTURE(test_r_disco);
       TEST(test_r_disco::test_r_disco_r_agent_basics);
       TEST(test_r_disco::test_camera_move_from);
+      TEST(test_r_disco::test_mac_differs);
+      TEST(test_r_disco::test_a_hold_is_kept_across_a_restart);
+      TEST(test_r_disco::test_a_different_device_at_a_cameras_address_holds_it);
+      TEST(test_r_disco::test_the_keeper_stops_or_never_starts_a_held_camera);
+      TEST(test_r_disco::test_confirming_a_held_address_learns_the_mac_and_releases_it);
       TEST(test_r_disco::test_decide_camera_move);
       TEST(test_r_disco::test_hold_reason_for);
       TEST(test_r_disco::test_agent_reports_why_a_move_is_held);
@@ -26,8 +31,11 @@ public:
       TEST(test_r_disco::test_db_upgrade_repairs_a_missing_column);
       TEST(test_r_disco::test_db_upgrade_keeps_a_newer_version);
       TEST(test_r_disco::test_db_upgrade_twice);
+      TEST(test_r_disco::test_db_upgrade_keeps_substreams_unused_where_the_switch_was_off);
+      TEST(test_r_disco::test_db_upgrade_keeps_substreams_where_the_switch_was_on);
       TEST(test_r_disco::test_db_upgrade_from_version_7);
       TEST(test_r_disco::test_startup_logs_the_database);
+      TEST(test_r_disco::test_database_is_held_open);
       TEST(test_r_disco::test_failed_writes_are_logged);
       TEST(test_r_disco::test_quote_in_a_discovered_name);
       TEST(test_r_disco::test_sql_in_a_discovered_name);
@@ -36,9 +44,11 @@ public:
       TEST(test_r_disco::test_substream_saved_and_loaded);
       TEST(test_r_disco::test_camera_kind);
       TEST(test_r_disco::test_camera_kind_saved_and_loaded);
+      TEST(test_r_disco::test_talk_capability_saved_and_loaded);
       TEST(test_r_disco::test_db_upgrade_existing_camera_has_no_kind);
       TEST(test_r_disco::test_press_source_saved_and_loaded);
       TEST(test_r_disco::test_db_upgrade_adds_press_source);
+      TEST(test_r_disco::test_db_upgrade_from_13_adds_record_from);
       TEST(test_r_disco::test_db_upgrade_existing_camera_has_no_substream);
     RTF_FIXTURE_END();
 
@@ -49,6 +59,11 @@ public:
 
     void test_r_disco_r_agent_basics();
     void test_camera_move_from();
+    void test_mac_differs();
+    void test_a_hold_is_kept_across_a_restart();
+    void test_a_different_device_at_a_cameras_address_holds_it();
+    void test_the_keeper_stops_or_never_starts_a_held_camera();
+    void test_confirming_a_held_address_learns_the_mac_and_releases_it();
     void test_decide_camera_move();
     void test_hold_reason_for();
     void test_agent_reports_why_a_move_is_held();
@@ -68,8 +83,11 @@ public:
     void test_db_upgrade_repairs_a_missing_column();
     void test_db_upgrade_keeps_a_newer_version();
     void test_db_upgrade_twice();
+    void test_db_upgrade_keeps_substreams_unused_where_the_switch_was_off();
+    void test_db_upgrade_keeps_substreams_where_the_switch_was_on();
     void test_db_upgrade_from_version_7();
     void test_startup_logs_the_database();
+    void test_database_is_held_open();
     void test_failed_writes_are_logged();
     void test_quote_in_a_discovered_name();
     void test_sql_in_a_discovered_name();
@@ -78,8 +96,10 @@ public:
     void test_substream_saved_and_loaded();
     void test_camera_kind();
     void test_camera_kind_saved_and_loaded();
+    void test_talk_capability_saved_and_loaded();
     void test_db_upgrade_existing_camera_has_no_kind();
     void test_press_source_saved_and_loaded();
     void test_db_upgrade_adds_press_source();
+    void test_db_upgrade_from_13_adds_record_from();
     void test_db_upgrade_existing_camera_has_no_substream();
 };

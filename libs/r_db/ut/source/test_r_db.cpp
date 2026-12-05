@@ -96,13 +96,13 @@ void test_r_db::test_db_insert()
 {
     r_sqlite_conn conn("test.db", true);
     conn.exec("CREATE TABLE worker_bees(sesa_id TEXT, name TEST, id INTEGER PRIMARY KEY AUTOINCREMENT);");
-    conn.exec("INSERT INTO worker_bees(sesa_id, name) VALUES('120129', 'Tony Di Croce');");
+    conn.exec("INSERT INTO worker_bees(sesa_id, name) VALUES('120129', 'Pat Example');");
     auto pk = conn.last_insert_id();
     RTF_ASSERT(pk == "1");
     auto results = conn.exec("SELECT * FROM worker_bees;");
     RTF_ASSERT(results.size() == 1);
     RTF_ASSERT(results[0]["sesa_id"] == "120129");
-    RTF_ASSERT(results[0]["name"] == "Tony Di Croce");
+    RTF_ASSERT(results[0]["name"] == "Pat Example");
     RTF_ASSERT(results[0]["id"] == "1");
 }
 
@@ -177,7 +177,7 @@ void test_r_db::test_db_embedded()
     // Our host file is 16mb, and we're going to create an 8mb database starting 4mb into the file.
     r_sqlite_conn conn("embedded.db:4194304:8388608", true, true);
     conn.exec("CREATE TABLE worker_bees(sesa_id TEXT, name TEST, id INTEGER PRIMARY KEY AUTOINCREMENT);");
-    conn.exec("INSERT INTO worker_bees(sesa_id, name) VALUES('120129', 'Tony Di Croce');");
+    conn.exec("INSERT INTO worker_bees(sesa_id, name) VALUES('120129', 'Pat Example');");
     auto pk = conn.last_insert_id();
     RTF_ASSERT(pk == "1");
     auto results = conn.exec("SELECT * FROM worker_bees;");

@@ -58,7 +58,9 @@ struct r_lag_snapshot
 //  - lagging(): lag over LAG_MS for LAG_SUSTAIN_MS. Logged and counted.
 //  - wants_reconnect(): lag over RECONNECT_LAG_MS for RECONNECT_SUSTAIN_MS
 //    and not falling (within DRAIN_MARGIN_MS of its peak since it went over),
-//    or over LAG_MS for STUCK_MS (behind, and not caught up). Reconnecting
+//    or over RECONNECT_LAG_MS for STUCK_MS (a dip of up to DRAIN_MARGIN_MS
+//    under it doesn't start that over) while camera time isn't running
+//    over DRAINING_RATE (a camera that is catching up is left to). Reconnecting
 //    drops the backlog and returns to live, but the dropped frames are never
 //    recorded and it costs seconds (RTSP setup, then waiting for a key
 //    frame), so a backlog that is draining by itself (after a Wi-Fi stall or
@@ -74,7 +76,7 @@ public:
         LAG_SUSTAIN_MS = 2000,
         RECONNECT_LAG_MS = 2000,
         RECONNECT_SUSTAIN_MS = 1000,
-        STUCK_MS = 10000,
+        STUCK_MS = 30000,
         DRAIN_MARGIN_MS = 200,
         CAUGHT_UP_MS = 250,
         JUMP_MS = 250,
@@ -104,6 +106,13 @@ public:
     R_API int64_t behind_for_ms(int64_t arrival_ms) const;
     bool lagging() const { return _lagging; }
     R_API bool wants_reconnect() const;
+    // Camera time over this is a backlog draining.
+    static constexpr double DRAINING_RATE = 1.1;
+
+    // Takes the last frame's lateness as the stream's live baseline and ends
+    // the episode: for lag that reconnecting doesn't remove.
+    R_API void reanchor();
+
     // Camera time per arrival time over the last RATE_WINDOW_MS: ~1.0 live,
     // under 1.0 falling behind, over 1.0 catching up. 1.0 with too little data.
     R_API double rate() const;
@@ -124,6 +133,7 @@ private:
     int64_t _over_since {-1};      // arrival when lag went over LAG_MS
     int64_t _reconnect_since {-1}; // arrival when lag went over RECONNECT_LAG_MS
     int64_t _reconnect_peak {0};   // peak lag since then
+    int64_t _stuck_since {-1};     // the same for STUCK_MS, kept through short dips
     int64_t _last_episode_ms {0};
     bool _lagging {false};
     int _episodes {0};
@@ -131,12 +141,29 @@ private:
     std::deque<std::pair<int64_t, int64_t>> _samples; // (arrival, camera), one per RATE_SAMPLE_MS
 };
 
+// What to do about a camera that wants a lag reconnect.
+enum r_lag_action
+{
+    lag_wait,      // nothing yet: held off, draining, or too soon to tell
+    lag_reconnect, // reconnect it (recorded as one)
+    lag_accept     // reconnecting didn't help: keep the stream and re-anchor
+};
+
 // Per camera, kept across reconnects: whether a lag reconnect may happen now,
 // and whether the camera is flagged as more than its network can carry. The
 // first lag reconnect is immediate; each one within RESET_MS of the last
 // doubles the wait before the next (FIRST_HOLD_MS, then 2×, 4×, … up to
 // MAX_HOLD_MS). While held off, the camera keeps lagging and keeps being
-// logged. FLAG_RECONNECTS lag reconnects within FLAG_WINDOW_MS flag it:
+// logged.
+//
+// A camera that is behind again within REPEAT_MS of a lag reconnect is watched
+// for SETTLE_MS first. If the lag is then steady (camera time between
+// STEADY_RATE and r_lag_watchdog::DRAINING_RATE), the last reconnect didn't
+// remove it and another wouldn't: it may be the camera's timestamps having
+// slipped. The lag is accepted (re-anchored) and the stream kept. A backlog
+// still growing is reconnected; one draining is left alone.
+//
+// FLAG_RECONNECTS lag reconnects within FLAG_WINDOW_MS flag it:
 // "network can't keep up with this stream: use the sub-stream or a wired
 // link". The flag clears once FLAG_WINDOW_MS passes without one. Thread-safe.
 class r_lag_reconnects
@@ -148,8 +175,14 @@ public:
         MAX_HOLD_MS = 10 * 60 * 1000,
         RESET_MS = 30 * 60 * 1000,
         FLAG_RECONNECTS = 2,
-        FLAG_WINDOW_MS = 60 * 60 * 1000
+        FLAG_WINDOW_MS = 60 * 60 * 1000,
+        REPEAT_MS = 10 * 60 * 1000,
+        // Long enough for a stall to leave r_lag_watchdog's rate window.
+        SETTLE_MS = r_lag_watchdog::RATE_WINDOW_MS + 3000
     };
+    static constexpr double STEADY_RATE = 0.95;
+
+    R_API r_lag_action decide(const std::string& camera_id, const r_lag_snapshot& lag, int64_t now_ms);
 
     // True, and recorded as a reconnect at now_ms, if the camera may reconnect
     // now; false while it's held off.
@@ -171,7 +204,8 @@ private:
     std::map<std::string, state> _cameras;
 };
 
-R_API extern const char* const LAG_FLAG_MESSAGE;
+// In the header, not exported: R_API never imports, so another module (the tests) can't link to exported data on Windows.
+inline const char* const LAG_FLAG_MESSAGE = "network can't keep up with this stream: use the sub-stream or a wired link";
 
 // Which of a camera's queued key frames the motion engine should look at. A
 // person at the door must be seen as soon as their frame arrives, so when the

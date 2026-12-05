@@ -118,6 +118,16 @@ r_plugin_manifest r_vss::parse_plugin_manifest(const string& json)
     if(api != j.end() && (!api->is_string() || !parse_plugin_api(api->get<string>(), m.plugin_api)))
         R_STHROW(r_invalid_argument_exception, ("Plugin manifest's plugin_api isn't a plugin interface version, \"<major>.<minor>\"."));
 
+    auto setup_api = j.find("setup_api");
+    auto setup = j.find("setup");
+    if(setup_api != j.end() || setup != j.end())
+    {
+        if(setup_api == j.end() || !setup_api->is_string() || setup == j.end())
+            R_STHROW(r_invalid_argument_exception, ("Plugin manifest has a setup without a setup_api string, or the other way round."));
+        m.setup = parse_plugin_setup(setup_api->get<string>(), setup->dump());
+        m.has_setup = true;
+    }
+
     if(m.file.empty() || m.file.find_first_of("/\\:") != string::npos || m.file == "." || m.file == "..")
         R_STHROW(r_invalid_argument_exception, ("Plugin manifest's file \"%s\" isn't a plain file name.", m.file.c_str()));
     if(!_is_lower_hex_sha256(m.sha256))
@@ -174,7 +184,7 @@ const vector<string>& r_vss::trusted_plugin_keys()
 {
     // The release signing key's public half (P-256). Its private half is the
     // REVERE_PLUGIN_SIGNING_KEY secret in dicroce/revere's release environment, and
-    // Scott's encrypted offline copy. Generated 2026-11-12.
+    // an encrypted offline copy. Generated 2026-11-12.
     static const vector<string> keys = {
         "-----BEGIN PUBLIC KEY-----\n"
         "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyoJaveiI9dV8iMd1BCuTJ5waLQlE\n"
@@ -362,6 +372,40 @@ r_plugin_check_result r_vss::check_plugin_api(const string& plugin_path, uint32_
     if(api == j.end() || !api->is_string() || !parse_plugin_api(api->get<string>(), plugin_api))
         return _result(r_plugin_check::ok);
     return check_plugin_api_version(plugin_api, host_api);
+}
+
+bool r_vss::read_plugin_setup(const string& plugin_path, shared_ptr<const r_plugin_setup>& setup, string& why)
+{
+    setup.reset();
+    auto manifest_path = plugin_manifest_path(plugin_path);
+    error_code ec;
+    if(!fs::exists(fs::u8path(manifest_path), ec))
+        return true;
+    string json, read_why;
+    if(!_read_small(manifest_path, MAX_MANIFEST_BYTES, json, read_why))
+        return true;
+    nlohmann::json j = nlohmann::json::parse(json, nullptr, false);
+    if(!j.is_object())
+        return true;
+    auto setup_api = j.find("setup_api");
+    auto setup_json = j.find("setup");
+    if(setup_api == j.end() && setup_json == j.end())
+        return true;
+    if(setup_api == j.end() || !setup_api->is_string() || setup_json == j.end())
+    {
+        why = "its manifest has a setup without a setup_api string, or the other way round";
+        return false;
+    }
+    try
+    {
+        setup = make_shared<const r_plugin_setup>(parse_plugin_setup(setup_api->get<string>(), setup_json->dump()));
+    }
+    catch(const exception& e)
+    {
+        why = string("its setup is malformed: ") + e.what();
+        return false;
+    }
+    return true;
 }
 
 string r_vss::plugin_load_error_text(const string& error)

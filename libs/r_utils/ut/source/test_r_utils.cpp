@@ -5,6 +5,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/resource.h>
 #endif
 #include "r_utils/r_nullable.h"
 #include <type_traits>
@@ -16,6 +18,7 @@
 #include "r_utils/r_exception.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_file_lock.h"
+#include "r_utils/r_malloc_tuning.h"
 #include "r_utils/r_instance_lock.h"
 #include "r_utils/r_app_instance.h"
 #include "r_utils/r_direct_file.h"
@@ -30,6 +33,11 @@
 #include "r_utils/r_server_threaded.h"
 #include "r_utils/r_ssl_socket.h"
 #include "r_utils/r_ssl_server_socket.h"
+extern "C" {
+#include <mbedtls/ssl_ticket.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+}
 #include "r_utils/r_local_api_token.h"
 #include "r_utils/r_recorder_id.h"
 #include "r_utils/r_tls_fingerprint.h"
@@ -142,16 +150,16 @@ void test_r_utils::test_string_utils_split()
 
 void test_r_utils::test_string_utils_basic_format()
 {
-    auto str = r_string_utils::format( "I am %d years old and my name is %s.", 44, "Tony");
-    RTF_ASSERT(str == "I am 44 years old and my name is Tony.");
+    auto str = r_string_utils::format( "I am %d years old and my name is %s.", 44, "Sam");
+    RTF_ASSERT(str == "I am 44 years old and my name is Sam.");
 }
 
 void test_r_utils::test_string_utils_basic_format_buffer()
 {
     char buffer[4096];
-    auto truncated = r_string_utils::format_buffer(buffer, 4096, "I am %d years old and my name is %s.", 41, "Tony");
+    auto truncated = r_string_utils::format_buffer(buffer, 4096, "I am %d years old and my name is %s.", 41, "Sam");
     RTF_ASSERT(truncated == false);
-    RTF_ASSERT(string(buffer) == "I am 41 years old and my name is Tony.");
+    RTF_ASSERT(string(buffer) == "I am 41 years old and my name is Sam.");
 }
 
 void test_r_utils::test_string_utils_numeric_conversion()
@@ -271,6 +279,19 @@ void test_r_utils::test_stack_trace_is_cheap()
     RTF_ASSERT(s.find("[base 0x") != std::string::npos);
 }
 
+// What test_stack_trace_concurrent's traces name. Outside a lambda, not static
+// and not inlined: on Linux and macOS a trace's names come from dladdr(), which
+// on Linux sees only exported symbols.
+#ifdef IS_WINDOWS
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void r_utils_ut_concurrent_throw()
+{
+    R_THROW(("concurrent"));
+}
+
 // Exceptions are thrown on many threads at once. On Windows the trace goes
 // through DbgHelp, which is single-threaded; unserialized SymInitialize /
 // SymCleanup pairs corrupted the heap (0xc0000374) in production.
@@ -283,10 +304,10 @@ void test_r_utils::test_stack_trace_concurrent()
         threads.emplace_back([&](){
             for(int i = 0; i < 100; ++i)
             {
-                try { R_THROW(("concurrent")); }
+                try { r_utils_ut_concurrent_throw(); }
                 catch(const r_exception& ex)
                 {
-                    if(std::string(ex.what()).find("test_stack_trace_concurrent") != std::string::npos)
+                    if(std::string(ex.what()).find("r_utils_ut_concurrent_throw") != std::string::npos)
                         ++named;
                 }
             }
@@ -732,6 +753,240 @@ void test_r_utils::test_socket_wont_block()
     t.join();
 }
 
+// A recorder with a few dozen cameras has more than 1024 descriptors open. select() cannot wait on those (FD_SET past the
+// end of its set smashed the stack), so connecting and waiting must work on a descriptor above that.
+// Raises the descriptor limit and opens descriptors up to 1100 so the next sockets get numbers above FD_SETSIZE (1024).
+// When the limit can't be raised it says so on stderr and returns false: a test that quietly checked nothing would
+// look like a pass.
+// Windows has no such limit to test: a SOCKET is a handle, not a small number, and its select() counts sockets.
+#ifdef IS_WINDOWS
+static bool fill_descriptors_past_select_limit(std::vector<int>&, const char*)
+{
+    return false;
+}
+static void close_descriptors(const std::vector<int>&)
+{
+}
+#else
+static void close_descriptors(const std::vector<int>& filler)
+{
+    for(int fd : filler)
+        ::close(fd);
+}
+static bool fill_descriptors_past_select_limit(std::vector<int>& filler, const char* test_name)
+{
+    struct rlimit lim;
+    RTF_ASSERT( getrlimit(RLIMIT_NOFILE, &lim) == 0 );
+    const rlim_t wanted = 1300;
+    if(lim.rlim_cur < wanted)
+    {
+        lim.rlim_cur = (lim.rlim_max < wanted) ? lim.rlim_max : wanted;
+        setrlimit(RLIMIT_NOFILE, &lim);
+        getrlimit(RLIMIT_NOFILE, &lim);
+    }
+    if(lim.rlim_cur < wanted)
+    {
+        fprintf(stderr, "SKIPPED %s: the descriptor limit is %llu and cannot be raised to %llu, so no descriptor above 1024 can be made; "
+                        "this test checked nothing\n", test_name, (unsigned long long)lim.rlim_cur, (unsigned long long)wanted);
+        return false;
+    }
+    for(int fd = ::open("/dev/null", O_RDONLY); fd >= 0; fd = (fd < 1100) ? ::open("/dev/null", O_RDONLY) : -1)
+        filler.push_back(fd);
+    return true;
+}
+#endif
+
+void test_r_utils::test_socket_with_a_descriptor_past_select_limit()
+{
+    std::vector<int> filler;
+    if(!fill_descriptors_past_select_limit(filler, "test_socket_with_a_descriptor_past_select_limit"))
+        return;
+
+    int port = RTF_NEXT_PORT();
+
+    thread t([&](){
+        r_socket server_sok;
+        server_sok.bind( port );
+        server_sok.listen();
+        auto connected = server_sok.accept();
+        unsigned int val = 13;
+        uint64_t timeout = 5000;
+        if( connected.wait_till_send_wont_block( timeout ) )
+            connected.send( &val, 4 );
+    });
+
+    std::this_thread::sleep_for(std::chrono::microseconds(250000));
+
+    bool read_thirteen = false;
+    {
+        r_socket client_sok;
+        client_sok.connect( "127.0.0.1", port );
+        uint64_t timeout = 5000;
+        if( client_sok.wait_till_recv_wont_block( timeout ) )
+        {
+            unsigned int val = 0;
+            client_sok.recv( &val, 4 );
+            read_thirteen = (val == 13);
+        }
+    }
+
+    t.join();
+    close_descriptors(filler);
+
+    RTF_ASSERT( read_thirteen == true );
+}
+
+// shutdown() from another thread ends a wait_till_recv_wont_block() that has a long timeout, whichever platform: on
+// Windows select() is not woken by it, so the wait checks the shutdown between short slices.
+void test_r_utils::test_raw_socket_shutdown_wakes_a_waiting_recv()
+{
+    using namespace std::chrono;
+
+    int port = RTF_NEXT_PORT();
+    std::atomic<bool> stop_server(false);
+
+    thread server([&](){
+        r_raw_socket listener;
+        listener.bind( port, "127.0.0.1" );
+        listener.listen();
+        auto connected = listener.accept();
+        // Holds the connection open and says nothing.
+        while(!stop_server)
+            std::this_thread::sleep_for(milliseconds(10));
+    });
+
+    std::this_thread::sleep_for(milliseconds(250));
+
+    r_raw_socket client;
+    client.connect( "127.0.0.1", port );
+
+    std::atomic<bool> woke_to_read(false);
+    std::atomic<int64_t> waited_ms(-1);
+    thread waiter([&](){
+        uint64_t millis = 20000;
+        auto start = steady_clock::now();
+        woke_to_read = client.wait_till_recv_wont_block( millis );
+        waited_ms = duration_cast<milliseconds>( steady_clock::now() - start ).count();
+    });
+
+    std::this_thread::sleep_for(milliseconds(300));
+    RTF_ASSERT( waited_ms == -1 );          // nothing to read: still waiting
+    client.shutdown();
+    RTF_ASSERT( client._shut );             // what the Windows wait looks at between its slices
+    waiter.join();
+
+    // Woken long before the 20 s (slices of 100 ms on Windows), and told it won't block: its recv() sees the end.
+    RTF_ASSERT( woke_to_read );
+    RTF_ASSERT( waited_ms >= 0 && waited_ms < 3000 );
+    char c = 0;
+    RTF_ASSERT( client.recv( &c, 1 ) <= 0 );
+
+    // A shut down socket answers at once, every time.
+    uint64_t again = 20000;
+    RTF_ASSERT( client.wait_till_recv_wont_block( again ) );
+
+    client.close();
+    stop_server = true;
+    server.join();
+}
+
+// close() from another thread ends a long wait too, and the wait says false (the socket is gone): on Windows the wait
+// looks at whether its socket is still the object's between its slices.
+void test_r_utils::test_raw_socket_close_ends_a_waiting_recv()
+{
+    using namespace std::chrono;
+
+    int port = RTF_NEXT_PORT();
+    std::atomic<bool> stop_server(false);
+
+    thread server([&](){
+        r_raw_socket listener;
+        listener.bind( port, "127.0.0.1" );
+        listener.listen();
+        auto connected = listener.accept();
+        while(!stop_server)
+            std::this_thread::sleep_for(milliseconds(10));
+    });
+
+    std::this_thread::sleep_for(milliseconds(250));
+
+    r_raw_socket client;
+    client.connect( "127.0.0.1", port );
+
+    std::atomic<bool> will_not_block(true);
+    std::atomic<int64_t> waited_ms(-1);
+    thread waiter([&](){
+        uint64_t millis = 20000;
+        auto start = steady_clock::now();
+        will_not_block = client.wait_till_recv_wont_block( millis );
+        waited_ms = duration_cast<milliseconds>( steady_clock::now() - start ).count();
+    });
+
+    std::this_thread::sleep_for(milliseconds(300));
+    RTF_ASSERT( waited_ms == -1 );
+    client.close();
+    waiter.join();
+
+    RTF_ASSERT( !will_not_block );
+    RTF_ASSERT( waited_ms >= 0 && waited_ms < 3000 );
+
+    stop_server = true;
+    server.join();
+}
+
+// A shutdown belongs to the socket it was made on: a new socket from create() on the same object waits normally, a
+// socket accepted from a listener starts clean, and a moved socket takes the shutdown with it.
+void test_r_utils::test_raw_socket_shutdown_belongs_to_the_socket()
+{
+    using namespace std::chrono;
+
+    int port = RTF_NEXT_PORT();
+    std::atomic<int> accepted(0);
+    std::atomic<bool> stop_server(false);
+
+    thread server([&](){
+        r_raw_socket listener;
+        listener.bind( port, "127.0.0.1" );
+        listener.listen();
+        std::vector<r_raw_socket> held;
+        while(accepted < 2)
+        {
+            held.push_back(listener.accept());
+            ++accepted;
+        }
+        while(!stop_server)
+            std::this_thread::sleep_for(milliseconds(10));
+    });
+
+    std::this_thread::sleep_for(milliseconds(250));
+
+    r_raw_socket sok;
+    sok.connect( "127.0.0.1", port );
+    sok.shutdown();
+    uint64_t t0 = 5000;
+    RTF_ASSERT( sok.wait_till_recv_wont_block( t0 ) );
+
+    // Moved: the shutdown goes with the socket, and the one moved from has none left.
+    r_raw_socket moved( std::move(sok) );
+    uint64_t t1 = 5000;
+    RTF_ASSERT( moved.wait_till_recv_wont_block( t1 ) );
+    RTF_ASSERT( !sok._shut );
+
+    // Closed and connected again on the same object: a new socket, not shut down, so it waits out its timeout.
+    moved.close();
+    moved.connect( "127.0.0.1", port );
+    RTF_ASSERT( !moved._shut );
+    uint64_t t2 = 300;
+    auto start = steady_clock::now();
+    RTF_ASSERT( !moved.wait_till_recv_wont_block( t2 ) );
+    auto waited = duration_cast<milliseconds>( steady_clock::now() - start ).count();
+    RTF_ASSERT( waited >= 250 );
+
+    moved.close();
+    stop_server = true;
+    server.join();
+}
+
 void test_r_utils::test_socket_connect_timeout()
 {
     using namespace std::chrono;
@@ -864,6 +1119,319 @@ void test_r_utils::test_ssl_socket_connect_to_google()
     RTF_ASSERT(response.find("HTTP/1.1") != std::string::npos);
     // Google might return various status codes (200, 301, etc.) but should at least be HTTP
     RTF_ASSERT(r_string_utils::contains(response, "google"));
+}
+
+// The decision after a Windows handshake: only a certificate that is good but for its root not being one held may
+// be accepted, and only when the operating system says it trusts it.
+void test_r_utils::test_ssl_socket_accepts_verify_result()
+{
+    int asked = 0;
+    auto yes = [&]() { ++asked; return true; };
+    auto no = [&]() { ++asked; return false; };
+
+    // Verified in every way: accepted without asking the system.
+    RTF_ASSERT(r_ssl_socket::accepts_verify_result(0, no));
+    RTF_ASSERT_EQUAL(asked, 0);
+
+    // Only "not trusted": the system decides.
+    RTF_ASSERT(r_ssl_socket::accepts_verify_result(MBEDTLS_X509_BADCERT_NOT_TRUSTED, yes));
+    RTF_ASSERT(!r_ssl_socket::accepts_verify_result(MBEDTLS_X509_BADCERT_NOT_TRUSTED, no));
+    RTF_ASSERT_EQUAL(asked, 2);
+
+    // Anything else is refused, whatever the system says, and it isn't even asked: expired, a name that doesn't match,
+    // revoked, a weak algorithm, never verified, and not-trusted together with any of them.
+    asked = 0;
+    const uint32_t others[] = {
+        MBEDTLS_X509_BADCERT_EXPIRED, MBEDTLS_X509_BADCERT_CN_MISMATCH, MBEDTLS_X509_BADCERT_REVOKED,
+        MBEDTLS_X509_BADCERT_BAD_MD, MBEDTLS_X509_BADCERT_BAD_PK, MBEDTLS_X509_BADCERT_FUTURE,
+        MBEDTLS_X509_BADCERT_SKIP_VERIFY, MBEDTLS_X509_BADCERT_OTHER, 0xFFFFFFFFu,
+        MBEDTLS_X509_BADCERT_NOT_TRUSTED | MBEDTLS_X509_BADCERT_EXPIRED,
+        MBEDTLS_X509_BADCERT_NOT_TRUSTED | MBEDTLS_X509_BADCERT_CN_MISMATCH,
+        MBEDTLS_X509_BADCERT_NOT_TRUSTED | MBEDTLS_X509_BADCERT_BAD_MD,
+    };
+    for(auto f : others)
+        RTF_ASSERT(!r_ssl_socket::accepts_verify_result(f, yes));
+    RTF_ASSERT_EQUAL(asked, 0);
+
+    // No system check to ask at all: refused.
+    RTF_ASSERT(!r_ssl_socket::accepts_verify_result(MBEDTLS_X509_BADCERT_NOT_TRUSTED, std::function<bool()>()));
+}
+
+// Bad certificates stay refused with authentication on, however the roots are looked up: expired, the wrong name,
+// self-signed, and a root nobody trusts (badssl.com), and a local server with its own self-signed certificate. A refusal
+// closes the connection. (The badssl.com ones need the network: the run says so and checks only the local one without it.)
+void test_r_utils::test_ssl_socket_still_refuses_bad_certificates()
+{
+    auto refused = [](const char* host, int port) {
+        r_ssl_socket sock(true);
+        bool threw = false;
+        try { sock.connect(host, port); }
+        catch(const std::exception&) { threw = true; }
+        return threw && !sock.valid();
+    };
+
+    // A local server with a self-signed certificate: not trusted by anything, a certificate for 127.0.0.1.
+    {
+        auto pems = r_ssl_server_config::generate_self_signed();
+        auto cfg = make_shared<r_ssl_server_config>(pems.first, pems.second);
+        r_ssl_server_socket listener(cfg);
+        int port = 0;
+        for(int i = 0; i < 10 && port == 0; ++i)
+        {
+            int p = RTF_NEXT_PORT();
+            try { listener.bind(p, "127.0.0.1"); port = p; } catch(...) {}
+        }
+        RTF_ASSERT(port != 0);
+        listener.listen();
+        atomic<bool> done{false};
+        thread server([&]() {
+            try
+            {
+                auto conn = listener.accept();
+                uint64_t ms = 3000;
+                conn.wait_till_recv_wont_block(ms);
+                while(!done)
+                    this_thread::sleep_for(chrono::milliseconds(20));
+            }
+            catch(...) {}
+        });
+        bool local_refused = refused("127.0.0.1", port);
+        done = true;
+        server.join();
+        RTF_ASSERT(local_refused);
+    }
+
+    // The network: a good site reachable first, or these say nothing.
+    {
+        r_ssl_socket good(true);
+        try { good.connect("www.google.com", 443); }
+        catch(const std::exception&)
+        {
+            fprintf(stderr, "[ssl_socket] no network: the badssl.com refusals were not checked\n");
+            return;
+        }
+    }
+    RTF_ASSERT(refused("expired.badssl.com", 443));
+    RTF_ASSERT(refused("wrong.host.badssl.com", 443));
+    RTF_ASSERT(refused("self-signed.badssl.com", 443));
+    RTF_ASSERT(refused("untrusted-root.badssl.com", 443));
+}
+
+namespace
+{
+
+// A TLS server on a free local port with its own self-signed certificate, which answers one connection by adding one
+// to the number it is sent (what `serve` returns is joined by the caller). `port` is set when it is listening.
+struct one_shot_tls_server
+{
+    shared_ptr<r_ssl_server_config> cfg;
+    unique_ptr<r_ssl_server_socket> listener;
+    thread worker;
+    int port {0};
+    string error;
+
+    one_shot_tls_server()
+    {
+        auto pems = r_ssl_server_config::generate_self_signed();
+        cfg = make_shared<r_ssl_server_config>(pems.first, pems.second);
+        listener = make_unique<r_ssl_server_socket>(cfg);
+        for(int i = 0; i < 10 && port == 0; ++i)
+        {
+            int p = RTF_NEXT_PORT();
+            try { listener->bind(p, "127.0.0.1"); port = p; } catch(...) {}
+        }
+        listener->listen();
+    }
+    void serve_adding_one()
+    {
+        worker = thread([this]() {
+            try
+            {
+                auto conn = listener->accept();
+                uint32_t val = 0;
+                uint64_t ms = 5000;
+                if(!conn.wait_till_recv_wont_block(ms))
+                    return;
+                r_networking::r_recv(conn, &val, 4);
+                val += 1;
+                r_networking::r_send(conn, &val, 4);
+            }
+            catch(const std::exception& ex) { error = ex.what(); }
+        });
+    }
+    void serve_silently()
+    {
+        worker = thread([this]() {
+            try { auto conn = listener->accept(); uint64_t ms = 3000; conn.wait_till_recv_wont_block(ms); }
+            catch(...) {}
+        });
+    }
+    ~one_shot_tls_server() { if(worker.joinable()) worker.join(); }
+};
+
+}
+
+// One r_ssl_socket used for two connections in a row: the second one does its own handshake (a finished session from
+// the first would skip it), so the second server really is spoken to, and answers.
+void test_r_utils::test_ssl_socket_reused_object_handshakes_again()
+{
+    one_shot_tls_server first, second;
+    first.serve_adding_one();
+    second.serve_adding_one();
+
+    r_ssl_socket client(false);
+    client.set_io_timeout(3000);
+
+    client.connect("127.0.0.1", first.port);
+    uint32_t val = 41;
+    r_networking::r_send(client, &val, 4);
+    r_networking::r_recv(client, &val, 4);
+    RTF_ASSERT(val == 42);
+    client.close();
+    RTF_ASSERT(!client.valid());
+
+    bool second_ok = false;
+    uint32_t val2 = 1;
+    try
+    {
+        client.connect("127.0.0.1", second.port);
+        r_networking::r_send(client, &val2, 4);
+        r_networking::r_recv(client, &val2, 4);
+        second_ok = true;
+    }
+    catch(const std::exception&) {}
+    client.close();
+    first.worker.join();
+    second.worker.join();
+    RTF_ASSERT(second_ok);
+    RTF_ASSERT(val2 == 2);
+    RTF_ASSERT(first.error.empty());
+    RTF_ASSERT(second.error.empty());
+}
+
+// With authentication on: a good server, then the same object to one with a certificate nobody trusts. The second must be
+// refused, not taken for the first (whose result the object would otherwise still hold).
+void test_r_utils::test_ssl_socket_reused_object_refuses_a_bad_certificate_after_a_good_one()
+{
+    one_shot_tls_server bad;
+    bad.serve_silently();
+
+    r_ssl_socket client(true);
+    client.set_io_timeout(3000);
+    try { client.connect("www.google.com", 443); }
+    catch(const std::exception&)
+    {
+        fprintf(stderr, "[ssl_socket] no network: the reuse after a good server was not checked\n");
+        bad.worker.join();
+        return;
+    }
+    RTF_ASSERT(client.valid());
+    client.close();
+
+    bool threw = false;
+    try { client.connect("127.0.0.1", bad.port); }
+    catch(const std::exception&) { threw = true; }
+    const bool valid_after = client.valid();
+    client.close();
+    bad.worker.join();
+    RTF_ASSERT(threw);
+    RTF_ASSERT(!valid_after);
+}
+
+// A server that accepts the connection and never says a word: the TLS handshake gives up after the I/O timeout (a bit
+// more, for the wait that was running), throws, and leaves the socket closed, instead of retrying for ever.
+void test_r_utils::test_ssl_socket_handshake_times_out_against_a_silent_server()
+{
+    using namespace std::chrono;
+
+    int port = 0;
+    r_raw_socket listener;
+    for(int i = 0; i < 10 && port == 0; ++i)
+    {
+        int p = RTF_NEXT_PORT();
+        try { listener.bind(p, "127.0.0.1"); port = p; } catch(...) {}
+    }
+    RTF_ASSERT(port != 0);
+    listener.listen();
+
+    atomic<bool> done{false};
+    thread server([&]() {
+        try
+        {
+            auto held = listener.accept();      // accepted, and held open without a word
+            while(!done)
+                this_thread::sleep_for(milliseconds(20));
+        }
+        catch(...) {}
+    });
+
+    r_ssl_socket client(false);
+    client.set_io_timeout(1000);
+    auto start = steady_clock::now();
+    bool threw = false;
+    try { client.connect("127.0.0.1", port); }
+    catch(const std::exception&) { threw = true; }
+    auto elapsed = duration_cast<milliseconds>(steady_clock::now() - start).count();
+    const bool valid_after = client.valid();
+
+    done = true;
+    server.join();
+    RTF_ASSERT(threw);
+    RTF_ASSERT(!valid_after);
+    RTF_ASSERT(elapsed >= 900);     // it did wait for the timeout
+    RTF_ASSERT(elapsed < 3500);
+}
+
+// A server that never goes quiet for the whole I/O timeout: it sends the start of a long TLS record and then a byte
+// every 150 ms. Each wait ends with data, so nothing times out by itself, and mbedtls stays inside one call waiting for
+// the rest of the record: the handshake's own deadline has to end it, from the read.
+void test_r_utils::test_ssl_socket_handshake_times_out_against_a_trickling_server()
+{
+    using namespace std::chrono;
+
+    int port = 0;
+    r_raw_socket listener;
+    for(int i = 0; i < 10 && port == 0; ++i)
+    {
+        int p = RTF_NEXT_PORT();
+        try { listener.bind(p, "127.0.0.1"); port = p; } catch(...) {}
+    }
+    RTF_ASSERT(port != 0);
+    listener.listen();
+
+    atomic<bool> done{false};
+    thread server([&]() {
+        try
+        {
+            auto held = listener.accept();
+            // A handshake record (type 22, version 3.3) 16 KB long: its header, then its body one byte at a time.
+            const unsigned char header[5] = {22, 3, 3, 0x40, 0x00};
+            held.send(header, sizeof(header));
+            const unsigned char one = 0x01;
+            for(int i = 0; i < 100 && !done; ++i)     // up to 15 s
+            {
+                if(held.send(&one, 1) <= 0)
+                    break;
+                this_thread::sleep_for(milliseconds(150));
+            }
+        }
+        catch(...) {}
+    });
+
+    r_ssl_socket client(false);
+    client.set_io_timeout(1000);
+    auto start = steady_clock::now();
+    bool threw = false;
+    try { client.connect("127.0.0.1", port); }
+    catch(const std::exception&) { threw = true; }
+    auto elapsed = duration_cast<milliseconds>(steady_clock::now() - start).count();
+    const bool valid_after = client.valid();
+
+    done = true;
+    server.join();
+    RTF_ASSERT(threw);
+    RTF_ASSERT(!valid_after);
+    RTF_ASSERT(elapsed < 3500);
 }
 
 void test_r_utils::test_ssl_socket_certificate_validation()
@@ -1178,6 +1746,38 @@ void test_r_utils::test_udp_send()
 
         t.join();
     }
+}
+
+// The same limit applies to waiting on a UDP receiver: its socket may be numbered above 1024 in a busy recorder.
+void test_r_utils::test_udp_receive_with_a_descriptor_past_select_limit()
+{
+    std::vector<int> filler;
+    if(!fill_descriptors_past_select_limit(filler, "test_udp_receive_with_a_descriptor_past_select_limit"))
+        return;
+
+    int port = RTF_NEXT_PORT();
+    int val = 0;
+    {
+        r_udp_receiver server( port, DEFAULT_UDP_RECV_BUF_SIZE, ip4_addr_any );
+
+        vector<uint8_t> out(4);
+        r_byte_ptr_rw writer(&out[0], 4);
+        writer.write<int>(42);
+        r_udp_sender client( "127.0.0.1", port );
+        client.send( &out[0], out.size() );
+
+        vector<uint8_t> buffer;
+        int from = 0;
+        if( server.receive( from, buffer, 5000 ) && buffer.size() == 4 )
+        {
+            r_byte_ptr_rw reader(&buffer[0], buffer.size());
+            val = reader.consume<int>();
+        }
+    }
+
+    close_descriptors(filler);
+
+    RTF_ASSERT( val == 42 );
 }
 
 void test_r_utils::test_udp_associated_send()
@@ -2622,6 +3222,10 @@ struct logger_file_scope
 {
     string dir;
     string saved_dir, saved_prefix;
+#ifdef IS_LINUX
+    bool saved_sandboxed {false};
+    bool set_flatpak_id {false};
+#endif
 
     logger_file_scope(const string& name)
     {
@@ -2631,6 +3235,15 @@ struct logger_file_scope
         dir = (std::filesystem::temp_directory_path() / ("r_logger_ut_" + name + "_" + to_string(getpid()))).string();
         std::filesystem::remove_all(dir);
         r_logger::set_log_file_retry_interval(chrono::milliseconds(0));
+#ifdef IS_LINUX
+        // Linux writes a log file only when sandboxed, which install_logger
+        // reads from the environment.
+        saved_sandboxed = st->is_sandboxed;
+        st->is_sandboxed = true;
+        set_flatpak_id = getenv("FLATPAK_ID") == nullptr;
+        if(set_flatpak_id)
+            setenv("FLATPAK_ID", "r_utils_ut", 1);
+#endif
     }
     ~logger_file_scope()
     {
@@ -2640,6 +3253,11 @@ struct logger_file_scope
         st->log_dir = saved_dir;
         st->log_prefix = saved_prefix;
         st->approx_bytes_logged = 0;
+#ifdef IS_LINUX
+        st->is_sandboxed = saved_sandboxed;
+        if(set_flatpak_id)
+            unsetenv("FLATPAK_ID");
+#endif
         chmod(dir.c_str(), 0700);
         std::filesystem::remove_all(dir);
     }
@@ -2671,9 +3289,6 @@ void test_r_utils::test_logger_rotation_survives_failed_open()
     logger_file_scope scope("rotate");
     std::filesystem::create_directories(scope.dir);
     auto st = r_logger::get_logger_state();
-#ifdef IS_LINUX
-    st->is_sandboxed = true;
-#endif
     r_logger::install_logger(scope.dir, "t_");
     R_LOG_INFO("rotate-test before");
 
@@ -2690,9 +3305,6 @@ void test_r_utils::test_logger_rotation_survives_failed_open()
     RTF_ASSERT(scope.read("t_1.txt").find("rotate-test after") != string::npos);
     RTF_ASSERT(scope.read("t_0.txt").find("rotate-test after") == string::npos);
     RTF_ASSERT(st->approx_bytes_logged < 1024);
-#ifdef IS_LINUX
-    st->is_sandboxed = false;
-#endif
 #endif
 }
 
@@ -2704,9 +3316,6 @@ void test_r_utils::test_logger_install_survives_missing_dir()
 #if defined(IS_MACOS) || defined(IS_LINUX)
     logger_file_scope scope("missing");
     auto st = r_logger::get_logger_state();
-#ifdef IS_LINUX
-    st->is_sandboxed = true;
-#endif
     bool threw = false;
     try
     {
@@ -2725,9 +3334,6 @@ void test_r_utils::test_logger_install_survives_missing_dir()
     RTF_ASSERT(text.find("[2 log line(s) not written here") != string::npos);
     RTF_ASSERT(text.find("missing-test back") != string::npos);
     RTF_ASSERT(text.find("missing-test one") == string::npos);
-#ifdef IS_LINUX
-    st->is_sandboxed = false;
-#endif
 #endif
 }
 
@@ -2740,9 +3346,6 @@ void test_r_utils::test_logger_write_error_retried()
     logger_file_scope scope("werr");
     std::filesystem::create_directories(scope.dir);
     auto st = r_logger::get_logger_state();
-#ifdef IS_LINUX
-    st->is_sandboxed = true;
-#endif
     r_logger::install_logger(scope.dir, "t_");
     R_LOG_INFO("werr-test first");
 
@@ -2764,9 +3367,6 @@ void test_r_utils::test_logger_write_error_retried()
     RTF_ASSERT(text.find("[1 log line(s) not written here") != string::npos);
     RTF_ASSERT(text.find("werr-test again") != string::npos);
     RTF_ASSERT(text.find("not written here") < text.find("werr-test again"));
-#ifdef IS_LINUX
-    st->is_sandboxed = false;
-#endif
 #endif
 }
 #else
@@ -2936,12 +3536,60 @@ void test_r_utils::test_ssl_server_socket_roundtrip()
     RTF_ASSERT(server_error.empty());
 }
 
-void test_r_utils::test_ssl_socket_shutdown_wakes_a_read()
+namespace
 {
-    // Another thread wakes a TLS read in flight with shutdown(), never touching mbedtls; the reading thread closes the
-    // socket itself. (close() from another thread raced mbedtls_ssl_read.)
+
+// A TLS server's session tickets, for the test that has the server send them: how many it wrote is counted, so a
+// test can tell the server really sent one (with TLS 1.3 they follow the handshake).
+struct ticket_source
+{
+    mbedtls_ssl_ticket_context ctx;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context drbg;
+    atomic<int> written {0};
+
+    ticket_source()
+    {
+        mbedtls_ssl_ticket_init(&ctx);
+        mbedtls_entropy_init(&entropy);
+        mbedtls_ctr_drbg_init(&drbg);
+        const char* pers = "ticket_source";
+        mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, (const unsigned char*)pers, strlen(pers));
+        mbedtls_ssl_ticket_setup(&ctx, mbedtls_ctr_drbg_random, &drbg, MBEDTLS_CIPHER_AES_256_GCM, 3600);
+    }
+    ~ticket_source()
+    {
+        mbedtls_ssl_ticket_free(&ctx);
+        mbedtls_ctr_drbg_free(&drbg);
+        mbedtls_entropy_free(&entropy);
+    }
+    static int write(void* p_ticket, const mbedtls_ssl_session* session, unsigned char* start, const unsigned char* end,
+                     size_t* tlen, uint32_t* lifetime)
+    {
+        auto* self = static_cast<ticket_source*>(p_ticket);
+        int ret = mbedtls_ssl_ticket_write(&self->ctx, session, start, end, tlen, lifetime);
+        if(ret == 0)
+            ++self->written;
+        return ret;
+    }
+    void install(mbedtls_ssl_config* conf)
+    {
+        mbedtls_ssl_conf_session_tickets_cb(conf, &ticket_source::write, mbedtls_ssl_ticket_parse, this);
+    }
+};
+
+// Another thread wakes a TLS read in flight with shutdown(), never touching mbedtls; the reading thread closes the
+// socket itself. (close() from another thread raced mbedtls_ssl_read.) With `tickets`, the server sends session tickets
+// after the handshake: the client's first read takes them in and then waits for more inside the same mbedtls_ssl_read,
+// the case that a wait done before the read does not cover.
+void _ssl_shutdown_wakes_a_read(bool tickets, int* tickets_written)
+{
     auto pems = r_ssl_server_config::generate_self_signed();
     auto cfg = make_shared<r_ssl_server_config>(pems.first, pems.second);
+    ticket_source source;
+    if(tickets)
+        source.install(cfg->conf());
+
     r_ssl_server_socket listener(cfg);
     // The next free test port (macOS's AirPlay receiver holds 5000).
     int port = 0;
@@ -2979,19 +3627,41 @@ void test_r_utils::test_ssl_socket_shutdown_wakes_a_read()
         client.close();                       // its own thread closes it
     });
     this_thread::sleep_for(chrono::milliseconds(300));
-    RTF_ASSERT(!returned);
+    const bool still_reading = !returned;
     auto t0 = chrono::steady_clock::now();
     client.shutdown();
     for (int i = 0; i < 200 && !returned; ++i)
         this_thread::sleep_for(chrono::milliseconds(10));
-    RTF_ASSERT(returned);
-    RTF_ASSERT(got <= 0);
-    RTF_ASSERT(chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count() < 2000);
+    const bool woke = returned;
+    const auto woke_after_ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
+    // Both threads are joined before anything is asserted: a read that isn't woken then fails the test (after the
+    // read's own timeout) instead of ending the program on a joinable thread.
     reader.join();
-    RTF_ASSERT(!client.valid());
-    client.shutdown();   // after close: nothing to do
     done = true;
     server.join();
+    RTF_ASSERT(still_reading);
+    RTF_ASSERT(woke);
+    RTF_ASSERT(got <= 0);
+    RTF_ASSERT(woke_after_ms < 2000);
+    RTF_ASSERT(!client.valid());
+    client.shutdown();   // after close: nothing to do
+    if(tickets_written)
+        *tickets_written = source.written;
+}
+
+}
+
+void test_r_utils::test_ssl_socket_shutdown_wakes_a_read()
+{
+    _ssl_shutdown_wakes_a_read(false, nullptr);
+}
+
+void test_r_utils::test_ssl_socket_shutdown_wakes_a_read_after_session_tickets()
+{
+    int written = 0;
+    _ssl_shutdown_wakes_a_read(true, &written);
+    // The server did send a ticket (the point of this run), so the read that was woken had taken one in.
+    RTF_ASSERT(written >= 1);
 }
 
 void test_r_utils::test_ssl_server_socket_rejects_plaintext_client()
@@ -3513,4 +4183,25 @@ void test_r_utils::test_next_port_skips_a_port_in_use()
     if(bound)
         RTF_ASSERT(second != first + 1);
 #endif
+}
+
+void test_r_utils::test_malloc_tuning_choice()
+{
+    using namespace r_utils::r_malloc_tuning;
+
+    // Nothing set: the default. Other tunables don't count as a threshold.
+    RTF_ASSERT(choose_mmap_threshold(nullptr, nullptr, nullptr) == DEFAULT_MMAP_THRESHOLD);
+    RTF_ASSERT(choose_mmap_threshold("", "", "glibc.malloc.arena_max=4") == DEFAULT_MMAP_THRESHOLD);
+
+    // Revere's own variable: off, a value, or the default for what isn't a number of bytes.
+    RTF_ASSERT(choose_mmap_threshold("0", nullptr, nullptr) == 0);
+    RTF_ASSERT(choose_mmap_threshold("1048576", nullptr, nullptr) == 1048576);
+    RTF_ASSERT(choose_mmap_threshold("4096", nullptr, nullptr) == MIN_MMAP_THRESHOLD);
+    for(const char* bad : {"off", "-1", "64k", "99999999999999999999", "3000000000", "1", "4095"})
+        RTF_ASSERT(choose_mmap_threshold(bad, nullptr, nullptr) == DEFAULT_MMAP_THRESHOLD);
+
+    // glibc's own settings are left in charge, unless revere's variable is set too.
+    RTF_ASSERT(choose_mmap_threshold(nullptr, "262144", nullptr) == 0);
+    RTF_ASSERT(choose_mmap_threshold(nullptr, nullptr, "glibc.malloc.mmap_threshold=262144") == 0);
+    RTF_ASSERT(choose_mmap_threshold("1048576", "262144", nullptr) == 1048576);
 }

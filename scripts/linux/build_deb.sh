@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# Builds a .deb of Revere from an already-built tree (e.g. the arm64 /
-# Raspberry Pi CI build on Debian bookworm).
+# Builds a .deb of Revere from an already-built tree: the arm64 / Raspberry Pi
+# CI build on Debian bookworm, and the amd64 CI build on Ubuntu 24.04.
 #
 # Usage: ./build_deb.sh
 #

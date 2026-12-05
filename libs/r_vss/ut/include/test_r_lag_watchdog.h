@@ -18,6 +18,10 @@ public:
       TEST(test_r_lag_watchdog::test_reconnect_backoff);
       TEST(test_r_lag_watchdog::test_reconnect_flag);
       TEST(test_r_lag_watchdog::test_newest_frame_gate);
+      TEST(test_r_lag_watchdog::test_draining_is_not_stuck);
+      TEST(test_r_lag_watchdog::test_reanchor);
+      TEST(test_r_lag_watchdog::test_stuck_around_2s);
+      TEST(test_r_lag_watchdog::test_repeat_reconnect_decisions);
     RTF_FIXTURE_END();
 
     virtual ~test_r_lag_watchdog() throw() {}
@@ -39,4 +43,8 @@ public:
     void test_reconnect_backoff();
     void test_reconnect_flag();
     void test_newest_frame_gate();
+    void test_draining_is_not_stuck();
+    void test_reanchor();
+    void test_stuck_around_2s();
+    void test_repeat_reconnect_decisions();
 };

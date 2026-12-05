@@ -7,6 +7,7 @@ public:
       TEST(test_r_storage_summary::test_no_cameras);
       TEST(test_r_storage_summary::test_sums_and_days);
       TEST(test_r_storage_summary::test_main_dir_is_the_one_with_most_reserved);
+      TEST(test_r_storage_summary::test_a_strip_counts_as_room_taken_but_not_as_days);
       TEST(test_r_storage_summary::test_idle_and_empty_cameras_have_no_days);
     RTF_FIXTURE_END();
 
@@ -18,5 +19,6 @@ public:
     void test_no_cameras();
     void test_sums_and_days();
     void test_main_dir_is_the_one_with_most_reserved();
+    void test_a_strip_counts_as_room_taken_but_not_as_days();
     void test_idle_and_empty_cameras_have_no_days();
 };

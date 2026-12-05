@@ -6,13 +6,6 @@ else()
     project(revere_app)
 endif()
 
-# Generate version header (uses REVERE_VERSION_STRING, REVERE_GIT_REVISION, REVERE_GIT_DESCRIBE from root)
-configure_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/revere_version.h.in
-    ${CMAKE_BINARY_DIR}/generated/revere_version.h
-    @ONLY
-)
-
 include(FetchContent)
 
 # Set RPATH - skip for packaged builds (Flatpak/Snap use standard library paths)
@@ -89,6 +82,14 @@ endif()
 #    revere PUBLIC
 #    USE_STD_FILESYSTEM
 #)
+
+# revere loads the motion plugins beside it but doesn't link them, so nothing else makes sure they're rebuilt with it.
+# One left from before a change to revere's libraries doesn't load (r_motion_plugin.h, R_MOTION_PLUGIN_ABI_VERSION).
+foreach(_motion_plugin yolox_motion_plugin test_plugin)
+    if(TARGET ${_motion_plugin})
+        add_dependencies(revere ${_motion_plugin})
+    endif()
+endforeach()
 
 target_include_directories(
     revere PUBLIC

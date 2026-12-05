@@ -1276,7 +1276,7 @@ void test_r_codec::test_a_forced_key_frame_is_an_idr()
 }
 
 // The same through this machine's hardware encoder, where there is one (VideoToolbox here, NVENC or Quick Sync on
-// the Lorax); without one there's nothing to check.
+// a Linux or Windows box); without one there's nothing to check.
 void test_r_codec::test_a_forced_key_frame_is_an_idr_in_hardware()
 {
     const auto accel = r_find_best_hw_accel_encoder(AV_CODEC_ID_H264);

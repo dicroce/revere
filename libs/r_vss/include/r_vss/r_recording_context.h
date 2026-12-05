@@ -17,6 +17,7 @@
 #include "r_pipeline/r_stream_info.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_md_storage_file.h"
+#include "r_vss/r_md_writers.h"
 #include "r_utils/r_blocking_q.h"
 #include "r_utils/r_macro.h"
 #include <atomic>
@@ -82,6 +83,38 @@ class r_recording_context;
 // Prefix for a camera's GStreamer element names (its pipeline, depayloaders,
 // appsinks): the friendly name, or the camera id when it has none, then "_".
 R_API std::string recording_source_name_prefix(const r_disco::r_camera& camera);
+
+// The camera's SDP media as a session uses them: without its audio when the session doesn't record audio
+// (r_audio_policy.h), so nothing downstream (storage, the RTSP restream, the plugins' feeds) has an audio track.
+R_API std::map<std::string, r_pipeline::r_sdp_media> recording_sdp_medias(const std::map<std::string, r_pipeline::r_sdp_media>& medias, bool records_audio);
+
+// One audio sample from the camera, as the session's sinks take it.
+struct r_audio_sample
+{
+    const uint8_t* data {nullptr};
+    size_t size {0};
+    bool key {false};
+    int64_t ts {0};    // the stream's time, ms
+    int64_t pts {0};
+};
+
+// Where a kept audio sample goes: the recording's storage, the plugins' frame feeds and the live restream sessions,
+// after prepare (the first sample's write context, the session's counts; false drops the sample).
+struct r_audio_sinks
+{
+    std::function<bool()> prepare;
+    std::function<void(const r_audio_sample&)> store;
+    std::function<void(const r_audio_sample&)> feed;
+    std::function<void(const r_audio_sample&)> restream;
+};
+
+// The audio callback's gate: with the session's audio off (r_audio_policy.h) the sample goes nowhere and prepare
+// isn't called; on, it's prepared and goes to storage, the feeds and the restream, in that order. Whether it went.
+R_API bool route_audio_sample(bool records_audio, const r_audio_sample& sample, const r_audio_sinks& sinks);
+
+// The camera's audio encoding as the session's RTSP restream gets it: none when the session doesn't record audio, so
+// the restream has video only, even though the camera still sends audio.
+R_API r_utils::r_nullable<r_pipeline::r_encoding> recording_audio_encoding(const r_utils::r_nullable<r_pipeline::r_encoding>& encoding, bool records_audio);
 
 // The codec parameters a stream's video is stored with: the SDP's (sdp_codec_parameters), plus the source's caps
 // (encoded_video_sample_caps), its frame rate, and the H.264 or H.265 parameter sets it saw.
@@ -213,7 +246,9 @@ R_API void live_restream_configure_video_only(r_live_restream_host* sk, GstRTSPM
 class r_recording_context
 {
 public:
-    R_API r_recording_context(r_stream_keeper* sk, const r_disco::r_camera& camera, const std::string& top_dir, r_ws& ws, uint32_t sim_mttf_seconds = 0, const std::string& rtsp_protocols = "TCP");
+    // `md_writers`: where the camera's analytics writer is kept across its reconnects (the stream keeper's); without
+    // one, this context makes its own.
+    R_API r_recording_context(r_stream_keeper* sk, const r_disco::r_camera& camera, const std::string& top_dir, r_ws& ws, uint32_t sim_mttf_seconds = 0, const std::string& rtsp_protocols = "TCP", r_md_writers* md_writers = nullptr);
     R_API r_recording_context(const r_recording_context&) = delete;
     R_API r_recording_context(r_recording_context&&) = delete;
     R_API ~r_recording_context() noexcept;
@@ -251,6 +286,9 @@ public:
     // The RTSP transport this attempt uses ("TCP" or "UDP")
     R_API const std::string& rtsp_protocols() const { return _rtsp_protocols; }
 
+    // Whether this session records the camera's audio: the audio policy when it started (r_audio_policy.h)
+    R_API bool records_audio() const { return _records_audio; }
+
     // How far storage persistence trails frame reception, in ms: the newest
     // video frame received versus when the newest one written to storage was
     // received. ~0 when healthy; it's the queue's delay while frames wait
@@ -279,6 +317,8 @@ public:
     // wants_reconnect: far enough behind, for long enough, that the stream
     // keeper should reconnect it to drop the backlog (it decides, with backoff).
     R_API r_lag_snapshot ingest_lag() const;
+    // Takes the current lag as live (r_lag_watchdog::reanchor).
+    R_API void accept_ingest_lag();
 
     R_API r_storage::r_md_storage_file& metadata_storage();
 
@@ -309,13 +349,14 @@ private:
     std::string _top_dir;
     r_pipeline::r_gst_source _source;
     r_storage::r_storage_file _storage_file;
-    std::unique_ptr<r_storage::r_md_storage_file> _md_storage_file;
+    std::shared_ptr<r_storage::r_md_storage_file> _md_storage_file;
     r_utils::r_nullable<r_storage::r_storage_write_context> _maybe_video_storage_write_context;
     r_utils::r_nullable<r_storage::r_storage_write_context> _maybe_audio_storage_write_context;
     std::chrono::system_clock::time_point _last_v_time;
     std::chrono::system_clock::time_point _last_a_time;
     std::chrono::system_clock::time_point _last_v_write_time; // creation: storage_write_lag_ms() before the first write
     bool _has_audio;
+    bool _records_audio {true};
     std::chrono::system_clock::time_point _stream_start_ts;
     bool _stream_start_ts_set;
     uint64_t _v_bytes_received;
@@ -360,6 +401,7 @@ private:
     std::unique_ptr<r_ring_storage_sink> _camera_motion_ring;
     std::set<std::string> _camera_motion_sources;   // sources in motion now
     bool _camera_motion_notified {false};          // a window the system plugins were told opened (tiers 2 and 3)
+    bool _camera_motion_pictures {false};          // that window's first and last pictures are made on purpose (tier 2)
     int64_t _camera_motion_start_ms {0};
     int64_t _camera_motion_first_ts {0};
     int64_t _camera_motion_last_s {-1};

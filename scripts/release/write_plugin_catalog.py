@@ -15,7 +15,9 @@ its plugin was written as (--asset in write_plugin_manifest.py: "cloud" is
 revere-v0.0.41-linux-cloud-plugin.so) and is listed only if that asset and its
 manifest are in --dir, so a plugin the release doesn't ship for this platform
 isn't offered; the manifest decides the file name it installs as. An entry of type
-"link" is always listed. The bytes written are compact and have no trailing newline,
+"link" is always listed. An entry with "held": true is never listed, until its "held"
+is removed. write_plugin_manifest.py writes nothing for a held plugin, so it isn't
+in --dir; if it is, it's checked like any other and still left out. The bytes written are compact and have no trailing newline,
 because these exact bytes are what's signed.
 """
 
@@ -40,6 +42,23 @@ def https(url):
     return isinstance(url, str) and url.startswith("https://") and len(url) > 8 and not re.search(r"\s", url)
 
 
+def data_path_ok(path, ident):
+    """A plugin's own data under the data folder (the same rule as plugin_data_path_ok in r_system_plugin_host.h): its
+    folder (its id, or the id without "revere_"), or one config file named for it."""
+    if not isinstance(path, str) or not 1 <= len(path) <= 200 or path.startswith("/") or path.endswith("/"):
+        return False
+    if ":" in path or "\\" in path or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path):
+        return False
+    names = path.split("/")
+    if any(n in ("", ".", "..") or n.endswith((".", " ")) for n in names):
+        return False
+    bare = ident.lower()[len("revere_"):] if ident.lower().startswith("revere_") and len(ident) > 7 else ident.lower()
+    first = names[0].lower()
+    if first in (ident.lower(), bare):
+        return True
+    return len(names) == 2 and first == "config" and names[1].lower().startswith(ident.lower() + "_")
+
+
 def list_entry(entry, platform, arch, version, asset_platform, directory):
     """The catalog entry for this platform, or None if the release doesn't ship it here."""
     ident = entry.get("id")
@@ -49,6 +68,9 @@ def list_entry(entry, platform, arch, version, asset_platform, directory):
         if not isinstance(entry.get(key), str) or not entry[key]:
             fail(f"entry {ident} has no {key}")
     kind = entry.get("type")
+    held = entry.get("held", False)
+    if not isinstance(held, bool):
+        fail(f"entry {ident}: held must be true or false")
     out = {"id": ident, "type": kind, "name": entry["name"], "description": entry["description"],
            "source": entry.get("source", "open")}
     if out["source"] not in ("open", "closed"):
@@ -68,7 +90,7 @@ def list_entry(entry, platform, arch, version, asset_platform, directory):
         if not https(entry.get("url")):
             fail(f"entry {ident}: url isn't an https url")
         out["url"] = entry["url"]
-        return out
+        return None if held else out
     if kind != "plugin":
         fail(f"entry {ident}: type must be plugin or link")
 
@@ -90,6 +112,16 @@ def list_entry(entry, platform, arch, version, asset_platform, directory):
     if entry.get("file") and file_name != entry["file"] + PLATFORMS[platform]:
         fail(f"{plugin}.json installs as {file_name}, the entry expects {entry['file'] + PLATFORMS[platform]}")
     out.update({"file": file_name, "plugin": plugin, "manifest": plugin + ".json", "signature": plugin + ".json.sig"})
+    # Where the plugin keeps its data, which goes with it when it is removed: paths under the data folder.
+    data = entry.get("data")
+    if data is not None:
+        if not isinstance(data, list) or len(data) > 8 or not all(data_path_ok(d, ident) for d in data):
+            fail(f"entry {ident}: data isn't a list of up to 8 paths that are the plugin's own (its folder, or a config file named for it)")
+        if data:
+            out["data"] = data
+    if held:
+        print(f"{ident}: held, so not listed")
+        return None
     return out
 
 

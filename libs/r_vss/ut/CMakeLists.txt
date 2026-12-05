@@ -7,6 +7,12 @@ add_executable(
     source/test_r_motion_engine.cpp
     include/test_r_camera_stats.h
     source/test_r_camera_stats.cpp
+    include/test_r_md_writers.h
+    source/test_r_md_writers.cpp
+    include/test_r_thumb_maker.h
+    source/test_r_thumb_maker.cpp
+    include/test_r_event_pictures.h
+    source/test_r_event_pictures.cpp
     include/test_r_build_info.h
     source/test_r_build_info.cpp
     include/test_r_snapshot_cache.h
@@ -47,6 +53,8 @@ add_executable(
     source/test_r_storage_summary.cpp
     include/test_r_detection_cap.h
     source/test_r_detection_cap.cpp
+    include/test_r_event_split.h
+    source/test_r_event_split.cpp
     include/test_r_recording_context.h
     source/test_r_recording_context.cpp
     include/test_r_ptz_session.h
@@ -77,28 +85,40 @@ add_executable(
     source/test_r_system_plugin_dirs.cpp
     include/test_r_plugin_manifest.h
     source/test_r_plugin_manifest.cpp
+    include/test_r_plugin_setup.h
+    source/test_r_plugin_setup.cpp
     include/test_r_plugin_loader.h
     source/test_r_plugin_loader.cpp
     include/test_r_plugin_installer.h
     source/test_r_plugin_installer.cpp
     include/test_r_plugin_catalog.h
     source/test_r_plugin_catalog.cpp
+    include/test_r_plugin_store.h
+    source/test_r_plugin_store.cpp
     include/test_r_cloud_install.h
     source/test_r_cloud_install.cpp
     include/test_r_keep_awake.h
     source/test_r_keep_awake.cpp
-    include/test_r_substream_setting.h
-    source/test_r_substream_setting.cpp
     include/test_r_camera_kind.h
     source/test_r_camera_kind.cpp
+    include/test_r_record_from.h
+    source/test_r_record_from.cpp
+    include/test_r_prune.h
+    source/test_r_prune.cpp
     include/test_r_doorbell_rings.h
+    include/test_r_measure_slots.h
+    source/test_r_measure_slots.cpp
     source/test_r_doorbell_rings.cpp
+    include/test_r_audio_policy.h
+    source/test_r_audio_policy.cpp
     include/test_r_ws_auth.h
     source/test_r_ws_auth.cpp
     include/test_r_appliance.h
     source/test_r_appliance.cpp
     include/test_r_web_password.h
     source/test_r_web_password.cpp
+    include/test_r_plugin_action_request.h
+    source/test_r_plugin_action_request.cpp
     include/test_r_rtsp_auth.h
     source/test_r_rtsp_auth.cpp
     include/test_r_rtsp_logins.h
@@ -114,8 +134,12 @@ add_executable(
     source/test_r_restream_mount.cpp
     include/test_r_opus_transcoder.h
     source/test_r_opus_transcoder.cpp
+    include/test_r_talk.h
+    source/test_r_talk.cpp
     include/test_r_substream_recorder.h
     source/test_r_substream_recorder.cpp
+    include/test_r_substream_setup.h
+    source/test_r_substream_setup.cpp
     include/test_r_system_plugin_action.h
     source/test_r_system_plugin_action.cpp
     include/test_r_call_gate.h
@@ -126,6 +150,8 @@ add_executable(
     source/test_r_system_plugin_motion.cpp
     include/test_r_system_plugin_frames.h
     source/test_r_system_plugin_frames.cpp
+    include/test_r_plugin_setup_routing.h
+    source/test_r_plugin_setup_routing.cpp
 )
 
 # System plugins for test_r_system_plugin_action and test_r_plugin_loader: one with
@@ -161,11 +187,20 @@ target_link_libraries(test_frames_system_plugin PRIVATE r_utils)
 target_include_directories(test_frames_system_plugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 set_target_properties(test_frames_system_plugin PROPERTIES PREFIX "")
 add_dependencies(r_vss_ut test_frames_system_plugin)
+# The same plugin under the cloud's GUID (the only one that may read every plugin's state and run actions on them), writing
+# cloud.txt beside frames.txt.
+add_library(test_frames_cloud_system_plugin SHARED test_plugin/test_frames_system_plugin.cpp)
+target_link_libraries(test_frames_cloud_system_plugin PRIVATE r_utils)
+target_include_directories(test_frames_cloud_system_plugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_compile_definitions(test_frames_cloud_system_plugin PRIVATE TEST_PLUGIN_GUID="com.revere.cloud" TEST_NOTE_FILE="cloud.txt")
+set_target_properties(test_frames_cloud_system_plugin PROPERTIES PREFIX "")
+add_dependencies(r_vss_ut test_frames_cloud_system_plugin)
 target_compile_definitions(r_vss_ut PRIVATE
     TEST_ACTION_PLUGIN="$<TARGET_FILE:test_action_system_plugin>"
     TEST_NO_ACTION_PLUGIN="$<TARGET_FILE:test_no_action_system_plugin>"
     TEST_OTHER_API_PLUGIN="$<TARGET_FILE:test_other_api_system_plugin>"
     TEST_FRAMES_PLUGIN="$<TARGET_FILE:test_frames_system_plugin>"
+    TEST_FRAMES_CLOUD_PLUGIN="$<TARGET_FILE:test_frames_cloud_system_plugin>"
     TEST_MOTION_PLUGIN="$<TARGET_FILE:test_motion_system_plugin>"
     TEST_NO_MOTION_PLUGIN="$<TARGET_FILE:test_no_motion_system_plugin>"
     TEST_RING_ONLY_PLUGIN="$<TARGET_FILE:test_ring_only_system_plugin>"
@@ -173,11 +208,12 @@ target_compile_definitions(r_vss_ut PRIVATE
     R_VSS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../source"
 )
 
-# What r_vss/r_build_info.h should report, from the root CMakeLists.
+# Where test_r_build_info asks git what r_vss/r_build_info.h should report: the
+# source tree, and git (empty without one: the test then checks only the shapes).
 target_compile_definitions(r_vss_ut PRIVATE
-    EXPECTED_VERSION="${REVERE_VERSION_STRING}"
-    EXPECTED_BUILD_NUMBER=${REVERE_BUILD_NUMBER}
-    EXPECTED_GIT_REVISION="${REVERE_GIT_REVISION}"
+    REVERE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    REVERE_GIT_EXECUTABLE="${GIT_EXECUTABLE}"
+    REVERE_UT_BUILD_TYPE="$<CONFIG>"
 )
 
 target_include_directories(

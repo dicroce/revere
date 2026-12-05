@@ -62,6 +62,9 @@ struct r_catalog_entry
     std::string plugin;        // release asset names
     std::string manifest;
     std::string signature;
+    // Where the plugin keeps its data: paths under the data folder that are its own (plugin_data_path_ok(path, id)).
+    // Removing the plugin deletes them at the next start; the host can't guess where a plugin keeps them.
+    std::vector<std::string> data;
     // type link:
     std::string url;           // https
 };

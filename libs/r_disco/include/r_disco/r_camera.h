@@ -83,6 +83,11 @@ struct r_camera
     // the decoding. Off (0, or null) until chosen, and off whenever the camera has no substream in use.
     r_utils::r_nullable<int> sub_analysis;
 
+    // Which stream the camera records from: "main" (or null, the default) or "sub", the substream above, for a camera
+    // on a link that cannot carry its main stream. "sub" only takes effect while the substream is usable; otherwise
+    // the camera records from main and this stays as the person set it, so it applies again when the substream does.
+    r_utils::r_nullable<std::string> record_from;
+
     // What the device is: "camera" or "doorbell", as the person chose it; null until they do (camera_kind()).
     r_utils::r_nullable<std::string> kind;
 
@@ -91,6 +96,18 @@ struct r_camera
     r_utils::r_nullable<std::string> press_source;
 
     std::string stream_config_hash;
+};
+
+// Whether a camera can talk (an ONVIF backchannel), as found when it was paired (r_talk_manager): kept with the camera,
+// so a restart doesn't ask again. probe_key is what it was found for (its stream address, login, model and firmware):
+// when that changes, it's asked again. It's made of the login, so it's kept encrypted like the login. A camera that
+// didn't answer has none stored.
+struct r_camera_talk
+{
+    int can {0};                 // 1 it has a backchannel, 0 it hasn't
+    std::string probe_key;
+    std::string codec;           // the backchannel's, when it has one ("PCMU")
+    int rate {0};
 };
 
 // "doorbell" or "camera": the kind the person chose, or, until they choose, "doorbell" for a camera whose model
@@ -128,6 +145,18 @@ inline std::string camera_press_source(const r_camera& camera)
 inline bool valid_press_source(const std::string& source)
 {
     return source == "onvif" || source == "reolink_email";
+}
+
+// Whether a person can choose this for record_from.
+inline bool valid_record_from(const std::string& value)
+{
+    return value == "main" || value == "sub";
+}
+
+// Whether the camera is set to record from its substream (what was chosen, not whether it can now).
+inline bool record_from_sub(const r_camera& camera)
+{
+    return !camera.record_from.is_null() && camera.record_from.value() == "sub";
 }
 
 // Whether the camera uses its substream: only sub_mode "on" counts; null or

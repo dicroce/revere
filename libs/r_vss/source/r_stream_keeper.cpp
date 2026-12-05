@@ -1,4 +1,7 @@
 
+// winsock2.h before anything that reaches <windows.h> (see r_storage/r_storage_file.h).
+#include "r_utils/r_socket.h"
+#include "r_vss/r_event_split.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_rtsp_auth.h"
 #include "r_vss/r_early_alerts.h"
@@ -10,19 +13,24 @@
 #include "r_vss/r_storage_ops.h"
 #include "r_disco/r_substream.h"
 #include "r_vss/r_query.h"
+#include "r_storage/r_storage_file_reader.h"
 #include "r_utils/r_exception.h"
-#include "r_utils/r_socket.h"
 #include "r_utils/r_std_utils.h"
 #include "r_utils/r_functional.h"
 #include "r_vss/r_build_info.h"
 #include "r_vss/r_plugin_installer.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_file.h"
+#include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_time_utils.h"
 
 #include <algorithm>
+#include <cstdint>
+
+// How long stop() waits for the sessions open on the RTSP server to end.
+enum { RTSP_SESSIONS_END_MS = 5000 };
 
 static gboolean _quit_rtsp_loop(gpointer loop)
 {
@@ -109,14 +117,80 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         d.loaded = [this]() { return _system_plugin_host.get_loaded_plugins(); };
         d.skipped = [this]() { return _system_plugin_host.get_skipped_plugins(); };
         d.check = []() { return check_revere_cloud_update(); };
+        d.other_install_running = [this]() { return _plugin_store.installing(); };
+        return d;
+    }()),
+    _plugin_store([&]() {
+        r_plugin_store::deps d;
+        d.user_dir = _system_plugin_host.user_plugin_dir();
+        d.terms_path = top_dir + PATH_SLASH + "plugin_terms.json";
+        d.release_build = is_release_version(revere_version());
+        d.revere_version = revere_version();
+        if(!d.release_build)
+            d.dev_base_version = release_base_version(revere_version());
+        d.other_install_running = [this]() { return _cloud_install.status().state == r_cloud_state::installing; };
+        d.fetch_catalog = []() { return fetch_plugin_catalog(); };
+        d.install = [](const r_catalog_entry& entry, const std::string& release, const std::string& dir) {
+            return install_catalog_plugin(entry, release, dir);
+        };
+        d.load = [this](const std::string& path, std::string& why) { return _system_plugin_host.load_and_start(path, why); };
+        d.loaded = [this]() { return _system_plugin_host.get_loaded_plugins(); };
+        d.skipped = [this]() { return _system_plugin_host.get_skipped_plugins(); };
+        d.can_remove = [this](const std::string& name) { return _system_plugin_host.can_uninstall(name); };
+        d.mark_remove = [this](const std::string& name, std::string& why, const r_uninstall_mark& mark) {
+            return _system_plugin_host.mark_for_uninstall(name, why, mark);
+        };
+        // Revere Cloud's earlier install kept its accepted terms in revere_cloud_terms.json: the version of its terms
+        // that the catalog's entry numbers 1 (scripts/release/plugin_catalog_entries.json).
+        d.legacy_terms = [top_dir](const std::string& id) -> uint32_t {
+            if(id != REVERE_CLOUD_CATALOG_ID)
+                return 0;
+            try
+            {
+                auto path = top_dir + PATH_SLASH + "revere_cloud_terms.json";
+                if(!r_fs::file_exists(path))
+                    return 0;
+                auto bytes = r_fs::read_file(path);
+                auto j = nlohmann::json::parse(std::string(bytes.begin(), bytes.end()), nullptr, false);
+                if(j.is_object() && j.contains("version") && j["version"].is_string() && j["version"].get<std::string>() == REVERE_CLOUD_TERMS_VERSION)
+                    return 1;
+            }
+            catch(...)
+            {
+            }
+            return 0;
+        };
+        // Whether the new version asks for more than the installed copy declared (its manifest's plugin interface). The new
+        // manifest is read from the release; one that can't be read, or no installed one, counts as asking for more.
+        d.asks_for_more = [this](const r_catalog_entry& entry, const std::string& release) {
+            try
+            {
+                auto assets = catalog_entry_assets(release, entry);
+                auto fresh = http_get(assets.manifest_url, 64 * 1024);
+                auto installed_path = plugin_manifest_path(_system_plugin_host.user_plugin_dir() + PATH_SLASH + entry.file);
+                if(!r_fs::file_exists(installed_path))
+                    return true;
+                auto installed = r_fs::read_file(installed_path);
+                return manifest_asks_for_more(std::string(installed.begin(), installed.end()), std::string(fresh.begin(), fresh.end()));
+            }
+            catch(...)
+            {
+                return true;
+            }
+        };
+        d.plugin_version = [this](const std::string& name) { return _system_plugin_host.get_plugin_version(name); };
+        d.is_enabled = [this](const std::string& name) { return _system_plugin_host.is_plugin_enabled(name); };
+        d.set_enabled = [this](const std::string& name, bool enabled) { _system_plugin_host.set_plugin_enabled(name, enabled); };
         return d;
     }()),
     _keep_awake(top_dir),
-    _substream_setting(top_dir),
     _ws(top_dir, _devices, _agent, *this),
     _prune(_top_dir, _devices)
 {
     _meph.register_detection_consumer(&r_stream_keeper::_on_detection_bus, this);
+
+    // The cloud's last word on each camera's audio, before any camera starts (none saved: all recorded).
+    _audio_policy = load_audio_policy(top_dir);
 
     auto video_path = top_dir + PATH_SLASH + "video";
 
@@ -148,15 +222,45 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
 
     _motionEngine.start();
     _system_plugin_host.connect_detection_bus(_meph);
+    // Plugins may talk to doorbells (r_system_plugin.h's talk functions).
+    _talk = std::make_unique<r_talk_manager>(
+        [this](const string& camera_id) { return _devices.get_camera_by_id(camera_id); },
+        // Only the cameras assigned here are asked: a discovered one nobody added isn't streaming, and may not answer.
+        [this]() { return _devices.get_assigned_cameras(); });
+    // Whether each camera can talk is asked once, when it's paired, and kept with it (cameras.db's camera_talk).
+    _talk->set_store([this]() { return _devices.get_talk_capabilities(); },
+                     [this](const string& id, const r_disco::r_camera_talk& t) { _devices.set_talk_capability(id, t); });
+    _system_plugin_host.set_talk_manager(_talk.get());
     // Plugins may read cameras' frames (r_system_plugin.h): from the cameras recording here.
     _system_plugin_host.set_frame_source(&_frame_feeds, [this](const string& camera_id) {
         std::lock_guard<std::mutex> lock(_streams_mutex);
         return _streams.find(camera_id) != _streams.end();
     });
+    // A change to a camera's plugin setting names one of revere's cameras (change_plugin_setup).
+    _system_plugin_host.set_camera_lookup([this](const string& camera_id) { return !_devices.get_camera_by_id(camera_id).is_null(); });
     _system_plugin_host.start_all();
 
+    // No Revere Cloud running: a computer that has left the cloud manages its own audio policy again, with the same
+    // values (r_audio_policy.h).
+    {
+        bool cloud = false;
+        for(auto& name : _system_plugin_host.get_loaded_plugins())
+            if(is_cloud_plugin_name(name) && _system_plugin_host.is_plugin_enabled(name))
+                cloud = true;
+        auto was = audio_policy();
+        if(was.cloud_managed && !cloud)
+        {
+            R_LOG_INFO("Audio: Revere Cloud isn't running, so this computer manages its audio policy again");
+            set_audio_policy(audio_policy_at_startup(was, cloud));
+        }
+    }
+
+    // A plugin built for an older revere that the catalog has an update for is updated now, in the background.
+    // Started before the check below, so there is no moment when the check has found Revere Cloud's update and
+    // the UIs can't yet tell that it is being installed for them (get_cloud_install_status()).
+    _plugin_store.auto_update();
     // A Revere Cloud built for an older revere wasn't loaded: see whether this
-    // release has its update, so the UIs can offer it.
+    // release has its update, so the UIs can offer it if it doesn't update by itself.
     _cloud_install.check_for_update();
 }
 
@@ -175,6 +279,7 @@ r_stream_keeper::~r_stream_keeper() noexcept
     {
         std::lock_guard<std::mutex> lock(_streams_mutex);
         _streams.clear();
+        _md_writers.clear();
     }
     // Every subscription ends, and is waited for, while what its transitions reach is still here.
     _camera_events.clear();
@@ -220,6 +325,16 @@ void r_stream_keeper::set_system_plugin_api_result_cb(std::function<void(const s
     _system_plugin_host.set_api_result_fn(std::move(fn));
 }
 
+r_nullable<r_disco::r_camera> r_stream_keeper::_stream_camera(const string& camera_id)
+{
+    r_nullable<r_disco::r_camera> camera;
+    std::lock_guard<std::mutex> lock(_streams_mutex);
+    auto it = _streams.find(camera_id);
+    if(it != _streams.end())
+        camera.set_value(it->second->camera());
+    return camera;
+}
+
 void r_stream_keeper::start()
 {
     if(_running)
@@ -236,6 +351,149 @@ void r_stream_keeper::start()
     );
 
     _rtsp_server_th = thread(&r_stream_keeper::_rtsp_server_entry_point, this);
+
+    // Which cameras can talk (doorbells, and cameras with a speaker): asked in the background.
+    _talk->start();
+
+    // Each recording camera's thumbnail strip: a small picture every 20 s from the newest key frame its stream
+    // delivered, so a timeline's pictures are read and not decoded (r_thumb_maker.h).
+    {
+        r_thumb_maker_deps deps;
+        // The cameras are the streams' own records of them, not read from the cameras database: this is asked every
+        // tick, and each read of that database opens and closes it (its shared-memory file is made and deleted, 32 KB
+        // of writes a time). A camera whose recording moves has its stream started again, with the new record.
+        deps.cameras = [this]() {
+            vector<r_thumb_camera> out;
+            std::lock_guard<std::mutex> lock(_streams_mutex);
+            for(const auto& s : _streams)
+            {
+                const auto camera = s.second->camera();
+                if(camera.record_file_path.is_null())
+                    continue;
+                out.push_back({s.first, storage_path(_top_dir, camera.record_file_path.value())});
+            }
+            return out;
+        };
+        deps.key_frame = [this](const string& camera_id) {
+            std::shared_ptr<r_recording_context> rc;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    rc = it->second;
+            }
+            return rc ? rc->latest_key_frame() : r_nullable<r_live_key_frame>();
+        };
+        deps.encode = [](const r_live_key_frame& kf) {
+            return encode_key_frame_webp(kf.codec_name, kf.codec_parameters, kf.data, r_storage::THUMB_WIDTH, r_storage::THUMB_WIDTH,
+                                         r_storage::THUMB_WEBP_QUALITY, r_storage::THUMB_WEBP_EFFORT);
+        };
+        // The recording a strip is sized from: its file's size, and the span of video in it.
+        deps.recording = [this](const string& camera_id) -> r_thumb_recording {
+            r_thumb_recording out;
+            const auto maybe_camera = _stream_camera(camera_id);
+            if(maybe_camera.is_null())
+                return out;
+            const auto& camera = maybe_camera.value();
+            if(camera.record_file_path.is_null() || camera.n_record_file_blocks.is_null() || camera.record_file_block_size.is_null())
+                return out;
+            const int64_t bytes = camera.n_record_file_blocks.value() * camera.record_file_block_size.value();
+            out.file_bytes = bytes > 0 ? (uint64_t)bytes : 0;
+            try
+            {
+                r_storage::r_storage_file_reader reader(storage_path(_top_dir, camera.record_file_path.value()));
+                auto first = reader.first_ts();
+                auto last = reader.last_ts();
+                if(!first.is_null() && !last.is_null())
+                {
+                    out.oldest_ms = first.value();
+                    out.newest_ms = last.value();
+                }
+            }
+            catch(const std::exception&)
+            {
+                // No recording to read yet: nothing is known of its span.
+            }
+            return out;
+        };
+        deps.bitrate = [this](const string& camera_id) -> int64_t {
+            std::shared_ptr<r_recording_context> rc;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    rc = it->second;
+            }
+            return rc ? (int64_t)rc->bytes_per_second() : 0;
+        };
+        deps.disk = [](const string& path, uint64_t& size, uint64_t& free) {
+            auto slash = path.find_last_of("/\\");
+            r_fs::get_fs_usage(slash == string::npos ? string(".") : path.substr(0, slash), size, free);
+        };
+        deps.now_ms = []() {
+            return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        _thumb_maker = make_unique<r_thumb_maker>(std::move(deps));
+        _thumb_maker->start();
+    }
+
+    // Each motion-detecting camera's event pictures: the frames its motion and object detection decoded anyway, kept
+    // at 640 px so a picture asked for at one of those times is read and not decoded again (r_event_pictures.h).
+    {
+        r_event_picture_deps deps;
+        // Asked for every frame and picture, so from the streams' own records of their cameras, as the strip maker's.
+        deps.record_file_path = [this](const string& camera_id) -> string {
+            const auto camera = _stream_camera(camera_id);
+            if(camera.is_null() || camera.value().record_file_path.is_null())
+                return string();
+            return storage_path(_top_dir, camera.value().record_file_path.value());
+        };
+        deps.days = [this](const string& camera_id) { return _thumb_maker ? _thumb_maker->recording_days(camera_id) : 0.0; };
+        // The recording's picture size, also for a camera whose motion is found in its smaller stream: a picture kept
+        // from that stream must not pass for one as large as the recording gives.
+        deps.source_size = [this](const string& camera_id) -> std::pair<uint16_t, uint16_t> {
+            r_nullable<r_disco::r_camera> camera;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    camera.set_value(it->second->camera());
+            }
+            if(camera.is_null())
+                return {0, 0};
+            return r_disco::recorded_picture_size(camera.value());
+        };
+        deps.key_frame_picture = [this](const string& camera_id, int64_t newer_than_ms, int64_t& ts_ms, vector<uint8_t>& image) {
+            std::shared_ptr<r_recording_context> rc;
+            {
+                std::lock_guard<std::mutex> lock(_streams_mutex);
+                auto it = _streams.find(camera_id);
+                if(it != _streams.end())
+                    rc = it->second;
+            }
+            auto kf = rc ? rc->latest_key_frame() : r_nullable<r_live_key_frame>();
+            if(kf.is_null() || kf.value().data.empty())
+                return false;
+            ts_ms = kf.value().ts;
+            if(ts_ms <= newer_than_ms)
+                return false;
+            image = encode_key_frame_webp(kf.value().codec_name, kf.value().codec_parameters, kf.value().data,
+                                          r_storage::THUMB_EVENT_WIDTH, r_storage::THUMB_EVENT_WIDTH,
+                                          r_storage::THUMB_EVENT_WEBP_QUALITY, r_storage::THUMB_WEBP_EFFORT);
+            return !image.empty();
+        };
+        deps.encode = [](const uint8_t* rgb, uint16_t w, uint16_t h) { return rgb_to_webp(rgb, w, h); };
+        deps.disk = [](const string& path, uint64_t& size, uint64_t& free) {
+            auto slash = path.find_last_of("/\\");
+            r_fs::get_fs_usage(slash == string::npos ? string(".") : path.substr(0, slash), size, free);
+        };
+        deps.now_ms = []() {
+            return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        _event_pictures = make_unique<r_event_picture_keeper>(std::move(deps));
+        _event_pictures->start();
+        _motion_tee.set_pictures(_event_pictures.get());
+    }
 
     if(_meph.has_object_detector())
     {
@@ -280,6 +538,9 @@ void r_stream_keeper::start()
                 return out;
             },
             [this](const string& camera_id, const r_letterboxed_frame& frame, vector<r_detection>& out) {
+                // A frame decoded for this look: its picture is kept too.
+                if(_event_pictures)
+                    _event_pictures->offer(camera_id, frame.ts, frame.rgb, frame.size, event_frame_look);
                 return _meph.detect_objects(camera_id, frame.ts, frame.rgb, frame.size, frame.size, out);
             },
             [this](const string& camera_id) -> string { return _camera_name(camera_id); },
@@ -355,6 +616,16 @@ bool r_stream_keeper::stop()
     R_LOG_INFO("Stopping system plugins...");
     _system_plugin_host.stop_all();
     R_LOG_INFO("System plugins stopped");
+    // Talks no plugin can close any more, and the asking.
+    _talk->stop();
+
+    // The thumbnail strips: its thread reads the streams' key frames, so before they go.
+    if(_thumb_maker)
+        _thumb_maker->stop();
+    // And the event pictures: no more frames are offered, and what waits is written.
+    _motion_tee.set_pictures(nullptr);
+    if(_event_pictures)
+        _event_pictures->stop();
 
     // Now stop the web server so no new HTTP requests are handled.
     R_LOG_INFO("Stopping web server...");
@@ -395,6 +666,18 @@ bool r_stream_keeper::stop()
     // Substream recorders (keeper thread only, and it's joined): stopped before the recordings they follow.
     _substreams.clear();
 
+    // What is still open on the RTSP server ends while its loop runs to end it. A playback session left open when the
+    // loop stops is never closed, and its reader went on reading storage through the devices while they were freed.
+    // The wait is bounded: a reader that won't end is logged and left, and never holds the stop up.
+    if(_server && GST_IS_RTSP_SERVER(_server))
+    {
+        R_LOG_INFO("Ending rtsp sessions...");
+        if(end_rtsp_sessions(_server, RTSP_SESSIONS_END_MS))
+            R_LOG_INFO("Rtsp sessions ended");
+        else
+            R_LOG_ERROR("%u playback session(s) still open after %d ms; stopping without them", (unsigned)playback_sessions_alive(), (int)RTSP_SESSIONS_END_MS);
+    }
+
     // Wake the RTSP server's blocking loop (it has no timer to notice _running by itself).
     {
         std::lock_guard<std::mutex> g(_rtsp_loop_mutex);
@@ -414,6 +697,7 @@ bool r_stream_keeper::stop()
         for(auto& s : _streams)
             _teardowns.push(s.first, _display_name(s.second->camera()), s.second);
         _streams.clear();
+        _md_writers.clear();
     }
     R_LOG_INFO("Waiting for camera teardowns...");
     if(!_teardowns.finish(std::chrono::seconds(TEARDOWN_FINISH_S)))
@@ -423,6 +707,8 @@ bool r_stream_keeper::stop()
     R_LOG_INFO("Stopping system plugins...");
     _system_plugin_host.stop_all();
     R_LOG_INFO("System plugins stopped");
+    // Talks no plugin can close any more, and the asking.
+    _talk->stop();
     return true;
 }
 
@@ -586,9 +872,13 @@ void r_stream_keeper::_publish_camera_states(const vector<r_stream_status>& stat
     }
 }
 
-void r_stream_keeper::notify_motion(const string& camera_id, bool started, int64_t ts_ms)
+void r_stream_keeper::notify_motion(const string& camera_id, bool started, int64_t ts_ms, bool take_picture)
 {
     _system_plugin_host.notify_motion(camera_id, started, ts_ms);
+    // A camera whose motion and classes are all its own has no frame decoded for them: its event's first and last
+    // pictures are made on purpose. (Tier 3's are the frames object detection looks at.)
+    if(take_picture && _event_pictures)
+        _event_pictures->take(camera_id, ts_ms, started ? event_frame_start : event_frame_end);
 }
 
 vector<r_cameras::r_camera_span> r_stream_keeper::camera_spans(const string& camera_id, int64_t since_ms)
@@ -752,6 +1042,13 @@ void r_stream_keeper::_on_mog2_event(r_motion_event evt, const string& camera_id
 void r_stream_keeper::_on_detection_bus(void* userdata, const r_detection& det, int64_t)
 {
     auto sk = static_cast<r_stream_keeper*>(userdata);
+    // What object detection found in a frame is noted with that frame's picture (a camera's own report has no frame).
+    if(sk->_event_pictures && det.source.empty())
+        sk->_event_pictures->found(det.camera_id, det.ts, det.class_name);
+    // A camera's own report of a person, a vehicle or an animal, when nothing here looks at its video: a picture of
+    // that moment is made on purpose.
+    else if(sk->_event_pictures && is_camera_report(det) && sk->motion_tier(det.camera_id) == motion_tier_2)
+        sk->_event_pictures->take(det.camera_id, det.ts, event_frame_update, det.class_name);
     std::lock_guard<std::mutex> g(sk->_tier_lock);
     sk->_tiers.yolo_detection(det.camera_id, det.class_name, det.ts, det.source);
 }
@@ -1128,7 +1425,24 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
     if(kept.empty())
         return;
 
-    write_metadata(session.camera_id, "detection_pass", analytics_json(session.start_ms, session.end_ms, kept, "detection_pass"), kept.front().ts);
+    // One event for each appearance in the session (split_event): a person passing and an animal arriving a minute
+    // later are two events, each with its own bounds.
+    {
+        vector<r_split_detection> for_split;
+        for(auto& d : kept)
+            for_split.push_back({d.ts, d.class_name});
+        for(auto& part : split_event(session.start_ms, session.end_ms, for_split))
+        {
+            vector<r_detection> own;
+            int64_t first_ts = INT64_MAX;
+            for(auto i : part.detections)
+            {
+                own.push_back(kept[i]);
+                first_ts = std::min(first_ts, kept[i].ts);
+            }
+            write_metadata(session.camera_id, "detection_pass", analytics_json(part.start_ms, part.end_ms, own, "detection_pass"), first_ts);
+        }
+    }
 
     for(auto& d : kept)
     {
@@ -1174,6 +1488,92 @@ bool r_stream_keeper::is_recording(const string& id)
     cmd.id = id;
 
     return _cmd_q.post(cmd).get().is_recording;
+}
+
+void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, int64_t now_steady_ms,
+                                      std::vector<std::shared_ptr<r_recording_context>>& doomed,
+                                      std::vector<std::string>& substreams_to_give_up,
+                                      const std::function<bool(const std::string&, const r_recording_context&)>& lagging)
+{
+    for(auto it = streams.begin(); !_stopping && it != streams.end();)
+    {
+        if(it->second->dead())
+        {
+            R_LOG_WARNING("Dead stream detected, removing: %s", it->first.c_str());
+            // Only an attempt over the transport the fallback
+            // chose counts: a camera set to UDP never uses it,
+            // and one bounced after a settings change starts over.
+            auto& transport = _rtsp_transports[it->first];
+            auto was = transport.protocols();
+            if(it->second->rtsp_protocols() == was &&
+               transport.attempt_ended(it->second->answered(), it->second->receiving_video()))
+                R_LOG_WARNING("Camera %s answered but sent no video over RTSP/%s; retrying over %s",
+                              it->first.c_str(), was.c_str(), transport.protocols().c_str());
+            // One that never sent a frame, or keeps streaming for only seconds, waits before the
+            // next try, longer each time.
+            auto& backoff = _restart_backoffs[it->first];
+            auto streamed_for = it->second->streamed_for();
+            backoff.ended(it->second->receiving_video(), it->second->answered(), streamed_for, std::chrono::steady_clock::now(), it->second->camera().stream_config_hash);
+            if(backoff.wait().count() > 0 && it->second->receiving_video())
+                R_LOG_WARNING("Camera %s streamed for only %d s (%d short sessions in a row); trying again in %d s",
+                              it->first.c_str(), (int)(streamed_for.count() / 1000), backoff.short_sessions(),
+                              (int)backoff.wait().count());
+            else if(backoff.wait().count() > 0)
+                R_LOG_WARNING("Camera %s sent no video (%d in a row, %s); trying again in %d s",
+                              it->first.c_str(), backoff.failures(),
+                              it->second->answered() ? "it answered" : "it didn't answer",
+                              (int)backoff.wait().count());
+            // The next pass starts it again: a reconnect.
+            _reconnects.record(it->first);
+            _frame_feeds.camera_restarted(it->first);
+            if(_substream_governor.main_dropped(it->first, now_steady_ms, it->second->video_age_ms()))
+                substreams_to_give_up.push_back(it->first);
+            doomed.push_back(it->second);
+            it = streams.erase(it);
+        }
+        else if(lagging ? lagging(it->first, *it->second) : _lag_reconnect(it->first, *it->second))
+        {
+            _reconnects.record(it->first);
+            _frame_feeds.camera_restarted(it->first);
+            if(_substream_governor.main_dropped(it->first, now_steady_ms, it->second->video_age_ms()))
+                substreams_to_give_up.push_back(it->first);
+            doomed.push_back(it->second);
+            it = streams.erase(it);
+        }
+        else
+            ++it;
+    }
+}
+
+bool r_stream_keeper::recording_now(const string& id)
+{
+    bool recording;
+    {
+        std::lock_guard<std::mutex> lock(_streams_mutex);
+        recording = _streams.find(id) != _streams.end();
+    }
+    // Not recording: its thumbnail strip is closed before this says so. The keeper's own thread closes it a moment after
+    // it takes the stream out of the list, and a caller that deletes the camera's files on this answer may get here in
+    // that moment.
+    if(!recording && _thumb_maker)
+        _thumb_maker->release(id);
+    if(!recording && _event_pictures)
+        _event_pictures->release(id);
+    // A camera no longer assigned, whose stream was down, may still have its analytics writer: this can be answered
+    // before the pass that lets it go (release_except). Its files are deleted once this says false (removing a camera
+    // with its files), so it is let go here, and until the last holder (a context still being torn down) closes it, the
+    // camera still counts as recording.
+    if(!recording && _md_writers.open(id))
+    {
+        auto camera = _devices.get_camera_by_id(id);
+        const bool assigned = !camera.is_null() && camera.value().state == "assigned";
+        if(!assigned)
+        {
+            _md_writers.release(id);
+            recording = _md_writers.open(id);
+        }
+    }
+    return recording;
 }
 
 std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_nullable<r_pipeline::r_encoding> video_encoding, r_nullable<r_pipeline::r_encoding> audio_encoding)
@@ -1306,8 +1706,9 @@ void r_stream_keeper::post_frame_to_motion_engine(r_pipeline::r_gst_buffer buffe
 // A camera whose watchdog wants a reconnect is dropped here and started again
 // on the next pass, like a dead one: that throws its backlog away. Lag
 // reconnects back off (r_lag_reconnects); while held off the camera stays
-// connected, behind, and flagged.
-bool r_stream_keeper::_lag_reconnect(const string& camera_id, const r_recording_context& rc)
+// connected, behind, and flagged. Lag that a reconnect didn't remove is
+// accepted instead (r_lag_reconnects::decide).
+bool r_stream_keeper::_lag_reconnect(const string& camera_id, r_recording_context& rc)
 {
     auto lag = rc.ingest_lag();
     if(!lag.wants_reconnect)
@@ -1316,7 +1717,15 @@ bool r_stream_keeper::_lag_reconnect(const string& camera_id, const r_recording_
     auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
     auto c = rc.camera();
     auto name = c.friendly_name.is_null() ? camera_id : c.friendly_name.value();
-    if(!_lag_reconnects.try_reconnect(camera_id, now_ms))
+    const auto action = _lag_reconnects.decide(camera_id, lag, now_ms);
+    if(action == lag_accept)
+    {
+        rc.accept_ingest_lag();
+        R_LOG_WARNING("ingest lag[%s]: still %lld ms behind live, steadily (camera time at %.2fx real time), soon after a lag reconnect; "
+                      "keeping the stream and measuring from here",
+                      name.c_str(), (long long)lag.lag_ms, lag.rate);
+    }
+    if(action != lag_reconnect)
         return false;
 
     R_LOG_WARNING("ingest lag[%s]: %lld ms behind live for %lld ms (camera time at %.2fx real time); reconnecting to drop the backlog "
@@ -1324,7 +1733,7 @@ bool r_stream_keeper::_lag_reconnect(const string& camera_id, const r_recording_
                   name.c_str(), (long long)lag.lag_ms, (long long)lag.behind_for_ms, lag.rate,
                   _lag_reconnects.recent(camera_id, now_ms), (long long)(_lag_reconnects.held_off_ms(camera_id, now_ms) / 1000),
                   _lag_reconnects.flagged(camera_id, now_ms) ? ": " : "",
-                  _lag_reconnects.flagged(camera_id, now_ms) ? LAG_FLAG_MESSAGE : "");
+                  _lag_reconnects.flagged(camera_id, now_ms) ? lag_flag_message(c).c_str() : "");
     return true;
 }
 
@@ -1407,6 +1816,11 @@ void r_stream_keeper::_update_retention_cache()
     }
 }
 
+int r_stream_keeper::talk_capable(const string& camera_id) const
+{
+    return _talk ? _talk->talk_capable(camera_id) : -1;
+}
+
 r_devices& r_stream_keeper::get_devices()
 {
     return _devices;
@@ -1487,6 +1901,26 @@ bool r_stream_keeper::run_system_plugin_action(const std::string& plugin_name, c
     return _system_plugin_host.run_plugin_action(plugin_name, action);
 }
 
+bool r_stream_keeper::queue_system_plugin_action(const std::string& plugin_name, const std::string& action)
+{
+    return _system_plugin_host.queue_plugin_action(plugin_name, action);
+}
+
+size_t r_stream_keeper::run_queued_system_plugin_actions()
+{
+    return _system_plugin_host.run_queued_plugin_actions();
+}
+
+r_plugin_setup_result r_stream_keeper::change_system_plugin_setup(const std::string& plugin_name, const std::string& change_json)
+{
+    return _system_plugin_host.change_plugin_setup(plugin_name, change_json, false);
+}
+
+std::string r_stream_keeper::get_system_plugin_setup(const std::string& plugin_name) const
+{
+    return _system_plugin_host.get_plugin_setup(plugin_name);
+}
+
 bool r_stream_keeper::can_uninstall_system_plugin(const std::string& plugin_name) const
 {
     return _system_plugin_host.can_uninstall(plugin_name);
@@ -1504,7 +1938,11 @@ std::string r_stream_keeper::get_system_plugin_version(const std::string& plugin
 
 r_cloud_install_status r_stream_keeper::get_cloud_install_status() const
 {
-    return _cloud_install.status();
+    auto s = _cloud_install.status();
+    // Asked here and not inside r_cloud_install: the store asks r_cloud_install for its status while it holds its
+    // own lock (other_install_running), so the two mustn't call each other both ways.
+    s.auto_updating = s.state == r_cloud_state::needs_update && _plugin_store.auto_updating(REVERE_CLOUD_CATALOG_ID);
+    return s;
 }
 
 bool r_stream_keeper::start_cloud_install(const std::string& accepted_terms_version, std::string& why)
@@ -1529,6 +1967,34 @@ void r_stream_keeper::bounce(const std::string& camera_id)
     cmd.id = camera_id;
 
     _cmd_q.post(cmd).get();
+}
+
+void r_stream_keeper::set_audio_policy(const r_audio_policy& policy)
+{
+    {
+        std::lock_guard<std::mutex> g(_audio_policy_mutex);
+        if(policy == _audio_policy)
+            return;
+        _audio_policy = policy;
+    }
+    save_audio_policy(_top_dir, policy);
+}
+
+void r_stream_keeper::release_audio_policy()
+{
+    set_audio_policy(audio_policy_released(audio_policy()));
+}
+
+r_audio_policy r_stream_keeper::audio_policy() const
+{
+    std::lock_guard<std::mutex> g(_audio_policy_mutex);
+    return _audio_policy;
+}
+
+bool r_stream_keeper::records_audio(const std::string& camera_id) const
+{
+    std::lock_guard<std::mutex> g(_audio_policy_mutex);
+    return _audio_policy.records_audio(camera_id);
 }
 
 void r_stream_keeper::suspend(const std::string& camera_id)
@@ -1696,54 +2162,7 @@ void r_stream_keeper::_entry_point()
                 {
                     std::lock_guard<std::mutex> lock(_streams_mutex);
 
-                    for(auto it = _streams.begin(); !_stopping && it != _streams.end();)
-                    {
-                        if(it->second->dead())
-                        {
-                            R_LOG_WARNING("Dead stream detected, removing: %s", it->first.c_str());
-                            // Only an attempt over the transport the fallback
-                            // chose counts: a camera set to UDP never uses it,
-                            // and one bounced after a settings change starts over.
-                            auto& transport = _rtsp_transports[it->first];
-                            auto was = transport.protocols();
-                            if(it->second->rtsp_protocols() == was &&
-                               transport.attempt_ended(it->second->answered(), it->second->receiving_video()))
-                                R_LOG_WARNING("Camera %s answered but sent no video over RTSP/%s; retrying over %s",
-                                              it->first.c_str(), was.c_str(), transport.protocols().c_str());
-                            // One that never sent a frame, or keeps streaming for only seconds, waits before the
-                            // next try, longer each time.
-                            auto& backoff = _restart_backoffs[it->first];
-                            auto streamed_for = it->second->streamed_for();
-                            backoff.ended(it->second->receiving_video(), it->second->answered(), streamed_for, std::chrono::steady_clock::now(), it->second->camera().stream_config_hash);
-                            if(backoff.wait().count() > 0 && it->second->receiving_video())
-                                R_LOG_WARNING("Camera %s streamed for only %d s (%d short sessions in a row); trying again in %d s",
-                                              it->first.c_str(), (int)(streamed_for.count() / 1000), backoff.short_sessions(),
-                                              (int)backoff.wait().count());
-                            else if(backoff.wait().count() > 0)
-                                R_LOG_WARNING("Camera %s sent no video (%d in a row, %s); trying again in %d s",
-                                              it->first.c_str(), backoff.failures(),
-                                              it->second->answered() ? "it answered" : "it didn't answer",
-                                              (int)backoff.wait().count());
-                            // The next pass starts it again: a reconnect.
-                            _reconnects.record(it->first);
-                            _frame_feeds.camera_restarted(it->first);
-                            if(_substream_governor.main_dropped(it->first, now_steady_ms, it->second->video_age_ms()))
-                                substreams_to_give_up.push_back(it->first);
-                            doomed.push_back(it->second);
-                            it = _streams.erase(it);
-                        }
-                        else if(_lag_reconnect(it->first, *it->second))
-                        {
-                            _reconnects.record(it->first);
-                            _frame_feeds.camera_restarted(it->first);
-                            if(_substream_governor.main_dropped(it->first, now_steady_ms, it->second->video_age_ms()))
-                                substreams_to_give_up.push_back(it->first);
-                            doomed.push_back(it->second);
-                            it = _streams.erase(it);
-                        }
-                        else
-                            ++it;
-                    }
+                    reap_reconnects(_streams, now_steady_ms, doomed, substreams_to_give_up);
 
                     if(!_streams.empty())
                     {
@@ -1753,6 +2172,31 @@ void r_stream_keeper::_entry_point()
                             doomed.push_back(rc);
                         for(auto& rc : _remove_recording_contexts(_devices.get_assigned_cameras_removed(cameras)))
                             doomed.push_back(rc);
+                        // A camera held for a different device at its address stops recording (r_address_check.h).
+                        for(auto& rc : _remove_recording_contexts(_cameras_held_for_address(cameras)))
+                            doomed.push_back(rc);
+
+                        // A camera whose audio setting changed starts again with it, so its next segment has its
+                        // audio, or none (r_audio_policy.h).
+                        std::map<std::string, bool> running;
+                        for(auto& s : _streams)
+                            running[s.first] = s.second->records_audio();
+                        auto policy = audio_policy();
+                        std::vector<r_camera> audio_changed;
+                        for(auto& id : audio_policy_restarts(running, policy))
+                        {
+                            R_LOG_INFO("Audio for camera %s is now %s: starting its stream again", id.c_str(),
+                                       policy.records_audio(id) ? "on" : "off");
+                            audio_changed.push_back(_streams[id]->camera());
+                        }
+                        for(auto& rc : _remove_recording_contexts(audio_changed))
+                            doomed.push_back(rc);
+
+                        // A camera set to record from its smaller stream whose stream went away (or came back) changes
+                        // streams: back to main, or to the smaller one again. The stored stream_config_hash does not
+                        // cover this, so it is looked at here.
+                        for(auto& rc : _remove_recording_contexts(_cameras_on_the_wrong_stream()))
+                            doomed.push_back(rc);
                     }
                 }
 
@@ -1760,7 +2204,16 @@ void r_stream_keeper::_entry_point()
                 // what was open has ended.
                 _settle_camera_events();
                 for(auto& rc : doomed)
+                {
+                    // Its thumbnail strip is closed now: a camera removed or changed may have its files deleted as soon
+                    // as it no longer counts as recording, and an open file can't be deleted on Windows. (Outside
+                    // _streams_mutex: the strips' worker takes that under its own lock.)
+                    if(_thumb_maker)
+                        _thumb_maker->release(rc->camera().id);
+                    if(_event_pictures)
+                        _event_pictures->release(rc->camera().id);
                     _teardowns.push(rc->camera().id, _display_name(rc->camera()), rc);
+                }
                 doomed.clear();
                 _warn_stuck_teardowns();
                 for(auto& id : substreams_to_give_up)
@@ -1794,6 +2247,9 @@ void r_stream_keeper::_entry_point()
                     assigned_ids.insert(c.id);
                 // A camera no longer assigned has no subscription, whether or not its stream was up.
                 _reap_events(_camera_events.drop_except(assigned_ids));
+                // Nor an analytics writer: one whose stream was down when it was forgotten would otherwise hold its
+                // .mdnts open (r_md_writers).
+                _md_writers.release_except(assigned_ids);
                 // Doorbells that send rings by email: the mail listener runs while there are any.
                 if(!_stopping)
                     _tend_mail_rings(assigned);
@@ -1815,10 +2271,7 @@ void r_stream_keeper::_entry_point()
                 if(cmd.first.cmd == R_SK_IS_RECORDING)
                 {
                     r_stream_keeper_result result;
-                    {
-                        std::lock_guard<std::mutex> lock(_streams_mutex);
-                        result.is_recording = _streams.find(cmd.first.id) != _streams.end();
-                    }
+                    result.is_recording = recording_now(cmd.first.id);
                     cmd.second.set_value(result);
                 }
                 else if(cmd.first.cmd == R_SK_STOP)
@@ -1874,9 +2327,21 @@ void r_stream_keeper::_entry_point()
                     _substream_governor.forget(cmd.first.id);
                     _motion_governor.forget(cmd.first.id);
                     _motion_applied.erase(cmd.first.id);
+                    _motion_views.erase(cmd.first.id);
                     _substreams.erase(cmd.first.id);
                     _frame_feeds.substream_fresh(cmd.first.id, false);
                     _forget_substream_key_frame(cmd.first.id);
+
+                    // Its analytics writer goes with the context below, before the ack, like the context's own files:
+                    // the caller may move or delete the .mdnts next.
+                    _md_writers.release(cmd.first.id);
+
+                    // And its thumbnail strip, closed before the ack for the same reason: the caller may delete, move
+                    // or re-create the camera's files next, the strip among them.
+                    if(_thumb_maker)
+                        _thumb_maker->release(cmd.first.id);
+                    if(_event_pictures)
+                        _event_pictures->release(cmd.first.id);
 
                     if(rc)
                     {
@@ -1975,6 +2440,69 @@ void r_stream_keeper::_rtsp_server_entry_point()
     g_main_context_unref(context);
 }
 
+// The running cameras that are held for a different device at their address. Called with _streams_mutex held.
+vector<r_camera> r_stream_keeper::_cameras_held_for_address(const vector<r_camera>& running)
+{
+    vector<r_camera> held;
+    for(const auto& c : running)
+        if(r_disco::address_hold_action_for(true, !_devices.get_address_check(c.id).is_null()) == r_disco::address_hold_action::stop)
+        {
+            R_LOG_WARNING("Camera %s: a different device answers at its address; its recording is stopped", c.id.c_str());
+            held.push_back(c);
+        }
+    return held;
+}
+
+// The recording cameras whose stream is not the one they should be on now: recording from main but set to the smaller
+// stream and it works, or the other way round. The stored camera, not the context's copy: the substream's state changes
+// in the database. Called with _streams_mutex held.
+vector<r_camera> r_stream_keeper::_cameras_on_the_wrong_stream()
+{
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto assigned = _devices.get_assigned_cameras();
+
+    // A camera set to the smaller stream, which works as stored: is that stream delivering? A camera whose context is
+    // on it and gets no video for a couple of minutes, or has none to get it on, goes to main for a while.
+    for(const auto& c : assigned)
+    {
+        if(!recording_from_sub(c))
+        {
+            _sub_record_governor.forget(c.id);
+            continue;
+        }
+        auto s = _streams.find(c.id);
+        auto from = _recording_from_sub.find(c.id);
+        const bool on_sub = s != _streams.end() && from != _recording_from_sub.end() && from->second;
+        // A frame lately, not "got a first frame once": a stream that gave a frame and stalled is not delivering.
+        const bool receiving = on_sub && s->second->receiving_video() && s->second->video_age_ms() < SUB_RECORD_FRESH_MS;
+        const bool was_away = _sub_record_governor.away(c.id, now_ms);
+        if(!_sub_record_governor.pass(c.id, on_sub, receiving, now_ms) && !was_away)
+            R_LOG_WARNING("Camera %s: its smaller stream is not delivering video; recording from main, and trying it again in %lld s",
+                          c.id.c_str(), (long long)(_sub_record_governor.retry_in_ms(c.id, now_ms) / 1000));
+    }
+
+    // What is running, by whether each context was built on the smaller stream.
+    map<string, bool> running;
+    for(const auto& s : _streams)
+    {
+        auto from = _recording_from_sub.find(s.first);
+        if(from != _recording_from_sub.end())
+            running[s.first] = from->second;
+    }
+    vector<r_camera> wrong;
+    for(const auto& id : cameras_on_the_wrong_stream(running, assigned, _sub_record_governor.away_cameras(now_ms)))
+    {
+        for(const auto& c : assigned)
+        {
+            if(c.id != id)
+                continue;
+            R_LOG_INFO("Camera %s changes streams: %s", id.c_str(), running[id] ? "its smaller stream is away, so main" : "its smaller stream is back, so it");
+            wrong.push_back(c);
+        }
+    }
+    return wrong;
+}
+
 vector<r_camera> r_stream_keeper::_get_current_cameras()
 {
     vector<r_camera> cameras;
@@ -2001,6 +2529,17 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         auto name = camera.friendly_name.is_null() ?
             (camera.camera_name.is_null() ? camera.id : camera.camera_name.value()) :
             camera.friendly_name.value();
+
+        // A different device answers at the camera's address (r_address_check.h): not started, until a person confirms
+        // it is the camera. Shown on its card like an alert; unlike one, a re-interrogation does not clear it.
+        if(r_disco::address_hold_action_for(false, !_devices.get_address_check(camera.id).is_null()) == r_disco::address_hold_action::do_not_start)
+        {
+            auto& fc = _failed_cameras[camera.id];
+            fc.friendly_name = name;
+            fc.last_error = r_disco::address_check_message();
+            fc.next_retry_time = now;
+            continue;
+        }
 
         // r_agent may have raised an alert for this camera (e.g. background
         // re-interrogation discovered a codec/profile change it can't safely
@@ -2042,7 +2581,14 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         R_LOG_INFO("Starting camera stream: %s (%s) over RTSP/%s", name.c_str(), camera.id.c_str(), protocols.c_str());
         try
         {
-            _streams[camera.id] = make_shared<r_recording_context>(this, camera, _top_dir, _ws, _sim_mttf_seconds, protocols);
+            // From the camera's smaller stream when it is set to record from it and that works: its address and details
+            // stand in for main's, and main is not opened.
+            const bool sub_away = _sub_record_governor.away(camera.id, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            const bool from_sub = recording_from_sub(camera, sub_away);
+            _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols, &_md_writers);
+            _recording_from_sub[camera.id] = from_sub;
+            if(from_sub)
+                R_LOG_INFO("Camera %s records from its smaller stream", camera.id.c_str());
             // Its events: the camera's subscription, kept from before when it's the same camera with the same
             // settings (a reconnect); made and attached once the lock is let go (_settle_camera_events), since a
             // subscription replaced tells the context it was attached to, which may be one going away.
@@ -2104,6 +2650,7 @@ void r_stream_keeper::_tend_substreams()
             _substream_governor.forget(it->first);
             _motion_governor.forget(it->first);
             _motion_applied.erase(it->first);
+            _motion_views.erase(it->first);
             it->second->set_feeds_motion(false);
             doomed.push_back(std::move(it->second));
             it = _substreams.erase(it);
@@ -2117,7 +2664,7 @@ void r_stream_keeper::_tend_substreams()
         auto& cam = c.camera;
         // This is the context's copy of the camera, as old as the context: a give-up saved to the camera is held off
         // by the governor until the context is replaced.
-        bool wanted = substream_wanted(cam, substreams_enabled());
+        bool wanted = substream_wanted(cam);
         auto running = _substreams.find(id);
         const bool is_running = running != _substreams.end();
 
@@ -2177,7 +2724,7 @@ void r_stream_keeper::_tend_substreams()
             const bool have_rec = sub_rec != _substreams.end();
             motion_source_inputs mi;
             mi.sub_analysis = !cam.sub_analysis.is_null() && cam.sub_analysis.value() != 0;
-            mi.sub_in_use = substream_in_use(cam, substreams_enabled());
+            mi.sub_in_use = substream_in_use(cam);
             mi.sub_fresh = have_rec && sub_rec->second->fresh();
             mi.do_motion = !cam.do_motion_detection.is_null() && cam.do_motion_detection.value();
             mi.tier_1 = motion_tier(id) == motion_tier_1;
@@ -2220,6 +2767,7 @@ void r_stream_keeper::_tend_substreams()
                 c.context->set_motion_from_sub(false);
             }
             _motion_applied[id] = (want == motion_source::sub && have_rec) ? motion_source::sub : motion_source::main;
+            _motion_views[id] = motion_source_view_of(mi, _motion_applied[id]);
         }
     }
 
@@ -2289,6 +2837,8 @@ vector<shared_ptr<r_recording_context>> r_stream_keeper::_remove_recording_conte
             removed.push_back(_streams[camera.id]);
             _streams.erase(camera.id);
             _frame_feeds.close_camera(camera.id);
+            // Changed or gone, not a reconnect: a new writer when it starts again, maybe for a different file.
+            _md_writers.release(camera.id);
         }
     }
     return removed;
@@ -2333,6 +2883,16 @@ vector<r_stream_status> r_stream_keeper::_fetch_stream_status() const
             s.ingest_lag = c.second->ingest_lag();
             s.lag_reconnects_1h = _lag_reconnects.recent(c.first, now_ms);
             s.falling_behind = s.ingest_lag.lagging || _lag_reconnects.flagged(c.first, now_ms);
+            {
+                const auto steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                s.sub_away = _sub_record_governor.away(c.first, steady_ms);
+                s.sub_retry_in_ms = _sub_record_governor.retry_in_ms(c.first, steady_ms);
+            }
+            {
+                auto view = _motion_views.find(c.first);
+                if(view != _motion_views.end())
+                    s.motion_view = view->second;
+            }
             return s;
         }
     );

@@ -11,11 +11,13 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <gst/rtsp-server/rtsp-server.h>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -36,6 +38,18 @@ void test_r_playback_restream::setup()
 
 void test_r_playback_restream::teardown()
 {
+    // Windows refuses to remove a file that is still open, and a test's recording can stay open for a moment after
+    // the test returns. Try for up to 5 seconds, then let the removal throw, so a file that is really stuck still
+    // fails the test with its reason.
+    for(int tries = 0; tries < 50; ++tries)
+    {
+        std::error_code top_ec, nts_ec;
+        std::filesystem::remove_all(PB_TOP, top_ec);
+        std::filesystem::remove(PB_NTS, nts_ec);
+        if(!top_ec && !nts_ec)
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     std::filesystem::remove_all(PB_TOP);
     std::filesystem::remove(PB_NTS);
 }
@@ -54,46 +68,14 @@ struct recording
     int64_t base {0};
     unique_ptr<r_disco::r_devices> devices;
 
-    recording()
+    // Recorded long ago, or (at_present) up to about now, as a camera still recording is.
+    explicit recording(bool at_present = false)
     {
-        base = r_time_utils::tp_to_epoch_millis(std::chrono::system_clock::now()) - 400000;
+        // No session of an earlier test is still reading the recording this one replaces.
+        RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)0);
+        base = r_time_utils::tp_to_epoch_millis(std::chrono::system_clock::now()) - (at_present ? FRAMES * 1000 / FPS : 400000);
         r_storage::r_storage_file::allocate(PB_NTS, 2 * 1024 * 1024, 4);
-        {
-            r_storage::r_storage_file sf(PB_NTS);
-            const string caps = "video/x-h264, stream-format=(string)byte-stream, alignment=(string)au";
-            r_nullable<string> vp;
-            vp.set_value(string("encoded_video_sample_caps=") + r_string_utils::to_base64(caps.data(), caps.size()));
-            auto wc = sf.create_write_context("h264", vp, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO);
-
-            const uint16_t W = 160, H = 90;
-            r_av::r_video_encoder enc(AV_CODEC_ID_H264, 500000, W, H, {FPS, 1}, AV_PIX_FMT_YUV420P, 0, (uint16_t)FPS, AV_PROFILE_H264_MAIN, 30, "veryfast");
-            const auto sps_pps = enc.get_extradata();
-            int written = 0;
-            auto drain = [&](r_av::r_codec_state st, const std::function<r_av::r_codec_state()>& again) {
-                while(st == r_av::R_CODEC_STATE_HAS_OUTPUT)
-                {
-                    auto pi = enc.get();
-                    vector<uint8_t> au;
-                    if(pi.key)
-                        au = sps_pps;
-                    au.insert(au.end(), pi.data, pi.data + pi.size);
-                    const int64_t ms = (int64_t)written * 1000 / FPS;
-                    sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, au.data(), au.size(), pi.key, base + ms, ms);
-                    ++written;
-                    st = again();
-                }
-            };
-            vector<uint8_t> yuv((size_t)W * H * 3 / 2);
-            for(int i = 0; i < FRAMES; ++i)
-            {
-                memset(yuv.data(), 16 + i * 4, (size_t)W * H);
-                memset(yuv.data() + (size_t)W * H, 128, (size_t)W * H / 2);
-                enc.attach_buffer(yuv.data(), yuv.size(), i);
-                drain(enc.encode(), [&]() { return enc.encode(); });
-            }
-            drain(enc.flush(), [&]() { return enc.flush(); });
-            RTF_ASSERT(written == FRAMES);
-        }
+        write(FRAMES, base);
 
         r_fs::mkdir(PB_TOP);
         devices = make_unique<r_disco::r_devices>(PB_TOP);
@@ -107,6 +89,45 @@ struct recording
     }
 
     ~recording() { devices->stop(); }
+
+    // n more frames, the first at first_ts (epoch ms): they start with a key frame, as a recording taken up again does.
+    void write(int n, int64_t first_ts)
+    {
+        r_storage::r_storage_file sf(PB_NTS);
+        const string caps = "video/x-h264, stream-format=(string)byte-stream, alignment=(string)au";
+        r_nullable<string> vp;
+        vp.set_value(string("encoded_video_sample_caps=") + r_string_utils::to_base64(caps.data(), caps.size()));
+        auto wc = sf.create_write_context("h264", vp, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO);
+
+        const uint16_t W = 160, H = 90;
+        r_av::r_video_encoder enc(AV_CODEC_ID_H264, 500000, W, H, {FPS, 1}, AV_PIX_FMT_YUV420P, 0, (uint16_t)FPS, AV_PROFILE_H264_MAIN, 30, "veryfast");
+        const auto sps_pps = enc.get_extradata();
+        int written = 0;
+        auto drain = [&](r_av::r_codec_state st, const std::function<r_av::r_codec_state()>& again) {
+            while(st == r_av::R_CODEC_STATE_HAS_OUTPUT)
+            {
+                auto pi = enc.get();
+                vector<uint8_t> au;
+                if(pi.key)
+                    au = sps_pps;
+                au.insert(au.end(), pi.data, pi.data + pi.size);
+                const int64_t ts = first_ts + (int64_t)written * 1000 / FPS;
+                sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, au.data(), au.size(), pi.key, ts, ts - base);
+                ++written;
+                st = again();
+            }
+        };
+        vector<uint8_t> yuv((size_t)W * H * 3 / 2);
+        for(int i = 0; i < n; ++i)
+        {
+            memset(yuv.data(), 16 + i * 4, (size_t)W * H);
+            memset(yuv.data() + (size_t)W * H, 128, (size_t)W * H / 2);
+            enc.attach_buffer(yuv.data(), yuv.size(), i);
+            drain(enc.encode(), [&]() { return enc.encode(); });
+        }
+        drain(enc.flush(), [&]() { return enc.flush(); });
+        RTF_ASSERT(written == n);
+    }
 
     // The playback path for from_ms to to_ms into the recording, as a client asks for it.
     string path(int64_t from_ms, int64_t to_ms) const
@@ -144,6 +165,11 @@ struct rtsp_server
 
     ~rtsp_server()
     {
+        // What is still open ends while the loop still runs to end it. A viewer's leaving is taken up a moment later,
+        // on the server's own threads: a session still open when the loop stops is never closed, and its reader
+        // then goes on reading the recording after the test is over, while the next test writes a new one in its
+        // place. The next recording checks that none was left.
+        end_rtsp_sessions(server, 5000);
         g_main_loop_quit(loop);
         th.join();
         if(auto src = g_main_context_find_source_by_id(ctx, source_id))
@@ -418,4 +444,165 @@ void test_r_playback_restream::test_unused_mount_expires()
     RTF_ASSERT_EQUAL(remove_unused_playback_mounts(rs.mounts, t + 200 * UNUSED_PLAYBACK_MOUNT_MS), (size_t)0);
     RTF_ASSERT(mounted(rs.mounts, third));
     gst_rtsp_mount_points_remove_factory(rs.mounts, third.c_str());
+}
+
+void test_r_playback_restream::test_server_end_closes_open_sessions()
+{
+    recording rec;
+    rtsp_server rs;
+
+    auto path = rec.path(0, FRAMES * 1000 / FPS);
+    RTF_ASSERT(add_playback_mount(rs.mounts, path, PB_TOP, *rec.devices, "cam-pb", rec.base, rec.base + FRAMES * 1000 / FPS));
+
+    // A viewer still connected, its session still playing, when the server is to stop: the session is closed and its
+    // reader joined before the loop goes. Left open, the reader read on through devices that were being freed.
+    viewer v(rs.url(path));
+    RTF_ASSERT(v.take(3) == 3);
+    RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)1);
+    RTF_ASSERT(end_rtsp_sessions(rs.server, 5000));
+    RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)0);
+}
+
+// A "media-configure" handler that keeps a ref on the media in *to.
+static void hold_media(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer to)
+{
+    *static_cast<GstRTSPMedia**>(to) = GST_RTSP_MEDIA(g_object_ref(media));
+}
+
+void test_r_playback_restream::test_server_end_gives_up_on_a_stuck_session()
+{
+    recording rec;
+    rtsp_server rs;
+
+    auto path = rec.path(0, FRAMES * 1000 / FPS);
+    RTF_ASSERT(add_playback_mount(rs.mounts, path, PB_TOP, *rec.devices, "cam-pb", rec.base, rec.base + FRAMES * 1000 / FPS));
+
+    // A session that won't go (here: something else holds its media) is not waited on for ever: the wait ends at its
+    // limit and says so.
+    GstRTSPMedia* held = nullptr;
+    // Let go of whatever happens, before the server goes.
+    shared_ptr<GstRTSPMedia*> letting_go(&held, [](GstRTSPMedia** m) { if(*m) g_object_unref(*m); });
+    auto factory = gst_rtsp_mount_points_match(rs.mounts, path.c_str(), nullptr);
+    RTF_ASSERT(factory != nullptr);
+    g_signal_connect(factory, "media-configure", (GCallback)hold_media, &held);
+    g_object_unref(factory);
+    {
+        viewer v(rs.url(path));
+        RTF_ASSERT(v.take(3) == 3);
+        RTF_ASSERT(held != nullptr);
+
+        const auto before = chrono::steady_clock::now();
+        RTF_ASSERT(!end_rtsp_sessions(rs.server, 300));
+        const auto took = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - before).count();
+        RTF_ASSERT(took >= 300 && took < 3000);
+        RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)1);
+    }
+    // Let go of, it ends like any other.
+    g_object_unref(held);
+    held = nullptr;
+    RTF_ASSERT(end_rtsp_sessions(rs.server, 5000));
+}
+
+void test_r_playback_restream::test_reader_waits_past_the_present()
+{
+    using tp = chrono::system_clock::time_point;
+    // Whole milliseconds, as frames are timed.
+    const tp end = r_time_utils::epoch_millis_to_tp(r_time_utils::tp_to_epoch_millis(chrono::system_clock::now()));
+    auto ms = [](tp t) { return r_time_utils::tp_to_epoch_millis(t); };
+    // Nothing read, and nothing recorded past the window: nothing is there until more is recorded, so the reader waits
+    // before it looks again (it used to fetch again at once, for as long as the viewer stayed).
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, end, ms(end) - 1), (int)PLAYBACK_READER_IDLE_MS);
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, end, ms(end - chrono::hours(1))), (int)PLAYBACK_READER_IDLE_MS);
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, end, -1), (int)PLAYBACK_READER_IDLE_MS);
+    // Short enough that a viewer caught up with the recording gets its next frame promptly.
+    static_assert(PLAYBACK_READER_IDLE_MS > 0 && PLAYBACK_READER_IDLE_MS <= 100, "the idle wait is short");
+    // Nothing read, with something recorded past the window, is a gap in the recording: crossed at once.
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, end, ms(end)), 0);
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(0, end, ms(end + chrono::hours(1))), 0);
+    // Frames read: on to the next fetch, whatever is recorded.
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(1, end, -1), 0);
+    RTF_ASSERT_EQUAL(playback_reader_wait_ms(40, end, ms(end + chrono::hours(1))), 0);
+}
+
+void test_r_playback_restream::test_plays_what_is_recorded_after_it_caught_up()
+{
+    // A camera still recording, played from a few seconds back to well past the present.
+    recording rec(true);
+    rtsp_server rs;
+
+    auto path = rec.path(0, 120000);
+    RTF_ASSERT(add_playback_mount(rs.mounts, path, PB_TOP, *rec.devices, "cam-pb", rec.base, rec.base + 120000));
+
+    {
+        viewer v(rs.url(path));
+        RTF_ASSERT(v.take(FRAMES) == FRAMES);
+
+        // Caught up, with nothing more to read for a while: longer than a window, and than the 3 s the stream used
+        // to wait for a frame before it ended for good. The reader's window used to move on at every empty fetch: by
+        // now it was far past the newest frame, and what was recorded next was never read.
+        this_thread::sleep_for(chrono::seconds(1));
+        // Waiting for more to be recorded costs a look at the newest frame's time, not a fetch: none is made while
+        // nothing is recorded. (The reader read the newest GOP again every time it looked.)
+        const auto fetches = playback_fetches_made();
+        this_thread::sleep_for(chrono::seconds(PLAYBACK_READER_WINDOW_S));
+        RTF_ASSERT_EQUAL(playback_fetches_made(), fetches);
+        // More is recorded, timed right after the last frame: in the window the reader stayed on.
+        const int MORE = 10;
+        rec.write(MORE, rec.base + FRAMES * 1000 / FPS);
+        RTF_ASSERT(v.take(MORE) == MORE);
+        RTF_ASSERT(playback_fetches_made() > fetches);
+
+        // And again later, timed now: past that window's end, after a gap the reader crosses.
+        this_thread::sleep_for(chrono::seconds(1));
+        rec.write(MORE, r_time_utils::tp_to_epoch_millis(chrono::system_clock::now()) - MORE * 1000 / FPS);
+        RTF_ASSERT(v.take(MORE) == MORE);
+    }
+
+    // The viewer gone while its stream waits for a frame that will not come: the wait ends with the session, and
+    // does not hold the session's end up.
+    RTF_ASSERT(end_rtsp_sessions(rs.server, 5000));
+}
+
+void test_r_playback_restream::test_reader_fetches_when_more_is_recorded()
+{
+    // A fetch that moved on from its window is followed by the next window's, whatever is recorded: the recording is
+    // read through, gaps and all, though nothing new is being recorded.
+    RTF_ASSERT(playback_reader_fetches(false, 5000, 5000));
+    RTF_ASSERT(playback_reader_fetches(false, -1, -1));
+    // One that stayed on its window found all there was: no fetch until the newest frame recorded is a later one.
+    RTF_ASSERT(!playback_reader_fetches(true, 5000, 5000));
+    RTF_ASSERT(!playback_reader_fetches(true, -1, -1));
+    RTF_ASSERT(playback_reader_fetches(true, 5001, 5000));
+    RTF_ASSERT(playback_reader_fetches(true, 0, -1));
+}
+
+void test_r_playback_restream::test_next_window()
+{
+    using tp = chrono::system_clock::time_point;
+    // Whole milliseconds, as frames are timed.
+    const tp start = r_time_utils::epoch_millis_to_tp(r_time_utils::tp_to_epoch_millis(chrono::system_clock::now()));
+    const auto W = chrono::seconds(PLAYBACK_READER_WINDOW_S);
+    const tp end = start + W;
+    auto ms = [](tp t) { return r_time_utils::tp_to_epoch_millis(t); };
+    auto is = [](pair<tp, tp> w, tp from, tp to) { return w.first == from && w.second == to; };
+
+    // Something recorded at or after the window's end: the window is done, and the next follows it, whatever was
+    // posted. So a gap in the recording is crossed.
+    RTF_ASSERT(is(playback_next_window(start, end, -1, ms(end)), end, end + W));
+    RTF_ASSERT(is(playback_next_window(start, end, ms(start + chrono::seconds(2)), ms(end + chrono::hours(1))), end, end + W));
+
+    // Nothing recorded that far: more may yet be recorded in the window, and the reader stays on it.
+    RTF_ASSERT(is(playback_next_window(start, end, -1, -1), start, end));
+    RTF_ASSERT(is(playback_next_window(start, end, -1, ms(end) - 1), start, end));
+    RTF_ASSERT(is(playback_next_window(start, end, -1, ms(start - chrono::hours(1))), start, end));
+    // From the newest frame posted, when that is later than its start: what comes next is read from there.
+    const tp newest = start + chrono::milliseconds(3900);
+    RTF_ASSERT(is(playback_next_window(start, end, ms(newest), ms(newest)), newest, newest + W));
+    // Never back from where it is.
+    RTF_ASSERT(is(playback_next_window(start, end, ms(start - chrono::seconds(30)), ms(start)), start, end));
+    // However often it looks, it goes no further than what is recorded.
+    auto w = make_pair(start, end);
+    for(int i = 0; i < 100; ++i)
+        w = playback_next_window(w.first, w.second, ms(newest), ms(newest));
+    RTF_ASSERT(is(w, newest, newest + W));
 }

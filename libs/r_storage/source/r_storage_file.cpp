@@ -325,6 +325,15 @@ size_t r_storage_file::remove_blocks(const std::string& file_name, int64_t start
     return removed_count;
 }
 
+void r_storage_file::remove_audio_blocks(const std::string& file_name, int64_t start_ts, int64_t end_ts)
+{
+    try {
+        nanots_writer::free_blocks(file_name, "audio", start_ts, NANOTS_SEC_KEY_UNSET, end_ts, INT64_MAX);
+    } catch(const nanots_exception&) {
+        // No audio stream, or none in this range
+    }
+}
+
 void r_storage_file::allocate(const std::string& file_name, size_t block_size, size_t num_blocks)
 {
     auto base_name = file_name.substr(0, (file_name.find_last_of('.')));

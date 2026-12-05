@@ -9,8 +9,16 @@
 //   wake                            a thread waits in next_frame; unsubscribe from here; its result
 //   stale                           unsubscribe, then next_frame on the old handle
 //   race:<camera>:<threads>:<each>  threads subscribe at once, each <each> times; how many got feeds
+//   enabledcalls:reset|count        how many times the host asked system_plugin_enabled
+//   state:<json>                    set_plugin_state with the rest of the line; its result
+//   states:<capacity>               get_plugin_states into a buffer of that many bytes (0: no buffer); its result and text
+//   act:<guid>:<json>               plugin_action on that plugin, into a 200 byte buffer; its result and text
 //   churn:<camera>:<rounds>         each round a thread reads frames, touching every byte, until
 //                                   this one unsubscribes it mid-stream; frames read and rounds ended
+//   talkcap:<camera>                talk_capable's answer
+//   talkopen:<camera>               talk_open: "talkopen ok" or its error
+//   talkpush:<n>                    n 20 ms packets of 8 kHz s16le; talk_push's last result
+//   talkclose                       talk_close
 #include "r_vss/r_system_plugin.h"
 #include <cstddef>
 #include <cstdio>
@@ -30,11 +38,16 @@ struct test_plugin
     bool enabled {true};
     const r_system_plugin_host_api* api {nullptr};
     r_frame_subscription_handle sub {nullptr};
+    r_talk_handle talk {nullptr};
 };
 
 void note(test_plugin* p, const std::string& line)
 {
+#ifdef TEST_NOTE_FILE
+    auto path = p->top_dir + "/" + TEST_NOTE_FILE;
+#else
     auto path = p->top_dir + "/frames.txt";
+#endif
     if(auto f = fopen(path.c_str(), "a"))
     {
         fprintf(f, "%s\n", line.c_str());
@@ -62,7 +75,11 @@ extern "C"
 
 R_API const char* get_system_plugin_guid()
 {
+#ifdef TEST_PLUGIN_GUID
+    return TEST_PLUGIN_GUID;
+#else
     return "com.revere.test.frames";
+#endif
 }
 
 R_API r_system_plugin_handle load_system_plugin(const char* top_dir, void*)
@@ -78,8 +95,13 @@ R_API void destroy_system_plugin(r_system_plugin_handle h)
     delete static_cast<test_plugin*>(h);
 }
 
+// How many times the host asked whether it's enabled (enabledcalls:count), so a test can tell it never does so from inside a
+// call of the plugin's own (set_plugin_state).
+static std::atomic<int> g_enabled_calls{0};
+
 R_API bool system_plugin_enabled(r_system_plugin_handle h)
 {
+    ++g_enabled_calls;
     return static_cast<test_plugin*>(h)->enabled;
 }
 
@@ -103,6 +125,12 @@ R_API void system_plugin_action(r_system_plugin_handle h, const char* action)
     if(!p->api)
     {
         note(p, "no api");
+        return;
+    }
+    // An action that is a JSON object came through plugin_action (from another plugin or itself).
+    if(!a.empty() && a[0] == '{')
+    {
+        note(p, "json action " + a);
         return;
     }
     auto cmd = field(a, 0);
@@ -261,6 +289,65 @@ R_API void system_plugin_action(r_system_plugin_handle h, const char* action)
             ended += last == -1 ? 1 : 0;
         }
         note(p, "churn frames=" + std::string(frames > 0 ? "some" : "none") + " ended=" + std::to_string(ended));
+    }
+    else if(cmd == "talkcap")
+        note(p, "talkcap " + std::to_string(p->api->talk_capable(p->api->host, field(a, 1).c_str())));
+    else if(cmd == "enabledcalls")
+    {
+        if(field(a, 1) == "reset")
+            g_enabled_calls = 0;
+        else
+            note(p, "enabledcalls " + std::to_string(g_enabled_calls.load()));
+    }
+    else if(cmd == "state")
+    {
+        if(p->api->version < 6 || p->api->struct_size < sizeof(r_system_plugin_host_api) || !p->api->set_plugin_state)
+        {
+            note(p, "state unsupported");
+            return;
+        }
+        note(p, "state r=" + std::to_string(p->api->set_plugin_state(p->api->host, a.substr(6).c_str())));
+    }
+    else if(cmd == "states")
+    {
+        size_t capacity = (size_t)strtoull(field(a, 1).c_str(), nullptr, 10);
+        std::vector<char> buf(capacity + 8, '#');
+        int n = p->api->get_plugin_states(p->api->host, capacity ? buf.data() : nullptr, capacity);
+        bool guard_ok = true;
+        for(size_t i = capacity; i < buf.size(); ++i)
+            guard_ok = guard_ok && buf[i] == '#';
+        note(p, "states n=" + std::to_string(n) + " guard=" + (guard_ok ? "ok" : "overwritten") + " text=" +
+                (capacity && n >= 0 ? std::string(buf.data()) : std::string()));
+    }
+    else if(cmd == "act")
+    {
+        auto guid = field(a, 1);
+        auto json = a.substr(5 + guid.size());
+        char result[200];
+        memset(result, '#', sizeof(result));
+        int n = p->api->plugin_action(p->api->host, guid.c_str(), json.c_str(), result, sizeof(result));
+        result[sizeof(result) - 1] = '\0';
+        note(p, "act n=" + std::to_string(n) + " text=" + std::string(result));
+    }
+    else if(cmd == "talkopen")
+    {
+        int error = -1;
+        p->talk = p->api->talk_open(p->api->host, field(a, 1).c_str(), &error);
+        note(p, p->talk ? "talkopen ok" : "talkopen err=" + std::to_string(error));
+    }
+    else if(cmd == "talkpush")
+    {
+        int n = atoi(field(a, 1).c_str()), r = 0;
+        std::vector<uint8_t> pcm(320, 0);
+        for(int i = 0; i < n; ++i)
+            r = p->api->talk_push(p->api->host, p->talk, "s16le", 8000, pcm.data(), pcm.size());
+        note(p, "talkpush " + std::to_string(r));
+    }
+    else if(cmd == "talkclose")
+    {
+        p->api->talk_close(p->api->host, p->talk);
+        p->talk = nullptr;
+        note(p, "talkclose");
     }
     else if(cmd == "unsub")
     {

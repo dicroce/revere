@@ -17,14 +17,44 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 @media (max-width: 768px) { .grid { grid-template-columns: 1fr; } }
 .card { background: var(--card); padding: 1rem; border-radius: 4px; border: 1px solid var(--border); cursor: pointer; margin-bottom: 0.5rem; transition: background 0.2s; }
 .card.selected { border-color: var(--fg); font-weight: bold; }
-.form-group { margin-bottom: 0.5rem; display: flex; align-items: center; gap: 0.5rem; }
+.card.selected > div { font-weight: normal; }
+.param { margin-bottom: 0.75rem; }
+.param-line { display: flex; align-items: center; gap: 0.5rem; }
 label { flex: 1; }
-input[type="number"], input[type="text"] { padding: 0.25rem; width: 60px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); }
+input[type="number"], select { padding: 0.25rem; background: var(--bg); color: var(--fg); border: 1px solid var(--border); }
+input[type="number"] { width: 5.5rem; }
+.run-settings { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; }
+.chip { padding: 0.15rem 0.6rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.8rem; }
+.chip.dim { color: var(--dim); }
+.lanes { width: 100%; height: auto; max-height: 360px; }
+.lane-legend { font-size: 0.75rem; color: var(--dim); margin: 2px 0 4px; }
+.lane-ticker { font-size: 0.8rem; font-variant-numeric: tabular-nums; margin-bottom: 0.75rem; }
+.unit { color: var(--dim); font-size: 0.85rem; min-width: 3.5rem; }
+.reset-link { display: inline-block; margin: 0 0 0.75rem; font-size: 0.85rem; }
 .status-pill { padding: 0.25rem 0.75rem; border-radius: 99px; background: var(--card); border: 1px solid var(--border); font-size: 0.875rem; white-space: nowrap; }
 .summary { display: flex; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
-.tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 80px; text-align: center; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
+.part-row { margin: 0.75rem 0 0.25rem; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 2px; }
+.part-row .part-result { font-weight: 400; color: var(--dim); margin-left: 0.5rem; }
+.param-multi .param-line { display: block; }
+.param-multi .param-line > label:first-child { display: block; margin-bottom: 2px; }
+.multi { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.multi label { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.85rem; }
+.multi .minutes { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+.card.full-check { border-width: 2px; }
+.release-box { margin: 0 0 1rem; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: 4px; background: var(--card); }
+.release-box h3 { margin: 0 0 0.25rem; }
+.release-box table { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin: 0.5rem 0; }
+.release-box th, .release-box td { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+.release-box .num { text-align: right; }
+.release-box .worse, .release-box .newly-failing { color: #d33; font-weight: 600; }
+.release-box .better, .release-box .fixed { color: #2a9d4b; }
+.release-box .dim { color: var(--dim); font-size: 0.85rem; }
+.release-box .tag-row { margin: 0.4rem 0; display: flex; gap: 0.5rem; align-items: center; }
+.tile { padding: 0.5rem; background: var(--card); border: 1px solid var(--border); border-radius: 4px; min-width: 24ch; width: 24ch; text-align: center; font-variant-numeric: tabular-nums; display: inline-flex; flex-direction: column; align-items: center; justify-content: space-between; }
+.tile .busiest { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile .label { font-size: 0.75rem; color: var(--dim); margin-bottom: 2px; }
 .sparkline { width: 120px; height: 28px; display: block; margin-top: 4px; }
+.tile .peak-line { font-size: 0.7rem; color: var(--dim); }
 table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid var(--border); }
 .table-wrap { overflow-x: auto; }
@@ -53,14 +83,14 @@ a { color: var(--fg); text-decoration: underline; cursor: pointer; margin-right:
 <div class="grid">
 <aside>
 <h2>Run a suite</h2>
-<div id="suites"></div>
-<div id="params" style="display:none; margin-top:1rem;"></div>
-<div style="margin-top:1rem;">
+<div>
 <label><input type="checkbox" id="keep"> Keep recorder files</label>
-<button id="btn-start">Start</button>
+<button id="btn-start" disabled>Start</button>
 <button id="btn-stop" style="display:none;">Stop</button>
 <div id="err" class="error-msg"></div>
 </div>
+<div id="suites" style="margin-top:1rem;"></div>
+<div id="params" style="display:none; margin: 0 0 1rem;"></div>
 </aside>
 <main>
 <h2>Live run</h2>
@@ -93,12 +123,15 @@ async function api(path, method='GET', body=null) {
 }
 
 // Status & Suites
+let suiteCatalog = [];
 async function loadSuites() {
   const data = await api('/api/suites');
+  // The full check leads: it is the one to run before a release.
+  suiteCatalog = [...data.suites].sort((a, b) => (b.name === 'full') - (a.name === 'full'));
   const cont = document.getElementById('suites');
   cont.innerHTML = '';
-  data.suites.forEach(s => {
-    const c = el('div', 'card', s.title);
+  suiteCatalog.forEach(s => {
+    const c = el('div', s.name === 'full' ? 'card full-check' : 'card', s.title);
     c.appendChild(el('div', '', s.description));
     c.onclick = () => selectSuite(s, c);
     cont.appendChild(c);
@@ -123,58 +156,450 @@ function paramWarnings(p, inp) {
 }
 
 let selectedSuite = null;
+// Whether a run is going right now (not merely whether one is open on the page).
+let runLive = false;
+function startStopState(live, suite) {
+  return { startDisabled: live || !suite, stopVisible: live };
+}
+function updateButtons() {
+  const st = startStopState(runLive, selectedSuite);
+  document.getElementById('btn-start').disabled = st.startDisabled;
+  document.getElementById('btn-stop').style.display = st.stopVisible ? 'inline-block' : 'none';
+}
 function selectSuite(suite, card) {
   document.querySelectorAll('.card').forEach(c => c.classList.remove('selected'));
   card.classList.add('selected');
   selectedSuite = suite;
+  document.getElementById('btn-start').textContent = suite.name === 'full' ? 'Run selected checks' : 'Start';
+  updateButtons();
+  card.after(document.getElementById('params'));  // the settings sit right under the chosen suite
+  buildParams(suite);
+}
+
+// One row per setting: name, input, unit; a line of help; cautions under it. The scenario's own description
+// shows under the scenario choice, and settings that do not apply to the chosen scenario are hidden.
+function buildParams(suite) {
   const pCont = document.getElementById('params');
   pCont.innerHTML = '';
-  if(suite.params && suite.params.length > 0) {
-    pCont.style.display = 'block';
+  if(!suite.params || suite.params.length === 0) { pCont.style.display = 'none'; return; }
+  pCont.style.display = 'block';
+  const rows = [];
+  const inputs = {};
+  const applies = p => Object.entries(p.only_for || {}).every(([name, vals]) => !inputs[name] || vals.includes(inputs[name].value));
+  const refreshAll = () => rows.forEach(r => { const on = applies(r.p); r.group.style.display = on ? '' : 'none'; if(on) r.refresh(); });
+
+  const reset = el('a', 'reset-link', 'Reset to defaults');
+  reset.href = '#';
+  reset.onclick = ev => {
+    ev.preventDefault();
     suite.params.forEach(p => {
-      const g = el('div', 'form-group');
-      const lbl = el('label', '', p.label);
-      let inp;
-      if(p.type === 'int' || p.type === 'float') {
-        inp = el('input', '', p.default);
-        inp.type = p.type;
-        if(p.min !== undefined) inp.min = p.min;
-        if(p.max !== undefined) inp.max = p.max;
-      } else if(p.type === 'bool') {
-        inp = el('input', '', '');
-        inp.type = 'checkbox';
-        if(p.default) inp.checked = true;
-      } else if(p.type === 'choice') {
-        inp = el('select', '');
-        p.choices.forEach(c => {
-          const o = el('option', '', c);
-          if(c == p.default) o.selected = true;
-          inp.appendChild(o);
-        });
-      }
-      inp.dataset.name = p.name;
-      g.appendChild(lbl);
-      g.appendChild(inp);
-      if(p.help) {
-        const h = el('span', 'help-text', p.help);
-        g.appendChild(h);
-      }
-      if(p.recommended) {
-        g.appendChild(el('span', 'help-text', 'Recommended: ' + p.recommended.value + ', ' + p.recommended.why));
-      }
-      // Cautions about the value as it is typed (the same rules the command line prints).
-      const warnBox = el('span', 'warn-text', '');
-      warnBox.setAttribute('role', 'status');
-      g.appendChild(warnBox);
-      const refresh = () => { warnBox.textContent = paramWarnings(p, inp).join(' '); };
-      inp.addEventListener('input', refresh);
-      inp.addEventListener('change', refresh);
-      refresh();
-      pCont.appendChild(g);
+      const inp = inputs[p.name];
+      if(p.type === 'multi') inp.querySelectorAll('input').forEach(b => { b.checked = String(p.default).split(',').includes(b.value); });
+      else if(p.type === 'bool') inp.checked = !!p.default;
+      else inp.value = p.default;
     });
-  } else {
-    pCont.style.display = 'none';
+    refreshAll();
+  };
+  pCont.appendChild(reset);
+
+  suite.params.forEach(p => {
+    const group = el('div', 'param');
+    const line = el('div', 'param-line');
+    const lbl = el('label', '', p.label);
+    let inp;
+    if(p.type === 'multi') {
+      // One checkbox per choice, with about how long it takes; the total shows under them.
+      group.classList.add('param-multi');
+      inp = el('div', 'multi');
+      inp.dataset.multi = '1';
+      p.choices.forEach(c => {
+        const row = el('label', '');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.value = c;
+        box.checked = String(p.default).split(',').includes(c);
+        box.addEventListener('change', refreshAll);
+        row.appendChild(box);
+        row.appendChild(document.createTextNode((p.labels && p.labels[c]) || c));
+        const mins = (p.minutes || {})[c];
+        if(mins !== undefined) row.appendChild(el('span', 'minutes', `${mins < 1 ? '<1' : '~' + mins} min`));
+        row.title = (p.choice_help && p.choice_help[c]) || '';
+        inp.appendChild(row);
+      });
+    } else if(p.type === 'int' || p.type === 'float') {
+      inp = document.createElement('input');
+      inp.type = 'number';
+      inp.value = p.default;
+      if(p.min !== undefined) inp.min = p.min;
+      if(p.max !== undefined) inp.max = p.max;
+      inp.step = p.step || (p.type === 'int' ? 1 : 'any');
+    } else if(p.type === 'bool') {
+      inp = document.createElement('input');
+      inp.type = 'checkbox';
+      inp.checked = !!p.default;
+    } else if(p.type === 'text') {
+      inp = document.createElement('input');
+      inp.type = 'text';
+      inp.maxLength = 80;
+      inp.value = p.default || '';
+    } else {
+      inp = document.createElement('select');
+      p.choices.forEach(c => {
+        const o = el('option', '', (p.labels && p.labels[c]) || c);
+        o.value = c;
+        if(c == p.default) o.selected = true;
+        inp.appendChild(o);
+      });
+    }
+    inp.dataset.name = p.name;
+    inp.id = 'param-' + p.name;
+    lbl.htmlFor = inp.id;
+    inputs[p.name] = inp;
+    line.appendChild(lbl);
+    line.appendChild(inp);
+    if(p.unit) line.appendChild(el('span', 'unit', p.unit));
+    group.appendChild(line);
+    const help = el('div', 'help-text', '');
+    group.appendChild(help);
+    const warnBox = el('div', 'warn-text', '');
+    warnBox.setAttribute('role', 'status');
+    group.appendChild(warnBox);
+    const refresh = () => {
+      const bits = [];
+      if(p.choice_help && p.choice_help[inp.value]) bits.push(p.choice_help[inp.value]);
+      if(p.help) bits.push(p.help);
+      help.textContent = bits.join(' ');
+      if(p.type === 'multi') {
+        const picked = [...inp.querySelectorAll('input:checked')].map(b => b.value);
+        const total = picked.reduce((n, c) => n + ((p.minutes || {})[c] || 0), 0);
+        help.textContent = `${picked.length} of ${p.choices.length} checks, about ${Math.max(1, Math.round(total))} minutes. ` + (p.help || '');
+        return;
+      }
+      help.title = p.recommended ? `Recommended: ${p.recommended.value}, ${p.recommended.why}` : '';
+      if(p.recommended && String(inp.value) !== String(p.recommended.value)) help.textContent += ` (Recommended: ${p.recommended.value})`;
+      warnBox.textContent = paramWarnings(p, inp).join(' ');
+    };
+    inp.addEventListener('input', refreshAll);
+    inp.addEventListener('change', refreshAll);
+    rows.push({ p, group, refresh });
+    pCont.appendChild(group);
+  });
+  refreshAll();
+}
+
+// The values to send: settings hidden for the chosen scenario are left out, so the server uses their defaults.
+function collectParams(root) {
+  const out = {};
+  root.querySelectorAll('[data-name]').forEach(inp => {
+    const row = inp.closest('.param');
+    if(row && row.style.display === 'none') return;
+    let val = inp.value;
+    if(inp.dataset.multi) {
+      val = [...inp.querySelectorAll('input:checked')].map(b => b.value).join(',');
+      if(!val) throw new Error('Pick at least one check');
+    } else if(inp.type === 'checkbox') val = inp.checked;
+    else if(inp.type === 'number') {
+      val = parseFloat(val);
+      if(Number.isNaN(val)) {
+        const label = row && row.querySelector('label');
+        throw new Error(`${label ? label.textContent : inp.dataset.name} is required`);
+      }
+    }
+    out[inp.dataset.name] = val;
+  });
+  return out;
+}
+
+// The settings a run had, as short chips: suite, then each setting that applied (with its unit), then Keep files.
+function describeSettings(rec, suites) {
+  const suite = suites.find(s => s.name === rec.suite);
+  const chips = [suite ? suite.title : rec.suite];
+  const params = rec.params || {};
+  (suite ? suite.params : []).forEach(p => {
+    if(!(p.name in params)) return;
+    if(!Object.entries(p.only_for || {}).every(([n, vals]) => !(n in params) || vals.includes(params[n]))) return;
+    const v = params[p.name];
+    if(p.type === 'multi') {
+      const picked = String(v).split(',');
+      const same = (a, b) => a.length === b.length && a.every(x => b.includes(x));
+      const isDefault = same(picked, String(p.default).split(','));
+      chips.push(picked.length === p.choices.length ? 'All checks' : isDefault ? 'Default checks' : picked.map(c => (p.labels && p.labels[c]) || c).join(', '));
+      return;
+    }
+    const text = p.type === 'choice' ? ((p.labels && p.labels[v]) || v) : (p.type === 'bool' ? (v ? 'yes' : 'no') : v);
+    chips.push(p.type === 'choice' && p.name === 'scenario' ? text : `${p.label}: ${text}${p.unit && p.type !== 'choice' ? ' ' + p.unit : ''}`);
+  });
+  chips.push(rec.keep ? 'Keep files' : 'Files not kept');
+  return chips;
+}
+
+// Read the run's saved record, not the form: runs from before settings were saved fall back to the report's
+// own copy of them, and otherwise say they were not recorded.
+async function showRunSettings(id, box) {
+  let rec = null;
+  try { rec = await (await fetch(`/api/runs/${id}/file/settings.json`)).json(); } catch(e) {}
+  if(!rec || rec.error) {
+    try {
+      const meta = (await (await fetch(`/api/runs/${id}/file/results.json`)).json()).meta;
+      if(meta && meta.suite) rec = { suite: meta.suite, keep: meta.keep, params: meta.params };
+    } catch(e) {}
   }
+  if(currentRunId !== id) return;
+  box.innerHTML = '';
+  if(!rec || !rec.suite) { box.appendChild(el('span', 'chip dim', 'settings not recorded')); return; }
+  describeSettings(rec, suiteCatalog).forEach(c => box.appendChild(el('span', 'chip', c)));
+}
+
+// ---- Release runs: a finished full check against the release run before it ----
+const CHANGE_WORDS = { 'same': 'same', 'new': 'new', 'fixed': 'fixed', 'newly failing': 'newly failing' };
+function releaseRows(data) {
+  const cmp = data.comparison;
+  const parts = (cmp ? cmp.parts : data.release.parts.map(p => ({ title: p.title, now: p.status, before: null, change: 'none', steps: [] }))).map(p => ({
+    title: p.title, now: p.now, before: p.before || '', change: p.change === 'none' ? '' : (CHANGE_WORDS[p.change] || p.change),
+    cls: p.change.replace(' ', '-'),
+    steps: (p.steps || []).map(s => `${s.name}: ${s.before || 'not run'} \u2192 ${s.now || 'not run'}`),
+  }));
+  const fmt = (v, unit) => (v === null || v === undefined) ? '\u2014' : `${Number(v).toFixed(unit === '' ? 0 : 1)}${unit ? ' ' + unit : ''}`;
+  const numbers = (cmp ? cmp.numbers : []).map(n => ({
+    title: n.title, label: n.label, before: fmt(n.before, n.unit), now: fmt(n.now, n.unit),
+    change: n.delta === null ? (n.verdict === 'new' ? 'new' : 'gone') : `${n.delta > 0 ? '+' : ''}${Number(n.delta).toFixed(n.unit === '' ? 0 : 1)}${n.unit ? ' ' + n.unit : ''}`,
+    cls: n.verdict,
+  }));
+  const durations = (cmp ? cmp.durations : []).map(d => ({ text: `${d.title}: ${d.name} took ${fmt(d.now, 's')}, was ${fmt(d.before, 's')}`, cls: d.verdict }));
+  return { parts, numbers, durations, left_out: cmp ? cmp.left_out : [] };
+}
+
+async function showRelease(id, box) {
+  let data = null;
+  try { const r = await fetch(`/api/runs/${id}/release`); if(r.ok) data = await r.json(); } catch(e) {}
+  if(currentRunId !== id) return;
+  box.innerHTML = '';
+  if(!data) { box.style.display = 'none'; return; }
+  box.style.display = '';
+  const cmp = data.comparison;
+  const rows = releaseRows(data);
+  const rel = data.release;
+  box.appendChild(el('h3', '', `Full check: ${rel.label}${rel.pre_release ? ' (pre-release)' : ''}${rel.release_name ? ' ' + rel.release_name : ''}`));
+  box.appendChild(el('div', 'dim', cmp ? `Compared with the last pre-release run: ${cmp.before_label}${cmp.before_name ? ' ' + cmp.before_name : ''} (${cmp.before})`
+    : 'No earlier pre-release run on this kind of machine to compare with.'));
+  if(data.kept) {
+    // Mark it afterwards: later runs are compared with the last pre-release run.
+    const tagRow = el('div', 'tag-row', '');
+    const box1 = document.createElement('input'); box1.type = 'checkbox'; box1.checked = !!rel.pre_release;
+    const name = document.createElement('input'); name.type = 'text'; name.maxLength = 80; name.value = rel.release_name || ''; name.placeholder = 'release name';
+    const save = el('button', '', 'Save');
+    save.onclick = async () => {
+      try { await api(`/api/runs/${id}/tag`, 'POST', { pre_release: box1.checked, release_name: name.value }); showRelease(id, box); }
+      catch(e) { document.getElementById('err').textContent = e.message; }
+    };
+    const lab = el('label', '', ' Pre-release run '); lab.insertBefore(box1, lab.firstChild);
+    [lab, name, save].forEach(x => tagRow.appendChild(x));
+    box.appendChild(tagRow);
+  }
+  const table = (heads, bodyRows) => {
+    const t = el('table', '');
+    const hr = el('tr', '');
+    heads.forEach((h, i) => hr.appendChild(el('th', i > 1 ? 'num' : '', h)));
+    t.appendChild(hr);
+    bodyRows.forEach(r => {
+      const tr = el('tr', '');
+      r.cells.forEach((c, i) => { const td = el('td', (i > 1 ? 'num ' : '') + (i === r.cells.length - 1 ? r.cls : ''), c); tr.appendChild(td); });
+      t.appendChild(tr);
+      (r.extra || []).forEach(x => { const xr = el('tr', ''); const td = el('td', 'dim', x); td.colSpan = r.cells.length; xr.appendChild(td); t.appendChild(xr); });
+    });
+    return t;
+  };
+  box.appendChild(table(['Check', 'Result now', 'Before', 'Change'], rows.parts.map(p => ({ cells: [p.title, p.now, p.before || '\u2014', p.change], cls: p.cls, extra: p.steps }))));
+  if(rows.numbers.length) box.appendChild(table(['Check', 'Measure', 'Before', 'Now', 'Change'], rows.numbers.map(n => ({ cells: [n.title, n.label, n.before, n.now, n.change], cls: n.cls }))));
+  rows.durations.forEach(d => box.appendChild(el('div', d.cls, d.text)));
+  if(rows.left_out.length) box.appendChild(el('div', 'dim', `Not run this time: ${rows.left_out.join(', ')}`));
+}
+
+// ---- Lanes: what each camera and the recorder were doing, from the run's events ----
+// A camera is grey while the harness has it cut off on purpose, green while the recorder is receiving it, and
+// red when it is not receiving although it was not cut off (including the time it takes to recover).
+const FAULT_CAUSE = { 'unplug': 'link', 'plug': 'link', 'stall on': 'stall', 'stall off': 'stall', 'rtsp off': 'rtsp', 'rtsp on': 'rtsp' };
+const FAULT_WORDS = { 'unplug': 'cut off', 'plug': 'plugged back in', 'stall on': 'stalled', 'stall off': 'unstalled',
+                      'rtsp off': 'stream switched off', 'rtsp on': 'stream switched on', 'slow': 'slowed', 'normal': 'back to normal speed', 'removed': 'removed from the recorder' };
+function buildLanes(events) {
+  const cams = {};
+  const ticker = [];
+  let t0 = null, tEnd = 0, recorderFrom = null;
+  const lane = name => cams[name] || (cams[name] = { active: new Set(), recv: null, started: false, lostAt: null, from: null,
+                                                      state: null, segments: [], recoveries: [], faults: [] });
+  // Which "cut" each action starts or ends: faults overlap, and the camera stays cut until the last one ends.
+  const cause = action => FAULT_CAUSE[action] || action;
+  // A camera that has not yet received anything since it was added is "starting", not lost.
+  const stateOf = c => c.removed ? 'removed' : c.active.size ? 'down'
+    : (c.recv === true ? 'up' : (!c.started ? (c.recv === null ? 'unknown' : 'starting') : 'lost'));
+  const move = (c, t) => {
+    const next = stateOf(c);
+    if(c.state === next) return;
+    if(c.state !== null && t > c.from) c.segments.push({ from: c.from, to: t, state: c.state });
+    c.state = next; c.from = t;
+  };
+  events.forEach(ev => {
+    if(ev.type === 'run_started') t0 = ev.t;
+    if(t0 === null) return;
+    const t = Math.max(0, ev.t - t0);
+    tEnd = Math.max(tEnd, t);
+    if(ev.type === 'sample' && ev.label === 'recorder' && recorderFrom === null) recorderFrom = t;
+    if(ev.type === 'fault') {
+      const c = lane(ev.camera);
+      if(ev.action === 'removed') { c.removed = true; c.active.clear(); c.recv = null; c.started = false; c.lostAt = null; }
+      if(ev.down === true) c.active.add(cause(ev.action));
+      if(ev.down === false) {
+        c.active.delete(cause(ev.action));
+        // From the last fault's end it is the recorder's turn to bring the camera back.
+        if(c.active.size === 0 && c.started && c.recv !== true) c.lostAt = t;
+      }
+      c.faults.push({ t, action: ev.action });
+      ticker.push({ t, text: `${ev.camera} ${FAULT_WORDS[ev.action] || ev.action} by the harness` });
+      move(c, t);
+    } else if(ev.type === 'streams') {
+      Object.entries(ev.cameras || {}).forEach(([name, st]) => {
+        const c = lane(name);
+        c.removed = false;  // seen again: it was added back
+        const was = c.recv;
+        c.recv = !!st.receiving;
+        if(was === true && !c.recv && c.active.size === 0) c.lostAt = t;
+        if(c.recv) c.started = true;
+        if(c.recv && c.lostAt !== null && c.active.size === 0) {
+          const seconds = t - c.lostAt;
+          c.recoveries.push({ at: t, seconds });
+          ticker.push({ t, text: `${name} receiving again, ${seconds.toFixed(1)} s after it could be reached` });
+          c.lostAt = null;
+        }
+        move(c, t);
+      });
+    }
+  });
+  Object.values(cams).forEach(c => { if(c.state !== null && tEnd > c.from) c.segments.push({ from: c.from, to: tEnd, state: c.state }); });
+  return { cams, ticker, tEnd, recorderFrom };
+}
+
+// Drawing: one bar per stretch of the same state, and stretches too short to see (under minSeconds, one pixel)
+// are gathered into a single pixel-wide bar that keeps the most serious state among them, so a short outage in a
+// long run is still a red pixel rather than vanishing into the green around it.
+const LOSS_LEVELS = [0.5, 0.7, 0.85, 1];
+const LANE_SEVERITY = { removed: -2, unknown: -1, up: 0, down: 1, starting: 2, lost: 3 };
+function mergeSegments(segments, minSeconds) {
+  const out = [];
+  let pending = null;
+  const severity = state => (state in LANE_SEVERITY ? LANE_SEVERITY[state] : -1);
+  // `share` is the fraction of a bar's time that was spent in its state: 1 for a real stretch, less for a gathered
+  // pixel (a pixel with a 5 s loss in 7 s is mostly lost, one with 1 s in 7 s barely), so a long flapping run is
+  // shaded rather than solid.
+  const append = seg => {
+    const last = out[out.length - 1];
+    const share = seg.share === undefined ? 1 : seg.share;
+    if(last && last.state === seg.state) {
+      const before = last.to - last.from, add = Math.max(0, seg.to - Math.max(seg.from, last.to));
+      last.share = before + add > 0 ? (last.share * before + share * add) / (before + add) : last.share;
+      last.to = Math.max(last.to, seg.to);
+      return;
+    }
+    out.push({ from: last ? Math.max(seg.from, Math.min(last.to, seg.to)) : seg.from, to: seg.to, state: seg.state, share });
+  };
+  const flush = () => {
+    if(!pending) return;
+    const to = Math.max(pending.to, pending.from + minSeconds);
+    append({ from: pending.from, to, state: pending.state, share: pending.state === 'lost' ? Math.min(1, pending.lost / (to - pending.from)) : 1 });
+    pending = null;
+  };
+  segments.forEach(seg => {
+    if(seg.to - seg.from >= minSeconds) { flush(); append(seg); return; }
+    const lost = seg.state === 'lost' ? seg.to - seg.from : 0;
+    if(!pending) pending = { from: seg.from, to: seg.to, state: seg.state, lost };
+    else {
+      pending.to = seg.to;
+      pending.lost += lost;
+      if(severity(seg.state) > severity(pending.state)) pending.state = seg.state;
+    }
+    if(pending.to - pending.from >= minSeconds) flush();
+  });
+  flush();
+  return out;
+}
+
+// Redraws are coalesced: however fast events arrive, at most one draw per `delay`, and flush() draws the last
+// picture at the end. `timers` lets a test drive the clock.
+function makeLaneScheduler(draw, delay, timers) {
+  const t = timers || { set: (f, ms) => setTimeout(f, ms), clear: id => clearTimeout(id) };
+  let timer = null;
+  return {
+    schedule() { if(timer === null) timer = t.set(() => { timer = null; draw(); }, delay); },
+    flush() { if(timer !== null) { t.clear(timer); timer = null; } draw(); },
+  };
+}
+
+const LANE_COLORS = { up: 'var(--ok)', down: '#888', lost: 'var(--err)', starting: '#9ab', unknown: 'transparent' };
+function renderLanes(box, events) {
+  const model = buildLanes(events);
+  const names = Object.keys(model.cams).sort();
+  if(names.length === 0) { box.style.display = 'none'; return; }
+  box.style.display = '';
+  box.innerHTML = '';
+  const W = 640, left = 70, right = 110, rowH = 18, top = 4, span = Math.max(model.tEnd, 1);
+  const x = t => left + (W - left - right) * Math.min(t, span) / span;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${top + rowH * (names.length + 1) + 16}`);
+  svg.setAttribute('class', 'lanes');
+  const add = (tag, attrs, text) => {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    Object.entries(attrs).forEach(([k, v]) => n.setAttribute(k, v));
+    if(text !== undefined) n.textContent = text;
+    svg.appendChild(n);
+    return n;
+  };
+  // The recorder's lane on top: running from its first sample, with a tick wherever a camera came back.
+  add('text', { x: 2, y: top + 12, 'font-size': 10, fill: 'currentColor' }, 'recorder');
+  if(model.recorderFrom !== null) add('rect', { x: x(model.recorderFrom), y: top + 3, width: Math.max(1, x(span) - x(model.recorderFrom)), height: rowH - 8, fill: 'var(--ok)', opacity: 0.55 });
+  let laneTicks = '';
+  const recorderTicks = new Set();
+  names.forEach((name, i) => {
+    const c = model.cams[name], y = top + rowH * (i + 1);
+    add('text', { x: 2, y: y + 12, 'font-size': 10, fill: 'currentColor' }, name);
+    // One path per state per lane, however many stretches there are.
+    // Not-receiving bars are shaded by the share of their time lost (in a few levels, so a lane is a few paths);
+    // the floor keeps a single short loss clearly visible.
+    const paths = {};
+    mergeSegments(c.segments, span / (W - left - right)).forEach(seg => {
+      if(seg.state === 'unknown' || seg.state === 'removed') return;
+      const x0 = x(seg.from), w = Math.max(1, x(seg.to) - x0);
+      const level = seg.state === 'lost' ? (LOSS_LEVELS.find(l => l >= seg.share) || 1) : 1;
+      const key = `${seg.state}|${level}`;
+      paths[key] = (paths[key] || '') + `M${x0.toFixed(1)} ${y + 3}h${w.toFixed(1)}v${rowH - 8}h-${w.toFixed(1)}z`;
+    });
+    Object.entries(paths).forEach(([key, d]) => {
+      const [state, level] = key.split('|');
+      const path = add('path', { d, fill: LANE_COLORS[state], 'fill-opacity': level });
+      path.appendChild(Object.assign(document.createElementNS('http://www.w3.org/2000/svg', 'title'),
+        { textContent: `${name}: ${{ up: 'receiving', down: 'cut off by the harness', lost: 'not receiving', starting: 'starting' }[state]}` }));
+    });
+    // Ticks where the camera came back: one path per lane, at most one per pixel column.
+    const columns = new Set(c.recoveries.map(r => Math.round(x(r.at))));
+    columns.forEach(col => {
+      laneTicks += `M${col} ${y + 1}V${y + rowH - 3}`;
+      recorderTicks.add(col);
+    });
+    if(columns.size) add('path', { d: laneTicks, stroke: 'currentColor', 'stroke-width': 1.5, fill: 'none' });
+    laneTicks = '';
+    const worst = c.recoveries.reduce((m, r) => Math.max(m, r.seconds), 0);
+    add('text', { x: W - right + 6, y: y + 12, 'font-size': 10, fill: 'currentColor' },
+        c.recoveries.length ? `${c.recoveries.length} back, slowest ${worst.toFixed(1)} s` : 'no reconnects');
+  });
+  // The same moments on the recorder's lane, one path in all.
+  if(recorderTicks.size) add('path', { d: [...recorderTicks].map(col => `M${col} ${top + 3}V${top + rowH - 5}`).join(''), stroke: 'currentColor', 'stroke-width': 1, fill: 'none' });
+  box.appendChild(svg);
+  const legend = el('div', 'lane-legend', 'green: receiving   grey: cut off by the harness   red: not receiving   blue-grey: starting   tick: came back');
+  box.appendChild(legend);
+  const list = el('div', 'lane-ticker', '');
+  model.ticker.slice(-8).reverse().forEach(item => {
+    const clock = `${Math.floor(item.t / 60)}:${String(Math.floor(item.t % 60)).padStart(2, '0')}`;
+    list.appendChild(el('div', '', `${clock}  ${item.text}`));
+  });
+  box.appendChild(list);
 }
 
 // Start/Stop
@@ -182,20 +607,13 @@ document.getElementById('btn-start').onclick = async () => {
   if(!selectedSuite) return;
   const pCont = document.getElementById('params');
   const keep = document.getElementById('keep').checked;
-  const paramsObj = {};
-  pCont.querySelectorAll('[data-name]').forEach(inp => {
-    let val = inp.value;
-    if(inp.type === 'checkbox') val = inp.checked;
-    else if(inp.type === 'number') val = parseFloat(val);
-    paramsObj[inp.dataset.name] = val;
-  });
-
   try {
+    const paramsObj = collectParams(pCont);
     const res = await api('/api/run', 'POST', { suite: selectedSuite.name, keep, params: paramsObj });
     currentRunId = res.id;
     location.hash = `run=${currentRunId}`;
-    document.getElementById('btn-start').disabled = true;
-    document.getElementById('btn-stop').style.display = 'inline-block';
+    runLive = true;
+    updateButtons();
     document.getElementById('err').textContent = '';
     connectEvents(currentRunId);
     loadPastRuns();
@@ -221,14 +639,28 @@ function connectEvents(id) {
   // Clear live area
   const liveCont = document.getElementById('live-content');
   liveCont.innerHTML = '';
+  const settingsLine = el('div', 'run-settings', '');
+  liveCont.appendChild(settingsLine);
+  showRunSettings(id, settingsLine);
+  const releaseBox = el('div', 'release-box'); // a finished full check against the one before it
+  releaseBox.style.display = 'none';
+  liveCont.appendChild(releaseBox);
+  showRelease(id, releaseBox);
 
   const src = new EventSource(`/api/runs/${id}/events?from=0`);
   eventSource = src;
   
-  let passed=0, failed=0, skipped=0, elapsed=0, stepName='', startT=0, suiteName='', finalCounts='';
+  let passed=0, failed=0, skipped=0, elapsed=0, stepName='', startT=0, suiteName='', finalCounts='', stepNote='';
   let runStartedTime = null;
   let isFinished = false;
 
+  const lanesBox = el('div', 'lanes-box'); // Lanes: cameras and recorder over time (only when the run has any)
+  lanesBox.style.display = 'none';
+  const laneEvents = [];
+  let laneTick = null, laneRecorderSeen = false;
+  // At most twice a second however fast the events come (a replayed run arrives all at once), and once more at the end.
+  const laneDraws = makeLaneScheduler(() => renderLanes(lanesBox, laneEvents), 500);
+  const scheduleLanes = () => laneDraws.schedule();
   const stepsCont = el('div', 'steps-list'); // Container for steps
   const resCont = el('div', 'summary'); // Resource tiles container
   const summaryLine = el('div', 'summary'); // Summary line
@@ -237,6 +669,7 @@ function connectEvents(id) {
   const heading = el('h3', '', id);
   liveCont.appendChild(heading);
   liveCont.appendChild(summaryLine);
+  liveCont.appendChild(lanesBox);
   liveCont.appendChild(resCont);
   liveCont.appendChild(stepsCont);
 
@@ -245,16 +678,27 @@ function connectEvents(id) {
 
   src.onmessage = (e) => {
     const ev = JSON.parse(e.data);
+    // The lanes are drawn from the events themselves, so a replayed run draws the same picture as a live one.
+    if(['run_started', 'fault', 'streams'].includes(ev.type)) {
+      laneEvents.push(ev);
+      scheduleLanes();
+    } else if(ev.type === 'sample' && laneEvents.length) {
+      // Only what the lanes need from the once-a-second samples: when the recorder first appeared, and the latest time.
+      if(ev.label === 'recorder' && !laneRecorderSeen) { laneRecorderSeen = true; laneEvents.push(ev); }
+      if(!laneTick) { laneTick = { type: 'tick', t: ev.t }; laneEvents.push(laneTick); } else laneTick.t = ev.t;
+      scheduleLanes();
+    }
     // Elapsed time comes from the events' own clock, so a replayed run reads the same as a live one.
     if(ev.type === 'run_started') startT = ev.t;
-    if(ev.type === 'step_started') stepName = ev.name;
-    if(ev.type === 'step_finished') stepName = '';
-    if(ev.type === 'run_finished') { isFinished = true; finalCounts = `${ev.passed} passed, ${ev.failed} failed`; }
+    if(ev.type === 'step_started') { stepName = ev.name; stepNote = ''; }
+    if(ev.type === 'step_finished') { stepName = ''; stepNote = ''; }
+    if(ev.type === 'progress') stepNote = ev.text;
+    if(ev.type === 'run_finished') { setTimeout(() => showRelease(id, releaseBox), 500); isFinished = true; finalCounts = `${ev.passed} passed, ${ev.failed} failed`; }
     setTimeout(() => {
       const secs = Math.max(0, Math.floor((ev.t || startT) - startT));
       const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
-      summaryLine.textContent = `${passed} passed, ${failed} failed, ${skipped} skipped   ${clock}` + (stepName ? `   running: ${stepName}` : '');
-      document.getElementById('status').textContent = isFinished ? `finished: ${finalCounts}` : `running ${suiteName} ${clock}`;
+      summaryLine.textContent = `${passed} passed, ${failed} failed, ${skipped} skipped   ${clock}` + (stepName ? `   running: ${stepName}` + (stepNote ? ` (${stepNote})` : '') : '');
+      document.getElementById('status').textContent = isFinished ? `finished: ${finalCounts}` : `running ${suiteName} ${clock}` + (stepNote ? `: ${stepNote}` : '');
     }, 0);
     
     if(ev.type === 'run_started') {
@@ -265,6 +709,16 @@ function connectEvents(id) {
       suiteName = ev.suite || '';
       resCont.innerHTML = '';
       stepsCont.innerHTML = '';
+    } else if(ev.type === 'part_started') {
+      // A full check: each part gets a heading, and the resource boxes start over for its recorder.
+      resCont.innerHTML = '';
+      const row = el('div', 'part-row', `Part ${ev.index} of ${ev.total}: ${ev.title}`);
+      row.dataset.part = ev.part;
+      stepsCont.appendChild(row);
+      suiteName = `${ev.title} (${ev.index} of ${ev.total})`;
+    } else if(ev.type === 'part_finished') {
+      const row = stepsCont.querySelector(`.part-row[data-part="${ev.part}"]`);
+      if(row) row.appendChild(el('span', 'part-result', `${ev.passed} passed, ${ev.failed} failed, ${ev.skipped} skipped`));
     } else if(ev.type === 'step_started') {
       stepName = ev.name;
       const row = el('div', 'step-row');
@@ -336,20 +790,73 @@ function connectEvents(id) {
     if(done) return;
     done = true;
     src.close();
+    if(laneEvents.length) laneDraws.flush();  // the last picture, whatever was pending
     if(!isFinished) document.getElementById('status').textContent = finalCounts ? `finished: ${finalCounts}` : 'finished';
     
     // Update Start/Stop buttons based on status
     api('/api/status').then(s => {
-      if(!s.running) {
-        document.getElementById('btn-start').disabled = !selectedSuite;
-        document.getElementById('btn-stop').style.display = 'none';
-      }
+      runLive = !!s.running;
+      updateButtons();
     });
 
     loadPastRuns();
   }
   src.addEventListener('end', finish);
   src.onerror = finish;
+}
+
+const fmt1 = n => String(Math.round(n * 10) / 10);
+
+// The clock time a sample was taken, in the viewer's own time zone: "15:07:12".
+function clockOf(t) {
+  if(!t) return '';
+  const d = new Date(t * 1000);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+// A tile's highest and lowest CPU and highest memory so far, with when. Kept apart from the drawn history,
+// which is trimmed, so a peak stays on the card after the run ends and when a saved run is replayed.
+function noteExtremes(tile, sample) {
+  const d = tile.dataset;
+  const cpu = Number(sample.cpu_percent), mem = Number(sample.rss_mb);
+  if(Number.isFinite(cpu)) {
+    if(d.cpuPeak === undefined || cpu > Number(d.cpuPeak)) { d.cpuPeak = cpu; d.cpuPeakT = sample.t || ''; }
+    if(d.cpuLow === undefined || cpu < Number(d.cpuLow)) { d.cpuLow = cpu; d.cpuLowT = sample.t || ''; }
+  }
+  if(Number.isFinite(mem) && (d.memPeak === undefined || mem > Number(d.memPeak))) { d.memPeak = mem; d.memPeakT = sample.t || ''; }
+}
+
+function extremesText(tile) {
+  const d = tile.dataset;
+  if(d.cpuPeak === undefined) return {cpu: '', mem: ''};
+  const at = t => t ? ` at ${clockOf(Number(t))}` : '';
+  return {
+    cpu: `CPU peak ${fmt1(Number(d.cpuPeak))} %${at(d.cpuPeakT)}, low ${fmt1(Number(d.cpuLow))} %`,
+    mem: `Memory peak ${fmt1(Number(d.memPeak))} MB${at(d.memPeakT)}`,
+  };
+}
+
+// A line chart in a small box. The vertical scale runs from `floor` to the run's highest value, so a peak always
+// reaches the top and the chart does not rescale itself as the run goes on.
+function drawSparkline(svg, history, floor, top) {
+  svg.innerHTML = '';
+  if(history.length < 2) return;
+  const range = (top - floor) || 1;
+  const points = history.map((v, i) => `${(i / (history.length - 1)) * 120},${28 - ((v - floor) / range) * 28}`).join(' ');
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", `M ${points}`);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "var(--fg)");
+  path.setAttribute("stroke-width", "1");
+  svg.appendChild(path);
+}
+
+// One decimal always, so the digits of a number that changes every second don't move.
+function oneDecimal(n) {
+  // A reading that's missing is a dash, not a zero.
+  if(n === null || n === undefined || n === '') return '\u2014';
+  const x = Number(n);
+  return Number.isFinite(x) ? x.toFixed(1) : '\u2014';
 }
 
 function renderResourceTile(sample, container) {
@@ -360,60 +867,59 @@ function renderResourceTile(sample, container) {
     tile.id = `res-${sample.label}`;
     const lbl = el('span', 'label', sample.label);
     tile.appendChild(lbl);
-    
-    // Sparkline SVG
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "sparkline");
-    svg.setAttribute("viewBox", "0 0 120 28");
-    svg.setAttribute("title", "memory over the run");
-    tile.appendChild(svg);
-    
-    // Memory history array
+
+    // Two small charts: CPU over the run, then memory.
+    for(const [kind, title] of [['cpu', 'CPU over the run, scaled to its peak'], ['mem', 'memory over the run, scaled to its peak']]) {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("class", `sparkline spark-${kind}`);
+      svg.setAttribute("viewBox", "0 0 120 28");
+      svg.setAttribute("title", title);
+      tile.appendChild(svg);
+    }
+
     tile.dataset.history = JSON.stringify([]);
+    tile.dataset.cpuHistory = JSON.stringify([]);
     container.appendChild(tile);
   }
-  
+
+  noteExtremes(tile, sample);
+
   // Update values
   const vals = tile.querySelectorAll('span');
+  // A group's card keeps one name; its member count is shown beside it and may change.
+  if(sample.count !== undefined && sample.count !== null && vals.length > 0) vals[0].textContent = `${sample.label} (${sample.count})`;
   if(vals.length < 3) {
-    const cpu = el('span', '', `CPU ${sample.cpu_percent} %`);
-    const mem = el('span', '', `Memory ${sample.rss_mb} MB`);
+    const cpu = el('span', '', `CPU ${oneDecimal(sample.cpu_percent)} %`);
+    const mem = el('span', '', `Memory ${oneDecimal(sample.rss_mb)} MB`);
     const thr = el('span', '', `Threads ${sample.threads}`);
     tile.appendChild(cpu);
     tile.appendChild(mem);
     tile.appendChild(thr);
+    tile.appendChild(el('span', 'busiest', ''));
+    tile.appendChild(el('span', 'peak-line', ''));
+    tile.appendChild(el('span', 'peak-line', ''));
   } else {
-    vals[1].textContent = `CPU ${sample.cpu_percent} %`;
-    vals[2].textContent = `Memory ${sample.rss_mb} MB`;
+    vals[1].textContent = `CPU ${oneDecimal(sample.cpu_percent)} %`;
+    vals[2].textContent = `Memory ${oneDecimal(sample.rss_mb)} MB`;
     if(vals.length > 3) vals[3].textContent = `Threads ${sample.threads}`;
   }
-  
-  // Update sparkline
-  const svg = tile.querySelector('svg');
-  let history = JSON.parse(tile.dataset.history);
-  history.push(sample.rss_mb);
-  if(history.length > 600) history.shift();
-  tile.dataset.history = JSON.stringify(history);
-  
-  if(history.length > 1) {
-    const min = Math.min(...history);
-    const max = Math.max(...history);
-    const range = max - min || 1;
-    const points = history.map((v, i) => {
-      const x = (i / (history.length - 1)) * 120;
-      const y = 28 - ((v - min) / range) * 28;
-      return `${x},${y}`;
-    }).join(' ');
-    
-    // Clear and redraw path
-    svg.innerHTML = '';
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", `M ${points}`);
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", "var(--fg)");
-    path.setAttribute("stroke-width", "1");
-    svg.appendChild(path);
-  }
+  const lines = tile.querySelectorAll('span');
+  if(sample.busiest) { lines[4].textContent = `Busiest ${sample.busiest} ${oneDecimal(sample.busiest_cpu)} %`; lines[4].title = lines[4].textContent; }
+  const ext = extremesText(tile);
+  lines[5].textContent = ext.cpu;
+  lines[6].textContent = ext.mem;
+
+  // Update the charts. CPU from zero to its peak; memory from its lowest to its peak.
+  const memHistory = JSON.parse(tile.dataset.history);
+  memHistory.push(sample.rss_mb);
+  if(memHistory.length > 600) memHistory.shift();
+  tile.dataset.history = JSON.stringify(memHistory);
+  const cpuHistory = JSON.parse(tile.dataset.cpuHistory);
+  cpuHistory.push(sample.cpu_percent);
+  if(cpuHistory.length > 600) cpuHistory.shift();
+  tile.dataset.cpuHistory = JSON.stringify(cpuHistory);
+  drawSparkline(tile.querySelector('.spark-cpu'), cpuHistory, 0, Number(tile.dataset.cpuPeak));
+  drawSparkline(tile.querySelector('.spark-mem'), memHistory, Math.min(...memHistory), Number(tile.dataset.memPeak));
 }
 
 function showSnapshot(src) {
@@ -438,7 +944,7 @@ async function loadPastRuns() {
     tdId.style.cursor = 'pointer';
     tr.appendChild(tdId);
     
-    tr.appendChild(el('td', '', r.suite));
+    tr.appendChild(el('td', '', r.label ? `${r.suite} (${r.label})` : r.suite));
     
     // Result
     if(r.finished) {
@@ -484,18 +990,28 @@ async function loadPastRuns() {
 function openRun(id) {
   currentRunId = id;
   location.hash = `run=${id}`;
-  document.getElementById('btn-start').disabled = true;
-  document.getElementById('btn-stop').style.display = 'inline-block';
+  // Start follows whether any run is live, not the one opened: a finished run opened while another is
+  // going keeps Start disabled, and with nothing going it is available. runLive is left alone until
+  // the status answers, so two quick opens cannot undo each other.
+  api('/api/status').then(s => {
+    runLive = !!s.running;
+    updateButtons();
+  }).catch(() => {});
   connectEvents(id);
 }
 
 // Status Pill Timer
+// Over only when the run said so or its stream was closed for good; a stream that is merely
+// (re)connecting is still a live run.
+function runIsOver(isFinished, readyState) {
+  return isFinished || readyState === 2;  // EventSource.CLOSED
+}
 function updateStatusTimer() {
   if(!currentRunId || !eventSource) return;
   const pill = document.getElementById('status');
   
   // Check if stream is still open (readyState 1) and no run_finished event yet
-  if(eventSource.readyState === EventSource.OPEN && !isFinished) {
+  if(!runIsOver(isFinished, eventSource.readyState)) {
     // Calculate elapsed time from events
     let m, s;
     if(runStartedTime) {
@@ -539,12 +1055,11 @@ function updateStatusTimer() {
     const status = await api('/api/status');
     if(status.running) {
       currentRunId = status.run.id;
-      document.getElementById('btn-start').disabled = true;
-      document.getElementById('btn-stop').style.display = 'inline-block';
+      runLive = true;
+      updateButtons();
       connectEvents(currentRunId);
     } else {
-       // Enable start button if no run in progress and suite selected (or just generally)
-       document.getElementById('btn-start').disabled = false;
+      updateButtons();
     }
   }
   

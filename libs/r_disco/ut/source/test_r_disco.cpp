@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <thread>
 #include "test_r_disco.h"
 #include "r_disco/r_agent.h"
@@ -41,7 +42,7 @@ void test_r_disco::teardown()
     r_logger::clear_log_callback();
     // The r_devices tests leave a database behind.
     auto db_dir = string("top_dir") + PATH_SLASH + "db";
-    for(auto f : {"cameras.db", "cameras.db-wal", "cameras.db-shm", "cameras.db-journal"})
+    for(auto f : {"cameras.db", "cameras.db-wal", "cameras.db-shm", "cameras.db-journal", "first-shm", "copy.db", "copy.db-wal", "copy.db-shm"})
     {
         auto path = db_dir + PATH_SLASH + f;
         if(r_fs::file_exists(path))
@@ -49,6 +50,10 @@ void test_r_disco::teardown()
     }
     if(r_fs::file_exists(db_dir))
         r_fs::rmdir(db_dir);
+    // The old smaller-streams switch the upgrade tests write.
+    auto switch_file = string("top_dir") + PATH_SLASH + "config" + PATH_SLASH + "substreams.json";
+    if(r_fs::file_exists(switch_file))
+        r_fs::remove_file(switch_file);
     // test_camera_move_policy_file's setting, also when an assert stopped it part way.
     auto policy_dir = string("top_dir") + PATH_SLASH + "camera_moves_ut";
     auto policy_file = policy_dir + PATH_SLASH + "config" + PATH_SLASH + "camera_moves.json";
@@ -151,6 +156,9 @@ struct fake_host
     map<string, r_nullable<r_camera_move>> moves;
     vector<r_camera> saved;
     r_nullable<string> new_mac;
+    int lookups {0};
+    // Every address-check change the host was told (null: released), in order.
+    vector<pair<string, r_nullable<r_address_check>>> checks;
     int64_t now_ms {1'800'000'000'000LL};
     // Every move change the host was told, in order.
     vector<pair<string, r_nullable<r_camera_move>>> told;
@@ -170,7 +178,8 @@ struct fake_host
         });
         agent.set_camera_move_cb([this](const string& id, const r_nullable<r_camera_move>& m){ moves[id] = m; told.push_back({id, m}); });
         agent.set_save_camera_cb([this](const r_camera& c){ saved.push_back(c); cameras[c.id] = c; });
-        agent.set_mac_lookup([this](const string&, int){ return new_mac; });
+        agent.set_mac_lookup([this](const string&, int){ ++lookups; return new_mac; });
+        agent.set_address_check_cb([this](const string& id, const r_nullable<r_address_check>& c){ checks.push_back({id, c}); });
         agent.set_clock_ms([this](){ return now_ms; });
     }
     void minutes(int m) { now_ms += (int64_t)m * 60 * 1000; }
@@ -887,7 +896,7 @@ static string cameras_db_path()
 // versions 2 to 7, then the given extra columns, at the given user_version.
 static void make_cameras_db(int version, const vector<string>& extra_columns, const string& drop = string())
 {
-    r_fs::mkdir(string("top_dir") + PATH_SLASH + "db");
+    r_fs::mkdir_p(string("top_dir") + PATH_SLASH + "db");
     r_db::r_sqlite_conn conn(cameras_db_path(), true);
     conn.exec(
         "CREATE TABLE cameras ("
@@ -964,7 +973,7 @@ void test_r_disco::test_db_upgrade_from_mac_at_version_8()
     RTF_ASSERT(camera.value().firmware_version.value() == "1.3.7");
     RTF_ASSERT(camera.value().mac.value() == "aa:bb:cc:dd:ee:ff");
 
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
     auto columns = db_columns();
     for(auto c : {"manufacturer", "model", "firmware_version", "mac"})
         RTF_ASSERT(columns.count(c) == 1);
@@ -976,7 +985,7 @@ void test_r_disco::test_db_upgrade_from_device_info_at_version_8()
     make_cameras_db(8, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT"});
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().model.value() == "C500");
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
     RTF_ASSERT(db_columns().count("mac") == 1);
 }
 
@@ -988,16 +997,70 @@ void test_r_disco::test_db_upgrade_repairs_a_missing_column()
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().model.value() == "C500");
     RTF_ASSERT(db_columns().count("model") == 1);
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
 }
 
 void test_r_disco::test_db_upgrade_keeps_a_newer_version()
 {
     // A database a newer build has used keeps its version.
-    make_cameras_db(13, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT"});
+    make_cameras_db(15, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT"});
     auto camera = start_and_save_device_info();
     RTF_ASSERT(!camera.is_null());
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 15);
+}
+
+// The camera's substream choice after an upgrade from the given version, with the old computer-wide switch's file as given
+// (none when empty).
+static r_camera upgraded_substream_camera(const string& switch_file, int version = 14)
+{
+    if(r_fs::file_exists(cameras_db_path()))
+        r_fs::remove_file(cameras_db_path());
+    make_cameras_db(version, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "sub_mode TEXT",
+                         "sub_status TEXT", "sub_rtsp_url TEXT", "sub_analysis INTEGER", "record_from TEXT"});
+    {
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET sub_mode='on', sub_status='ok', sub_rtsp_url='rtsp://10.0.0.5/sub', sub_analysis=1, record_from='sub';");
+    }
+    const auto config = string("top_dir") + PATH_SLASH + "config";
+    const auto path = config + PATH_SLASH + "substreams.json";
+    r_fs::mkdir_p(config);
+    if(r_fs::file_exists(path))
+        r_fs::remove_file(path);
+    if(!switch_file.empty())
+        r_fs::atomic_write_file((const uint8_t*)switch_file.c_str(), switch_file.size(), path);
+    return start_and_save_device_info().value();
+}
+
+void test_r_disco::test_db_upgrade_keeps_substreams_unused_where_the_switch_was_off()
+{
+    for(const char* off : {"", "{\"enabled\":false}", "not json"})
+    {
+        auto camera = upgraded_substream_camera(off);
+        RTF_ASSERT(camera.sub_mode.value() == "off");
+        RTF_ASSERT(camera.record_from.value() == "main");
+        RTF_ASSERT(camera.sub_analysis.value() == 0);
+        // What was found about the stream stays, for choosing it again.
+        RTF_ASSERT(camera.sub_status.value() == "ok" && camera.sub_rtsp_url.value() == "rtsp://10.0.0.5/sub");
+    }
+
+    // A database another build has already taken past this version gets the step too.
+    RTF_ASSERT(upgraded_substream_camera("", 15).sub_mode.value() == "off");
+
+    // Once only: a choice made afterwards survives the next start.
+    {
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET sub_mode='on', record_from='sub';");
+    }
+    auto again = start_and_save_device_info().value();
+    RTF_ASSERT(again.sub_mode.value() == "on" && again.record_from.value() == "sub");
+}
+
+void test_r_disco::test_db_upgrade_keeps_substreams_where_the_switch_was_on()
+{
+    auto camera = upgraded_substream_camera("{\"enabled\":true}");
+    RTF_ASSERT(camera.sub_mode.value() == "on");
+    RTF_ASSERT(camera.record_from.value() == "sub");
+    RTF_ASSERT(camera.sub_analysis.value() == 1);
 }
 
 void test_r_disco::test_db_upgrade_twice()
@@ -1005,12 +1068,12 @@ void test_r_disco::test_db_upgrade_twice()
     // A new database, then a second start on it: nothing to add, nothing fails.
     auto first = start_and_save_device_info();
     RTF_ASSERT(first.value().manufacturer.value() == "TP-Link");
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
     auto columns = db_columns();
     auto second = start_and_save_device_info();
     RTF_ASSERT(second.value().manufacturer.value() == "TP-Link");
     RTF_ASSERT(db_columns() == columns);
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
 }
 
 void test_r_disco::test_db_upgrade_from_version_7()
@@ -1025,7 +1088,7 @@ void test_r_disco::test_db_upgrade_from_version_7()
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().manufacturer.value() == "TP-Link");
     RTF_ASSERT(camera.value().firmware_version.value() == "1.3.7");
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
     auto after = db_columns();
     for(auto c : {"manufacturer", "model", "firmware_version", "mac"})
         RTF_ASSERT(after.count(c) == 1);
@@ -1065,7 +1128,58 @@ void test_r_disco::test_startup_logs_the_database()
     auto lines = log.lines();
     RTF_ASSERT_EQUAL(lines.size(), (size_t)1);
     RTF_ASSERT(lines[0].find(string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "cameras.db") != string::npos);
-    RTF_ASSERT(lines[0].find("(schema version 13, was 0)") != string::npos);
+    RTF_ASSERT(lines[0].find("(schema version 14, was 0)") != string::npos);
+}
+
+static r_stream_config discovered(const string& id, const string& name);
+
+void test_r_disco::test_database_is_held_open()
+{
+    // SQLite deletes a WAL database's -shm file when its last writer closes, and the next open writes a new one. With
+    // the connection held, the file stays the same one however many commands run. A second name for it (a hard link)
+    // tells whether it was replaced.
+    const auto db = string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "cameras.db";
+    const auto first_shm = string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "first-shm";
+    r_devices devices("top_dir");
+    devices.start();
+    auto sc = discovered("cam-1", "Front");
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    RTF_ASSERT(!devices.get_camera_by_id("cam-1").is_null());
+    filesystem::create_hard_link(db + "-shm", first_shm);
+    for(int i = 0; i < 5; ++i)
+        RTF_ASSERT(!devices.get_camera_by_id("cam-1").is_null());
+    RTF_ASSERT(filesystem::equivalent(db + "-shm", first_shm));
+
+    // The held connection sees what another one writes.
+    {
+        r_db::r_sqlite_conn other(db, true);
+        other.exec("UPDATE cameras SET camera_name='Back' WHERE id='cam-1';");
+    }
+    RTF_ASSERT(devices.get_camera_by_id("cam-1").value().camera_name.value() == "Back");
+
+    // A write is in cameras.db itself by the time its command has run, so a copy of that file alone has it.
+    auto name_in_a_copy = [&](){
+        const auto copy = string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "copy.db";
+        for(auto suffix : {"", "-wal", "-shm"})
+            filesystem::remove(copy + suffix);
+        filesystem::copy_file(db, copy);
+        r_db::r_sqlite_conn conn(copy, true);
+        return conn.exec("SELECT camera_name FROM cameras WHERE id='cam-1';").at(0).at("camera_name").value();
+    };
+    auto camera = devices.get_camera_by_id("cam-1").value();
+    camera.camera_name = "Side";
+    devices.save_camera(camera);
+    RTF_ASSERT(name_in_a_copy() == "Side");
+
+    sc.camera_name = "Yard";
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    RTF_ASSERT(devices.get_camera_by_id("cam-1").value().camera_name.value() == "Yard");
+    RTF_ASSERT(name_in_a_copy() == "Yard");
+
+    // stop() closes it: the last connection out takes the -wal and -shm files with it.
+    devices.stop();
+    RTF_ASSERT(!r_fs::file_exists(db + "-shm"));
+    RTF_ASSERT(!r_fs::file_exists(db + "-wal"));
 }
 
 void test_r_disco::test_failed_writes_are_logged()
@@ -1361,7 +1475,7 @@ void test_r_disco::test_db_upgrade_existing_camera_has_no_substream()
     RTF_ASSERT(c.sub_rtsp_url.is_null());
     RTF_ASSERT(c.sub_analysis.is_null() || c.sub_analysis.value() == 0);   // an existing camera finds motion where it did
     devices.stop();
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
     auto columns = db_columns();
     for(auto col : {"sub_mode", "sub_status", "sub_onvif_profile_token", "sub_rtsp_url", "sub_video_codec",
                     "sub_video_codec_parameters", "sub_video_timebase", "sub_width", "sub_height", "sub_key_interval_ms", "sub_analysis"})
@@ -1430,6 +1544,56 @@ void test_r_disco::test_camera_kind_saved_and_loaded()
     devices.stop();
 }
 
+void test_r_disco::test_talk_capability_saved_and_loaded()
+{
+    {
+        r_devices devices("top_dir");
+        devices.start();
+        auto c = substream_camera(devices);
+        RTF_ASSERT(devices.get_talk_capabilities().empty());     // not asked yet
+
+        r_camera_talk t;
+        t.can = 1;
+        t.probe_key = "rtsp://10.0.0.5/stream1|admin|x|Reolink Video Doorbell PoE";
+        t.codec = "PCMU";
+        t.rate = 8000;
+        devices.set_talk_capability("cam-1", t);
+        r_camera_talk other;
+        other.can = 0;
+        other.probe_key = "k2";
+        devices.set_talk_capability("cam-2", other);
+
+        // Saving the camera whole (as the UI does, with a copy read before) keeps it.
+        devices.save_camera(c);
+        auto found = devices.get_talk_capabilities();
+        RTF_ASSERT(found.size() == 2);
+        RTF_ASSERT(found["cam-1"].can == 1 && found["cam-1"].codec == "PCMU" && found["cam-1"].rate == 8000);
+        RTF_ASSERT(found["cam-1"].probe_key == t.probe_key);
+        RTF_ASSERT(found["cam-2"].can == 0 && found["cam-2"].codec.empty());
+        devices.stop();
+
+        // The key is made of the login: cameras.db holds it only encrypted.
+        r_db::r_sqlite_conn raw(cameras_db_path(), false);
+        auto rows = raw.exec("SELECT probe_key FROM camera_talk WHERE camera_id='cam-1';");
+        RTF_ASSERT(rows.size() == 1);
+        auto stored = rows.front()["probe_key"].value();
+        RTF_ASSERT(!stored.empty() && stored != t.probe_key);
+        RTF_ASSERT(stored.find("admin") == string::npos);
+        RTF_ASSERT(stored.find("rtsp://") == string::npos);
+    }
+    {
+        // A restart reads it; a removed camera's goes with it.
+        r_devices devices("top_dir");
+        devices.start();
+        RTF_ASSERT(devices.get_talk_capabilities()["cam-1"].can == 1);
+        devices.remove_camera(devices.get_camera_by_id("cam-1").value());
+        auto found = devices.get_talk_capabilities();
+        RTF_ASSERT(found.count("cam-1") == 0);
+        RTF_ASSERT(found.count("cam-2") == 1);
+        devices.stop();
+    }
+}
+
 void test_r_disco::test_press_source_saved_and_loaded()
 {
     r_devices devices("top_dir");
@@ -1472,7 +1636,24 @@ void test_r_disco::test_db_upgrade_adds_press_source()
     RTF_ASSERT(camera_press_source(c) == "onvif");
     devices.stop();
     RTF_ASSERT(db_columns().count("press_source") == 1);
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
+}
+
+void test_r_disco::test_db_upgrade_from_13_adds_record_from()
+{
+    // A database that already ran version 13 (the doorbell press source) still gets version 14's record_from, and
+    // keeps press_source. An existing camera has none set, so it records from main.
+    make_cameras_db(13, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "press_source TEXT"});
+    RTF_ASSERT(db_columns().count("record_from") == 0);
+    r_devices devices("top_dir");
+    devices.start();
+    auto c = devices.get_camera_by_id("cam-1").value();
+    RTF_ASSERT(c.record_from.is_null());
+    RTF_ASSERT(!record_from_sub(c));
+    devices.stop();
+    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT(db_columns().count("record_from") == 1);
+    RTF_ASSERT(db_columns().count("press_source") == 1);
 }
 
 void test_r_disco::test_db_upgrade_existing_camera_has_no_kind()
@@ -1486,6 +1667,267 @@ void test_r_disco::test_db_upgrade_existing_camera_has_no_kind()
     RTF_ASSERT(c.kind.is_null());
     RTF_ASSERT(camera_kind(c) == "camera");
     devices.stop();
-    RTF_ASSERT_EQUAL(db_version(), 13);
+    RTF_ASSERT_EQUAL(db_version(), 14);
     RTF_ASSERT(db_columns().count("kind") == 1);
+}
+
+namespace
+{
+// An agent with one assigned camera "garage" at 10.0.0.93 whose MAC on file is aa:bb:cc:00:00:01.
+struct address_fixture
+{
+    fake_host host;
+    // Its own directory (the agent keeps its holds there), unless one is given; removed with it.
+    string own_dir;
+    r_agent agent;
+
+    static string _make_dir(const string& given, string& own)
+    {
+        if(!given.empty())
+            return given;
+        static int n = 0;
+        own = (std::filesystem::temp_directory_path() / ("r_disco_address_fixture_" + to_string(++n))).string();
+        std::filesystem::remove_all(own);
+        return own;
+    }
+
+    address_fixture(const r_nullable<string>& mac = _s("aa:bb:cc:00:00:01"), const string& top_dir = string()) : agent(_make_dir(top_dir, own_dir))
+    {
+        host.cameras["garage"] = _assigned("garage", "10.0.0.93", mac);
+        host.wire(agent);
+        agent.set_assigned_cameras_cb([this](){ vector<r_camera> out; for(auto& [id, c] : host.cameras) if(c.state == "assigned") out.push_back(c); return out; });
+    }
+    size_t holds() { return agent.address_checks().size(); }
+    ~address_fixture() { if(!own_dir.empty()) std::filesystem::remove_all(own_dir); }
+};
+}
+
+// Two MACs differ only when both are known and are not the same device's, whatever the notation.
+void test_r_disco::test_mac_differs()
+{
+    RTF_ASSERT(!mac_differs(_s("aa:bb:cc:00:00:01"), _s("AA-BB-CC-00-00-01")));
+    RTF_ASSERT(!mac_differs(_s("aa:bb:cc:00:00:01"), _s("aabb.cc00.0001")));
+    RTF_ASSERT(mac_differs(_s("aa:bb:cc:00:00:01"), _s("aa:bb:cc:00:00:02")));
+    // Unknown on either side says nothing, and so does text that is not a MAC.
+    RTF_ASSERT(!mac_differs(r_nullable<string>(), _s("aa:bb:cc:00:00:02")));
+    RTF_ASSERT(!mac_differs(_s("aa:bb:cc:00:00:01"), r_nullable<string>()));
+    RTF_ASSERT(!mac_differs(r_nullable<string>(), r_nullable<string>()));
+    RTF_ASSERT(!mac_differs(_s("aa:bb:cc:00:00:01"), _s("not a mac")));
+    RTF_ASSERT(!mac_differs(_s("not a mac"), _s("aa:bb:cc:00:00:01")));
+}
+
+// Each discovery pass reads the MAC at the stored address of the cameras it saw there: a different device holds the
+// camera, the same one (however its MAC is written) does not, and what can't be read or compared says nothing.
+// What the stream keeper does with a held camera (r_address_check.h): one that is running is stopped, one that is not
+// is never started (its login would be sent to the device), and a camera that is not held is left alone either way.
+void test_r_disco::test_the_keeper_stops_or_never_starts_a_held_camera()
+{
+    RTF_ASSERT(address_hold_action_for(true, true) == address_hold_action::stop);
+    RTF_ASSERT(address_hold_action_for(false, true) == address_hold_action::do_not_start);
+    RTF_ASSERT(address_hold_action_for(true, false) == address_hold_action::none);
+    RTF_ASSERT(address_hold_action_for(false, false) == address_hold_action::none);
+}
+
+void test_r_disco::test_a_different_device_at_a_cameras_address_holds_it()
+{
+    // The same MAC, written another way: nothing.
+    {
+        address_fixture f;
+        f.host.new_mac = _s("AA-BB-CC-00-00-01");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == 1 && f.holds() == 0 && f.host.checks.empty());
+    }
+    // A different MAC: held, and the host told with the address and when.
+    {
+        address_fixture f;
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.holds() == 1);
+        RTF_ASSERT(f.host.checks.size() == 1 && f.host.checks[0].first == "garage" && !f.host.checks[0].second.is_null());
+        RTF_ASSERT(f.host.checks[0].second.value().ipv4 == "10.0.0.93" && f.host.checks[0].second.value().since_ms == f.host.now_ms);
+        // It names the device held (normalized MAC), and the card's line says so; with none known there is no line.
+        RTF_ASSERT(f.host.checks[0].second.value().seen_mac == "0c:cd:d0:03:7b:d9");
+        RTF_ASSERT(address_check_device_line(f.host.checks[0].second.value()).find("0c:cd:d0:03:7b:d9") != string::npos);
+        RTF_ASSERT(address_check_device_line(r_address_check()).empty());
+        RTF_ASSERT(f.host.saved.empty());      // nothing is written: the camera's record is as it was
+    }
+    // A MAC that can't be read says nothing: no hold.
+    {
+        address_fixture f;
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == 1 && f.holds() == 0);
+    }
+    // No MAC on file to compare with, or not assigned: not read.
+    {
+        address_fixture none{r_nullable<string>()};
+        none.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        none.agent.check_stored_addresses();
+        RTF_ASSERT(none.host.lookups == 0 && none.holds() == 0);
+
+        address_fixture f;
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.host.cameras["garage"].state = "discovered";
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == 0 && f.holds() == 0);
+    }
+    // A camera discovery did NOT see at its address is read all the same: a device that took the address after the
+    // camera went away answers no discovery as the camera.
+    {
+        address_fixture f;
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.holds() == 1 && f.agent.is_address_held("garage") && !f.agent.is_address_held("other"));
+    }
+    // Nothing answers there (no neighbour entry): nothing changes, and a camera that is off is not held.
+    {
+        address_fixture f;
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == 1 && f.holds() == 0 && !f.agent.is_address_held("garage"));
+    }
+    // A hold for a camera that is no longer assigned is dropped, and the host told.
+    {
+        address_fixture f;
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.holds() == 1 && load_address_holds(f.own_dir).size() == 1);
+        f.host.cameras.erase("garage");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.holds() == 0 && f.host.checks.back().first == "garage" && f.host.checks.back().second.is_null());
+        RTF_ASSERT(load_address_holds(f.own_dir).empty());      // and the file says so
+    }
+    // A camera whose move is held is not read: what answers at its stored address is in question already.
+    {
+        address_fixture f;
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.apply_discovered_changes({{_discovered("garage", "10.0.0.78"), "h1"}});
+        f.agent.recheck_held_moves();
+        RTF_ASSERT(f.host.moves["garage"].value().status == "held");
+        const int before = f.host.lookups;
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == before && f.holds() == 0);
+    }
+    // How often: every five minutes while not held, every minute while held; a held camera whose own MAC is seen
+    // again is released at once, and a different device than the first one is held again, as new.
+    {
+        address_fixture f;
+        f.host.new_mac = _s("aa:bb:cc:00:00:01");
+        f.agent.check_stored_addresses();
+        f.agent.check_stored_addresses();
+        f.host.minutes(4);
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == 1);
+        f.host.minutes(1);
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == 2 && f.holds() == 1);
+        const auto first_since = f.host.checks.back().second.value().since_ms;
+        f.host.now_ms += 30 * 1000;
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == 2);                 // held: not again within a minute
+        f.host.now_ms += 40 * 1000;
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.host.lookups == 3 && f.holds() == 1 && f.host.checks.size() == 1);    // the same device: still held, not told again
+        f.host.minutes(1);
+        f.host.new_mac = _s("0c:cd:d0:03:7b:ee");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.holds() == 1 && f.host.checks.size() == 2 && f.host.checks[1].second.value().since_ms > first_since);
+        f.host.minutes(1);
+        f.host.new_mac = _s("aa:bb:cc:00:00:01");        // the camera's own again
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.holds() == 0 && f.host.checks.size() == 3 && f.host.checks[2].second.is_null());
+    }
+}
+
+// A person's answer that it is their camera: the MAC seen is learned (saved) and the camera released; an answer
+// for another device than the one held, or for a camera not held, is refused and changes nothing.
+void test_r_disco::test_confirming_a_held_address_learns_the_mac_and_releases_it()
+{
+    address_fixture f;
+    f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+    RTF_ASSERT(f.agent.confirm_address_check("garage", 1) == address_answer::no_hold);
+    f.agent.check_stored_addresses();
+    const auto since = f.host.checks.back().second.value().since_ms;
+
+    RTF_ASSERT(f.agent.confirm_address_check("garage", since + 1) == address_answer::changed);
+    RTF_ASSERT(f.holds() == 1 && f.host.saved.empty());
+    RTF_ASSERT(f.agent.confirm_address_check("nobody", since) == address_answer::no_hold);
+
+    RTF_ASSERT(f.agent.confirm_address_check("garage", since) == address_answer::ok);
+    RTF_ASSERT(f.holds() == 0);
+    RTF_ASSERT(f.host.saved.size() == 1 && f.host.saved[0].mac.value() == "0c:cd:d0:03:7b:d9");
+    RTF_ASSERT(f.host.saved[0].ipv4.value() == "10.0.0.93");
+    RTF_ASSERT(f.host.checks.back().second.is_null());
+    // Once more is refused, and the device it is now is the camera's: not held again.
+    RTF_ASSERT(f.agent.confirm_address_check("garage", since) == address_answer::no_hold);
+    f.host.minutes(10);
+    f.agent.check_stored_addresses();
+    RTF_ASSERT(f.holds() == 0);
+}
+
+// What is kept of a hold: written as it is raised and as it ends, so a restart brings it back before the stream keeper
+// connects, and anything that is not a hold in the file is ignored.
+void test_r_disco::test_a_hold_is_kept_across_a_restart()
+{
+    // The file's text.
+    r_address_hold_record r;
+    r.ipv4 = "10.0.0.93";
+    r.since_ms = 1'800'000'000'123LL;
+    r.seen_mac = "0c:cd:d0:03:7b:d9";
+    auto back = parse_address_holds(address_holds_json({{"garage", r}}));
+    RTF_ASSERT(back.size() == 1 && back["garage"].ipv4 == "10.0.0.93" && back["garage"].since_ms == r.since_ms && back["garage"].seen_mac == r.seen_mac);
+    RTF_ASSERT(parse_address_holds("").empty() && parse_address_holds("[1]").empty() && parse_address_holds("not json").empty());
+    RTF_ASSERT(parse_address_holds("{\"a\": {\"ipv4\": \"1\"}, \"b\": 5, \"c\": {\"ipv4\": 1, \"since_ms\": 1, \"seen_mac\": \"x\"}}").empty());
+
+    const string dir = (std::filesystem::temp_directory_path() / "r_disco_address_holds_test").string();
+    std::filesystem::remove_all(dir);
+    RTF_ASSERT(load_address_holds(dir).empty());
+
+    int64_t since = 0;
+    {
+        address_fixture f(_s("aa:bb:cc:00:00:01"), dir);
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.holds() == 1);
+        since = f.host.checks.back().second.value().since_ms;
+        auto saved = load_address_holds(dir);
+        RTF_ASSERT(saved.size() == 1 && saved["garage"].since_ms == since && saved["garage"].ipv4 == "10.0.0.93");
+    }
+    // A new run: restored before anything else, and the host told, so the keeper is told not to connect.
+    {
+        address_fixture f(_s("aa:bb:cc:00:00:01"), dir);
+        RTF_ASSERT(f.holds() == 0 && !f.agent.is_address_held("garage"));
+        f.agent.restore_address_holds();
+        RTF_ASSERT(f.holds() == 1 && f.agent.is_address_held("garage"));
+        RTF_ASSERT(f.host.checks.size() == 1 && f.host.checks[0].first == "garage" && f.host.checks[0].second.value().since_ms == since);
+        // A person's answer to the hold shown before the restart still counts.
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.check_stored_addresses();       // the same device: still held, the same hold
+        RTF_ASSERT(f.holds() == 1 && f.agent.address_checks()["garage"].since_ms == since);
+        RTF_ASSERT(f.agent.confirm_address_check("garage", since) == address_answer::ok);
+        RTF_ASSERT(load_address_holds(dir).empty());       // confirmed: the file no longer holds it
+    }
+    // Held again, then the camera's own MAC comes back: released, and the file says so.
+    {
+        address_fixture f(_s("aa:bb:cc:00:00:01"), dir);
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(load_address_holds(dir).size() == 1);
+        f.host.minutes(2);
+        f.host.new_mac = _s("aa:bb:cc:00:00:01");
+        f.agent.check_stored_addresses();
+        RTF_ASSERT(f.holds() == 0 && load_address_holds(dir).empty());
+    }
+    // A restored hold is released by the first check if the camera's own MAC answers.
+    {
+        address_fixture f(_s("aa:bb:cc:00:00:01"), dir);
+        f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
+        f.agent.check_stored_addresses();
+        address_fixture g(_s("aa:bb:cc:00:00:01"), dir);
+        g.agent.restore_address_holds();
+        RTF_ASSERT(g.holds() == 1);
+        g.host.new_mac = _s("aa:bb:cc:00:00:01");
+        g.agent.check_stored_addresses();
+        RTF_ASSERT(g.holds() == 0 && g.host.checks.back().second.is_null());
+    }
+    std::filesystem::remove_all(dir);
 }

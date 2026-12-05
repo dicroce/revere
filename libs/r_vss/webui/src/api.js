@@ -43,11 +43,17 @@ export async function apiFetch(path, opts = {}) {
   }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`
+    let said = false
     try {
       const body = await res.json()
-      if (body && body.error) msg = body.error
+      if (body && body.error) { msg = body.error; said = true }
     } catch { /* body wasn't JSON */ }
-    throw new Error(msg)
+    // The status, and whether the message is revere's own words, go with the error for a caller that words each
+    // refusal itself.
+    const err = new Error(msg)
+    err.status = res.status
+    err.said = said
+    throw err
   }
   return res
 }
@@ -282,7 +288,8 @@ export async function addRtspCamera(fields) {
 // --- system plugins (the desktop's Plugins section) ---
 
 // [{ name, display_name, version, enabled, status: { label, tone } | null,
-//    lines: [{ text, url?, copy? } | { tiles, title? } | { qr, qr_svg }] }]
+//    lines: [{ text, url?, copy?, warn?, choice? } | { tiles, title? } | { qr, qr_svg }] }]
+// A choice is { value, action, options: [{ value, name, subtitle?, cost?, warn? }] } (utils/pluginChoice.js).
 export async function getSystemPlugins() {
   const res = await apiFetch('/system_plugins')
   return (await res.json()).plugins ?? []
@@ -293,6 +300,40 @@ export async function setSystemPluginEnabled(name, enabled) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, enabled }),
+  })
+  return res.json()
+}
+
+// A plugin's action, as pressing its button or radio row in the desktop's panel does: { name, action } is the
+// plugin and the action id one of its lines offers (a choice's action followed by the option's value).
+export async function runSystemPluginAction(name, action) {
+  const res = await apiFetch('/system_plugin_action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, action }),
+  })
+  return res.json()
+}
+
+// A plugin's settings, from its setup declaration (utils/pluginSetup.js):
+// { name, setup_api, understood, setup: { settings, actions, status }, state }. null when it declares none.
+export async function getSystemPluginSetup(name) {
+  try {
+    const res = await apiFetch(`/system_plugin_setup?name=${encodeURIComponent(name)}`)
+    return await res.json()
+  } catch (e) {
+    if (/\(404\)|No plugin with a setup/.test(e.message)) return null
+    throw e
+  }
+}
+
+// A change to a plugin's settings from this page ({ set | do | add | edit | remove, camera?, item?, value? }). revere
+// checks it and queues it for the plugin: { queued: true }, or throws with revere's reason.
+export async function changeSystemPluginSetup(name, change) {
+  const res = await apiFetch('/system_plugin_setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, change }),
   })
   return res.json()
 }
@@ -319,6 +360,35 @@ export async function startRevereCloudInstall(acceptTermsVersion) {
   })
   return res.json()
 }
+
+// The Plugins page (GET /plugin_store; see utils/pluginStore.js for the words). Nothing here fetches the plugin list
+// except openPluginStore(): the page was opened, or Try again.
+// { load: 'not_opened'|'loading'|'ready'|'unavailable', unavailable_text, release_version, restart_needed,
+//   not_running: [plugin names that need an update], auto_updated: ['Revere Cloud, from release v0.0.41'],
+//   entries: [{ id, type: 'plugin'|'link', name, description, source: 'open'|'closed', beta, state, installed_version,
+//     installing, needs_terms, terms_url, terms_version, error_kind, error_text, can_install, can_update, can_remove,
+//     can_undo, update_blocked: ''|'terms'|'more', removes_settings, url, plugin_name }] }
+export async function getPluginStore() {
+  const res = await apiFetch('/plugin_store')
+  return res.json()
+}
+
+async function postPluginStore(path, body) {
+  const res = await apiFetch(`/plugin_store/${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  })
+  return res.json()
+}
+
+export const openPluginStore = () => postPluginStore('open')
+// acceptTermsVersion: the entry's terms_version, when the person just accepted it.
+export const installPlugin = (id, acceptTermsVersion) =>
+  postPluginStore('install', acceptTermsVersion ? { id, accept_terms_version: acceptTermsVersion } : { id })
+export const removePlugin = (id) => postPluginStore('remove', { id })
+export const undoRemovePlugin = (id) => postPluginStore('undo', { id })
+export const restartRevere = () => postPluginStore('restart')
 
 // "Keep this computer awake":
 // { enabled, on_battery, power: 'ac'|'battery'|'unknown', wanted, held,

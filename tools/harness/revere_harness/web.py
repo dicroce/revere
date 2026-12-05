@@ -23,7 +23,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from revere_harness import catalog
+from revere_harness import catalog, releases
 from revere_harness.redact import redact
 
 RUN_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[a-z_]+$")
@@ -56,9 +56,75 @@ class _State:
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
         self.run: dict | None = None
+        # A run this page did not start itself but found still going (the page was restarted meanwhile).
+        self.adopted_pid: int | None = None
+        self.adopted_ticks: int | None = None
+        # Whether the run has been told to stop: a second Stop must not interrupt its teardown again.
+        self.stop_signalled = False
+        self._adopt()
+
+    @staticmethod
+    def _stat_fields(pid: int) -> list[str] | None:
+        """The fields of /proc/<pid>/stat from the state on (after the command name), or None if it is gone."""
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            return None
+
+    @staticmethod
+    def _start_ticks(pid: int) -> int | None:
+        """When the process started, in clock ticks since boot: it tells a reused process id from the original."""
+        fields = _State._stat_fields(pid)
+        try:
+            return int(fields[19]) if fields else None
+        except (ValueError, IndexError):
+            return None
+
+    @staticmethod
+    def _is_harness_run(pid: int, folder_name: str, start_ticks: int | None) -> bool:
+        """Whether pid is still the harness run of this folder: alive, not a zombie, started when the run did,
+        and writing to this folder (a reused id, or another harness process, is not it)."""
+        fields = _State._stat_fields(pid)
+        if not fields or fields[0] == "Z" or start_ticks is None or _State._start_ticks(pid) != start_ticks:
+            return False
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            return False
+        if b"revere_harness" not in args:
+            return False
+        for i, arg in enumerate(args[:-1]):
+            if arg == b"--out":
+                return os.path.basename(args[i + 1].decode(errors="replace").rstrip("/")) == folder_name
+        return False
+
+    def _adopt(self) -> None:
+        """Find a run that is still going from its folder (run.json holds its process id)."""
+        if not self.runs_dir.is_dir():
+            return
+        for folder in sorted(self.runs_dir.iterdir(), reverse=True):
+            if not folder.is_dir() or not RUN_ID.match(folder.name) or (folder / "results.json").exists():
+                continue
+            try:
+                info = json.loads((folder / "run.json").read_text())
+                pid = int(info["pid"])
+                ticks = int(info["start_ticks"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if self._is_harness_run(pid, folder.name, ticks):
+                self.adopted_pid = pid
+                self.adopted_ticks = ticks
+                self.run = {"id": folder.name, "suite": folder.name.split("-", 2)[2],
+                            "started": float(info.get("started") or time.time()), "adopted": True}
+                return
 
     def running(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
+        if self.proc is not None and self.proc.poll() is None:
+            return True
+        return (self.adopted_pid is not None and self.run is not None
+                and self._is_harness_run(self.adopted_pid, self.run["id"], self.adopted_ticks))
 
     def status(self) -> dict:
         with self.lock:
@@ -71,6 +137,8 @@ class _State:
             run_id = f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{suite}"
             out_dir = self.runs_dir / run_id
             out_dir.mkdir(parents=True, exist_ok=False)
+            # What this run was asked to do, saved first so the page can show it while the run is still going.
+            (out_dir / "settings.json").write_text(json.dumps({"suite": suite, "keep": keep, "params": params}, indent=2))
             command = [sys.executable, "-m", "revere_harness", suite, "--out", str(out_dir)]
             if self.revere_dir:
                 command += ["--revere-dir", str(self.revere_dir)]
@@ -85,6 +153,11 @@ class _State:
                 self.proc = subprocess.Popen(command, cwd=self.harness_dir, env=env, stdin=subprocess.DEVNULL,
                                              stdout=console, stderr=subprocess.STDOUT, start_new_session=True)
             self.run = {"id": run_id, "suite": suite, "started": time.time()}
+            self.adopted_pid = None
+            self.stop_signalled = False
+            # So a restarted page can find this run again, and tell it from another process that gets its id.
+            (out_dir / "run.json").write_text(json.dumps({"pid": self.proc.pid, "started": self.run["started"],
+                                                           "start_ticks": self._start_ticks(self.proc.pid)}))
             return run_id
 
     def stop(self) -> bool:
@@ -94,7 +167,14 @@ class _State:
             # SIGINT lets the harness stop its recorder and cameras and write its report.
             # The run is the leader of its own process group (start_new_session), so the
             # group holds exactly the processes this server started.
-            os.killpg(self.proc.pid, signal.SIGINT)
+            if self.stop_signalled:
+                return True  # already stopping; a second interrupt could break the teardown
+            pid = self.proc.pid if self.proc is not None and self.proc.poll() is None else self.adopted_pid
+            try:
+                os.killpg(pid, signal.SIGINT)
+            except ProcessLookupError:
+                return False  # it ended between the check and the signal
+            self.stop_signalled = True
             return True
 
     def runs(self) -> list[dict]:
@@ -110,6 +190,10 @@ class _State:
                     entry.update(finished=True, passed=summary["passed"], failed=summary["failed"],
                                  skipped=summary["skipped"], seconds=summary["seconds"])
                 except (OSError, ValueError, KeyError):
+                    pass
+                try:
+                    entry["label"] = json.loads((folder / "release.json").read_text()).get("label")
+                except (OSError, ValueError, AttributeError):
                     pass
                 found.append(entry)
         return found[:200]
@@ -167,10 +251,28 @@ class _Handler(BaseHTTPRequestHandler):
                 if parts[4] == "events" and len(parts) == 5:
                     self._events(folder, query)
                     return
+                if parts[4] == "release" and len(parts) == 5:
+                    self._release(parts[3])
+                    return
                 if parts[4] == "file" and len(parts) > 5:
                     self._file(folder, "/".join(parts[5:]))
                     return
             self._json(404, {"error": "not found"})
+
+    def _release(self, run_id: str) -> None:
+        """A finished full check's summary, and how it compares with the last pre-release run on this kind of machine."""
+        try:
+            record = json.loads((self.state.runs_dir / run_id / "release.json").read_text())
+        except (OSError, ValueError):
+            self._json(404, {"error": "not a full check"})
+            return
+        records = releases.history()
+        kept = next((r for r in records if r["id"] == run_id), None)
+        if kept is not None:
+            record["pre_release"], record["release_name"] = kept["pre_release"], kept["release_name"]  # the latest tag
+        before = releases.baseline(records, record) if not record.get("interrupted") else None
+        self._json(200, {"release": record, "comparison": releases.compare(record, before) if before else None,
+                         "kept": kept is not None})
 
     def do_POST(self) -> None:
         gate = self._gate()
@@ -203,7 +305,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": f"bad JSON: {exc}"})
             return
 
-        if path == "/api/run":
+        if path.startswith("/api/runs/") and path.endswith("/tag"):
+            run_id = path.split("/")[3]
+            if not RUN_ID.match(run_id) or not (self.state.runs_dir / run_id / "release.json").is_file():
+                self._json(404, {"error": "not a full check"})
+                return
+            releases.tag(run_id, bool(body.get("pre_release")), body.get("release_name") or "")
+            self._json(200, {"ok": True})
+        elif path == "/api/run":
             try:
                 suite = str(body.get("suite", ""))
                 params = catalog.validate(suite, body.get("params") or {})
@@ -270,18 +379,31 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         path = folder / "events.jsonl"
-        sent, last_write = 0, time.monotonic()
+        last_write = time.monotonic()
+        # Read only what was appended since the last pass: the first pass skips the lines before `index`,
+        # then the file is read on from the byte offset it ended at. A half-written last line waits.
+        offset, skip, pending = 0, index, b""
         try:
             while True:
-                lines = path.read_text(errors="replace").splitlines() if path.exists() else []
+                chunk = b""
+                if path.exists():
+                    with open(path, "rb") as events:
+                        events.seek(offset)
+                        chunk = events.read()
+                    offset += len(chunk)
+                pending += chunk
+                *complete, pending = pending.split(b"\n")
                 finished = False
-                for line in lines[max(sent, index):]:
+                for raw in complete:
+                    line = raw.decode(errors="replace")
+                    if skip > 0:
+                        skip -= 1
+                        continue
                     if not line.strip():
                         continue
                     self.wfile.write(f"data: {line}\n\n".encode())
                     finished = finished or '"type": "run_finished"' in line
                     last_write = time.monotonic()
-                sent = max(sent, len(lines))
                 self.wfile.flush()
                 if finished:
                     return
@@ -326,11 +448,8 @@ def serve(harness_dir: pathlib.Path, runs_dir: pathlib.Path, port: int = 8090,
     except KeyboardInterrupt:
         pass
     finally:
-        if state.stop():
-            print("stopping the run in progress...", flush=True)
-            try:
-                state.proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                state.proc.kill()
+        if state.running():
+            # The run is its own process and keeps going; the next page finds it again from its folder.
+            print("a run is still in progress and keeps going; the next page will pick it up", flush=True)
         server.server_close()
     return 0

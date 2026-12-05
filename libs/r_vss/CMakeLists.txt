@@ -18,10 +18,9 @@ add_library(
 # The build version, number and revision from the root CMakeLists (fixed at
 # configure time), read through r_vss/r_build_info.h.
 target_compile_definitions(r_vss PRIVATE
-    REVERE_VERSION_STRING="${REVERE_VERSION_STRING}"
-    REVERE_BUILD_NUMBER=${REVERE_BUILD_NUMBER}
-    REVERE_GIT_REVISION="${REVERE_GIT_REVISION}"
     R_REQUIRE_SIGNED_PLUGINS=$<BOOL:${REVERE_REQUIRE_SIGNED_PLUGINS}>
+    # The configuration being compiled, with any generator (r_build_info.h).
+    R_BUILD_TYPE="$<CONFIG>"
 )
 
 # The build time and dirty flag, stamped on every build: this target always

@@ -1,6 +1,7 @@
 #ifndef __revere_camera_properties_state_h
 #define __revere_camera_properties_state_h
 
+#include "r_disco/r_substream.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -130,6 +131,8 @@ struct camera_properties_session
     std::string transport;
     // A doorbell's press source: "onvif" or "reolink_email".
     std::string press_source {"onvif"};
+    // "main" or "sub": the stream the camera records from (r_camera::record_from).
+    std::string record_from;
     // The hours field's text.
     char hours_text[16] {0};
     // Save was tried: show what's wrong with the hours.
@@ -138,7 +141,7 @@ struct camera_properties_session
     properties_nav nav;
 
     void begin(const std::string& id, bool doorbell_on, bool motion_on, bool prune_on, const std::string& hours_now, const std::string& tier_now,
-               const std::string& transport_now, const std::string& press_source_now = "onvif")
+               const std::string& transport_now, const std::string& record_from_now, const std::string& press_source_now = "onvif")
     {
         press_source = press_source_now;
         camera_id = id;
@@ -148,6 +151,7 @@ struct camera_properties_session
         hours = hours_now;
         tier = tier_now;
         transport = transport_now;
+        record_from = record_from_now;
         std::snprintf(hours_text, sizeof(hours_text), "%s", hours_now.c_str());
         tried = false;
         nav.reset();
@@ -162,10 +166,11 @@ struct camera_properties_session
 
     // Anything differs from when the pane opened. The hours only count while pruning is on, and the press source while
     // it's a doorbell (they aren't saved otherwise).
-    bool dirty(bool doorbell_now, bool motion_now, bool prune_now, const std::string& tier_now, const std::string& transport_now, bool streams_changed,
-               const std::string& press_source_now = "onvif") const
+    bool dirty(bool doorbell_now, bool motion_now, bool prune_now, const std::string& tier_now, const std::string& transport_now,
+               const std::string& record_from_now, bool streams_changed, const std::string& press_source_now = "onvif") const
     {
-        if(streams_changed || doorbell_now != doorbell || motion_now != motion || prune_now != prune || tier_now != tier || transport_now != transport)
+        if(streams_changed || doorbell_now != doorbell || motion_now != motion || prune_now != prune || tier_now != tier || transport_now != transport ||
+           record_from_now != record_from)
             return true;
         if(doorbell_now && press_source_now != press_source)
             return true;
@@ -381,6 +386,72 @@ inline std::vector<std::string> mail_status_lines(const doorbell_view& v, const 
         out.push_back("Too many wrong passwords from the doorbell. Locked for " + std::to_string(mins) + (mins == 1 ? " more minute." : " more minutes."));
     }
     return out;
+}
+
+// What "Record from" says under its choice (the stream the camera records from, r_camera::record_from): what it does.
+inline std::string record_from_description(const std::string& record_from)
+{
+    return record_from == "sub"
+        ? "Records, shows live, finds motion and takes pictures from the camera's smaller stream, and never opens its main stream, so a camera on a weak link "
+          "(Wi-Fi, say) can keep up. The picture is smaller, and there is no HD."
+        : "Records from the camera's main stream. Choose the smaller stream for a camera on a weak link that keeps falling behind.";
+}
+
+// What "Smaller stream" can do, going by the Streams state as the dialog has it.
+enum class record_sub_state
+{
+    ready,       // the smaller stream works: choosing it is all there is to do
+    set_up,      // not set up (or turned off): choosing it finds the camera's smaller stream and tests it
+    checking,    // that is under way; Save waits for it
+    looking,     // the camera is still being asked what it has
+    no_stream,   // the camera has none to use
+    failed,      // a check found none usable (Find again asks again)
+    by_address   // added by its address: Revere can't ask it
+};
+
+inline record_sub_state record_sub_state_of(bool onvif, bool loading, bool working, bool any_candidates, bool list_failed,
+                                            const r_disco::r_camera& sub)
+{
+    if(working)
+        return record_sub_state::checking;
+    if(r_disco::substream_on(sub) && !sub.sub_status.is_null() && sub.sub_status.value() == "ok")
+        return record_sub_state::ready;
+    if(!onvif)
+        return record_sub_state::by_address;
+    if(!r_disco::substream_none_reason(sub).empty())
+        return record_sub_state::failed;
+    if(loading)
+        return record_sub_state::looking;
+    if(!any_candidates && !list_failed)
+        return record_sub_state::no_stream;
+    return record_sub_state::set_up;
+}
+
+inline bool record_sub_choosable(record_sub_state s)
+{
+    return s == record_sub_state::ready || s == record_sub_state::set_up || s == record_sub_state::checking;
+}
+
+// A line under "Record from" about the smaller stream: what choosing it will do, why it can't be, or, when the camera
+// is set to it and it can't be used, that the camera records from its main stream meanwhile. `reason`: why the check
+// failed (r_disco::substream_none_reason).
+inline std::string record_from_status(const std::string& record_from, record_sub_state s, const std::string& reason = std::string())
+{
+    if(s == record_sub_state::checking)
+        return "Checking the camera's smaller stream. Save when it's done.";
+    if(s == record_sub_state::ready)
+        return std::string();
+    if(record_from == "sub")
+        return "The camera's smaller stream isn't available now, so it records from the main stream; it goes back to the smaller one when that works.";
+    switch(s)
+    {
+        case record_sub_state::set_up: return "Choosing the smaller stream sets it up: Revere finds it on the camera and tests it.";
+        case record_sub_state::looking: return "Looking for a smaller stream on the camera...";
+        case record_sub_state::no_stream: return "This camera has no smaller stream Revere can use.";
+        case record_sub_state::failed: return "No usable smaller stream: " + reason + ". Find again is in Streams and connection, below.";
+        case record_sub_state::by_address: return "This camera was added by its address, so Revere can't look for a smaller stream.";
+        default: return std::string();
+    }
 }
 
 }

@@ -66,12 +66,17 @@ void r_dynamic_library::load(const string& library_name)
         R_THROW(("Dynamic library already loaded: %s", _library_name.c_str()));
     
 #ifdef IS_WINDOWS
+    // The loader's own error boxes are off for this call. A library that can't be bound (one of ours no longer has a
+    // function it needs, as with a plugin built for another version) would otherwise raise a box and wait for an
+    // answer: for good, where nobody can see it. With them off the load fails with an error code (126, 127).
+    DWORD old_mode = 0;
+    const BOOL mode_set = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
     _library_handle = LoadLibraryA(library_name.c_str());
+    const DWORD error = _library_handle ? 0 : GetLastError();
+    if(mode_set)
+        SetThreadErrorMode(old_mode, nullptr);
     if(!_library_handle)
-    {
-        DWORD error = GetLastError();
         R_THROW(("Failed to load library '%s'. Windows error code: %lu", library_name.c_str(), error));
-    }
 #else
     _library_handle = dlopen(library_name.c_str(), RTLD_NOW);
     if(!_library_handle)

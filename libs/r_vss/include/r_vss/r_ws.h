@@ -11,6 +11,7 @@
 #include "r_utils/r_macro.h"
 #include "r_disco/r_devices.h"
 #include "r_disco/r_agent.h"
+#include "r_vss/r_substream_setup.h"
 #include "r_storage/r_storage_file.h"
 #include "r_vss/r_query.h"
 #include "r_vss/r_storage_ops.h"
@@ -22,6 +23,7 @@
 #include "r_utils/r_blocking_q.h"
 #include "r_utils/r_secure_store.h"
 #include "r_utils/r_credential_crypto.h"
+#include "r_vss/r_measure_slots.h"
 #include <vector>
 #include <chrono>
 #include <map>
@@ -200,6 +202,7 @@ private:
     r_http::r_server_response _post_doorbell_press_test(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_analytics(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _get_thumbnails(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_video(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
@@ -242,11 +245,16 @@ private:
     r_http::r_server_response _post_update_camera_properties(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _post_forget_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_camera_substream(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_camera_move_confirm(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_camera_move_dismiss(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _get_camera_move_policy(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_camera_move_policy(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _get_audio_policy(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_audio_policy(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_audio_policy_release(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _get_discovery_status(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_camera_address_confirm(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _answer_camera_move(const r_http::r_server_request& request, bool confirm);
 
     r_http::r_server_response _post_add_rtsp_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
@@ -269,9 +277,20 @@ private:
     r_http::r_server_response _get_system_plugins(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _post_system_plugin_enabled(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_system_plugin_action(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _get_system_plugin_setup(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_system_plugin_setup(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     // Revere Cloud's in-app install: its state, and starting one.
     r_http::r_server_response _get_revere_cloud_install(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_revere_cloud_install(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    // The Plugins page (r_plugin_store.h): GET reads, POST opens it (fetches the catalog), installs, removes, undoes
+    // a removal, or restarts revere. The POSTs that change what runs refuse the local token (a plugin's).
+    r_http::r_server_response _get_plugin_store(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_open(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_install(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_remove(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_undo(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_plugin_store_restart(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _get_keep_awake(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_keep_awake(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
@@ -305,6 +324,8 @@ private:
     r_disco::r_devices& _devices;
     r_disco::r_agent& _agent;
     r_stream_keeper& _stream_keeper;
+    // The smaller-stream setups asked for from elsewhere (POST /camera_substream), which run behind their requests.
+    r_substream_setups _substream_setups;
     // Plain HTTP on loopback only: the desktop web UI (http://localhost is a
     // secure context, so no certificate warning), the in-process cloud plugin,
     // vision and local MCP clients. HTTPS carries the same routes for remote
@@ -363,7 +384,11 @@ private:
         std::chrono::steady_clock::time_point completed_at{};
     };
 
-    std::thread _measure_th;
+    // Measuring a camera streams it for about 15 s, so a few workers take jobs in parallel: adding a batch of
+    // cameras is not one 15 s wait after another. A camera is only ever measured by one worker at a time.
+    static constexpr size_t MEASURE_WORKERS = 4;
+    std::vector<std::thread> _measure_ths;
+    r_measure_slots _measuring_cameras;
     std::atomic<bool> _measure_running {false};
     r_utils::r_blocking_q<std::string> _measure_q;   // job ids
     std::map<std::string, measure_job> _measure_jobs;

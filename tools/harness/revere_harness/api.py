@@ -99,9 +99,16 @@ class Api:
             return None
         return body if status == 200 and body[:2] == b"\xff\xd8" else None
 
-    def cameras(self) -> list[dict]:
-        """GET /cameras -> the 'cameras' list."""
-        data = self.get_json("/cameras")
+    def cameras(self, timeout: float | None = None) -> list[dict]:
+        """GET /cameras -> the 'cameras' list. `timeout` (seconds) replaces the usual long one for a caller that
+        must not be kept waiting."""
+        if timeout is None:
+            data = self.get_json("/cameras")
+        else:
+            status, body = self.request("GET", "/cameras", timeout=timeout)
+            if status != 200:
+                raise ApiError(status, body.decode("utf-8", errors="replace"))
+            data = json.loads(body)
         return data.get("cameras", [])
 
     def camera(self, name: str) -> dict | None:
@@ -140,7 +147,8 @@ class Api:
         job_id = measure_resp["id"]
 
         # Poll progress
-        deadline = utcnow().timestamp() + 60.0
+        # A measurement streams the camera for about 15 s; with several adds at once, one may wait for another's.
+        deadline = utcnow().timestamp() + 150.0
         while True:
             if utcnow().timestamp() > deadline:
                 raise ApiError(0, f"Timeout measuring camera {name}")
@@ -180,6 +188,30 @@ class Api:
         body = {"camera_id": camera_id, "delete_files": delete_files}
         return self.post_json("/remove_camera", body=body)
 
+    def thumbnails(self, camera_id: str, start: datetime.datetime, end: datetime.datetime,
+                   every_s: int | None = None) -> list[tuple[datetime.datetime, bytes]]:
+        """GET /thumbnails: the camera's thumbnail strip for a span, as (time, JPEG) pairs, oldest first."""
+        query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
+        if every_s is not None:
+            query["every_s"] = every_s
+        status, body = self.request("GET", "/thumbnails", query=query)
+        if status != 200:
+            raise ApiError(status, body.decode("utf-8", errors="replace"))
+        return unpack_thumbnails(body)
+
+    def strip_from(self, camera_id: str) -> datetime | None:
+        """Where the camera's thumbnail strip begins (the X-Strip-From header of /thumbnails), or None for no strip."""
+        now = utcnow()
+        url = self.base_url + "/thumbnails?" + urllib.parse.urlencode(
+            {"camera_id": camera_id, "start_time": iso(now), "end_time": iso(now)})
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=60.0) as resp:
+                ms = int(resp.headers.get("X-Strip-From", "0") or 0)
+        except Exception as e:
+            raise ApiError(0, str(e)) from e
+        return datetime.fromtimestamp(ms / 1000, tz=timezone.utc) if ms > 0 else None
+
     def contents(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> list[tuple[datetime.datetime, datetime.datetime]]:
         """GET /contents; returns sorted list of (start, end) datetimes."""
         query = {
@@ -195,6 +227,17 @@ class Api:
             e = parse_iso(seg["end_time"])
             result.append((s, e))
         return sorted(result, key=lambda x: x[0])
+
+    def detected_classes(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> set[str]:
+        """GET /analytics; the class names of every detection the recorder stored in the period."""
+        query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
+        data = self.get_json("/analytics", **query)
+        names: set[str] = set()
+        for entry in data.get("analytics", []):
+            for detection in entry.get("detections", []):
+                if isinstance(detection.get("class_name"), str):
+                    names.add(detection["class_name"])
+        return names
 
     def motion_events(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> list[dict]:
         """GET /motion_events; returns the 'motion_events' list."""
@@ -219,3 +262,19 @@ def gaps(segments: list[tuple[datetime.datetime, datetime.datetime]]) -> list[tu
         if delta > 0:
             result.append((end_curr, delta))
     return result
+
+
+def unpack_thumbnails(body: bytes) -> list[tuple[datetime.datetime, bytes]]:
+    """A /thumbnails body: for each picture its time (8 bytes, ms since the epoch, big-endian), its length (4 bytes,
+    big-endian) and its JPEG. Stops at a record that is cut short."""
+    out = []
+    at = 0
+    while at + 12 <= len(body):
+        ts_ms = int.from_bytes(body[at:at + 8], "big")
+        size = int.from_bytes(body[at + 8:at + 12], "big")
+        at += 12
+        if size > len(body) - at:
+            break
+        out.append((datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc), body[at:at + size]))
+        at += size
+    return out

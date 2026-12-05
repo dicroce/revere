@@ -5,21 +5,39 @@ flags growth in its memory, threads and file descriptors.
 """
 from __future__ import annotations
 
+import json
+import math
+import random
 import shutil
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from datetime import timedelta
 
 from revere_harness import growth, net, sandbox
-from revere_harness.api import Api, ApiError, utcnow
+from revere_harness.api import Api, ApiError, gaps, utcnow
 from revere_harness.camera import CameraSpec, FakeCamera
+from revere_harness.lanes import LanePoller
 from revere_harness.recorder import Recorder
 from revere_harness.steps import Run
 
 STORM_DOWN = 30.0        # longer than the recorder's dead-stream timeout, so every stream restarts
 RECOVERY_TIMEOUT = 120.0
+# Every camera streams this long between one drop and the next. The recorder waits longer to restart a camera whose
+# sessions are shorter than its 60 s long-session mark (2, 4, 8 ... up to 60 s), so a storm that dropped sooner would measure
+# that wait growing instead of how fast cameras reconnect.
+STORM_STREAM = 65.0
+# What a picture at a recorded time may take: an app that asks for one gives up at 6 s, a plugin asks the recorder for at
+# least 10 s whatever it passes and answers nothing after that, and this run gives up on a request at 20 s.
+APP_WAIT_S = 6.0
+PLUGIN_FLOOR_S = 10.0
+REQUEST_CAP_S = 20.0
 DISK_MB = 96
+ADD_WORKERS = 4          # cameras added at once; the recorder measures this many in parallel
+SLOW_ADD_SECONDS = 10.0  # a camera taking longer than this to add (counting one worker's share) is worth saying so
+SETTLE_SECONDS = 10.0     # after the last camera is removed, before the recorder is judged to be at rest
+MIN_CYCLES = 3           # growth is judged at the quiet moment after each cycle and needs three, however short the run
 
 
 class _Rig:
@@ -34,7 +52,9 @@ class _Rig:
         self.ids: dict[str, str] = {}
         # When the scenario's load began, on the sampler's clock; growth is judged from here, not from the set-up.
         self.load_started: float | None = None
+        self.settled_times: list[float] = []  # quiet moments of a scenario whose load rises and falls
         self.growth_min_seconds = 75.0
+        self.lanes: LanePoller | None = None
 
     @property
     def names(self) -> list[str]:
@@ -60,14 +80,15 @@ class _Rig:
                                   width=width, height=height, fps=params["fps"],
                                   bitrate_kbps=params["bitrate_kbps"])
                 cam = FakeCamera(spec, self.ctx.out_dir / "cameras")
+                cam.on_fault = self.ctx.reporter.fault
                 try:
                     cam.start()
                     self.cams.append(cam)
                 except Exception as exc:
                     failed.append(f"{spec.name}: {exc}")
-            if self.cams:
-                # One camera is enough to see what a fake costs; sampling all of them adds noise.
-                self.ctx.sampler.watch("camera", self.cams[0].pid)
+            for cam in self.cams:
+                # Every camera is sampled and kept in resources.csv; the live view shows one combined card.
+                self.ctx.sampler.watch(cam.spec.name, cam.pid, group="Fake cameras")
             self.run.check(not failed, f"{len(self.cams)} of {count} cameras started; failures: {failed[:5]}")
 
     def start_recorder(self, small_disk: bool = False) -> None:
@@ -95,14 +116,40 @@ class _Rig:
         with self.run.step(f"recorder starts recording {len(self.cams)} cameras"):
             self.need_recorder()
             failed = []
-            for cam in self.cams:
+            started = time.monotonic()
+            done = 0
+            lock = threading.Lock()
+
+            def add(cam) -> None:
+                nonlocal done
                 spec = cam.spec
                 try:
-                    self.ids[spec.name] = self.api.add_camera(spec.name, spec.username, spec.password,
-                                                              retention_days=retention_days)["camera_id"]
+                    camera_id = self.api.add_camera(spec.name, spec.username, spec.password,
+                                                    retention_days=retention_days)["camera_id"]
                 except ApiError as exc:
-                    failed.append(f"{spec.name}: {exc}")
+                    camera_id, error = None, f"{spec.name}: {exc}"
+                else:
+                    error = None
+                # Each add waits while the recorder probes the camera, so many cameras take minutes: say where it is.
+                with lock:
+                    if camera_id is not None:
+                        self.ids[spec.name] = camera_id
+                    else:
+                        failed.append(error)
+                    done += 1
+                    each = (time.monotonic() - started) / done
+                    slow = " (slow: the recorder is busy)" if each * ADD_WORKERS > SLOW_ADD_SECONDS else ""
+                    self.ctx.reporter.progress(f"added {done} of {len(self.cams)} cameras, one every {each:.0f} s{slow}")
+
+            # The recorder measures several cameras at once, so adding them one by one is not needed.
+            with ThreadPoolExecutor(max_workers=ADD_WORKERS) as pool:
+                list(pool.map(add, self.cams))
+            self.ids = {cam.spec.name: self.ids[cam.spec.name] for cam in self.cams if cam.spec.name in self.ids}
+            self.ctx.reporter.note(f"added {len(self.ids)} of {len(self.cams)} cameras in {time.monotonic() - started:.0f} s")
             self.run.check(not failed, f"{len(self.ids)} of {len(self.cams)} cameras added; failures: {failed[:5]}")
+            # From here on the recorder's view of each camera goes to the events, for the page's lanes.
+            if self.ids:
+                self.follow_cameras(list(self.ids))
 
     def wait_receiving(self, names: list[str], timeout: float) -> tuple[list[str], float]:
         """Returns (cameras still not receiving, seconds waited)."""
@@ -113,6 +160,7 @@ class _Rig:
             waited = time.monotonic() - started
             if not missing or waited >= timeout:
                 return missing, waited
+            self.ctx.reporter.progress(f"{len(names) - len(missing)} of {len(names)} cameras receiving video, waited {waited:.0f} s of up to {timeout:.0f}")
             time.sleep(2)
 
     def wait_recording(self, names: list[str], timeout: float) -> tuple[list[str], float]:
@@ -133,6 +181,7 @@ class _Rig:
             waited = time.monotonic() - started
             if not stale or waited >= timeout:
                 return stale, waited
+            self.ctx.reporter.progress(f"{len(names) - len(stale)} of {len(names)} cameras recording again, waited {waited:.0f} s of up to {timeout:.0f}")
             time.sleep(2)
 
     def all_receiving(self) -> None:
@@ -161,9 +210,16 @@ class _Rig:
         with self.run.step("no resource growth in the recorder"):
             self.need_recorder()
             # A short run is still warming up; its second half says nothing about growth.
-            results = growth.analyse(self.ctx.sampler.rows("recorder"), min_seconds=self.growth_min_seconds, since=self.load_started)
+            if self.settled_times:
+                # The load rises and falls by design: judge the quiet moments, not the climb in between.
+                results = growth.analyse_settled(self.ctx.sampler.rows("recorder"), self.settled_times)
+            else:
+                results = growth.analyse(self.ctx.sampler.rows("recorder"), min_seconds=self.growth_min_seconds, since=self.load_started)
             if not results:
-                self.run.skip(f"run too short to judge growth (needs at least {2 * self.growth_min_seconds:.0f} s of load)")
+                if self.settled_times:
+                    self.run.skip(f"run too short to judge growth (needs at least 3 add/remove cycles, had {len(self.settled_times)})")
+                else:
+                    self.run.skip(f"run too short to judge growth (needs at least {2 * self.growth_min_seconds:.0f} s of load)")
             flagged = []
             for result in results:
                 text = growth.describe("recorder", result)
@@ -178,7 +234,18 @@ class _Rig:
             code = self.recorder.stop()
             self.run.check(code == 0, f"the recorder exited with code {code}")
 
+    def follow_cameras(self, names: list[str]) -> None:
+        """Write the recorder's view of these cameras to the events (and of any added later with lanes.add)."""
+        if self.lanes is None:
+            self.lanes = LanePoller(self.api, names, self.ctx.reporter.streams)
+            self.lanes.start()
+        else:
+            for name in names:
+                self.lanes.add(name)
+
     def stop_everything(self) -> None:
+        if self.lanes is not None:
+            self.lanes.stop()
         if self.recorder is not None:
             try:
                 self.recorder.stop()
@@ -207,7 +274,7 @@ def run(run: Run, ctx: object) -> None:
             net.setup_bridge()
         if run.results[-1].status != "passed":
             return
-        ctx.reporter.note(f"scenario {scenario}: {params}")
+        ctx.reporter.note(f"scenario {scenario}: " + ", ".join(f"{k} {v}" for k, v in params.items() if k != "scenario"))
 
         if scenario in ("many_cameras", "soak"):
             rig.start_cameras(params["cameras"])
@@ -235,6 +302,12 @@ def run(run: Run, ctx: object) -> None:
             rig.start_cameras(max(3, params["cameras"]))
             rig.start_recorder(small_disk=True)
             _disk_full(rig)
+        elif scenario == "still_sweep":
+            rig.start_cameras(params["cameras"])
+            rig.start_recorder()
+            rig.add_all()
+            rig.all_receiving()
+            _still_sweep(rig, seconds, params)
         rig.finish()
     finally:
         rig.stop_everything()
@@ -294,12 +367,17 @@ def _reconnect_storm(rig: _Rig, seconds: float) -> None:
                 cam.plug()
             missing, waited = rig.wait_recording(rig.names, RECOVERY_TIMEOUT)
             cycles.append((waited, missing))
-            # A stretch of clean recording between cycles, so each one stands alone.
-            time.sleep(10)
+            # A stretch of clean recording between cycles, so each one stands alone, and long enough that no
+            # camera's session counts as short.
+            time.sleep(STORM_STREAM)
             ctx.reporter.note(f"cycle {len(cycles)}: all back after {waited:.0f} s" if not missing
                               else f"cycle {len(cycles)}: still missing after {waited:.0f} s: {missing}")
         slowest = max(w for w, _ in cycles)
         ctx.reporter.note(f"{len(cycles)} cycles; slowest recovery {slowest:.0f} s")
+        times = sorted(w for w, _ in cycles)
+        ctx.reporter.metric("reconnect_slowest_s", round(slowest, 1), "s")
+        ctx.reporter.metric("reconnect_median_s", round(times[len(times) // 2], 1), "s")
+        ctx.reporter.metric("reconnect_cycles", len(cycles))
         failed = {i + 1: m for i, (_, m) in enumerate(cycles) if m}
         run.check(not failed, f"cameras did not come back, by cycle: {failed}")
     with run.step("every camera shows one gap per storm cycle"):
@@ -329,7 +407,7 @@ def _add_remove(rig: _Rig, seconds: float) -> None:
         started = time.monotonic()
         rig.load_started = rig.ctx.sampler.elapsed()
         cycles, adds, removes, errors = 0, 0, 0, []
-        while time.monotonic() - started < seconds:
+        while time.monotonic() - started < seconds or cycles < MIN_CYCLES:
             cycles += 1
             ids = {}
             for cam in rig.cams:
@@ -338,14 +416,20 @@ def _add_remove(rig: _Rig, seconds: float) -> None:
                     ids[spec.name] = rig.api.add_camera(spec.name, spec.username, spec.password,
                                                         retention_days=0.02)["camera_id"]
                     adds += 1
+                    rig.follow_cameras([spec.name])
                 except ApiError as exc:
                     errors.append(f"cycle {cycles} add {spec.name}: {exc}")
             for name, camera_id in ids.items():
                 try:
                     rig.api.remove_camera(camera_id, delete_files=True)
                     removes += 1
+                    if rig.lanes is not None:
+                        rig.lanes.remove(name)
+                    ctx.reporter.fault(name, "removed")
                 except ApiError as exc:
                     errors.append(f"cycle {cycles} remove {name}: {exc}")
+            time.sleep(SETTLE_SECONDS)  # let the recorder let go before the quiet moment is noted
+            rig.settled_times.append(ctx.sampler.elapsed())
         ctx.reporter.note(f"{cycles} cycles, {adds} adds, {removes} removes, {len(errors)} errors")
         run.check(not errors, f"{len(errors)} errors; first: {errors[:5]}")
     with run.step("no camera is left assigned"):
@@ -455,6 +539,149 @@ def _disk_full(rig: _Rig) -> None:
         rig.need_recording()
         missing, waited = rig.wait_receiving(rig.names, 60)
         run.check(not missing, f"not receiving after {waited:.0f} s: {missing}")
+
+
+def _percentile(values: list[float], share: float) -> float:
+    """The value `share` (0 to 1) of the way up the sorted values, by nearest rank; 0 for none."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(share * len(ordered)) - 1))]
+
+
+def _still_phase(rig: _Rig, in_flight: int, seconds: float, window: tuple, h265: set[str]) -> dict:
+    """`in_flight` clients asking the recorder for a picture at a recorded time (what an app's timeline thumbnails do),
+    one after another, for `seconds`; with 0, only watching. Returns what it cost and how long each took."""
+    api = rig.api
+    lock = threading.Lock()
+    samples: list[tuple[str, float, str]] = []   # camera name, seconds, outcome: ok, none or error
+    lag = {"max": 0, "lagging": 0, "not_receiving": 0, "looks": 0}
+    started = time.monotonic()
+    deadline = started + seconds
+    began = rig.ctx.sampler.elapsed()
+    names = rig.names
+    start_dt, end_dt = window
+
+    def client(offset: int) -> None:
+        rng = random.Random(offset)
+        i = offset
+        while time.monotonic() < deadline:
+            name = names[i % len(names)]
+            i += 1
+            # A time on the timeline's step inside what was recorded (the newest few seconds are still being written).
+            span = max(1, int((end_dt - start_dt).total_seconds()) - 10)
+            at = start_dt + timedelta(seconds=5 + rng.randrange(0, span))
+            # As the plugin asks: a width and no height.
+            query = {"camera_id": rig.ids[name], "start_time": _iso(at), "width": 640, "height": 0}
+            began_at = time.monotonic()
+            try:
+                status, body = api.request("GET", "/jpg", query=query, timeout=REQUEST_CAP_S)
+                outcome = "ok" if status == 200 and body[:2] == b"\xff\xd8" else "none"
+            except ApiError:
+                outcome = "none"
+            except Exception:
+                outcome = "error"
+            took = time.monotonic() - began_at
+            with lock:
+                samples.append((name, took, outcome))
+
+    def watch() -> None:
+        # The live side: is every camera still received and how far behind the recorder's intake is.
+        while time.monotonic() < deadline:
+            try:
+                state = rig.health()
+                lag["looks"] += 1
+                lag["max"] = max(lag["max"], state["max_lag_ms"])
+                lag["lagging"] += 1 if state["lagging"] else 0
+                lag["not_receiving"] += 1 if state["not_receiving"] else 0
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+    threads = [threading.Thread(target=client, args=(n,), daemon=True) for n in range(in_flight)]
+    threads.append(threading.Thread(target=watch, daemon=True))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(seconds + 60)
+    ended = rig.ctx.sampler.elapsed()
+
+    # What was recorded during the phase: a gap there is a live frame the recorder did not keep.
+    now = utcnow()
+    gap_count = 0
+    for name in names:
+        try:
+            segments = api.contents(rig.ids[name], now - timedelta(seconds=seconds + 5), now)
+        except ApiError:
+            continue
+        gap_count += sum(1 for _, length in gaps(segments) if length > 2.0)
+    rows = [r for r in rig.ctx.sampler.rows("recorder") if began <= r.get("time", 0) <= ended]
+    cpu = [r.get("cpu_percent") or 0.0 for r in rows]
+    ok = [t for _, t, o in samples if o == "ok"]
+    on_h265 = [t for n, t, o in samples if o == "ok" and n in h265]
+    return {
+        "in_flight": in_flight, "seconds": round(time.monotonic() - started, 1),
+        "ok": len(ok), "none": sum(1 for *_, o in samples if o == "none"), "errors": sum(1 for *_, o in samples if o == "error"),
+        "per_second": round(len(ok) / max(seconds, 1), 1),
+        "over_app_wait": sum(1 for t in ok if t > APP_WAIT_S), "over_plugin_floor": sum(1 for t in ok if t > PLUGIN_FLOOR_S),
+        "p50_ms": round(_percentile(ok, 0.5) * 1000), "p95_ms": round(_percentile(ok, 0.95) * 1000),
+        "max_ms": round(max(ok, default=0) * 1000),
+        "h265_p50_ms": round(_percentile(on_h265, 0.5) * 1000), "h265_p95_ms": round(_percentile(on_h265, 0.95) * 1000),
+        "ingest_lag_max_ms": lag["max"], "lagging_looks": lag["lagging"], "not_receiving_looks": lag["not_receiving"], "looks": lag["looks"],
+        "gaps": gap_count, "cpu_mean": round(sum(cpu) / len(cpu), 1) if cpu else 0.0, "cpu_max": round(max(cpu, default=0.0), 1),
+    }
+
+
+def _still_table(results: list[dict], codecs: str) -> str:
+    head = ("| in flight | pictures/s | p50 ms | p95 ms | max ms | H.265 p50/p95 ms | over 6 s (app gives up) | over 10 s (plugin fails) | none | no answer in 20 s | "
+            "ingest lag max ms | lagging looks | gaps | recorder CPU mean/max % |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    rows = [f"| {r['in_flight'] or 'none (baseline)'} | {r['per_second']} | {r['p50_ms']} | {r['p95_ms']} | {r['max_ms']} | "
+            f"{r['h265_p50_ms']}/{r['h265_p95_ms']} | {r['over_app_wait']} | {r['over_plugin_floor']} | {r['none']} | {r['errors']} | {r['ingest_lag_max_ms']} | "
+            f"{r['lagging_looks']}/{r['looks']} | {r['gaps']} | {r['cpu_mean']}/{r['cpu_max']} |" for r in results]
+    return f"Cameras: {codecs}\n\n" + head + "\n" + "\n".join(rows)
+
+
+def _still_sweep(rig: _Rig, record_seconds: float, params: dict) -> None:
+    """Asks the recorder for pictures at recorded times, 1 to 4 at once, while it records, and reports what that costs.
+
+    An app's picture at a recorded time is answered by the recorder's own picture-at-a-time read (GET /jpg with
+    start_time), run by a few threads of a plugin. The number of pictures in flight is what those threads set, so this
+    sweeps it and shows per-picture time, the recorder's CPU and whether recording kept up. No plugin is in this run;
+    the table is what one would ask of the recorder.
+    """
+    run, ctx = rig.run, rig.ctx
+    levels = [1, 2, 3, 4] if params["inflight"] == "sweep" else [int(params["inflight"])]
+    phase = float(params["phase_seconds"])
+    h265 = {c.spec.name for c in rig.cams if c.spec.video == "h265"}
+    codecs = f"{len(rig.cams) - len(h265)} H.264, {len(h265)} H.265" + ("" if h265 else " (no H.265 camera: add cameras, even numbers are H.265)")
+    if not h265:
+        ctx.reporter.note("FINDING: no H.265 camera in this run; the table has no H.265 column")
+    with run.step(f"record {record_seconds / 60:g} minutes of footage to ask for"):
+        rig.need_recording()
+        started = time.monotonic()
+        rig.load_started = rig.ctx.sampler.elapsed()
+        while time.monotonic() - started < record_seconds:
+            time.sleep(min(10.0, max(0.0, record_seconds - (time.monotonic() - started))))
+        stale, waited = rig.wait_recording(rig.names, 30)
+        run.check(not stale, f"not advancing after {waited:.0f} s: {stale}")
+    window = (utcnow() - timedelta(seconds=record_seconds), utcnow())
+    results: list[dict] = []
+    for level in [0] + levels:
+        label = "baseline, no pictures asked for" if level == 0 else f"{level} pictures in flight"
+        with run.step(f"{label}, for {phase:g} s"):
+            rig.need_recording()
+            window = (window[0], utcnow())
+            result = _still_phase(rig, level, phase, window, h265)
+            results.append(result)
+            ctx.reporter.note(f"{label}: {result}")
+            run.check(result["errors"] == 0, f"{result['errors']} requests got no answer at all")
+            run.check(result["not_receiving_looks"] == 0, f"a camera was not receiving in {result['not_receiving_looks']} of {result['looks']} looks")
+    with run.step("the table"):
+        table = _still_table(results, codecs)
+        ctx.reporter.note(table)
+        (ctx.out_dir / "still_sweep.md").write_text(table + "\n")
+        (ctx.out_dir / "still_sweep.json").write_text(json.dumps(results, indent=2))
 
 
 def _iso(moment) -> str:

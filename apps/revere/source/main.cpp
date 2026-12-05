@@ -1,4 +1,5 @@
 
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_utils/r_file.h"
 #include <atomic>
 #include <cstdlib>
@@ -6,6 +7,9 @@
 
 #ifdef IS_WINDOWS
 #include <windows.h>
+#else
+#include <csignal>      // the headless restart asked for from the web UI
+#include <unistd.h>
 #endif
 #include <SDL.h>
 #ifdef IS_WINDOWS
@@ -42,6 +46,7 @@
 #include "r_utils/r_socket.h"
 #include "r_utils/r_process.h"
 #include "r_utils/r_restart.h"
+#include "r_utils/r_malloc_tuning.h"
 #include "r_utils/r_args.h"
 #include "r_utils/r_startup.h"
 #include "r_utils/r_time_utils.h"
@@ -85,6 +90,7 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "imgui_ui.h"
 #include "main_window.h"
 #include "dialogs.h"
+#include "r_vss/r_substream_recorder.h"
 #include "camera_properties_pane.h"
 #include "r_vss/r_camera_source_info.h"
 #include "r_vss/r_camera_stats.h"
@@ -92,20 +98,18 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "assignment_state.h"
 #include "streams_state.h"
 #include "configure_state.h"
+#include "scope_end.h"
 #include "rtsp_source_camera_config.h"
 
 #include "R_32x32.h"
 // R_32x32_png && R_32x32_png_len
 
-#include "revere_version.h"
-
-// Version info (generated from git when CMake configures):
-//   #include "revere_version.h"
-//   REVERE_VERSION      - project version, e.g. "0.0.1" on a tag, "0.0.1-5-ga1b2c3d" after it
-//   REVERE_GIT_REVISION - short git hash, e.g. "a1b2c3d"
-//   REVERE_GIT_DESCRIBE - git describe output, e.g. "v1.0.0-5-ga1b2c3d"
-//   REVERE_BUILD_NUMBER - commits up to HEAD, e.g. 273
-// The build time and "-dirty" are stamped on every build: r_vss/r_build_info.h.
+// Version info, stamped from git on every build (r_vss/r_build_info.h):
+//   r_vss::revere_release_version() - e.g. "0.0.1" on a tag, "0.0.1-5-ga1b2c3d" after it
+//   r_vss::revere_version()         - the same, with "-dirty" for uncommitted changes
+//   r_vss::revere_git_revision()    - short git hash, e.g. "a1b2c3d"
+//   r_vss::revere_git_describe()    - git describe output, e.g. "v1.0.0-5-ga1b2c3d"
+//   r_vss::revere_build_number()    - commits up to HEAD, e.g. 273
 //
 // https://github.com/dicroce/revere/releases/download/v0.0.1/revere-v0.0.1-x86_64-windows-setup.exe
 //                                                            revere-v0.0.1-x86_64-linux.flatpak
@@ -230,6 +234,8 @@ struct revere_ui_state
     std::string motion_tier_status;
     std::string rtsp_transport {"TCP"};
     std::string rtsp_transport_status;
+    // "main" or "sub": which stream the camera records from (r_camera::record_from), edited in its properties.
+    std::string record_from {"main"};
 
     // camera removal dialog
     bool delete_camera_files {false};
@@ -239,6 +245,8 @@ struct revere_ui_state
     // marked, restart_requested has the main loop restart revere, which deletes it.
     std::string plugin_to_uninstall;
     std::string plugin_to_uninstall_label;
+    // The Plugins window's Settings: the plugin whose settings to open in its pane, taken by the main loop.
+    std::string open_plugin_settings;
     bool restart_requested {false};
     std::string uninstall_error;
 
@@ -490,6 +498,16 @@ void _update_list_ui(revere_ui_state& ui_state, r_disco::r_devices& devices, r_v
             item.stats = ui_state.camera_stats->get(c.first);
         item.reconnects_24h = streamKeeper.reconnects().count_since(c.first, now_wall - chrono::hours(24));
         item.reconnects_counted_since = streamKeeper.reconnects().started_at();
+        auto hold_n = devices.get_address_check(c.first);
+        if(!hold_n.is_null())
+        {
+            item.address_held = true;
+            item.address_since_ms = hold_n.value().since_ms;
+            item.address_notice = r_disco::address_check_message();
+            if(const auto device = r_disco::address_check_device_line(hold_n.value()); !device.empty())
+                item.address_notice += "\n" + device;
+            item.sub_label += " \xC2\xB7 different device?";
+        }
         auto move_n = devices.get_camera_move(c.first);
         if(!move_n.is_null())
         {
@@ -677,6 +695,22 @@ void _delete_camera_files(const r_disco::r_camera& camera)
                 R_LOG_ERROR("Failed to delete substream file %s: %s", ring_path.c_str(), e.what());
             }
         }
+
+        // Its thumbnail strip and its event pictures, with their catalogs and journals (r_storage/r_thumb_storage_file.h).
+        for(const auto& thumb_file : r_storage::camera_picture_files(storage_path))
+        {
+            if(!r_fs::file_exists(thumb_file))
+                continue;
+            try
+            {
+                r_fs::remove_file(thumb_file);
+                R_LOG_INFO("Deleted camera thumbnail file: %s", thumb_file.c_str());
+            }
+            catch(const std::exception& e)
+            {
+                R_LOG_ERROR("Failed to delete thumbnail file %s: %s", thumb_file.c_str(), e.what());
+            }
+        }
     }
 
     // Delete motion detection files (.mdb and .mdnts)
@@ -794,6 +828,7 @@ struct storage_op_state : r_vss::r_storage_op
     bool delete_confirmed{false};
 
     // Change-retention op: target ring geometry derived from byte_rate + days.
+    bool motion_detection{false};
     double retention_days{0.0};
     int64_t byte_rate{0};
     int64_t new_num_blocks{0};
@@ -873,9 +908,9 @@ static void _do_locate_storage(r_vss::r_stream_keeper& stream_keeper, r_disco::r
     r_vss::storage_locate(_storage_top_dir(), stream_keeper, devices, camera, nts_path, op);
 }
 
-static void _do_change_retention(r_vss::r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, int64_t new_num_blocks, int64_t new_block_size, storage_op_state& op)
+static void _do_change_retention(r_vss::r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, int64_t new_num_blocks, int64_t new_block_size, double retention_days, storage_op_state& op)
 {
-    r_vss::storage_change_retention(_storage_top_dir(), stream_keeper, devices, camera, new_num_blocks, new_block_size, op);
+    r_vss::storage_change_retention(_storage_top_dir(), stream_keeper, devices, camera, new_num_blocks, new_block_size, retention_days, op);
 }
 
 void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup_wizard, r_disco::r_devices& devices, revere_ui_state& ui_state, r_vss::r_stream_keeper& streamKeeper)
@@ -898,7 +933,9 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     uint64_t fs_free = 0;
     r_fs::get_fs_usage(video_path, fs_size, fs_free);
 
-    if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()))
+    // The recording file and the camera's picture files, made together below: what the dialog said it needs.
+    const uint64_t strip_bytes = r_storage::camera_pictures_bytes_for_days(as.continuous_retention_days, as.do_motion_detection);
+    if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()) + strip_bytes)
     {
         as.error_message = "Not enough free space on storage device.";
         camera_setup_wizard.next("error_modal");
@@ -921,6 +958,7 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     camera_setup_wizard.cancel();
 
     r_storage::r_storage_file::allocate(storage_path, as.storage_file_block_size.value(), as.num_storage_file_blocks.value());
+    r_vss::allocate_camera_pictures(storage_path, as.continuous_retention_days, as.do_motion_detection);
 
     // Store full path in file_name so it gets saved to database
     as.file_name = storage_path;
@@ -1655,12 +1693,66 @@ void configure_camera_setup_wizard(
                         R_LOG_ERROR("Revere Cloud install didn't start: %s", why.c_str());
                 },
                 [&](){
-                    revere::open_url_in_browser(revere::revere_cloud_download_url(REVERE_VERSION, revere::this_cloud_platform()));
+                    revere::open_url_in_browser(revere::revere_cloud_download_url(r_vss::revere_release_version(), revere::this_cloud_platform()));
                 },
                 [&](const std::string& url){
                     revere::open_url_in_browser(url);
                 },
                 [&](){camera_setup_wizard.cancel();}
+            );
+        }
+    );
+
+    // The Plugins window: what the release's signed list offers, with Install, Update, Remove, Undo and Restart now.
+    camera_setup_wizard.add_step(
+        "plugin_store",
+        [&camera_setup_wizard, &stream_keeper, &ui_state](){
+            // What the last action was refused with, shown in the window until the next action.
+            static std::string last_error;
+            ImGui::OpenPopup("Plugins");
+            revere::plugin_store_modal(
+                GImGui,
+                "Plugins",
+                stream_keeper.plugin_store().status(),
+                true,    // Settings opens the plugin's settings in its pane
+                stream_keeper.can_restart(),
+                last_error,
+                [&](const r_vss::r_store_entry& e, revere::store_action action){
+                    auto& store = stream_keeper.plugin_store();
+                    std::string why;
+                    bool ok = true;
+                    last_error.clear();
+                    switch(action)
+                    {
+                        case revere::store_action::install:
+                        case revere::store_action::update:
+                            ok = store.install(e.entry.id, e.needs_terms ? e.entry.terms_version : 0, why);
+                            break;
+                        case revere::store_action::remove: ok = store.remove(e.entry.id, why); break;
+                        case revere::store_action::undo: ok = store.undo_remove(e.entry.id, why); break;
+                        case revere::store_action::restart:
+                            ui_state.plugin_to_uninstall_label = "the removed plugins";
+                            ui_state.restart_requested = true;
+                            break;
+                        case revere::store_action::open_site: revere::open_url_in_browser(e.entry.url); break;
+                        case revere::store_action::view_terms: revere::open_url_in_browser(e.entry.terms_url); break;
+                        case revere::store_action::settings:
+                        {
+                            // The loaded plugin is named by its file without the extension (r_plugin_store.cpp).
+                            auto stem = std::filesystem::u8path(e.entry.file).stem().u8string();
+                            ui_state.open_plugin_settings = std::string(stem.begin(), stem.end());
+                            camera_setup_wizard.cancel();
+                            break;
+                        }
+                    }
+                    if(!ok)
+                    {
+                        R_LOG_ERROR("Plugins: %s: %s", e.entry.id.c_str(), why.c_str());
+                        last_error = e.entry.name + ": " + why;
+                    }
+                },
+                [&](){ last_error.clear(); stream_keeper.plugin_store().open(); },
+                [&](){ last_error.clear(); camera_setup_wizard.cancel(); }
             );
         }
     );
@@ -1934,6 +2026,7 @@ void configure_camera_setup_wizard(
                 "Change retention",
                 s_storage_op.camera_name,
                 s_storage_op.byte_rate,
+                s_storage_op.motion_detection,
                 s_storage_op.retention_days,
                 s_storage_op.delete_confirmed,
                 s_storage_op.new_num_blocks,
@@ -1958,8 +2051,9 @@ void configure_camera_setup_wizard(
                     auto camera = maybe_camera.value();
                     int64_t nb = s_storage_op.new_num_blocks;
                     int64_t bs = s_storage_op.new_block_size;
-                    std::thread([&stream_keeper, &devices, camera, nb, bs](){
-                        _do_change_retention(stream_keeper, devices, camera, nb, bs, s_storage_op);
+                    double days = s_storage_op.retention_days;
+                    std::thread([&stream_keeper, &devices, camera, nb, bs, days](){
+                        _do_change_retention(stream_keeper, devices, camera, nb, bs, days, s_storage_op);
                     }).detach();
                 },
                 [&](){
@@ -2502,6 +2596,7 @@ static std::string _help_text()
         "\n"
         "General:\n"
         "  --help, -h               Show this message and exit.\n"
+        "  --version                Show the version and build type, then exit.\n"
         "  --start_minimized        Start minimized to the system tray.\n"
         "  --quit                   Signal a running instance to quit, then exit.\n"
         "\n"
@@ -2660,6 +2755,9 @@ int main(int argc, char** argv)
 #endif
     auto args = r_args::parse_arguments(argc, &argv[0]);
 
+    // Before anything allocates large buffers; logged once the logger is up.
+    const auto malloc_note = r_utils::r_malloc_tuning::apply();
+
     // Started by r_restart::restart() (uninstalling a plugin): the copy that
     // started this one must be gone first, with its lock, ports and plugins.
     r_utils::r_restart::wait_for_predecessor();
@@ -2667,6 +2765,12 @@ int main(int argc, char** argv)
     if(r_args::check_argument(args, "--help") || r_args::check_argument(args, "-h"))
     {
         _emit_console_text(_help_text());
+        return 0;
+    }
+
+    if(r_args::check_argument(args, "--version"))
+    {
+        _emit_console_text(r_vss::revere_build_summary() + "\n");
         return 0;
     }
 
@@ -2779,6 +2883,8 @@ int main(int argc, char** argv)
     revere::sub_dir("config");  // Ensure config dir exists for plugins
 
     r_logger::install_logger(r_fs::platform_path(log_path), "revere_log_");
+    if(!malloc_note.empty())
+        R_LOG_INFO("%s", malloc_note.c_str());
 
     // "Start at login" written by an older revere may launch a path that's
     // gone (an AppImage's temporary mount); bring it up to date.
@@ -2798,6 +2904,8 @@ int main(int argc, char** argv)
 
     // UI state needs to be created before we can register the log callback
     // We'll register it after creating ui_state
+
+    R_LOG_INFO("%s", r_vss::revere_build_summary().c_str());
 
     // Debug: Log all parsed arguments
     R_LOG_INFO("argc = %d", argc);
@@ -2822,6 +2930,25 @@ int main(int argc, char** argv)
 
     r_pipeline::gstreamer_init();
 
+    // The last steps of a clean stop, run when main() is left: declared before the workers below, so they run after
+    // every one of them is destroyed. They used to run at the end of main(), before its return destroyed the workers:
+    // the stream keeper then let go of its RTSP server, mounts and whatever was still open on them after GStreamer had
+    // been shut down, with the log already closed and the process lock already released. A stop that hung there said
+    // "Shutdown complete", logged nothing more, and --quit, seeing the lock free, left the process running.
+    bool stopped_cleanly = false;
+    revere::scope_end last_steps(stopped_cleanly, [&]() {
+        R_LOG_INFO("Discovery agent freed");
+        r_pipeline::gstreamer_deinit();
+        r_raw_socket::socket_cleanup();
+
+        R_LOG_INFO("Shutdown complete");
+        r_logger::clear_log_callback();
+        r_logger::uninstall_logger();
+
+        // Release the process lock last: we have fully shut down.
+        release_process_lock();
+    });
+
     // Setup Dear ImGui context early so we can pass it to stream keeper
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -2831,8 +2958,12 @@ int main(int argc, char** argv)
     // without waiting for a person: the last value the cloud sent, or off (held until confirmed) when it never sent
     // one (r_disco::load_camera_move_policy). A different MAC is always held.
     agent.set_follow_unverified_moves(r_disco::load_camera_move_policy(r_fs::platform_path(top_dir)));
+    // A line on either side of each worker going, so a stop that hangs in one of them shows which.
+    revere::scope_end devices_freed(stopped_cleanly, []() { R_LOG_INFO("Devices freed; freeing the discovery agent..."); });
     r_disco::r_devices devices(r_fs::platform_path(top_dir));
+    revere::scope_end keeper_freed(stopped_cleanly, []() { R_LOG_INFO("Stream keeper freed; freeing devices..."); });
     r_vss::r_stream_keeper streamKeeper(devices, agent, r_fs::platform_path(top_dir));
+    revere::scope_end freeing_keeper(stopped_cleanly, []() { R_LOG_INFO("Freeing the stream keeper..."); });
     streamKeeper.set_system_plugin_api_result_cb([&cfg_state](const std::string& name, const std::string& json) {
         if(name == "camera_answers")
         {
@@ -2889,6 +3020,14 @@ int main(int argc, char** argv)
         else
             devices.set_camera_alert(id, msg);
     });
+    // A different device answers at an assigned camera's address (see r_disco/r_address_check.h): the camera is held,
+    // and the stream keeper stops its recording. Kept on r_devices for the stream keeper, the UI and /cameras.
+    agent.set_address_check_cb([&devices](const std::string& id, const r_utils::r_nullable<r_disco::r_address_check>& check){
+        if(check.is_null())
+            devices.clear_address_check(id);
+        else
+            devices.set_address_check(id, check.value());
+    });
     // An assigned camera found at a new address (see r_disco/r_camera_move.h):
     // held until it can be followed, or followed. Kept on r_devices for the
     // UI and for /cameras (the cloud plugin reads it there).
@@ -2908,6 +3047,13 @@ int main(int argc, char** argv)
     // until told to stop. Everything the web UI drives — camera setup/recording,
     // the REST API and bundled web UI on :8088 — works without the desktop
     // window. This is the entry point for running Revere as a Linux/macOS daemon.
+    // The Plugins page's "Restart now": the window restarts itself; a headless run only where a service manager
+    // starts it again (systemd sets INVOCATION_ID for a service; Windows has no such restart here).
+#ifdef IS_WINDOWS
+    streamKeeper.set_can_restart(!r_args::check_argument(args, "--headless"));
+#else
+    streamKeeper.set_can_restart(!r_args::check_argument(args, "--headless") || getenv("INVOCATION_ID") != nullptr);
+#endif
     if(r_args::check_argument(args, "--headless"))
     {
         R_LOG_INFO("========================================");
@@ -2916,13 +3062,42 @@ int main(int argc, char** argv)
 
         r_shutdown_signal::arm("RevereHeadlessStop");   // arm before starting worker threads
 
+        // Cameras held for a different device at their address stay held across a restart: before the keeper connects.
+        agent.restore_address_holds();
         streamKeeper.start();
         devices.start();
         agent.start();
 
         R_LOG_INFO("Revere running headless. Web UI: http://localhost:8088/");
 
+        // A plugin's action asked for from the web is run by one thread of our own, as the window's loop does
+        // with a window: system_plugin_action is never called from the web's threads.
+        std::atomic<bool> actions_stop {false};
+        std::thread actions_thread([&]{
+            while(!actions_stop)
+            {
+                streamKeeper.run_queued_system_plugin_actions();
+                // "Restart now" from the web UI: exit the way a stop does, and the service manager (systemd's
+                // Restart=always) starts it again.
+                if(streamKeeper.take_restart_request())
+                {
+#ifdef IS_WINDOWS
+                    R_LOG_WARNING("A restart was asked for; a headless Revere on Windows can't restart itself. Restart it from its service.");
+#else
+                    R_LOG_INFO("Stopping for the restart the Plugins page asked for");
+                    kill(getpid(), SIGTERM);
+#endif
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+
         r_shutdown_signal::wait();
+
+        // This join waits for an action in progress. A plugin whose system_plugin_action never returns would stop the
+        // shutdown here, before the stuck-teardown check below can end the process.
+        actions_stop = true;
+        actions_thread.join();
 
         R_LOG_INFO("Stopping...");
         if(!streamKeeper.stop())
@@ -2930,9 +3105,9 @@ int main(int argc, char** argv)
         R_LOG_INFO("Stopping discovery agent...");
         agent.stop();
         R_LOG_INFO("Discovery agent stopped");
-        // devices.stop() runs from its destructor after streamKeeper is gone.
-
-        r_pipeline::gstreamer_deinit();
+        // devices.stop() runs from its destructor after streamKeeper is gone, and GStreamer is shut down after both
+        // (last_steps).
+        stopped_cleanly = true;
         return 0;
     }
 
@@ -3163,6 +3338,8 @@ int main(int argc, char** argv)
     uint64_t disk_bytes_per_second = r_vss::benchmark_disk_write_speed(video_path);
 
     // Start background services
+    // Cameras held for a different device at their address stay held across a restart: before the keeper connects.
+    agent.restore_address_holds();
     streamKeeper.start();
     devices.start();
     agent.start();
@@ -3254,6 +3431,10 @@ int main(int argc, char** argv)
     main_window_actions.select_plugin = [&](){
         ui_state.reset_selection();
     };
+    // A plugin's settings changed in its pane: from this recorder, so its recorder-only settings may be changed.
+    main_window_actions.change_plugin_setup = [&](const std::string& name, const std::string& change){
+        return streamKeeper.change_system_plugin_setup(name, change);
+    };
     main_window_actions.record = [&](int i){
         ui_state.discovered_selected_item = i;
         ui_state.recording_selected_item = -1;
@@ -3269,7 +3450,7 @@ int main(int argc, char** argv)
         as.wizard_step = 1;
         as.wizard_total_steps = 9;
         as.sub_can_ask = false;
-        as.use_substream = true;
+        as.use_substream = false;
         as.sub_found = r_disco::r_camera();
         as.sub_line.clear();
 
@@ -3465,6 +3646,7 @@ int main(int argc, char** argv)
                     s_storage_op.camera_id = c.id;
                     s_storage_op.camera_name = c.friendly_name.is_null() ? c.camera_name.value() : c.friendly_name.value();
                     s_storage_op.byte_rate = bps;
+                    s_storage_op.motion_detection = !c.do_motion_detection.is_null() && c.do_motion_detection.value();
                     s_storage_op.retention_days = (cap_days > 0.0) ? cap_days : 1.0;
                     s_storage_op.new_num_blocks = nb;
                     s_storage_op.new_block_size = bs;
@@ -3487,6 +3669,14 @@ int main(int argc, char** argv)
             auto cid = ui_state.selected_camera_id();
             if(cid.is_null())
                 return;
+            {
+                std::lock_guard<std::mutex> g(streams.m);
+                // A set up while another check runs is ignored below: nothing to remember.
+                if(!(streams.working && op == "set_up"))
+                    revere::streams_note_click(streams, op);
+            }
+            if(op == "undo")
+                return;
             if(op == "analysis")
             {
                 std::lock_guard<std::mutex> g(streams.m);
@@ -3507,16 +3697,17 @@ int main(int argc, char** argv)
             auto maybe_camera = devices.get_camera_by_id(cid.value());
             if(maybe_camera.is_null())
                 return;
-            uint64_t gen = 0;
+            uint64_t gen = 0, attempt = 0;
             {
                 std::lock_guard<std::mutex> g(streams.m);
                 if(streams.working)
                     return;
                 streams.working = true;
                 gen = streams.generation;
+                attempt = ++streams.attempt;
             }
             // Asking the camera and probing its streams takes seconds; off the UI thread.
-            std::thread([&agent, &devices, &streams, camera = maybe_camera.value(), token, gen]() mutable {
+            std::thread([&agent, &devices, &streams, camera = maybe_camera.value(), token, gen, attempt]() mutable {
                 try
                 {
                     auto creds = devices.get_credentials(camera.id);
@@ -3531,7 +3722,7 @@ int main(int argc, char** argv)
                     r_disco::substream_clear(camera, "couldn't ask the camera");
                 }
                 std::lock_guard<std::mutex> g(streams.m);
-                if(streams.generation != gen)
+                if(streams.generation != gen || streams.attempt != attempt)
                     return;
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = true;
@@ -3610,6 +3801,7 @@ int main(int argc, char** argv)
             ui_state.motion_tier_status,
             ui_state.rtsp_transport,
             ui_state.rtsp_transport_status,
+            ui_state.record_from,
             record_path,
             streams,
             can_sync_time,
@@ -3652,6 +3844,9 @@ int main(int argc, char** argv)
             camera.min_continuous_recording_hours.set_value(r_string_utils::s_to_int(ui_state.min_continuous_recording_hours));
             camera.motion_tier.set_value(ui_state.motion_tier);
             camera.rtsp_transport.set_value(ui_state.rtsp_transport);
+            // The stream recorded: kept null (main) until the smaller one is chosen once, then kept as chosen.
+            if(ui_state.record_from == "sub" || !camera.record_from.is_null())
+                camera.record_from.set_value(ui_state.record_from == "sub" ? "sub" : "main");
             // Kept as a choice only once it differs from what the model suggests, or was chosen before.
             {
                 const string kind = ui_state.is_doorbell ? "doorbell" : "camera";
@@ -3688,6 +3883,7 @@ int main(int argc, char** argv)
         ui_state.is_doorbell = r_disco::camera_kind(camera) == "doorbell";
         ui_state.press_source = r_disco::camera_press_source(camera);
         ui_state.door_view = revere::doorbell_view();
+        ui_state.record_from = r_disco::record_from_sub(camera) ? "sub" : "main";
         ui_state.do_motion_detection = camera.do_motion_detection.value();
         ui_state.do_motion_pruning = camera.do_motion_pruning.value();
         ui_state.min_continuous_recording_hours = r_string_utils::int_to_s(camera.min_continuous_recording_hours.value());
@@ -3717,7 +3913,6 @@ int main(int argc, char** argv)
                 std::lock_guard<std::mutex> g(streams.m);
                 gen = ++streams.generation;
                 streams.onvif = !camera.xaddrs.is_null() && !camera.ipv4.is_null();
-                streams.gateway_on = streamKeeper.substreams_enabled();
                 ask = streams.onvif;
                 streams.recording.clear();
                 if(!camera.video_codec.is_null() && !camera.video_codec_parameters.is_null())
@@ -3726,10 +3921,12 @@ int main(int argc, char** argv)
                     streams.recording = _stream_title(camera.video_codec.value(), size.first, size.second);
                 }
                 streams.candidates.clear();
+                streams.list_failed = false;
                 streams.sub = r_disco::r_camera();
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = false;
                 streams.working = false;
+                streams.set_up_for_record = false;
                 streams.loading = ask;
             }
             if(ask)
@@ -3737,6 +3934,7 @@ int main(int argc, char** argv)
                 std::thread([&agent, &devices, &streams, camera, gen](){
                     std::vector<revere::streams_state::candidate> list;
                     std::string main_title;
+                    bool failed = false;
                     try
                     {
                         auto creds = devices.get_credentials(camera.id);
@@ -3749,11 +3947,13 @@ int main(int argc, char** argv)
                     catch(const std::exception& e)
                     {
                         R_LOG_INFO("substream: couldn't list the camera's streams: %s", e.what());
+                        failed = true;
                     }
                     std::lock_guard<std::mutex> g(streams.m);
                     if(streams.generation != gen)
                         return;
                     streams.candidates = list;
+                    streams.list_failed = failed;
                     if(streams.recording.empty())
                         streams.recording = main_title;
                     streams.loading = false;
@@ -3761,7 +3961,7 @@ int main(int argc, char** argv)
             }
         }
         properties_session.begin(camera.id, ui_state.is_doorbell, ui_state.do_motion_detection, ui_state.do_motion_pruning && ui_state.do_motion_detection,
-                                 ui_state.min_continuous_recording_hours, ui_state.motion_tier, ui_state.rtsp_transport, ui_state.press_source);
+                                 ui_state.min_continuous_recording_hours, ui_state.motion_tier, ui_state.rtsp_transport, ui_state.record_from, ui_state.press_source);
         main_window_state.properties_open = true;
     };
     // Selecting something else while the properties have unsaved changes asks first.
@@ -3778,7 +3978,7 @@ int main(int argc, char** argv)
             streams_changed = as.streams.changed;
         }
         if(!properties_session.dirty(ui_state.is_doorbell, ui_state.do_motion_detection, ui_state.do_motion_pruning && ui_state.do_motion_detection,
-                                     ui_state.motion_tier, ui_state.rtsp_transport, streams_changed, ui_state.press_source))
+                                     ui_state.motion_tier, ui_state.rtsp_transport, ui_state.record_from, streams_changed, ui_state.press_source))
         {
             close_properties();
             go();
@@ -3831,6 +4031,18 @@ int main(int argc, char** argv)
             agent.dismiss_camera_move(ui_state.recording_items[i].camera_id);
         force_ui_update = true;
     };
+    // A camera held for a different device at its address: the person says it is theirs. The hold named is the one on
+    // screen (the item's), so a device that took the address since is not vouched for: the agent says "changed".
+    main_window_actions.address_confirm = [&](int i){
+        if(i >= 0 && i < (int)ui_state.recording_items.size())
+        {
+            const auto& item = ui_state.recording_items[i];
+            auto answer = agent.confirm_address_check(item.camera_id, item.address_since_ms);
+            if(answer == r_disco::address_answer::changed)
+                main_window_state.show_toast("A different device is at this camera's address now. Check it before you confirm.");
+        }
+        force_ui_update = true;
+    };
     main_window_actions.move_ok = [&](int i){
         if(i >= 0 && i < (int)ui_state.recording_items.size())
             agent.clear_followed_move(ui_state.recording_items[i].camera_id);
@@ -3873,6 +4085,12 @@ int main(int argc, char** argv)
     };
     main_window_actions.run_plugin_action = [&](const std::string& name, const std::string& action){
         // The Revere Cloud row revere adds itself (not the plugin's): update it from About Revere Cloud.
+        if(action == "revere:open_plugins")
+        {
+            streamKeeper.plugin_store().open();
+            camera_setup_wizard.next("plugin_store");
+            return;
+        }
         if(name == r_vss::REVERE_CLOUD_PLUGIN_NAME && action == "revere:install_cloud")
         {
             camera_setup_wizard.next("about_revere_cloud");
@@ -3903,6 +4121,9 @@ int main(int argc, char** argv)
     // Main loop
     while(!close_requested)
     {
+        // Plugin actions asked for from the web run here, on the UI thread, as the panel's buttons do.
+        streamKeeper.run_queued_system_plugin_actions();
+
         // Wait for events with timeout (event-driven rendering for low CPU usage)
         // Timeout allows periodic updates and tray pumping even when idle
         SDL_Event event;
@@ -4008,6 +4229,13 @@ int main(int argc, char** argv)
 
         if(tray)
             tray->pump();
+
+        // "Restart now" from the web UI's Plugins tab: the same restart.
+        if(streamKeeper.take_restart_request())
+        {
+            ui_state.plugin_to_uninstall_label = "the removed plugins";
+            ui_state.restart_requested = true;
+        }
 
         // A plugin marked for uninstall: restart, and the new copy deletes it. The
         // window is wanted back, so not --start_minimized even if this one was.
@@ -4214,12 +4442,12 @@ int main(int argc, char** argv)
             [&](){
                 camera_setup_wizard.next("about_revere");
             },
-            [&]() -> bool {
-                return streamKeeper.substreams_enabled();
+            [&](){
+                // The window was opened: the only thing that asks for the plugin list.
+                streamKeeper.plugin_store().open();
+                camera_setup_wizard.next("plugin_store");
             },
-            [&](bool enabled){
-                streamKeeper.set_substreams_enabled(enabled);
-            }
+            streamKeeper.plugin_store().not_running().size()
         );
         revere::main_window_view_menu(main_window_state);
 
@@ -4247,6 +4475,12 @@ int main(int argc, char** argv)
                 main_status.set_value(string("Revere running"));
         }
 
+        if(!ui_state.open_plugin_settings.empty())
+        {
+            main_window_actions.select_plugin();
+            revere::open_plugin_settings(main_window_state, ui_state.open_plugin_settings);
+            ui_state.open_plugin_settings.clear();
+        }
         std::vector<revere::plugin_view> plugin_views;
         for(const auto& plugin_name : ui_state.loaded_system_plugins)
         {
@@ -4256,6 +4490,9 @@ int main(int argc, char** argv)
             pv.can_uninstall = streamKeeper.can_uninstall_system_plugin(plugin_name);
             revere::parse_plugin_status(streamKeeper.get_system_plugin_status(plugin_name), pv);
             pv.status_message = streamKeeper.get_system_plugin_status_message(plugin_name);
+            // Its settings only while its pane shows them: they're read again each frame, as its status is.
+            if(main_window_state.selected_plugin == plugin_name)
+                pv.setup = streamKeeper.get_system_plugin_setup(plugin_name);
             plugin_views.push_back(std::move(pv));
         }
 
@@ -4309,6 +4546,24 @@ int main(int argc, char** argv)
             }
         }
 
+        // Any other plugin that's there but not running because it needs an update: a row that says so and
+        // points at the Plugins window.
+        for(const auto& name : streamKeeper.plugin_store().not_running())
+        {
+            if(name == r_vss::REVERE_CLOUD_PLUGIN_NAME)
+                continue;   // its own row, above
+            revere::plugin_view pv;
+            pv.name = name;
+            pv.display_name = name;
+            pv.has_status = true;
+            pv.has_toggle = false;
+            pv.status_label = "Needs updating";
+            pv.status_color = r_ui_utils::theme::status_warning_dot;
+            nlohmann::json line = {{"text", "Not running: needs an update. Open Plugins."}, {"action", "revere:open_plugins"}, {"action_label", "Open Plugins"}};
+            pv.status_message = nlohmann::json{{"lines", nlohmann::json::array({line})}}.dump();
+            plugin_views.push_back(std::move(pv));
+        }
+
         main_window_state.cameras_loaded = cameras_loaded;
         main_window_state.discovery_warning = agent.discovery_warning();
         revere::main_window(
@@ -4323,7 +4578,7 @@ int main(int argc, char** argv)
             plugin_views,
             main_status.is_null() ? string() : main_status.value(),
             overflow_flags != r_vss::r_overflow_type::none,
-            string("Revere ") + REVERE_VERSION,
+            string("Revere ") + r_vss::revere_release_version(),
             s_log_tail,
             main_window_actions,
             main_window_fonts
@@ -4336,13 +4591,14 @@ int main(int argc, char** argv)
 
         // Revere Cloud was built for an older Revere and its update was found: ask
         // the user once a run, when no other dialog is up. A minimized window asks
-        // when it's shown.
+        // when it's shown. Not while revere may still update it by itself
+        // (auto_updating): then there is nothing to ask, and it ends up installed.
         if(!cloud_update_asked && !camera_setup_wizard.active() &&
            chrono::steady_clock::now() - cloud_update_checked_at >= chrono::seconds(1))
         {
             cloud_update_checked_at = chrono::steady_clock::now();
             auto cloud = streamKeeper.get_cloud_install_status();
-            if(cloud.state == r_vss::r_cloud_state::needs_update && cloud.can_install &&
+            if(cloud.state == r_vss::r_cloud_state::needs_update && cloud.can_install && !cloud.auto_updating &&
                cloud.update_check == r_vss::r_cloud_update_check::available)
             {
                 cloud_update_asked = true;
@@ -4428,16 +4684,8 @@ int main(int argc, char** argv)
     SDL_DestroyWindow(window);
     SDL_Quit();
 
-    r_pipeline::gstreamer_deinit();
-
-    r_raw_socket::socket_cleanup();
-
-    R_LOG_INFO("Shutdown complete");
-    r_logger::clear_log_callback();
-    r_logger::uninstall_logger();
-
-    // Release the process lock last: we have fully shut down.
-    release_process_lock();
-
+    // 3. The workers are destroyed as main() returns, and then the last steps run: GStreamer shut down, the log
+    // closed, the process lock released (last_steps, above).
+    stopped_cleanly = true;
     return 0;
 }

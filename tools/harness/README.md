@@ -112,8 +112,8 @@ The stress suite runs one scenario per run, chosen with the `scenario` parameter
 | :--- | :--- |
 | `many_cameras` | Records from N cameras for the given minutes and checks every camera every 15 seconds |
 | `soak` | Is the same as many_cameras, meant for long durations |
-| `reconnect_storm` | Unplugs every camera for 30 seconds and plugs them back, again and again, and checks all recover and each shows one gap per cycle |
-| `add_remove` | Adds and removes every camera in a loop and checks none is left assigned |
+| `reconnect_storm` | Unplugs every camera for 30 seconds and plugs them back, then lets them stream for 65 seconds (so the recorder does not treat them as flapping and slow its retries), again and again, and checks all recover and each shows one gap per cycle |
+| `add_remove` | Adds and removes every camera in a loop (at least three times, which the growth check needs) and checks none is left assigned |
 | `api_hammer` | Runs parallel clients sending a mix of valid requests, bad requests and a wrong token, and checks the answers and that recording continues |
 | `disk_full` | Puts the recorder's data on a 96 MB tmpfs and adds cameras until one is refused, then checks the refusal is clean and the cameras that fit keep recording |
 
@@ -124,6 +124,10 @@ Every stress scenario ends by checking the recorder is still running and stops c
 The fake cameras default to 1280x720 at 15 frames a second and 1500 kbps when the harness runs natively, and to 640x360 at 10 frames a second and 500 kbps in the container. At 1280x720 and 15 frames a second, four software-encoded cameras and the recorder needed more than the four CPUs of a typical container: the cameras delivered video at a fraction of real time, and the recorder reconnected to them to drop the backlog ("ingest lag ... reconnecting to drop the backlog" in `syslog.log`), which the tests then reported as gaps. Raise the size only on a host with cores to spare.
 
 Every fake camera encodes its own video, so many cameras cost the host CPU as well as the recorder. Measured on one desktop machine, a camera at 640x360 and 10 frames a second used about 4% of one core; 1920x1080 has nine times the pixels and costs roughly in proportion, so 64 cameras at 1080p need a machine with many free cores. When the host cannot keep up, the cameras themselves fall behind and the run reports lagging cameras that are not the recorder's doing. The resource table in the report shows what one camera and the recorder used.
+
+### Full check
+
+`tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
 
 ## Findings
 

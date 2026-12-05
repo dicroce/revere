@@ -1,5 +1,6 @@
 
 #include "r_vss/r_storage_ops.h"
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_vss/r_substream_recorder.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_motion_engine.h"
@@ -79,6 +80,9 @@ void r_vss::delete_camera_files(const string& top_dir, const r_camera& camera)
         _remove_if_exists(nts);
         // The substream's ring beside it (r_substream_recorder.h).
         _remove_if_exists(substream_ring_path(nts));
+        // Its thumbnail strip and its event pictures, with their catalogs and journals (r_storage/r_thumb_storage_file.h).
+        for(const auto& f : r_storage::camera_picture_files(nts))
+            _remove_if_exists(f);
     }
 
     if(!camera.motion_detection_file_path.is_null())
@@ -108,6 +112,10 @@ static vector<pair<string, string>> _storage_file_pairs(const string& top_dir, c
         auto ring = substream_ring_path(p);
         if(r_fs::file_exists(ring))
             files.push_back({ring, std::filesystem::path(ring).filename().string()});
+        // Its thumbnail strip and its event pictures, and what nanots keeps beside them, moved with it.
+        for(const auto& f : r_storage::camera_picture_files(p))
+            if(r_fs::file_exists(f))
+                files.push_back({f, std::filesystem::path(f).filename().string()});
     }
 
     if(!camera.motion_detection_file_path.is_null())
@@ -336,11 +344,57 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
     }
 }
 
+static bool _allocate_picture_file(const string& nts_path, const string& path, uint32_t blocks, const char* what) noexcept
+{
+    try
+    {
+        if(nts_path.empty() || blocks == 0)
+            return false;
+        r_thumb_storage_file::allocate(path, blocks);
+        return true;
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_WARNING("%s: none made with %s: %s", what, nts_path.c_str(), e.what());
+    }
+    catch(...)
+    {
+        R_LOG_WARNING("%s: none made with %s", what, nts_path.c_str());
+    }
+    return false;
+}
+
+bool r_vss::allocate_camera_strip(const string& nts_path, uint32_t blocks) noexcept
+{
+    return _allocate_picture_file(nts_path, thumb_file_path(nts_path), blocks, "thumbnail strips");
+}
+
+bool r_vss::allocate_camera_event_pictures(const string& nts_path, uint32_t blocks) noexcept
+{
+    return _allocate_picture_file(nts_path, event_pictures_file_path(nts_path), blocks, "event pictures");
+}
+
+bool r_vss::allocate_camera_pictures(const string& nts_path, double days, bool motion_detection) noexcept
+{
+    const bool strip = allocate_camera_strip(nts_path, thumb_blocks_for_days(days));
+    const bool events = !motion_detection || allocate_camera_event_pictures(nts_path, event_picture_blocks_for_days(days));
+    return strip && events;
+}
+
 void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, const string& new_dir, r_storage_op& op)
 {
     try
     {
         stream_keeper.suspend(camera.id);
+
+        // The strip and the event pictures it has are made again at the same sizes, as the recording is.
+        uint32_t strip_blocks = 0;
+        uint32_t event_blocks = 0;
+        if(!camera.record_file_path.is_null())
+        {
+            strip_blocks = thumb_blocks_of_file(thumb_file_path(storage_path(top_dir, camera.record_file_path.value())));
+            event_blocks = thumb_blocks_of_file(event_pictures_file_path(storage_path(top_dir, camera.record_file_path.value())));
+        }
 
         op.set_status("Deleting old storage files...");
         delete_camera_files(top_dir, camera);
@@ -367,7 +421,13 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
         op.set_status("Allocating new storage files...");
 
         if(!new_nts_path.empty() && !camera.n_record_file_blocks.is_null() && !camera.record_file_block_size.is_null())
+        {
             r_storage_file::allocate(new_nts_path, camera.record_file_block_size.value(), camera.n_record_file_blocks.value());
+            if(strip_blocks > 0)
+                allocate_camera_strip(new_nts_path, strip_blocks);
+            if(event_blocks > 0)
+                allocate_camera_event_pictures(new_nts_path, event_blocks);
+        }
         op.progress = 0.7f;
 
         if(!new_mdb_path.empty())
@@ -464,7 +524,7 @@ void r_vss::storage_locate(const string&, r_stream_keeper& stream_keeper, r_devi
     }
 }
 
-void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, int64_t new_num_blocks, int64_t new_block_size, r_storage_op& op)
+void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, int64_t new_num_blocks, int64_t new_block_size, double retention_days, r_storage_op& op)
 {
     try
     {
@@ -486,7 +546,11 @@ void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& str
 
         op.set_status("Allocating new storage file...");
         if(!nts_path.empty())
+        {
             r_storage_file::allocate(nts_path, new_block_size, new_num_blocks);
+            // Its picture files for the same days: the size the dialog showed was all of them together.
+            allocate_camera_pictures(nts_path, retention_days, !camera.do_motion_detection.is_null() && camera.do_motion_detection.value());
+        }
         op.progress = 0.7f;
 
         if(!mdb_path.empty())

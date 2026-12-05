@@ -6,10 +6,13 @@
 #include "r_vss/r_plugin_notifier.h"
 #include "r_vss/r_call_gate.h"
 #include "r_vss/r_plugin_manifest.h"
+#include "r_vss/r_plugin_states.h"
 #include "r_utils/r_dynamic_library.h"
 #include "r_utils/r_macro.h"
 
 #include <chrono>
+#include <array>
+#include <deque>
 #include <functional>
 #include <atomic>
 #include <list>
@@ -25,6 +28,7 @@ namespace r_vss
 
 class r_motion_event_plugin_host;
 class r_frame_feeds;
+class r_talk_manager;
 struct r_detection;
 
 typedef void (*system_plugin_post_detection_func)(r_system_plugin_handle, const char*, int64_t, const char*, float, float, float, float, float);
@@ -97,10 +101,43 @@ struct r_skipped_system_plugin
     }
 };
 
+// Whether path is somewhere a plugin called plugin_id may keep data that goes with it when it is removed: a plain
+// relative path under the data folder, 1 to 200 characters, '/' between names, no empty, "." or ".." name, none that
+// ends in a dot or a space (Windows drops those, so "a. " would be "a"), no ':' or '\\' or control character, and
+// either
+//   - inside the plugin's own folder: the first name is the id, or the id without its "revere_" ("homekit"), in any case; or
+//   - one file of the shared config folder that is the plugin's own: "config/<id>_...".
+// So a catalog entry can't name another plugin's data, revere's own, or the data folder itself.
+R_API bool plugin_data_path_ok(const std::string& path, const std::string& plugin_id);
+
+// What the user's uninstall mark remembers: whether the plugin was enabled (undo puts that back), and the
+// plugin's data paths under the data folder (the catalog's), which go with it at the next start.
+struct r_uninstall_mark
+{
+    std::string id;   // the catalog id the data paths were checked against (plugin_data_path_ok); empty in an old mark
+    bool was_enabled {true};
+    std::vector<std::string> data;
+};
+
+// The mark file's contents: json {"id":"revere_homekit","was_enabled":true,"data":["homekit"]}. An old mark ("uninstall\n"), or one that
+// doesn't read, gives the defaults: enabled, no data.
+R_API std::string uninstall_mark_text(const r_uninstall_mark& mark);
+R_API r_uninstall_mark read_uninstall_mark(const std::string& plugin_path);
+
 // Deletes a plugin the user uninstalled (marked by mark_for_uninstall()): its manifest,
-// signature and file, then the mark. False, with why, if the plugin file is still there,
-// in which case the mark stays, the plugin isn't loaded, and the next start tries again.
-R_API bool remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why);
+// signature and file, then the data its mark lists (under top_dir, when given), then the mark. False, with why,
+// if the plugin file is still there, in which case the mark stays, the plugin isn't loaded, and the next start tries again.
+R_API bool remove_uninstalled_system_plugin(const std::string& plugin_path, std::string& why, const std::string& top_dir = std::string());
+
+// What change_plugin_setup() did with a change: queued for the plugin, or refused with an HTTP-like status and why
+// (r_setup_change::error's words: never a value).
+struct r_plugin_setup_result
+{
+    bool queued {false};
+    int status {0};       // 200 queued; 400 refused by the check; 404 no such plugin, or it declares no setup;
+                          // 409 the plugin is off; 429 too many changes too quickly
+    std::string error;
+};
 
 class r_system_plugin_host
 {
@@ -137,7 +174,7 @@ public:
     // Marks that copy to be deleted, with its manifest and signature, at the next start
     // (plugin_uninstall_marker_path()); it isn't loaded then. Nothing is unloaded now: the
     // caller restarts revere. False, with why, if it can't be marked.
-    R_API bool mark_for_uninstall(const std::string& plugin_name, std::string& why);
+    R_API bool mark_for_uninstall(const std::string& plugin_name, std::string& why, const r_uninstall_mark& mark = r_uninstall_mark());
 
     // Start all loaded plugins
     R_API void start_all();
@@ -166,6 +203,14 @@ public:
     // Run an action from a plugin's status message (system_plugin_action).
     // False if the plugin isn't loaded or has no actions.
     R_API bool run_plugin_action(const std::string& plugin_name, const std::string& action);
+
+    // For an action asked for from a thread that isn't the UI's (the web's): system_plugin_action is only ever
+    // called on the UI thread, so such a request is queued here and the UI thread runs it (a headless Revere has a
+    // thread of its own do the same). queue_plugin_action is safe from any thread; false, and nothing queued, if the
+    // plugin isn't loaded or has no actions. run_queued_plugin_actions runs what is queued, in order, on the calling
+    // thread, and says how many it ran: call it from the UI thread's loop.
+    R_API bool queue_plugin_action(const std::string& plugin_name, const std::string& action);
+    R_API size_t run_queued_plugin_actions();
 
     // Wire up detection events from the motion plugin host to all system plugins
     // that implement system_plugin_post_detection. Call after construction, before start_all().
@@ -209,6 +254,41 @@ public:
     // Call after construction, before start_all(). stop_all() closes their feeds.
     R_API void set_frame_source(r_frame_feeds* feeds, std::function<bool(const std::string&)> camera_recording);
 
+    // The talk functions (version 5) plugins are given with the live-frame ones: talk to cameras through talk. Call
+    // before set_frame_source(). stop_all() closes the talks a plugin left open.
+    R_API void set_talk_manager(r_talk_manager* talk);
+
+    // What plugins have said about themselves (set_plugin_state, host API version 6), as get_plugin_states() gives it:
+    // {"version", "plugins": {"<GUID>": <state>}}. The version rises with every change.
+    R_API std::string get_plugin_states_json() const { return _states.json(); }
+    R_API int64_t plugin_states_version() const { return _states.version(); }
+
+    // Queues an action for the loaded plugin with this GUID (queue_plugin_action: it runs on the UI's thread, as its
+    // panel's button does); the result is {"ok": true} once queued, or {"ok": false, "error": "..."} when it could not be
+    // (the host API's plugin_action).
+    R_API std::string plugin_action(const std::string& plugin_guid, const std::string& action_json);
+
+    // A change to a plugin's setup ({"set"|"do"|"add"|"edit"|"remove": ...}, r_plugin_setup.h), checked against the
+    // setup its manifest declares, its current state and revere's cameras, then queued for system_plugin_action as
+    // queue_plugin_action does, written again with "from": "remote" when it came through the cloud (from_cloud) or
+    // "local" from the recorder's own screens. A setting or action that says "remote": false is refused from the cloud.
+    // Safe from any thread. Only the change's kind and ids are logged, never a value.
+    R_API r_plugin_setup_result change_plugin_setup(const std::string& plugin_name, const std::string& change_json, bool from_cloud);
+
+    // A plugin's setup for its screens: {"name", "setup_api", "understood", "setup": <the manifest's setup object>,
+    // "state": <its state, or null>}. Empty if it isn't loaded or declares no setup.
+    R_API std::string get_plugin_setup(const std::string& plugin_name) const;
+
+    // Whether revere has a camera, for a change to a camera's setting (change_plugin_setup). Call after construction,
+    // before start_all(). Without it, the cameras whose state the host was given (notify_camera_state) are the ones
+    // it knows.
+    R_API void set_camera_lookup(std::function<bool(const std::string&)> camera_exists);
+
+    // The most changes to one plugin's setup in SETUP_CHANGE_WINDOW_MS from the cloud, and the most from this recorder's
+    // own screens; more are refused (429). The two are counted apart, and a change the check refuses counts too.
+    static constexpr size_t SETUP_CHANGES_PER_WINDOW = 5;
+    static constexpr int64_t SETUP_CHANGE_WINDOW_MS = 1000;
+
 private:
     struct plugin_info;
     std::string _uninstallable_path(const std::string& plugin_name) const;
@@ -220,6 +300,20 @@ private:
     const plugin_info* _find(const std::string& plugin_name) const;
     plugin_info* _find(const std::string& plugin_name);
 
+    bool _may_publish_state(const std::string& guid);
+    // Loaded, on (as _note_enabled last heard) and not stopping. Never calls the plugin.
+    bool _plugin_on(const std::string& guid);
+    bool _camera_known(const std::string& camera_id);
+    bool _setup_change_allowed(const std::string& plugin_name, bool from_cloud);
+    std::function<bool(const std::string&)> _camera_exists;
+    std::mutex _setup_lock;
+    // plugin name -> its recent changes' times (ms): [0] from this recorder, [1] from the cloud
+    std::map<std::string, std::array<std::deque<int64_t>, 2>> _setup_changes;
+    // Whether the plugin is on, as the host last knew it (read when it loaded, and kept by set_plugin_enabled), so that a
+    // plugin's own set_plugin_state call never calls back into the plugin.
+    void _note_enabled(const std::string& guid, bool enabled);
+    std::mutex _enabled_lock;
+    std::map<std::string, bool> _enabled_by_guid;
     void _on_api_result(const char* name, const char* json);
     static void _api_result_bridge(const char* result_type, const char* json, void* user_data);
     struct frame_api;
@@ -252,7 +346,11 @@ private:
         std::shared_ptr<std::atomic<int>> detections_inside = std::make_shared<std::atomic<int>>(0);
         std::shared_ptr<frame_api> frames;   // its live-frame functions, once set_frame_source() gave them
         std::string path;   // the file it was loaded from
+        std::shared_ptr<const r_plugin_setup> setup;   // its manifest's setup declaration; null if it has none
     };
+
+    std::mutex _action_lock;
+    std::vector<std::pair<std::string, std::string>> _queued_actions;   // plugin name, action: queue_plugin_action's
 
     std::string _top_dir;
     std::string _user_dir;
@@ -282,7 +380,9 @@ private:
     std::set<std::string> _loaded_filenames;   // Track loaded plugin filenames (dedupe BEFORE dlopen)
     std::function<void(const std::string&, const std::string&)> _api_result_fn;
     r_frame_feeds* _feeds {nullptr};
+    r_talk_manager* _talk {nullptr};
     std::function<bool(const std::string&)> _camera_recording;
+    r_plugin_states _states;
 };
 
 }

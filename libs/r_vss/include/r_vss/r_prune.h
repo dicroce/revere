@@ -36,6 +36,7 @@ private:
     void _entry_point();
     void _update_cameras();
     void _rotate_cameras();
+    void _prune_audio(const std::string& camera_id, std::chrono::system_clock::time_point oldest, std::chrono::system_clock::time_point cutoff);
 
     std::atomic<bool> _running;
     std::thread _prune_th;
@@ -49,6 +50,7 @@ private:
 
     r_utils::r_nullable<prune_state> _ps;
     std::map<std::string, std::chrono::system_clock::time_point> _prune_hwm;
+    std::map<std::string, std::chrono::steady_clock::time_point> _audio_pruned;
 };
 
 }

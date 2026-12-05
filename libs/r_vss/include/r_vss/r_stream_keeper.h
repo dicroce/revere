@@ -2,16 +2,20 @@
 #ifndef __r_vss_r_stream_keeper_h
 #define __r_vss_r_stream_keeper_h
 
+#include "r_vss/r_md_writers.h"
 #include "r_vss/r_restream_track.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_vss/r_motion_event_plugin_host.h"
 #include "r_vss/r_system_plugin_host.h"
 #include "r_vss/r_cloud_install.h"
+#include "r_vss/r_plugin_store.h"
 #include "r_vss/r_ws.h"
 #include "r_vss/r_prune.h"
 #include "r_vss/r_camera_stats.h"
 #include "r_cameras/r_camera_events.h"
 #include "r_vss/r_detection_pass.h"
+#include "r_vss/r_thumb_maker.h"
+#include "r_vss/r_event_pictures.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_vss/r_tier_controller.h"
 #include "r_vss/r_tier_outputs.h"
@@ -19,7 +23,6 @@
 #include "r_vss/r_restart_backoff.h"
 #include "r_vss/r_lag_watchdog.h"
 #include "r_vss/r_keep_awake.h"
-#include "r_vss/r_substream_setting.h"
 #include "r_vss/r_teardown_queue.h"
 #include "r_vss/r_network_watch.h"
 #include "r_vss/r_frame_tap.h"
@@ -45,12 +48,14 @@
 #include "r_vss/r_rtsp_logins.h"
 #include <memory>
 #include <functional>
+#include "r_vss/r_audio_policy.h"
 #include <chrono>
 
 R_THIRD_PARTY_HEADERS_BEGIN
 #include "r_vss/r_camera_events_keeper.h"
 #include <future>
 #include <list>
+#include "r_vss/r_talk_manager.h"
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
 R_THIRD_PARTY_HEADERS_END
@@ -166,10 +171,18 @@ struct r_stream_status
     r_lag_snapshot ingest_lag;
     int lag_reconnects_1h {0};
     bool falling_behind {false};
+    // Set to record from the smaller stream, which is not delivering: on main for now, and tried again later.
+    bool sub_away {false};
+    int64_t sub_retry_in_ms {0};
+    // Where its motion is found as of the keeper's last pass, and why that is main for a camera set to the smaller
+    // stream (motion_source_view_of).
+    motion_source_view motion_view;
 };
 
 // Passes MOG2's events on to the motion plugins, and tells the stream keeper
 // about each one (the tier controller compares them with the camera's own).
+// Each event's frame is also offered to the event picture keeper, once there
+// is one (r_event_pictures.h).
 class r_motion_event_tee final : public r_motion_event_sink
 {
 public:
@@ -181,10 +194,14 @@ public:
     {
     }
 
+    // Any thread; null for none.
+    void set_pictures(r_event_picture_keeper* pictures) { _pictures.store(pictures); }
+
     void post(r_motion_event evt, const std::string& camera_id, int64_t ts,
               const std::vector<uint8_t>& frame_data, uint16_t width, uint16_t height,
               const motion_region& motion_bbox) override
     {
+        _offer(evt, camera_id, ts, frame_data, width, height);
         if(_on_event)
             _on_event(evt, camera_id, ts);
         _next.post(evt, camera_id, ts, frame_data, width, height, motion_bbox);
@@ -195,14 +212,29 @@ public:
               const motion_region& motion_bbox,
               const std::vector<motion_region>& motion_regions) override
     {
+        _offer(evt, camera_id, ts, frame_data, width, height);
         if(_on_event)
             _on_event(evt, camera_id, ts);
         _next.post(evt, camera_id, ts, frame_data, width, height, motion_bbox, motion_regions);
     }
 
 private:
+    void _offer(r_motion_event evt, const std::string& camera_id, int64_t ts,
+                const std::vector<uint8_t>& frame_data, uint16_t width, uint16_t height)
+    {
+        auto pictures = _pictures.load();
+        if(pictures == nullptr)
+            return;
+        // The frames are square letterboxes; one that isn't has no picture to take, but an end still ends its event.
+        static const std::vector<uint8_t> none;
+        const bool square = width == height && width > 0;
+        pictures->offer(camera_id, ts, square ? frame_data : none, square ? width : (uint16_t)0,
+                        evt == motion_event_end ? event_frame_end : (evt == motion_event_update ? event_frame_update : event_frame_start));
+    }
+
     r_motion_event_sink& _next;
     event_fn _on_event;
+    std::atomic<r_event_picture_keeper*> _pictures {nullptr};
 };
 
 enum r_stream_keeper_commands
@@ -254,6 +286,20 @@ public:
 
 
     R_API bool is_recording(const std::string& id);
+    // What is_recording() answers, on the caller's thread: a stream up, or (for a camera no longer assigned) its analytics
+    // writer still open, which this lets go of. is_recording() asks it on the keeper's thread.
+    R_API bool recording_now(const std::string& id);
+    // Each camera's analytics writer (r_md_writers): what its recording contexts write through.
+    R_API r_md_writers& md_writers() { return _md_writers; }
+    // The reconnect step of the keeper's pass, over `streams` (its own, with _streams_mutex held): each stream that died,
+    // or fell too far behind live, is taken out into `doomed`, to be started again on a later pass. A reconnect keeps the
+    // camera's analytics writer (r_md_writers). Cameras whose substream should be given up go in substreams_to_give_up.
+    // `lagging` says whether a stream is too far behind live to keep (and may reconnect now); without one, the keeper's
+    // own lag watchdog says. For the keeper and its tests.
+    R_API void reap_reconnects(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, int64_t now_steady_ms,
+                               std::vector<std::shared_ptr<r_recording_context>>& doomed,
+                               std::vector<std::string>& substreams_to_give_up,
+                               const std::function<bool(const std::string&, const r_recording_context&)>& lagging = nullptr);
 
     // Camera-reported event spans since since_ms (ONVIF, shadow mode); empty
     // for a camera that isn't recording or has no subscription.
@@ -316,8 +362,9 @@ public:
     R_API r_tier_status motion_tier_status(const std::string& camera_id) const;
 
     // A camera's motion window opened (started) or closed, at ts_ms: handed to the system plugins that want it
-    // (system_plugin_post_motion). Returns at once.
-    R_API void notify_motion(const std::string& camera_id, bool started, int64_t ts_ms);
+    // (system_plugin_post_motion). Returns at once. With take_picture, a picture of the camera is made for the event
+    // pictures too (r_event_pictures.h take): for a camera nothing here decodes a frame of.
+    R_API void notify_motion(const std::string& camera_id, bool started, int64_t ts_ms, bool take_picture = false);
 
     R_API std::string add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_utils::r_nullable<r_pipeline::r_encoding> video_encoding, r_utils::r_nullable<r_pipeline::r_encoding> audio_encoding);
     R_API void remove_restream_mount(const std::string& path) override;   // and its <path>/opus
@@ -360,6 +407,14 @@ public:
 
     R_API void bounce(const std::string& camera_id);
 
+    // Whether each camera's audio is recorded (r_audio_policy.h), as the cloud last said. set_audio_policy keeps it
+    // in config/audio.json; a camera whose session no longer matches starts again on the next pass.
+    R_API void set_audio_policy(const r_audio_policy& policy);
+    // The same values, managed by this computer again (audio_policy_released).
+    R_API void release_audio_policy();
+    R_API r_audio_policy audio_policy() const;
+    R_API bool records_audio(const std::string& camera_id) const;
+
     // Streams lost and restarted (dead contexts replaced), in memory since
     // revere started; see reconnect_log.
     R_API const reconnect_log& reconnects() const { return _reconnects; }
@@ -377,6 +432,9 @@ public:
     R_API static std::string create_restream_opus_launch_string(r_pipeline::r_encoding video_encoding, int video_format, r_utils::r_nullable<r_pipeline::r_encoding> maybe_audio_encoding);
 
     R_API r_disco::r_devices& get_devices();
+
+    // Whether a camera can talk (r_talk_manager::talk_capable): 1 yes, 0 no, -1 not known yet.
+    R_API int talk_capable(const std::string& camera_id) const;
 
     // System-password administration from the trusted local (desktop) admin UI.
     // These bypass /set_password's appliance rule (r_vss/r_appliance.h: only the
@@ -407,6 +465,13 @@ public:
     R_API void set_system_plugin_enabled(const std::string& plugin_name, bool enabled);
     // Runs an action from a plugin's status message; false if it has none.
     R_API bool run_system_plugin_action(const std::string& plugin_name, const std::string& action);
+    // From a thread other than the UI's: queued for the UI thread, which calls run_queued_system_plugin_actions.
+    R_API bool queue_system_plugin_action(const std::string& plugin_name, const std::string& action);
+    R_API size_t run_queued_system_plugin_actions();
+    // A change to a plugin's setup from this recorder's own screens (r_system_plugin_host::change_plugin_setup), and
+    // the plugin's setup and state for them to draw (get_plugin_setup).
+    R_API r_plugin_setup_result change_system_plugin_setup(const std::string& plugin_name, const std::string& change_json);
+    R_API std::string get_system_plugin_setup(const std::string& plugin_name) const;
     // Uninstalling a plugin the user installed in revere (r_system_plugin_host::can_uninstall):
     // marked now, deleted at the next start, so the caller restarts revere.
     R_API bool can_uninstall_system_plugin(const std::string& plugin_name) const;
@@ -419,13 +484,19 @@ public:
     R_API r_cloud_install_status get_cloud_install_status() const;
     R_API bool start_cloud_install(const std::string& accepted_terms_version, std::string& why);
 
+    // The Plugins page's engine (r_vss/r_plugin_store.h), for the desktop and web UIs.
+    R_API r_plugin_store& plugin_store() { return _plugin_store; }
+    // The Plugins page's "Restart now" (a removal waits for the next start): asked for from any thread, and taken by
+    // the program's main loop, which restarts revere the way it does for an uninstall.
+    R_API void request_restart() { _restart_requested = true; }
+    // Whether this run can restart itself: the program says (the desktop app can; a headless one only under a service
+    // manager that starts it again). The Plugins page shows "Restart now" only when it can.
+    R_API void set_can_restart(bool can) { _can_restart = can; }
+    R_API bool can_restart() const { return _can_restart; }
+    R_API bool take_restart_request() { return _restart_requested.exchange(false); }
+
     // "Keep this computer awake": the setting, the OS request and power events.
     R_API r_keep_awake& keep_awake() { return _keep_awake; }
-
-    // Whether this computer uses its cameras' smaller streams at all (off until turned on in Settings; see
-    // r_substream_setting). Off, nothing records or serves a smaller stream and every consumer uses main.
-    R_API bool substreams_enabled() const { return _substream_setting.enabled(); }
-    R_API void set_substreams_enabled(bool enabled) { _substream_setting.set_enabled(enabled); }
 
     // Live restreaming state management (owned by r_stream_keeper for safe cleanup)
     R_API void add_live_restreaming_state(GstRTSPMedia* media, std::shared_ptr<live_restreaming_state> lrs) override;
@@ -470,6 +541,8 @@ private:
     r_disco::r_devices& _devices;
     r_disco::r_agent& _agent;
     std::string _top_dir;
+    mutable std::mutex _audio_policy_mutex;
+    r_audio_policy _audio_policy;
     std::thread _th;
     uint32_t _sim_mttf_seconds {0};
     bool _running;
@@ -504,6 +577,8 @@ private:
     // Which stream feeds each camera's motion engine (r_motion_source_governor) and which has been applied to it.
     r_motion_source_governor _motion_governor;
     std::map<std::string, motion_source> _motion_applied;
+    // The same as each camera's status says it (r_stream_status::motion_view).
+    std::map<std::string, motion_source_view> _motion_views;
 
     // Last-seen set of assigned camera ids, to notify system plugins only when
     // the assignment actually changes (a camera added or forgotten) — not on the
@@ -520,6 +595,8 @@ private:
     r_frame_taps _frame_taps;
     // Before _system_plugin_host, which reads from it until it's destroyed.
     r_frame_feeds _frame_feeds;
+    // Talking to doorbells (r_talk_manager.h), for plugins. Before _system_plugin_host, which closes its plugins' talks.
+    std::unique_ptr<r_talk_manager> _talk;
     std::map<std::string, int64_t> _stuck_warned;
 
     // Per-camera backoff state for cameras whose r_recording_context construction
@@ -540,6 +617,9 @@ private:
     std::map<std::string, r_rtsp_transport> _rtsp_transports;
     // Per camera: how soon a stream that died may start again (r_restart_backoff).
     std::map<std::string, r_restart_backoff> _restart_backoffs;
+    // Each camera's analytics writer, kept across its stream's reconnects so a reconnect doesn't take a fresh block of
+    // the analytics ring (r_md_writers). Released whenever a camera stops for anything else.
+    r_md_writers _md_writers;
     // Set as stop() begins: the cameras are stopped first, and none is reaped or started again after.
     std::atomic<bool> _stopping {false};
     reconnect_log _reconnects;
@@ -547,7 +627,7 @@ private:
     r_lag_reconnects _lag_reconnects;
     // Logs a teardown stuck past TEARDOWN_STUCK_MS, once per 30 s of it.
     void _warn_stuck_teardowns();
-    bool _lag_reconnect(const std::string& camera_id, const r_recording_context& rc);
+    bool _lag_reconnect(const std::string& camera_id, r_recording_context& rc);
     r_utils::r_work_q<r_stream_keeper_cmd, r_stream_keeper_result> _cmd_q;
 
     // Cached stream status for non-blocking reads from GUI thread
@@ -595,8 +675,10 @@ private:
     r_motion_engine _motionEngine;
     r_system_plugin_host _system_plugin_host;
     r_cloud_install _cloud_install;   // after _system_plugin_host, which it loads into: destroyed first
+    r_plugin_store _plugin_store;     // the same: it loads into _system_plugin_host
+    std::atomic<bool> _restart_requested {false};
+    std::atomic<bool> _can_restart {false};
     r_keep_awake _keep_awake;
-    r_substream_setting _substream_setting;
     r_ws _ws;
     r_prune _prune;
 
@@ -619,6 +701,13 @@ private:
     // detection. Kept (stopped) after stop() so late transitions are harmless.
     mutable std::mutex _detection_pass_lock;
     std::unique_ptr<r_detection_pass> _detection_pass;
+    // Each recording camera's thumbnail strip, kept by one thread of its own (r_thumb_maker.h).
+    std::unique_ptr<r_thumb_maker> _thumb_maker;
+    // Each motion-detecting camera's event pictures: the frames motion and object detection decoded anyway, kept by one
+    // thread of its own (r_event_pictures.h).
+    std::unique_ptr<r_event_picture_keeper> _event_pictures;
+    // The camera of a stream that is up, as the stream holds it (no read of the cameras database); null for none.
+    r_utils::r_nullable<r_disco::r_camera> _stream_camera(const std::string& camera_id);
     std::set<std::string> _no_detector_logged;     // tier-3 cameras already warned about, under _detection_pass_lock
 
     // Motion tiers (milestone 5).
@@ -626,6 +715,12 @@ private:
     static void _on_detection_bus(void* userdata, const r_detection& det, int64_t posted_at_ms);
     void _tier_tick();
     void _remove_motion_work_context(const std::string& camera_id);
+    // Whether each running recording context was built on the camera's smaller stream (r_camera::record_from).
+    std::map<std::string, bool> _recording_from_sub;
+    // Cameras set to the smaller stream that it is not delivering for: on main for a while (r_sub_record_governor).
+    r_sub_record_governor _sub_record_governor;
+    std::vector<r_disco::r_camera> _cameras_on_the_wrong_stream();
+    std::vector<r_disco::r_camera> _cameras_held_for_address(const std::vector<r_disco::r_camera>& running);
     void _camera_class_output(const std::string& camera_id, const r_cameras::r_camera_transition& t, int64_t now_ms);
     // A doorbell's press (a visitor event going active on a camera whose kind is "doorbell"): a ring, unless it's
     // within r_doorbell_rings::DEBOUNCE_MS of the last. Stored in the camera's metadata and handed to plugins.

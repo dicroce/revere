@@ -157,15 +157,60 @@ R_API void system_plugin_cameras_changed(r_system_plugin_handle plugin);
 // a "confirm" question) calls this with the line's "action" id. Called on the
 // UI thread, so return promptly and do any slow work on the plugin's own thread.
 // Only a plugin that exports this should put "action" in its lines.
+//
+// A line can also carry a choice, drawn under its text as a radio list (in the desktop's plugin panel and the web's):
+//   {"text": "<summary>", "choice": {"value": "<selected option's value>", "action": "<prefix>",
+//     "options": [{"value", "name", "subtitle", "cost", "warn"}]}}
+// Picking an option calls this with the choice's "action" followed by the option's "value" ("mode:cam1:" and "live"
+// call "mode:cam1:live"); picking the selected option calls nothing. Names, subtitles and cost lines wrap; an option
+// with "warn": true shows its cost line in the warning tone, and a line with "warn": true shows its text in it. A host
+// from before choice lines draws only the text, so a plugin that needs a way to choose there also sends a button for
+// each option. The plugin gets only actions its own lines offered.
+//
+// From host API version 4 (the version in the table below), a line can be a list instead, a row for each item, as a
+// plugin with several things to show (a camera each) draws them:
+//   {"list": {"back": "<label>", "rows": [{"id", "name", "value", "state", "tone", "detail": [<lines>]}]}}
+// A row shows its name over its value (what it's set to), its state on the right in its tone ("ok", "warn", "bad",
+// anything else neutral), and a chevron. Opening a row shows its name and state under a Back button (labelled by
+// "back"), then its detail: lines of any of the kinds above, a list again too. A row with no id or name, or one whose id
+// came before, is left out; a list with no row is not drawn. A host before 4 drops a list line (and with it all its
+// rows), so a plugin sends one only to a host whose version is 4 or more, and plain lines before that.
 R_API void system_plugin_action(r_system_plugin_handle plugin, const char* action);
 
 // ---- Live frames ----
 // A plugin can read cameras' encoded frames as they're recorded. It pulls them on
 // its own thread: the host never calls into the plugin with frames.
 
-#define R_SYSTEM_PLUGIN_HOST_API_VERSION 2
+// The table's version is also what a plugin reads of the host's status lines: 4 and up draws a list line (see
+// system_plugin_action's lines above). The table itself gained nothing in 4, so a version is a floor and not a promise
+// of the fields: a plugin reads a field only after checking that struct_size covers it.
+// 5 adds talking to cameras (talk_capable, talk_open, talk_push, talk_close), at the table's end.
+// 6 adds what plugins say about themselves (set_plugin_state, get_plugin_states, plugin_action), after those.
+#define R_SYSTEM_PLUGIN_HOST_API_VERSION 6
 
 typedef struct r_frame_subscription* r_frame_subscription_handle;
+
+// ---- Talking to a camera (version 5) ----
+// A person's audio played on a camera's speaker, over its ONVIF RTSP backchannel. Today only doorbells
+// (r_disco::camera_kind) whose backchannel takes G.711 can.
+typedef struct r_talk* r_talk_handle;
+
+// Why talk_open refused.
+enum
+{
+    R_TALK_UNSUPPORTED = 1,   // the camera can't talk: no backchannel (or, not a doorbell, it hasn't said it has one)
+    R_TALK_BUSY        = 2,   // someone is already talking to it
+    R_TALK_UNAVAILABLE = 3    // not now: the camera isn't one revere has, or has no stream address
+};
+
+// Why a talk is over, as talk_push returns it (always negative).
+enum
+{
+    R_TALK_ENDED_CAMERA_UNREACHABLE = -1,   // its backchannel couldn't be opened, or was lost
+    R_TALK_ENDED_CAP                = -2,   // it reached revere's cap on a talk's length (300 s)
+    R_TALK_ENDED_ERROR              = -3,   // the camera answered without a backchannel after all, or another fault
+    R_TALK_ENDED_CLOSED             = -4    // talk_close was called (or the handle is unknown)
+};
 
 enum
 {
@@ -224,6 +269,51 @@ typedef struct r_system_plugin_host_api
     // Version 2. As subscribe_frames, with flags (R_SUBSCRIBE_*): null for a flag the host
     // doesn't know. A plugin checks version >= 2 before calling it.
     r_frame_subscription_handle (*subscribe_frames_from)(void* host, const char* camera_id, const char* stream, uint32_t media, size_t max_queued_bytes, uint32_t flags);
+
+    // Version 5: talking to a camera. A plugin calls these only when version >= 5 and struct_size covers them.
+    //
+    // Whether camera_id can talk: 1 yes, 0 no, -1 not known yet. Revere asks each camera (doorbell or not) once when
+    // it first sees it, and again when its kind, address or login changes.
+    int (*talk_capable)(void* host, const char* camera_id);
+    // Starts a talk on camera_id: its handle, or null with *error set to an R_TALK_* reason. One talk per camera. The
+    // backchannel opens on the talk's first audio, and closes 10 s after its last (the next audio opens it again):
+    // Reolink doorbells keep their chime quiet while one is open. A talk lasts at most 300 s.
+    r_talk_handle (*talk_open)(void* host, const char* camera_id, int* error);
+    // Audio for the talk, from any one thread: codec "opus" (one Opus packet as WebRTC sends it, 48 kHz; rate is
+    // ignored) or "s16le" (16-bit little-endian mono PCM at rate). Revere decodes, resamples and encodes it for the
+    // backchannel. 0 when taken; otherwise the talk is over and this is its R_TALK_ENDED_* reason: close it.
+    int (*talk_push)(void* host, r_talk_handle talk, const char* codec, int rate, const uint8_t* data, size_t size);
+    // Ends the talk and frees its handle; its backchannel is torn down at once. Every talk_open that returned a
+    // handle needs one, ended or not.
+    void (*talk_close)(void* host, r_talk_handle talk);
+
+    // Version 6: what plugins say about themselves, for screens beyond revere's own panel (the cloud's app and portal). A
+    // plugin calls these only when version >= 6 and struct_size covers them.
+    //
+    // set_plugin_state: the plugin hands revere its whole state, a JSON object, on every change; it replaces the last
+    // one. Returns 0, or -1 when the text isn't a JSON object or is over 256 KB (the last state then stays). The same
+    // state again (the same JSON, however written) changes nothing, so a plugin may call it on every change. It
+    // never holds anything secret: a state is shown on other screens and sent to the cloud.
+    int (*set_plugin_state)(void* host, const char* state_json);
+
+    // get_plugin_states: every plugin's state, as {"version": 41, "plugins": {"<plugin GUID>": <state>}}, copied
+    // snprintf-style (the full length is returned; capacity or more means it was cut; no buffer asks the length). The
+    // version rises by one with every change of any plugin's state, so a reader that wants to know whether anything
+    // changed reads the version. Only the cloud plugin (GUID com.revere.cloud) may call it; any other plugin gets -1. A
+    // plugin's state is dropped, and the version rises, when the plugin is disabled, stopped or unloaded; and
+    // set_plugin_state from a disabled plugin returns -1.
+    int (*get_plugin_states)(void* host, char* buf, size_t capacity);
+
+    // plugin_action: asks for an action on the plugin with this GUID, as a button in its panel does. The action is a
+    // JSON object, handed to the plugin's system_plugin_action as its string, which is only ever called on the UI's
+    // thread: the action is queued for it, and the result, copied snprintf-style, says only that it was queued:
+    // {"ok": true}, or {"ok": false, "error": "..."} (no such plugin, it takes no actions, the action isn't a JSON object,
+    // it could not be queued, or "not allowed"). It never waits for the action, and never calls the plugin on the
+    // caller's thread. The action the plugin gets has "from": "remote" in it, set by the host over anything the caller
+    // wrote there, so a plugin can tell a change that came this way from one made on the recorder's own screen (a button
+    // in its panel sends no "from"): a setting that is only for the recorder's own screen is the plugin's to refuse. Returns the result's full length, or negative when it can't say. Only the cloud plugin
+    // (com.revere.cloud) may call it; any other gets {"ok": false, "error": "not allowed"}.
+    int (*plugin_action)(void* host, const char* plugin_guid, const char* action_json, char* result, size_t capacity);
 } r_system_plugin_host_api;
 
 // Optional: the host calls this once after load_system_plugin, before start, with the

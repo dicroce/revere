@@ -2,6 +2,8 @@
 #define _r_vss_r_plugin_manifest_h
 
 #include "r_utils/r_macro.h"
+#include "r_vss/r_plugin_setup.h"
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,12 +34,18 @@ struct r_plugin_manifest
     // R_SYSTEM_PLUGIN_API_VERSION packs them. 0 if the manifest names none, as those
     // written before it don't.
     uint32_t plugin_api {0};
+    // Optional: what can be set on the plugin, "setup_api" and "setup" (r_plugin_setup.h). has_setup is false
+    // when the manifest has neither.
+    bool has_setup {false};
+    r_plugin_setup setup;
 };
 
 // The manifest in json. Throws r_invalid_argument_exception if it isn't one:
 // not json, a field missing or of the wrong type, an unknown format, an empty
-// file name or one with a folder in it, a sha256 that isn't 64 lowercase hex digits, or a
-// "plugin_api" that isn't a plugin interface version (parse_plugin_api()).
+// file name or one with a folder in it, a sha256 that isn't 64 lowercase hex digits, a
+// "plugin_api" that isn't a plugin interface version (parse_plugin_api()), or a "setup" that is malformed, or
+// without its "setup_api", or the other way round (parse_plugin_setup()). A malformed setup means the plugin
+// isn't loaded.
 R_API r_plugin_manifest parse_plugin_manifest(const std::string& json);
 
 // What a plugin's check found. Anything but ok means: don't load it.
@@ -128,6 +136,13 @@ R_API r_plugin_check_result check_plugin_api_version(uint32_t plugin_api, uint32
 // Done in every build, signed or not: the manifest's signature isn't checked, since this
 // only ever refuses a plugin.
 R_API r_plugin_check_result check_plugin_api(const std::string& plugin_path, uint32_t host_api);
+
+// The setup declaration in the manifest of the plugin at plugin_path, for the host to check changes against. setup is
+// null when there's no manifest, it can't be read or isn't a JSON object, or it has neither "setup_api" nor "setup":
+// a manifest that's otherwise wrong is check_system_plugin()'s to report. False, with why, when it has one without
+// the other, or a setup parse_plugin_setup() refuses: such a plugin isn't loaded. Like check_plugin_api() the
+// signature isn't checked here; a build that requires signed plugins has checked it before loading.
+R_API bool read_plugin_setup(const std::string& plugin_path, std::shared_ptr<const r_plugin_setup>& setup, std::string& why);
 
 // Why a plugin couldn't be opened, from the loader's error (r_dynamic_library's), for the
 // user: the library it needs that this revere doesn't have, when the error names one

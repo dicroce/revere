@@ -16,19 +16,30 @@ add_executable(
     ../source/tray_fetch.cpp
     include/test_plugin_status_line.h
     source/test_plugin_status_line.cpp
+    include/test_plugin_setup_pane.h
+    source/test_plugin_setup_pane.cpp
     ../source/tray_status.cpp
     ../source/browser_url.cpp
     include/test_cloud_download.h
     source/test_cloud_download.cpp
     ../source/cloud_download.cpp
+    include/test_plugin_store_text.h
+    source/test_plugin_store_text.cpp
+    ../source/plugin_store_text.cpp
     include/test_render_policy.h
     source/test_render_policy.cpp
+    include/test_main_window_address.h
+    source/test_main_window_address.cpp
     include/test_camera_properties_state.h
     source/test_camera_properties_state.cpp
     include/test_main_window_size.h
     source/test_main_window_size.cpp
     include/test_x11_errors.h
     source/test_x11_errors.cpp
+    include/test_camera_properties_pane.h
+    source/test_camera_properties_pane.cpp
+    include/test_scope_end.h
+    source/test_scope_end.cpp
 )
 
 target_include_directories(
