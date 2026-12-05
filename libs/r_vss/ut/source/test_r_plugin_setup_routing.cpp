@@ -1,5 +1,6 @@
 #include "test_r_plugin_setup_routing.h"
 #include "r_vss/r_system_plugin_host.h"
+#include "plugin_host_dirs.h"
 #include "r_vss/r_plugin_setup_request.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_http/r_http_exception.h"
@@ -98,7 +99,7 @@ struct running
 {
     r_frame_feeds feeds;
     r_system_plugin_host host;
-    explicit running(const string& top, const string& state = STATE) : host(top)
+    explicit running(const string& top, const string& state = STATE) : host(top, test_plugin_dirs(top), false)
     {
         host.set_camera_lookup([](const string& id) { return id == "cam1" || id == "cam2"; });
         host.set_frame_source(&feeds, [](const string&) { return false; });
@@ -315,7 +316,7 @@ void test_r_plugin_setup_routing::test_no_value_reaches_the_log()
 void test_r_plugin_setup_routing::test_a_malformed_setup_is_not_loaded()
 {
     auto loaded = [&]() {
-        r_system_plugin_host host(_top);
+        r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
         auto l = host.get_loaded_plugins();
         auto skipped = host.get_skipped_plugins();
         bool malformed = any_of(skipped.begin(), skipped.end(), [](const r_skipped_system_plugin& s) {
