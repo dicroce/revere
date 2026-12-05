@@ -582,6 +582,18 @@ void test_r_best_frames::test_a_second_person_after_a_gap_still_has_its_frame_he
     RTF_ASSERT_EQUAL(k.ended("cam-a", events), 2u);
     RTF_ASSERT_EQUAL(s.kept[1].second.ts_ms, far_one.ts);
 
+    // Something not reported in between (a bag) is no sighting: it doesn't join the two runs, as split_event doesn't
+    // join the two events.
+    fake_store s3;
+    r_best_frame_keeper bag(s3.deps());
+    bag.set(1);
+    RTF_ASSERT(look(bag, s3, near_one, 1));
+    RTF_ASSERT(look(bag, s3, found(T0 + 4000, 320, 320, 0.85f), 2));
+    look(bag, s3, found(T0 + 20000, 16, 16, 0.5f, "backpack"), 3);
+    RTF_ASSERT(look(bag, s3, far_one, 4));
+    RTF_ASSERT_EQUAL(bag.ended("cam-a", events), 2u);
+    RTF_ASSERT_EQUAL(s3.kept[1].second.ts_ms, far_one.ts);
+
     // Exactly 30 s after: the same run, and the same event, so it isn't held over the first person's.
     fake_store s2;
     r_best_frame_keeper same(s2.deps());
