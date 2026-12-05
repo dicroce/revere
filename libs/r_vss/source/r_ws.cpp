@@ -203,6 +203,8 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/doorbell_press_test", &r_ws::_post_doorbell_press_test);
     route(METHOD_GET, "/analytics", &r_ws::_get_analytics);
     route(METHOD_GET, "/thumbnails", &r_ws::_get_thumbnails);
+    route(METHOD_GET, "/best_frames", &r_ws::_get_best_frames);
+    route(METHOD_POST, "/best_frames", &r_ws::_post_best_frames);
 
     route(METHOD_GET, "/key_frame", &r_ws::_get_key_frame);
     route(METHOD_GET, "/recap", &r_ws::_get_recap);
@@ -5485,6 +5487,55 @@ r_http::r_server_response r_ws::_get_audio_policy(r_utils::r_socket_base&, const
 {
     _require_auth(request);
     return _json_reply(json::parse(audio_policy_json(_stream_keeper.audio_policy())));
+}
+
+// How many of each event's best frames are kept at full size (r_best_frames.h): {"per_event": N}, 0 for none. With
+// camera_id, start_time and end_time (an event's span) also the frames kept of that camera then, oldest first:
+// "frames": [{"ts_ms": N, "classes": "person,car", "event_start_ms": N}]. A picture of one is /jpg at its time.
+r_http::r_server_response r_ws::_get_best_frames(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    json reply = {{"per_event", _stream_keeper.best_frames()}, {"max", r_stream_keeper::BEST_FRAMES_MAX}};
+    auto args = request.get_uri().get_get_args();
+    if(args.find("camera_id") == args.end())
+        return _json_reply(reply);
+    if(args.find("start_time") == args.end() || args.find("end_time") == args.end())
+        return _json_error(response_bad_request, "A camera's best frames are asked for with start_time and end_time.");
+    try
+    {
+        auto frames = json::array();
+        for(const auto& f : query_get_best_frames(_top_dir, _devices, args["camera_id"], request_time(args["start_time"], "start_time"), request_time(args["end_time"], "end_time")))
+            frames.push_back(json({{"ts_ms", f.ts_ms}, {"classes", f.classes}, {"event_start_ms", f.event_start_ms}}));
+        reply["frames"] = std::move(frames);
+        return _json_reply(reply);
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+    R_STHROW(r_http_500_exception, ("Failed to read the camera's best frames."));
+}
+
+// Sets it: {"per_event": N}, 0 to r_stream_keeper::BEST_FRAMES_MAX. Only the local token (a system plugin that has the
+// events described by a model, and reads the frames with /jpg afterwards); anyone else gets 403. It is not remembered
+// over a restart: whoever wants them kept says so again.
+r_http::r_server_response r_ws::_post_best_frames(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    auto token = _request_token(request);
+    size_t per_event = 0;
+    switch(best_frames_post(!token.is_null() && _auth.is_local_token(token.value()), request.get_body_as_string(), r_stream_keeper::BEST_FRAMES_MAX, per_event))
+    {
+    case 403:
+        return _json_error(response_forbidden, "Only a system plugin sets how many best frames are kept.");
+    case 400:
+        return _json_error(response_bad_request, "Expected {\"per_event\": 0 to " + std::to_string(r_stream_keeper::BEST_FRAMES_MAX) + "}.");
+    default:
+        break;
+    }
+    _stream_keeper.set_best_frames(per_event);
+    return _json_reply(json({{"per_event", _stream_keeper.best_frames()}, {"max", r_stream_keeper::BEST_FRAMES_MAX}}));
 }
 
 r_http::r_server_response r_ws::_post_audio_policy(r_utils::r_socket_base&, const r_http::r_server_request& request)

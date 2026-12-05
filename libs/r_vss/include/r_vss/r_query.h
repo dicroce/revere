@@ -105,13 +105,34 @@ struct r_letterboxed_frame
     int64_t ts {0};             // the key frame's time
     std::vector<uint8_t> rgb;   // size * size * 3
     uint16_t size {640};
+    // The same decoded picture at a larger size, when one was asked for (large_edge): YUVJ420P, large_w x large_h,
+    // its aspect kept and never bigger than the frame itself. Null when none was asked for or it couldn't be made.
+    std::shared_ptr<std::vector<uint8_t>> large;
+    uint16_t large_w {0};
+    uint16_t large_h {0};
 };
 
-// Throws if the frame doesn't decode.
-R_API r_letterboxed_frame decode_letterboxed_key_frame(const std::string& video_codec_name, const std::string& video_codec_parameters, const std::vector<uint8_t>& frame, uint16_t size = 640);
+// Throws if the frame doesn't decode. With large_edge, the one decode also gives the picture at up to that many
+// pixels on its longer side (r_letterboxed_frame::large): a second scaling of the decoded frame, not a second decode.
+// The letterbox is the same picture with or without it.
+R_API r_letterboxed_frame decode_letterboxed_key_frame(const std::string& video_codec_name, const std::string& video_codec_parameters, const std::vector<uint8_t>& frame, uint16_t size = 640, uint16_t large_edge = 0);
 
 // The stored key frame at or before ts, letterboxed.
-R_API r_letterboxed_frame query_get_letterboxed_key_frame(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t size = 640);
+R_API r_letterboxed_frame query_get_letterboxed_key_frame(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t size = 640, uint16_t large_edge = 0);
+
+// A YUVJ420P picture (r_letterboxed_frame::large) as a JPEG; empty when it can't be made.
+R_API std::vector<uint8_t> yuvj420p_to_jpg(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h);
+
+// A snapshot asked for at a time is answered from the camera's best frames (r_best_frames.h) when one was kept within
+// this of it: the frame object detection looked at, at full size. Narrower than KEPT_PICTURE_NEAR_MS: a best frame is
+// asked for by the time of what was found in it.
+constexpr int64_t BEST_FRAME_NEAR_MS = 500;
+
+// The best frames kept of the camera between start and end (an event's span), oldest first, without their pictures:
+// each one's time, what was found in it and when its event started. Empty for a camera that keeps none. At most
+// BEST_FRAME_LIST_MAX.
+constexpr size_t BEST_FRAME_LIST_MAX = 64;
+R_API std::vector<r_storage::r_thumbnail> query_get_best_frames(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 
 R_API std::vector<uint8_t> query_get_bgr24_frame(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t w, uint16_t h);
 

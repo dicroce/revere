@@ -143,16 +143,27 @@ R_API uint32_t event_picture_blocks_for_days(double days, uint32_t per_day = THU
 // The pictures a day a file of `blocks` holds when it keeps `days` (event_picture_days of it).
 R_API uint32_t event_pictures_per_day(uint32_t blocks, double days);
 
+// A camera whose events are described by a model also keeps the best frames of each event at full size: a JPEG up to
+// BEST_FRAME_EDGE on its longer side, in a third file of the same kind ("front_door.best"). It is one fixed size
+// whatever the recording holds: it is read soon after an event ends, so it need only hold the newest events (about
+// 60 of them at 6 frames each); an older frame asked for is decoded from the recording, as before there was a file.
+// The file is only made once keeping them is turned on, and stays (and is counted, moved and deleted with the
+// camera's other files) after that.
+constexpr uint16_t BEST_FRAME_EDGE = 1920;
+constexpr uint32_t BEST_FRAME_BLOCKS = 128;
+// "front_door.nts" -> "front_door.best".
+R_API std::string best_frames_file_path(const std::string& record_file_path);
+
 // What a camera's picture files add to its recording file when it keeps `days` of video: its strip, and with motion
 // detection its event pictures at their starting size. What the setup and retention dialogs count with the recording,
 // and what they allocate with it, so the size they show is the size that is taken.
 R_API uint64_t camera_pictures_bytes_for_days(double days, bool motion_detection);
 
-// The camera's picture files (its strip and its event pictures) with what nanots keeps beside each: what to delete,
-// move and count with its recording.
+// The camera's picture files (its strip, its event pictures and its events' best frames) with what nanots keeps beside
+// each: what to delete, move and count with its recording.
 R_API std::vector<std::string> camera_picture_files(const std::string& record_file_path);
 
-// The size on disk of the camera's picture files that are there (its strip and its event pictures).
+// The size on disk of the camera's picture files that are there (its strip, its event pictures and its best frames).
 R_API uint64_t camera_pictures_bytes_on_disk(const std::string& record_file_path);
 
 class r_thumb_storage_file final

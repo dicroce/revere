@@ -13,6 +13,8 @@ add_executable(
     source/test_r_thumb_maker.cpp
     include/test_r_event_pictures.h
     source/test_r_event_pictures.cpp
+    include/test_r_best_frames.h
+    source/test_r_best_frames.cpp
     include/test_r_build_info.h
     source/test_r_build_info.cpp
     include/test_r_snapshot_cache.h

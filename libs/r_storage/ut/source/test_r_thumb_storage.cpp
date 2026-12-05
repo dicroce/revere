@@ -32,6 +32,8 @@ static void _whack()
             r_fs::remove_file(f);
     for(const auto& f : thumb_file_siblings("thumb_test.pics"))
         std::filesystem::remove(f, ec);
+    for(const auto& f : thumb_file_siblings("thumb_test.best"))
+        std::filesystem::remove(f, ec);
 }
 
 void test_r_thumb_storage::setup() { _whack(); }
@@ -623,11 +625,16 @@ void test_r_thumb_storage::test_a_cameras_picture_files_are_counted_together()
                      thumb_bytes_for_days(30.0) - thumb_bytes_for_days(14.0));
     RTF_ASSERT_EQUAL(camera_pictures_bytes_for_days(90.0, true), camera_pictures_bytes_for_days(30.0, true));
 
+    // The strip, the event pictures and the events' best frames, each with what nanots keeps beside it.
+    RTF_ASSERT_EQUAL(best_frames_file_path("/video/front_door.nts"), string("/video/front_door.best"));
+    RTF_ASSERT_EQUAL(best_frames_file_path("front_door"), string("front_door.best"));
     auto files = camera_picture_files("thumb_test.nts");
-    RTF_ASSERT_EQUAL(files.size(), 8u);
+    RTF_ASSERT_EQUAL(files.size(), 12u);
     RTF_ASSERT_EQUAL(files[0], string(STRIP));
     RTF_ASSERT_EQUAL(files[4], string(EVENTS));
     RTF_ASSERT_EQUAL(files[7], string(EVENTS) + ".db-wal");
+    RTF_ASSERT_EQUAL(files[8], string("thumb_test.best"));
+    RTF_ASSERT_EQUAL(files[11], string("thumb_test.best.db-wal"));
 
     RTF_ASSERT_EQUAL(camera_pictures_bytes_on_disk("thumb_test.nts"), 0u);
     _make(4);
@@ -637,6 +644,29 @@ void test_r_thumb_storage::test_a_cameras_picture_files_are_counted_together()
     r_thumb_storage_file::allocate(EVENTS, 3);
     RTF_ASSERT_EQUAL(camera_pictures_bytes_on_disk("thumb_test.nts"), strip_only + thumb_bytes_on_disk(EVENTS));
     RTF_ASSERT(thumb_bytes_on_disk(EVENTS) >= thumb_file_bytes(3));
+    // The best frames' file is counted when it is there: a JPEG far bigger than a strip's picture is kept and read back.
+    r_thumb_storage_file::allocate("thumb_test.best", 2);
+    RTF_ASSERT_EQUAL(camera_pictures_bytes_on_disk("thumb_test.nts"), strip_only + thumb_bytes_on_disk(EVENTS) + thumb_bytes_on_disk("thumb_test.best"));
+    {
+        r_thumbnail big;
+        big.ts_ms = T0;
+        big.kind = thumb_event;
+        big.classes = "person";
+        big.source_width = 2560;
+        big.source_height = 1440;
+        big.image.assign(400 * 1024, 7);
+        big.image[0] = 0xff;
+        big.image[1] = 0xd8;
+        r_thumb_storage_file best("thumb_test.best");
+        RTF_ASSERT(best.write(big));
+    }
+    r_thumbnail got;
+    RTF_ASSERT(nearest_thumbnail("thumb_test.best", T0 + 300, 500, got));
+    RTF_ASSERT_EQUAL(got.ts_ms, T0);
+    RTF_ASSERT_EQUAL(got.image.size(), (size_t)(400 * 1024));
+    RTF_ASSERT_EQUAL(got.classes, string("person"));
+    RTF_ASSERT(!nearest_thumbnail("thumb_test.best", T0 + 501, 500, got));
+    RTF_ASSERT(thumb_remove_files("thumb_test.best"));
     RTF_ASSERT(thumb_remove_files(EVENTS));
 }
 

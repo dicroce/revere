@@ -495,6 +495,13 @@ void r_stream_keeper::start()
         _motion_tee.set_pictures(_event_pictures.get());
     }
 
+    // Each event's best frames at full size, once something asks for them (set_best_frames).
+    {
+        r_best_frame_deps deps;
+        deps.keep = [this](const string& camera_id, const r_best_frame& frame) { return _keep_best_frame(camera_id, frame); };
+        _best_frames = make_unique<r_best_frame_keeper>(std::move(deps));
+    }
+
     if(_meph.has_object_detector())
     {
         // Tier 3's parked cars, learnt before a restart.
@@ -527,21 +534,28 @@ void r_stream_keeper::start()
                 auto kf = rc->latest_key_frame();
                 if(kf.is_null())
                     return out;
-                auto frame = decode_letterboxed_key_frame(kf.value().codec_name, kf.value().codec_parameters, kf.value().data);
+                auto frame = decode_letterboxed_key_frame(kf.value().codec_name, kf.value().codec_parameters, kf.value().data, 640, _best_frame_edge(camera_id));
                 frame.ts = kf.value().ts;
                 out.set_value(std::move(frame));
                 return out;
             },
             [this](const string& camera_id, int64_t ts) -> r_nullable<r_letterboxed_frame> {
                 r_nullable<r_letterboxed_frame> out;
-                out.set_value(query_get_letterboxed_key_frame(_top_dir, _devices, camera_id, r_time_utils::epoch_millis_to_tp(ts)));
+                out.set_value(query_get_letterboxed_key_frame(_top_dir, _devices, camera_id, r_time_utils::epoch_millis_to_tp(ts), 640, _best_frame_edge(camera_id)));
                 return out;
             },
             [this](const string& camera_id, const r_letterboxed_frame& frame, vector<r_detection>& out) {
                 // A frame decoded for this look: its picture is kept too.
                 if(_event_pictures)
                     _event_pictures->offer(camera_id, frame.ts, frame.rgb, frame.size, event_frame_look);
-                return _meph.detect_objects(camera_id, frame.ts, frame.rgb, frame.size, frame.size, out);
+                const auto looked = _meph.detect_objects(camera_id, frame.ts, frame.rgb, frame.size, frame.size, out);
+                // A frame something was found in may be one of its event's best: its larger picture is made into a
+                // JPEG only if it is (r_best_frames.h).
+                if(_best_frames && frame.large && !out.empty())
+                    _best_frames->looked(camera_id, frame.ts, frame_score(out), [&frame]() {
+                        return yuvj420p_to_jpg(frame.large->data(), frame.large->size(), frame.large_w, frame.large_h);
+                    }, frame_confidence(out));
+                return looked;
             },
             [this](const string& camera_id) -> string { return _camera_name(camera_id); },
             [this](const string& camera_id, const vector<r_detection>& detections, const vector<r_detection>& frame) { _pass_found(camera_id, detections, frame); },
@@ -1413,7 +1427,11 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
     }
 
     if(!tier_3)
+    {
+        if(_best_frames)
+            _best_frames->drop(session.camera_id);
         return;
+    }
 
     {
         vector<r_detection> reported;
@@ -1423,25 +1441,35 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
         kept = std::move(reported);
     }
     if(kept.empty())
+    {
+        // With nothing recorded, no best frames.
+        if(_best_frames)
+            _best_frames->drop(session.camera_id);
         return;
+    }
 
     // One event for each appearance in the session (split_event): a person passing and an animal arriving a minute
-    // later are two events, each with its own bounds.
+    // later are two events, each with its own bounds, its own record and its own best frames.
+    vector<r_split_detection> for_split;
+    for(auto& d : kept)
+        for_split.push_back({d.ts, d.class_name});
+    vector<r_best_frame_event> events;
+    for(auto& part : split_event(session.start_ms, session.end_ms, for_split))
     {
-        vector<r_split_detection> for_split;
-        for(auto& d : kept)
-            for_split.push_back({d.ts, d.class_name});
-        for(auto& part : split_event(session.start_ms, session.end_ms, for_split))
-        {
-            vector<r_detection> own;
-            int64_t first_ts = INT64_MAX;
-            for(auto i : part.detections)
-            {
-                own.push_back(kept[i]);
-                first_ts = std::min(first_ts, kept[i].ts);
-            }
-            write_metadata(session.camera_id, "detection_pass", analytics_json(part.start_ms, part.end_ms, own, "detection_pass"), first_ts);
-        }
+        r_best_frame_event event {part.start_ms, part.end_ms, {}};
+        for(auto i : part.detections)
+            event.record.push_back(kept[i]);
+        events.push_back(std::move(event));
+    }
+    // Each event's best frames, chosen from what its record keeps.
+    if(_best_frames)
+        _best_frames->ended(session.camera_id, events);
+    for(auto& event : events)
+    {
+        int64_t first_ts = INT64_MAX;
+        for(auto& d : event.record)
+            first_ts = std::min(first_ts, d.ts);
+        write_metadata(session.camera_id, "detection_pass", analytics_json(event.start_ms, event.end_ms, event.record, "detection_pass"), first_ts);
     }
 
     for(auto& d : kept)
@@ -1451,6 +1479,96 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
             sent = sent || _same_detection(a, d);
         if(!sent)
             _meph.emit_detection(d);
+    }
+}
+
+void r_stream_keeper::set_best_frames(size_t per_event)
+{
+    if(!_best_frames)
+        return;
+    per_event = std::min(per_event, BEST_FRAMES_MAX);
+    if(per_event != _best_frames->per_event())
+        R_LOG_INFO("best frames: %zu of each event's best frames are kept at full size%s", per_event, per_event == 0 ? " (off)" : "");
+    _best_frames->set(per_event);
+}
+
+size_t r_stream_keeper::best_frames() const
+{
+    return _best_frames ? _best_frames->per_event() : 0;
+}
+
+uint16_t r_stream_keeper::_best_frame_edge(const string& camera_id)
+{
+    if(!_best_frames || _best_frames->per_event() == 0)
+        return 0;
+    return motion_tier(camera_id) == motion_tier_3 && _motion_detection_on(camera_id) ? r_storage::BEST_FRAME_EDGE : 0;
+}
+
+void r_stream_keeper::_release_best_frames(const string& camera_id)
+{
+    if(_best_frames)
+        _best_frames->drop(camera_id);
+    // A frame being written is written before this returns; none is written after it for a camera whose stream is
+    // out of the list (_keep_best_frame looks under this lock).
+    std::lock_guard<std::mutex> g(_best_frames_file_lock);
+}
+
+bool r_stream_keeper::_keep_best_frame(const string& camera_id, const r_best_frame& frame)
+{
+    std::lock_guard<std::mutex> g(_best_frames_file_lock);
+    const auto camera = _stream_camera(camera_id);
+    if(camera.is_null() || camera.value().record_file_path.is_null())
+        return false;
+    const auto& cam = camera.value();
+    const string path = r_storage::best_frames_file_path(storage_path(_top_dir, cam.record_file_path.value()));
+    try
+    {
+        if(!r_fs::file_exists(path))
+        {
+            // Made whole, like the camera's other picture files, and only when the disk keeps the strip maker's margin
+            // free after it.
+            const uint64_t bytes = r_storage::thumb_file_bytes(r_storage::BEST_FRAME_BLOCKS);
+            uint64_t disk_size = 0, disk_free = 0;
+            const auto slash = path.find_last_of("/\\");
+            r_fs::get_fs_usage(slash == string::npos ? string(".") : path.substr(0, slash), disk_size, disk_free);
+            if(disk_free < r_thumb_maker::room_needed(bytes))
+            {
+                const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                auto said = _best_frames_no_room.find(camera_id);
+                if(said == _best_frames_no_room.end() || now - said->second >= 24LL * 60 * 60 * 1000)
+                {
+                    _best_frames_no_room[camera_id] = now;
+                    R_LOG_WARNING("best frames: camera %s: no file made for its events' best frames: it needs %llu MB and the disk has %llu MB "
+                                  "free; they are decoded from the recording when asked for (said once a day)",
+                                  camera_id.c_str(), (unsigned long long)(bytes >> 20), (unsigned long long)(disk_free >> 20));
+                }
+                return false;
+            }
+            r_storage::r_thumb_storage_file::allocate(path, r_storage::BEST_FRAME_BLOCKS);
+            R_LOG_INFO("best frames: camera %s: a file for its events' best frames, %llu MB", camera_id.c_str(), (unsigned long long)(bytes >> 20));
+        }
+        r_storage::r_thumbnail picture;
+        picture.ts_ms = frame.ts_ms;
+        picture.image = frame.jpeg;
+        picture.kind = r_storage::thumb_event;
+        picture.event_start_ms = frame.event_start_ms;
+        picture.classes = frame.classes;
+        // What the look decoded: the camera's main stream. A picture as big as that answers any box (kept_picture_fits).
+        if(!cam.video_codec.is_null() && !cam.video_codec_parameters.is_null())
+        {
+            const auto size = r_disco::main_picture_size(cam.video_codec.value(), cam.video_codec_parameters.value());
+            picture.source_width = size.first;
+            picture.source_height = size.second;
+        }
+        // Opened for the one write: nothing holds the file between events, so letting a camera's files go needs no
+        // more than this lock.
+        r_storage::r_thumb_storage_file file(path);
+        return file.write(picture);
+    }
+    catch(const exception& e)
+    {
+        R_LOG_WARNING("best frames: camera %s: a frame of %lld wasn't kept: %s", camera_id.c_str(), (long long)frame.ts_ms, e.what());
+        return false;
     }
 }
 
@@ -1559,6 +1677,8 @@ bool r_stream_keeper::recording_now(const string& id)
         _thumb_maker->release(id);
     if(!recording && _event_pictures)
         _event_pictures->release(id);
+    if(!recording)
+        _release_best_frames(id);
     // A camera no longer assigned, whose stream was down, may still have its analytics writer: this can be answered
     // before the pass that lets it go (release_except). Its files are deleted once this says false (removing a camera
     // with its files), so it is let go here, and until the last holder (a context still being torn down) closes it, the
@@ -2212,6 +2332,7 @@ void r_stream_keeper::_entry_point()
                         _thumb_maker->release(rc->camera().id);
                     if(_event_pictures)
                         _event_pictures->release(rc->camera().id);
+                    _release_best_frames(rc->camera().id);
                     _teardowns.push(rc->camera().id, _display_name(rc->camera()), rc);
                 }
                 doomed.clear();
@@ -2342,6 +2463,7 @@ void r_stream_keeper::_entry_point()
                         _thumb_maker->release(cmd.first.id);
                     if(_event_pictures)
                         _event_pictures->release(cmd.first.id);
+                    _release_best_frames(cmd.first.id);
 
                     if(rc)
                     {

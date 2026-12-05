@@ -408,8 +408,9 @@ vector<uint8_t> r_vss::kept_picture_as(const vector<uint8_t>& image, uint16_t w,
 namespace
 {
 
-// A picture of the camera at ts from its event pictures (r_storage/r_thumb_storage_file.h), in the (w,h) box: one taken
-// within KEPT_PICTURE_NEAR_MS of it, when the box asks for no more than it has. Empty for none: the caller decodes.
+// A picture of the camera at ts from the pictures kept of it (r_storage/r_thumb_storage_file.h), in the (w,h) box: one
+// of an event's best frames kept within BEST_FRAME_NEAR_MS of it, or else an event picture taken within
+// KEPT_PICTURE_NEAR_MS, when the box asks for no more than the picture has. Empty for none: the caller decodes.
 // A time that is a strip picture's own is a key frame's own time, and that frame is its answer: a picture kept of
 // another frame near it is not, so one who shows a strip picture and asks for its time gets the frame it shows.
 vector<uint8_t> _kept_picture(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point ts,
@@ -419,20 +420,40 @@ vector<uint8_t> _kept_picture(const string& top_dir, r_devices& devices, const s
     try
     {
         const string recording = _recording_path(top_dir, devices, camera_id);
-        const string path = event_pictures_file_path(recording);
-        if(!r_fs::file_exists(path))
-            return {};
-        const int64_t ts_ms = r_time_utils::tp_to_epoch_millis(ts);
+        const int64_t at = r_time_utils::tp_to_epoch_millis(ts);
+        // Whether the time is a strip picture's own: read once, and only for a kept picture of another frame.
+        int strip_own = -1;
+        auto is_strip_own = [&]() {
+            if(strip_own < 0)
+            {
+                r_thumbnail own;
+                strip_own = nearest_thumbnail(thumb_file_path(recording), at, 0, own) ? 1 : 0;
+            }
+            return strip_own == 1;
+        };
         r_thumbnail picture;
-        if(!nearest_thumbnail(path, ts_ms, KEPT_PICTURE_NEAR_MS, picture))
-            return {};
-        r_thumbnail own;
-        if(picture.ts_ms != ts_ms && nearest_thumbnail(thumb_file_path(recording), ts_ms, 0, own))
-            return {};
-        near_ms = picture.ts_ms;
-        uint16_t pw = 0, ph = 0;
-        if(!picture_size(picture.image.data(), picture.image.size(), pw, ph) ||
-           !kept_picture_fits(pw, ph, picture.source_width, picture.source_height, w, h))
+        bool found = false;
+        // The larger one first: it answers a box the smaller can't.
+        const pair<string, int64_t> files[] = {{best_frames_file_path(recording), BEST_FRAME_NEAR_MS}, {event_pictures_file_path(recording), KEPT_PICTURE_NEAR_MS}};
+        for(const auto& file : files)
+        {
+            r_thumbnail one;
+            if(!r_fs::file_exists(file.first) || !nearest_thumbnail(file.first, at, file.second, one))
+                continue;
+            if(one.ts_ms != at && is_strip_own())
+                continue;
+            // The frame a decode answers with when no kept picture can answer the box: the nearest one kept.
+            if(near_ms == 0)
+                near_ms = one.ts_ms;
+            uint16_t ow = 0, oh = 0;
+            if(!picture_size(one.image.data(), one.image.size(), ow, oh) ||
+               !kept_picture_fits(ow, oh, one.source_width, one.source_height, w, h))
+                continue;
+            picture = std::move(one);
+            found = true;
+            break;
+        }
+        if(!found)
             return {};
         auto out = _snapshots().get(_snapshot_key(webp ? "webp-kept" : "jpg-kept", camera_id, picture.ts_ms, w, h), [&]() {
             auto made = kept_picture_as(picture.image, w, h, webp);
@@ -1007,6 +1028,25 @@ r_nullable<system_clock::time_point> r_vss::query_get_last_ts(const std::string&
     return result;
 }
 
+vector<r_thumbnail> r_vss::query_get_best_frames(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end)
+{
+    auto maybe_camera = devices.get_camera_by_id(camera_id);
+    if(maybe_camera.is_null())
+        R_STHROW(r_not_found_exception, ("Unknown camera id: %s", camera_id.c_str()));
+    if(maybe_camera.value().record_file_path.is_null())
+        return {};
+    const auto path = best_frames_file_path(_get_storage_path(maybe_camera.value().record_file_path.value(), top_dir));
+    if(!r_fs::file_exists(path))
+        return {};
+    auto frames = read_thumbnails(path, r_time_utils::tp_to_epoch_millis(start), r_time_utils::tp_to_epoch_millis(end), 0, BEST_FRAME_LIST_MAX);
+    for(auto& f : frames)
+    {
+        f.image.clear();
+        f.image.shrink_to_fit();
+    }
+    return frames;
+}
+
 r_vss::thumbnails r_vss::query_get_thumbnails(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end, int64_t every_ms, bool event_pictures)
 {
     auto maybe_camera = devices.get_camera_by_id(camera_id);
@@ -1285,15 +1325,66 @@ vector<r_metadata_entry> r_vss::query_get_analytics(const string& top_dir, r_dev
     return result;
 }
 
-r_letterboxed_frame r_vss::decode_letterboxed_key_frame(const std::string& video_codec_name, const std::string& video_codec_parameters, const std::vector<uint8_t>& frame, uint16_t size)
+vector<uint8_t> r_vss::yuvj420p_to_jpg(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h)
+{
+    if(yuv == nullptr || w < 2 || h < 2 || bytes < (size_t)w * h * 3 / 2)
+        return {};
+    try
+    {
+        r_video_encoder encoder(AV_CODEC_ID_MJPEG, 0 /* MJPEG is constant-quality; bitrate unused */, w, h, {1,1}, AV_PIX_FMT_YUVJ420P, 0, 1, 0, 0);
+        encoder.attach_buffer(yuv, bytes, 0);
+        if(encoder.encode() != R_CODEC_STATE_HAS_OUTPUT)
+            return {};
+        auto pi = encoder.get();
+        return vector<uint8_t>(pi.data, pi.data + pi.size);
+    }
+    catch(const exception&)
+    {
+        return {};
+    }
+}
+
+r_letterboxed_frame r_vss::decode_letterboxed_key_frame(const std::string& video_codec_name, const std::string& video_codec_parameters, const std::vector<uint8_t>& frame, uint16_t size, uint16_t large_edge)
 {
     uint16_t w = size, h = size;
-    auto decoded = _decode_single_frame(video_codec_name, video_codec_parameters, frame, AV_PIX_FMT_RGB24, w, h, true);
+    shared_ptr<vector<uint8_t>> decoded, large;
+    uint16_t lw = 0, lh = 0;
+    if(large_edge < 2)
+        decoded = _decode_single_frame(video_codec_name, video_codec_parameters, frame, AV_PIX_FMT_RGB24, w, h, true);
+    else
+    {
+        // As _decode_single_frame (software, for the reasons said there), with the decoder kept for a second scaling.
+        r_video_decoder decoder(r_av::encoding_to_av_codec_id(video_codec_name), r_av::r_hw_accel::none, true);
+        if(!_has_inline_sps(frame))
+            decoder.set_extradata(r_pipeline::get_video_codec_extradata(video_codec_name, video_codec_parameters));
+        decoded = _decode_one(decoder, frame, AV_PIX_FMT_RGB24, w, h, true);
+        if(decoded)
+        {
+            // The larger picture: inside large_edge by large_edge, never bigger than the frame (_fit_inside).
+            lw = lh = large_edge;
+            _fit_inside(decoder.input_width(), decoder.input_height(), lw, lh);
+            try
+            {
+                if(lw >= 2 && lh >= 2)
+                    large = decoder.get(AV_PIX_FMT_YUVJ420P, lw, lh, 1);
+            }
+            catch(const exception&)
+            {
+                large.reset();
+            }
+        }
+    }
     if(!decoded || decoded->size() < (size_t)w * h * 3)
         R_THROW(("Unable to decode frame."));
 
     r_letterboxed_frame out;
     out.size = size;
+    if(large && large->size() >= (size_t)lw * lh * 3 / 2)
+    {
+        out.large = large;
+        out.large_w = lw;
+        out.large_h = lh;
+    }
     out.rgb.assign((size_t)size * size * 3, 0);
     int pad_x = (size - w) / 2, pad_y = (size - h) / 2;
     for(int y = 0; y < h; ++y)
@@ -1337,10 +1428,10 @@ r_display_key_frame r_vss::decode_key_frame_reply(const std::vector<uint8_t>& re
     return out;
 }
 
-r_letterboxed_frame r_vss::query_get_letterboxed_key_frame(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t size)
+r_letterboxed_frame r_vss::query_get_letterboxed_key_frame(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t size, uint16_t large_edge)
 {
     auto kf = _find_key_frame(top_dir, devices, camera_id, ts);
-    auto out = decode_letterboxed_key_frame(kf.codec_name, kf.codec_parameters, kf.data, size);
+    auto out = decode_letterboxed_key_frame(kf.codec_name, kf.codec_parameters, kf.data, size, large_edge);
     out.ts = kf.ts;
     return out;
 }
