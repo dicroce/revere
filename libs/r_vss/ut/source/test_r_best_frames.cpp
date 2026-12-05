@@ -503,6 +503,14 @@ void test_r_best_frames::test_over_the_limit_only_one_frame_a_kind_is_held()
         look(k, s, found(T0 + i * 1000, 64.0f + (float)((i * 13) % 17) * 10.0f, 64, conf, classes[i % 3]), (uint8_t)i);
         RTF_ASSERT(k.held("cam-a") <= 2u + 3u);
     }
+    // Each held frame the surest of its kind: a third kind is held too, over the two.
+    fake_store s3;
+    r_best_frame_keeper three(s3.deps());
+    three.set(1);
+    RTF_ASSERT(look(three, s3, found(T0, 320, 320, 0.9f, "person"), 1));
+    RTF_ASSERT(look(three, s3, found(T0 + 1000, 64, 64, 0.6f, "car"), 2));
+    RTF_ASSERT(look(three, s3, found(T0 + 2000, 48, 48, 0.5f, "dog"), 3));
+    RTF_ASSERT_EQUAL(three.held("cam-a"), 3u);
     // One kind only: no more than the two, as before.
     fake_store s2;
     r_best_frame_keeper one(s2.deps());
