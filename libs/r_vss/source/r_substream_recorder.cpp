@@ -200,21 +200,62 @@ string r_vss::substream_mount_path(const r_camera& camera)
     return friendly_mount_path(camera.friendly_name.is_null() ? camera.id : camera.friendly_name.value()) + "/sub";
 }
 
-bool r_vss::motion_on_sub_possible(const motion_source_inputs& in)
+string r_vss::motion_on_sub_blocker(const motion_source_inputs& in)
 {
-    if(!in.sub_analysis || !in.sub_in_use || !in.sub_fresh || !in.do_motion || !in.tier_1)
-        return false;
+    if(!in.sub_analysis)
+        return "off";
+    if(!in.sub_in_use)
+        return "substream_off";
+    if(!in.sub_fresh)
+        return "substream_down";
+    if(!in.do_motion)
+        return "motion_off";
+    if(!in.tier_1)
+        return "camera_motion";
     // The boxes motion finds are in the picture's letterbox: main's shape, or they mean something else on main.
     if(in.sub_w <= 0 || in.sub_h <= 0 || in.main_w <= 0 || in.main_h <= 0)
-        return false;
+        return "size_unknown";
     const double sub_aspect = (double)in.sub_w / in.sub_h;
     const double main_aspect = (double)in.main_w / in.main_h;
     if(fabs(sub_aspect - main_aspect) / main_aspect > 0.04)
-        return false;
+        return "shape";
     // Key frames at least as often as main's, or detection would slow down; both known.
     if(in.sub_key_interval_ms < 0 || in.main_key_interval_ms < 0)
-        return false;
-    return in.sub_key_interval_ms <= in.main_key_interval_ms + MOTION_KEY_INTERVAL_SLACK_MS;
+        return "key_frames";
+    return in.sub_key_interval_ms <= in.main_key_interval_ms + MOTION_KEY_INTERVAL_SLACK_MS ? "" : "key_frames";
+}
+
+bool r_vss::motion_on_sub_possible(const motion_source_inputs& in)
+{
+    return motion_on_sub_blocker(in).empty();
+}
+
+motion_source_view r_vss::motion_source_view_of(const motion_source_inputs& in, motion_source applied)
+{
+    motion_source_view view;
+    view.from_sub = applied == motion_source::sub;
+    if(view.from_sub || !in.sub_analysis)
+        return view;
+    view.reason = motion_on_sub_blocker(in);
+    if(view.reason.empty())
+        view.reason = "starting";
+    return view;
+}
+
+motion_source_view r_vss::motion_source_shown(bool sub_analysis, bool recording, const motion_source_view& last)
+{
+    motion_source_view shown;
+    if(!sub_analysis)
+        return shown;
+    if(!recording)
+    {
+        shown.reason = "not_recording";
+        return shown;
+    }
+    shown.from_sub = last.from_sub;
+    if(!shown.from_sub)
+        shown.reason = last.reason.empty() ? "starting" : last.reason;
+    return shown;
 }
 
 motion_source r_motion_source_governor::pass(const string& camera_id, const motion_source_inputs& in, int64_t now_ms)

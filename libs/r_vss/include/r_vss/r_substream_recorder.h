@@ -102,8 +102,34 @@ struct motion_source_inputs
     int64_t main_key_interval_ms {-1};
 };
 
+// Why motion can't be found in the smaller stream right now, as a short code for whoever shows it; "" when it can.
+// The first that applies: "off" (the camera isn't set to), "substream_off" (its smaller stream isn't in use),
+// "substream_down" (that stream isn't getting frames), "motion_off" (motion detection is off), "camera_motion" (the
+// camera finds the motion, not Revere), "size_unknown" (a picture's size isn't known), "shape" (the two pictures have
+// different shapes), "key_frames" (the smaller stream's key frames are further apart than main's, or not timed yet).
+R_API std::string motion_on_sub_blocker(const motion_source_inputs& in);
+
 // Whether motion could be found in the smaller stream right now. Anything missing or doubtful is main.
 R_API bool motion_on_sub_possible(const motion_source_inputs& in);
+
+// Where a camera's motion is found, as its status says it: the stream, and, for a camera set to the smaller stream
+// whose motion is found in main, why: one of motion_on_sub_blocker's codes, "starting" (it can, and moves once the
+// smaller stream has been steady for MOTION_SUB_STEADY_MS), or "not_recording". "" otherwise. "starting" never lasts:
+// within seconds it is the smaller stream or another reason.
+struct motion_source_view
+{
+    bool from_sub {false};
+    std::string reason;
+};
+
+// From a keeper pass: what it had to go on, and the stream it applied.
+R_API motion_source_view motion_source_view_of(const motion_source_inputs& in, motion_source applied);
+
+// What is said of a camera whose setting is `sub_analysis` now, from the keeper's last pass (`last`; empty when it
+// has made none for the camera). `recording`: the camera is being recorded, or its recording is starting again after
+// a change. A setting turned on since the last pass reads as "starting" until the next one, a camera that isn't
+// being recorded as "not_recording", and a setting that is off as main with no reason.
+R_API motion_source_view motion_source_shown(bool sub_analysis, bool recording, const motion_source_view& last);
 
 // Decides, a pass at a time, which stream feeds a camera's motion engine. It moves to the substream once that has
 // been possible for MOTION_SUB_STEADY_MS in a row (a substream that comes and goes would otherwise reset the motion

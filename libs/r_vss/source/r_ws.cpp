@@ -58,6 +58,45 @@ using namespace std::chrono;
 using namespace std::placeholders;
 using json = nlohmann::json;
 
+// What a smaller-stream setup asked for from elsewhere does here (r_substream_setup.h): it asks the camera with its
+// saved credentials, as the camera's properties do, saves what it found, and starts the camera's recording again.
+static substream_setup_hooks _substream_setup_hooks(r_devices& devices, r_agent& agent, r_stream_keeper& stream_keeper)
+{
+    substream_setup_hooks hooks;
+    hooks.get_camera = [&devices](const string& camera_id) { return devices.get_camera_by_id(camera_id); };
+    hooks.find = [&devices, &agent](r_camera& camera) {
+        auto creds = devices.get_credentials(camera.id);
+        pair<uint16_t, uint16_t> size {0, 0};
+        if(!camera.video_codec.is_null() && !camera.video_codec_parameters.is_null())
+            size = r_disco::main_picture_size(camera.video_codec.value(), camera.video_codec_parameters.value());
+        agent.find_camera_substream(camera, creds.first, creds.second, size.first, size.second);
+    };
+    hooks.save_camera = [&devices](const r_camera& camera) { devices.save_camera(camera); };
+    hooks.changed = [&stream_keeper](const string& camera_id) { stream_keeper.bounce(camera_id); };
+    return hooks;
+}
+
+// A camera's smaller stream as a reply carries it: what /cameras says of it. sub_away: the stream isn't delivering
+// video just now (the stream keeper's status), so the recording is from the main stream meanwhile. motion: where the
+// keeper last found its motion; recording: the camera is being recorded, or is starting again after a change.
+static json _substream_state_json(const r_camera& c, bool sub_away, const motion_source_view& motion, bool recording)
+{
+    const bool analysis = !c.sub_analysis.is_null() && c.sub_analysis.value() != 0;
+    const auto found = motion_source_shown(analysis, recording, motion);
+    return json{
+        {"sub_mode", r_disco::substream_on(c) ? "on" : "off"},
+        {"sub_status", c.sub_status.is_null() ? "" : c.sub_status.value()},
+        {"sub_profile", c.sub_onvif_profile_token.is_null() ? "" : c.sub_onvif_profile_token.value()},
+        {"record_from", r_disco::record_from_sub(c) ? "sub" : "main"},
+        {"record_from_effective", recording_from_sub(c, sub_away) ? "sub" : "main"},
+        // Set to find motion in the smaller stream (r_camera::sub_analysis); where it is found now, and for a camera
+        // set to the smaller stream whose motion is found in main, a short code for why (motion_source_view).
+        {"sub_analysis", analysis},
+        {"analysis_effective", found.from_sub ? "sub" : "main"},
+        {"analysis_reason", found.reason}
+    };
+}
+
 // The camera with this id: 404 for one this recorder doesn't have, rather than an empty answer.
 static r_camera _camera_or_404(r_devices& devices, const string& camera_id)
 {
@@ -195,6 +234,7 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/configure_camera", &r_ws::_post_configure_camera);
     route(METHOD_POST, "/remove_camera", &r_ws::_post_remove_camera);
     route(METHOD_POST, "/update_camera_properties", &r_ws::_post_update_camera_properties);
+    route(METHOD_POST, "/camera_substream", &r_ws::_post_camera_substream);
     route(METHOD_POST, "/forget_camera", &r_ws::_post_forget_camera);
     route(METHOD_POST, "/camera_move_confirm", &r_ws::_post_camera_move_confirm);
     route(METHOD_POST, "/camera_move_dismiss", &r_ws::_post_camera_move_dismiss);
@@ -256,6 +296,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     _devices(devices),
     _agent(agent),
     _stream_keeper(stream_keeper),
+    _substream_setups(_substream_setup_hooks(devices, agent, stream_keeper)),
     // Plain HTTP is always loopback only: this machine's web UI, vision, the
     // MCP bridge and plugins. HTTPS is loopback only too unless the user has
     // turned on remote access, in which case it listens on every interface so
@@ -361,6 +402,10 @@ void r_ws::stop()
             th.join();
         _measure_ths.clear();
     }
+    // A smaller-stream setup under way saves and restarts nothing from here on; the one that already began to is
+    // waited for while the stream keeper's thread, which serves its restart, is still running.
+    _substream_setups.stop();
+
     // A storage operation runs to its end (only a move's copy can stop early);
     // its suspend/resume are served by the stream keeper's thread, which is
     // still running here.
@@ -877,8 +922,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
         json j;
         j["cameras"] = json::array();
 
-        for(auto c : cameras)
+        for(auto stored : cameras)
         {
+            // While its smaller stream is being set up from elsewhere, the camera reads as that: sub_status "pending".
+            auto c = _substream_setups.view(stored);
             bool do_motion_detection = (c.do_motion_detection.is_null())?false:c.do_motion_detection.value();
             auto src = _camera_source_info(_top_dir, c);
             const auto& res = src.resolution;
@@ -891,6 +938,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             std::string sub_id_mount;
             bool sub_away = false;
             int64_t sub_retry_in_ms = 0;
+            motion_source_view motion_view;
+            // Being recorded (a status that isn't a failure), or starting again after a change made from elsewhere.
+            bool recording_now = _substream_setups.restarting(c.id);
+            const bool sub_analysis_on = !c.sub_analysis.is_null() && c.sub_analysis.value() != 0;
             bool stream_failed = false;
             int64_t storage_write_lag_ms = 0;
             int64_t storage_timeline_lag_ms = 0;
@@ -904,6 +955,8 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                 receiving_video = sit->second.receiving_video;
                 sub_fresh = sit->second.sub_fresh;
                 sub_away = sit->second.sub_away;
+                motion_view = sit->second.motion_view;
+                recording_now = recording_now || !sit->second.failed;
                 sub_retry_in_ms = sit->second.sub_retry_in_ms;
                 mount = sit->second.mount;
                 sub_mount = sit->second.sub_mount;
@@ -1023,8 +1076,14 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"sub_codec", (c.sub_video_codec.is_null())?"":c.sub_video_codec.value()},
                     {"sub_width", (c.sub_width.is_null())?0:c.sub_width.value()},
                     {"sub_height", (c.sub_height.is_null())?0:c.sub_height.value()},
-                    // Motion is found in the smaller stream (r_camera::sub_analysis).
-                    {"sub_analysis", !c.sub_analysis.is_null() && c.sub_analysis.value() != 0},
+                    // Set to find motion in the smaller stream (r_camera::sub_analysis). That is the setting: where
+                    // motion is found now is analysis_effective, "main" or "sub", and analysis_reason says why it is
+                    // main for a camera set to the smaller stream ("" otherwise): "substream_off", "substream_down",
+                    // "motion_off", "camera_motion", "size_unknown", "shape", "key_frames" (motion_on_sub_blocker), or
+                    // "starting" while the smaller stream proves steady (seconds), or "not_recording".
+                    {"sub_analysis", sub_analysis_on},
+                    {"analysis_effective", motion_source_shown(sub_analysis_on, recording_now, motion_view).from_sub ? "sub" : "main"},
+                    {"analysis_reason", motion_source_shown(sub_analysis_on, recording_now, motion_view).reason},
                     // The substream ring got a frame within the last few seconds (r_substream_recorder::fresh):
                     // /video?stream=sub has live video.
                     {"sub_fresh", sub_fresh},
@@ -4244,6 +4303,26 @@ r_http::r_server_response r_ws::_post_configure_camera(r_utils::r_socket_base&, 
         j["camera_id"] = camera_id;
         j["status"] = "assigned";
 
+        // use_substream: also set up the camera's smaller stream (as POST /camera_substream with sub_mode "on" does),
+        // behind this reply. Off unless asked. "substream" says it was started ("pending"), or why it wasn't.
+        // The camera is added by now: anything but true leaves it be, and a setup that couldn't be started is said
+        // here, not as this request's failure.
+        if(req.contains("use_substream") && req["use_substream"].is_boolean() && req["use_substream"].get<bool>())
+        {
+            try
+            {
+                substream_change change;
+                change.sub_mode.set_value("on");
+                auto plan = _substream_setups.request(camera_id, change);
+                j["substream"] = !plan.ok ? plan.code : (plan.set_up ? "pending" : "ok");
+            }
+            catch(const std::exception& ex)
+            {
+                R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+                j["substream"] = "failed";
+            }
+        }
+
         r_server_response response;
         response.set_content_type("text/json");
         response.set_body(j.dump());
@@ -4361,6 +4440,91 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
         R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
     }
     R_STHROW(r_http_500_exception, ("Failed to update camera properties."));
+}
+
+// A camera's smaller stream, from elsewhere than this computer's own window (the cloud plugin, for the app and the
+// portal): body {camera_id, sub_mode?: "on" | "off", record_from?: "main" | "sub", sub_analysis?: true | false}, at
+// least one of the three. sub_analysis (find motion in the smaller stream) is for a smaller stream that is on. Turning
+// it on, or choosing to record from it while it isn't working, sets it up (r_substream_setup.h) behind this reply:
+// the camera then reads sub_status "pending" here and in /cameras, and "ok" or "none: <reason>" once that is done.
+// Turning it off puts a camera that records from it back on its main stream. Nothing else about the camera changes.
+// The reply is {"ok": true, "state": {sub_mode, sub_status, sub_profile, record_from, record_from_effective,
+// sub_analysis, analysis_effective, analysis_reason}} or
+// {"ok": false, "code": "no_camera" | "busy" | "no_substream"}; a body that asks for nothing it can do is a 400.
+r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+
+    string camera_id;
+    substream_change change;
+    bool bad_analysis = false;
+    try
+    {
+        auto req = request_json(request.get_body_as_string());
+        if(req.contains("camera_id") && req["camera_id"].is_string())
+            camera_id = req["camera_id"].get<string>();
+        if(req.contains("sub_analysis"))
+        {
+            if(req["sub_analysis"].is_boolean())
+                change.sub_analysis.set_value(req["sub_analysis"].get<bool>());
+            else bad_analysis = true;
+        }
+        if(req.contains("sub_mode"))
+            change.sub_mode.set_value(req["sub_mode"].is_string() ? req["sub_mode"].get<string>() : string());
+        if(req.contains("record_from"))
+            change.record_from.set_value(req["record_from"].is_string() ? req["record_from"].get<string>() : string());
+    }
+    catch(const std::exception&)
+    {
+    }
+    if(camera_id.empty())
+        R_STHROW(r_http_400_exception, ("Missing camera_id."));
+    const char* const ASK = "Give sub_mode (on or off), record_from (main or sub), sub_analysis (true or false), or several; not off with sub or with sub_analysis true.";
+    if(bad_analysis)
+        R_STHROW(r_http_400_exception, ("%s", ASK));
+
+    json j;
+    try
+    {
+        auto plan = _substream_setups.request(camera_id, change);
+        if(!plan.ok && plan.code == "invalid")
+            R_STHROW(r_http_400_exception, ("%s", ASK));
+        j["ok"] = plan.ok;
+        if(!plan.ok)
+            j["code"] = plan.code;
+        else
+        {
+            auto camera = _devices.get_camera_by_id(camera_id);
+            if(!camera.is_null())
+            {
+                // As /cameras has it: a smaller stream that is away records from main meanwhile.
+                bool sub_away = false;
+                motion_source_view motion_view;
+                for(auto& status : _stream_keeper.fetch_stream_status())
+                {
+                    if(status.camera.id == camera_id)
+                    {
+                        sub_away = status.sub_away;
+                        motion_view = status.motion_view;
+                    }
+                }
+                // The change just made started its recording again, or left it as it was: either way it isn't
+                // "not_recording" on that account.
+                j["state"] = _substream_state_json(_substream_setups.view(camera.value()), sub_away, motion_view, true);
+            }
+        }
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+        j = json{{"ok", false}, {"code", "failed"}};
+    }
+
+    r_server_response response;
+    response.set_content_type("text/json");
+    response.set_body(j.dump());
+    return response;
 }
 
 r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)

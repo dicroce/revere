@@ -134,6 +134,8 @@ add_executable(
     source/test_r_talk.cpp
     include/test_r_substream_recorder.h
     source/test_r_substream_recorder.cpp
+    include/test_r_substream_setup.h
+    source/test_r_substream_setup.cpp
     include/test_r_system_plugin_action.h
     source/test_r_system_plugin_action.cpp
     include/test_r_plugin_notifier.h
