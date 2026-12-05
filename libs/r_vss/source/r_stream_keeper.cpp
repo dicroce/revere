@@ -1,6 +1,7 @@
 
 // winsock2.h before anything that reaches <windows.h> (see r_storage/r_storage_file.h).
 #include "r_utils/r_socket.h"
+#include "r_vss/r_event_split.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_rtsp_auth.h"
 #include "r_vss/r_early_alerts.h"
@@ -26,6 +27,7 @@
 #include "r_utils/r_time_utils.h"
 
 #include <algorithm>
+#include <cstdint>
 
 // How long stop() waits for the sessions open on the RTSP server to end.
 enum { RTSP_SESSIONS_END_MS = 5000 };
@@ -1423,7 +1425,24 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
     if(kept.empty())
         return;
 
-    write_metadata(session.camera_id, "detection_pass", analytics_json(session.start_ms, session.end_ms, kept, "detection_pass"), kept.front().ts);
+    // One event for each appearance in the session (split_event): a person passing and an animal arriving a minute
+    // later are two events, each with its own bounds.
+    {
+        vector<r_split_detection> for_split;
+        for(auto& d : kept)
+            for_split.push_back({d.ts, d.class_name});
+        for(auto& part : split_event(session.start_ms, session.end_ms, for_split))
+        {
+            vector<r_detection> own;
+            int64_t first_ts = INT64_MAX;
+            for(auto i : part.detections)
+            {
+                own.push_back(kept[i]);
+                first_ts = std::min(first_ts, kept[i].ts);
+            }
+            write_metadata(session.camera_id, "detection_pass", analytics_json(part.start_ms, part.end_ms, own, "detection_pass"), first_ts);
+        }
+    }
 
     for(auto& d : kept)
     {
