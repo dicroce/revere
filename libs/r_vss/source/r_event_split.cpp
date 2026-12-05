@@ -84,3 +84,22 @@ vector<r_event_part> r_vss::split_event(int64_t start_ms,
 
     return parts;
 }
+
+vector<r_event_chain> r_vss::chain_parts(const r_event_chain& piece,
+                                         int64_t piece_start_ms,
+                                         int64_t piece_end_ms,
+                                         const vector<r_event_part>& parts,
+                                         bool* carried_on)
+{
+    vector<r_event_chain> out;
+    for(size_t p = 0; p < parts.size(); ++p)
+    {
+        if(p == 0 && parts[p].start_ms <= piece_start_ms)
+            out.push_back(piece);
+        else
+            out.push_back({parts[p].start_ms, 0});
+    }
+    if(carried_on)
+        *carried_on = !parts.empty() && parts.back().end_ms >= piece_end_ms;
+    return out;
+}

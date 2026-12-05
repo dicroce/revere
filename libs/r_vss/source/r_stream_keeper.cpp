@@ -26,6 +26,7 @@
 #include "r_utils/r_time_utils.h"
 
 #include <algorithm>
+#include <cstdint>
 
 // How long stop() waits for the sessions open on the RTSP server to end.
 enum { RTSP_SESSIONS_END_MS = 5000 };
@@ -1260,9 +1261,13 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
         for(auto& part : split_event(session.start_ms, session.end_ms, for_split))
         {
             vector<r_detection> own;
+            int64_t first_ts = INT64_MAX;
             for(auto i : part.detections)
+            {
                 own.push_back(kept[i]);
-            write_metadata(session.camera_id, "detection_pass", analytics_json(part.start_ms, part.end_ms, own, "detection_pass"), own.front().ts);
+                first_ts = std::min(first_ts, kept[i].ts);
+            }
+            write_metadata(session.camera_id, "detection_pass", analytics_json(part.start_ms, part.end_ms, own, "detection_pass"), first_ts);
         }
     }
 

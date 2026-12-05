@@ -268,6 +268,13 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
                 _camera_chain_index[msg.camera_id] = 0;
                 _camera_chain_start_seen.erase(msg.camera_id);
             }
+            // The records' chain: on into this piece only if the last record ran to the cut.
+            if (continues && _camera_record_chain_open.count(msg.camera_id))
+                ++_camera_record_chain[msg.camera_id].index;
+            else
+                _camera_record_chain[msg.camera_id] = {msg.ts, 0};
+            _camera_record_chain_open.erase(msg.camera_id);
+
             // Clear any existing detections for this camera (handle missing end events)
             _camera_detections[msg.camera_id].clear();
             _camera_disproven_classes[msg.camera_id].clear();
@@ -762,11 +769,11 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
                    class_name, pair.second, confidence * 100);
     }
 
-    // One motion that went on past the engine's max event length is several events back to back, a chain: when the
-    // chain started (this event's own start for its first), and which one of it this is (0 for the first).
-    auto chain_it = _camera_chain_start.find(camera_id);
-    int64_t chain_start_ms = (chain_it != _camera_chain_start.end()) ? chain_it->second : start_time_ms;
-    int chain_index = (chain_it != _camera_chain_start.end()) ? _camera_chain_index[camera_id] : 0;
+    // One motion that went on past the engine's max event length is several pieces back to back, a chain: when the
+    // chain started, and which one of it this is (0 for the first). Each record of this piece has its own place
+    // (r_vss::chain_parts): an appearance only joins the chain it carries on.
+    auto chain_it = _camera_record_chain.find(camera_id);
+    const r_vss::r_event_chain piece_chain = (chain_it != _camera_record_chain.end()) ? chain_it->second : r_vss::r_event_chain{start_time_ms, 0};
 
     // The event's detections: all but the disproven and the static ones.
     std::vector<const Detection*> valid;
@@ -790,7 +797,19 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
     // The motion is written as one event for each appearance in it (r_vss::split_event): a person passing and an
     // animal arriving a minute later are two events, each with its own bounds.
     auto& stream_keeper = _host->get_stream_keeper();
-    for (const auto& part : r_vss::split_event(start_time_ms, end_time_ms, for_split)) {
+    const auto parts = r_vss::split_event(start_time_ms, end_time_ms, for_split);
+    bool carried_on = false;
+    const auto chains = r_vss::chain_parts(piece_chain, start_time_ms, end_time_ms, parts, &carried_on);
+    // If the motion goes on in a next piece, it carries on the last record's chain only if that record ran to the cut.
+    _camera_record_chain[camera_id] = chains.back();
+    if (carried_on)
+        _camera_record_chain_open.insert(camera_id);
+    else
+        _camera_record_chain_open.erase(camera_id);
+    for (size_t p = 0; p < parts.size(); ++p) {
+        const auto& part = parts[p];
+        const int64_t chain_start_ms = chains[p].start_ms;
+        const int chain_index = chains[p].index;
         std::string json_metadata = R"({"analytics": {"motion_start_time": ")" + r_time_utils::tp_to_iso_8601(r_time_utils::epoch_millis_to_tp(part.start_ms), true) +
                                     R"(", "motion_end_time": ")" + r_time_utils::tp_to_iso_8601(r_time_utils::epoch_millis_to_tp(part.end_ms), true) + "\"";
         json_metadata += R"(, "chain_start_time": ")" + r_time_utils::tp_to_iso_8601(r_time_utils::epoch_millis_to_tp(chain_start_ms), true) +

@@ -53,6 +53,25 @@ R_API std::vector<r_event_part> split_event(int64_t start_ms,
                                             int64_t join_gap_ms = EVENT_JOIN_GAP_MS,
                                             int64_t roll_ms = EVENT_ROLL_MS);
 
+// The chain a record belongs to: motion that went on past the engine's longest event is written as pieces back to
+// back, and readers join the records of one chain (the same start) into one run.
+struct r_event_chain
+{
+    int64_t start_ms {0};
+    int index {0};
+};
+
+// The chain of each event a piece of motion was split into (split_event), from the piece's own chain. The first event
+// carries the piece's chain on, if it starts where the piece does (what was seen at the piece's start, carried over
+// from the piece before). Every other event starts a chain of its own (its start, index 0): it is something else, and
+// joined to the piece's chain it would be shown as one run with it again. *carried_on says whether the last event
+// runs to the piece's end: then, if the motion goes on in a next piece, that piece continues the last event's chain.
+R_API std::vector<r_event_chain> chain_parts(const r_event_chain& piece,
+                                             int64_t piece_start_ms,
+                                             int64_t piece_end_ms,
+                                             const std::vector<r_event_part>& parts,
+                                             bool* carried_on);
+
 }
 
 #endif

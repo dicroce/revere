@@ -138,3 +138,68 @@ void test_r_event_split::test_no_reported_class_is_one_event_as_before()
     RTF_ASSERT(parts[0].detections == vector<size_t>({0, 1}));
     RTF_ASSERT(split_event(at(0), at(5), {}).size() == 1);
 }
+
+void test_r_event_split::test_a_detection_midway_goes_with_the_earlier_event()
+{
+    // Events 0-15 s and 95-105 s: a bowl at 55 s is 40 s from each, and goes with the earlier one.
+    vector<r_split_detection> dets = {{at(10), "person"}, {at(100), "cat"}, {at(55), "bowl"}};
+    auto parts = split_event(at(0), at(200), dets);
+    RTF_ASSERT(parts.size() == 2);
+    RTF_ASSERT(parts[0].end_ms == at(15) && parts[1].start_ms == at(95));
+    RTF_ASSERT(classes(dets, parts[0]) == vector<string>({"person", "bowl"}));
+    RTF_ASSERT(classes(dets, parts[1]) == vector<string>({"cat"}));
+}
+
+// A piece of motion that isn't cut: a person, then an animal 85 s later. The person's event keeps the piece's chain,
+// the animal's starts its own, so readers that join a chain's records don't make them one run again.
+void test_r_event_split::test_chains_without_a_cut()
+{
+    vector<r_split_detection> dets = {{at(1), "person"}, {at(86), "cat"}, {at(110), "cat"}};
+    auto parts = split_event(at(0), at(150), dets);
+    RTF_ASSERT(parts.size() == 2);
+    bool carried = true;
+    auto chains = chain_parts({at(0), 0}, at(0), at(150), parts, &carried);
+    RTF_ASSERT(chains.size() == 2);
+    RTF_ASSERT(chains[0].start_ms == at(0) && chains[0].index == 0);
+    RTF_ASSERT(chains[1].start_ms == at(81) && chains[1].index == 0);
+    RTF_ASSERT(chains[1].start_ms != chains[0].start_ms);
+    // The animal's event was trimmed to 5 s after its last sighting: nothing runs on.
+    RTF_ASSERT(!carried);
+}
+
+// The third piece of a long motion (chain started at -600 s, this piece index 2): what was seen at its start carries
+// the chain on; an appearance later in the piece starts its own. And a piece whose first event starts after its start
+// (nothing seen near the cut) starts a chain for that event too.
+void test_r_event_split::test_chains_in_a_continued_piece()
+{
+    const r_event_chain piece = {at(-600), 2};
+    vector<r_split_detection> dets = {{at(2), "car"}, {at(20), "car"}, {at(120), "person"}};
+    auto parts = split_event(at(0), at(300), dets);
+    RTF_ASSERT(parts.size() == 2);
+    bool carried = true;
+    auto chains = chain_parts(piece, at(0), at(300), parts, &carried);
+    RTF_ASSERT(chains[0].start_ms == at(-600) && chains[0].index == 2);
+    RTF_ASSERT(chains[1].start_ms == at(115) && chains[1].index == 0);
+    RTF_ASSERT(!carried);
+
+    auto late = split_event(at(0), at(300), {{at(60), "person"}});
+    RTF_ASSERT(late.size() == 1 && late[0].start_ms == at(55));
+    auto late_chains = chain_parts(piece, at(0), at(300), late, &carried);
+    RTF_ASSERT(late_chains[0].start_ms == at(55) && late_chains[0].index == 0);
+}
+
+// The last event runs to the cut: the motion's next piece carries its chain on.
+void test_r_event_split::test_chains_with_the_last_event_at_a_cut()
+{
+    vector<r_split_detection> dets = {{at(1), "person"}, {at(200), "dog"}, {at(290), "dog"}, {at(260), "dog"}, {at(230), "dog"}};
+    auto parts = split_event(at(0), at(300), dets);
+    RTF_ASSERT(parts.size() == 2);
+    RTF_ASSERT(parts[1].end_ms == at(300));
+    bool carried = false;
+    auto chains = chain_parts({at(0), 0}, at(0), at(300), parts, &carried);
+    RTF_ASSERT(carried);
+    RTF_ASSERT(chains.back().start_ms == at(195) && chains.back().index == 0);
+    // No parts (nothing to write): nothing runs on.
+    RTF_ASSERT(chain_parts({at(0), 0}, at(0), at(300), {}, &carried).empty());
+    RTF_ASSERT(!carried);
+}
