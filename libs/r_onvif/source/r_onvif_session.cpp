@@ -723,6 +723,9 @@ vector<r_onvif::discovery_reply> r_onvif::discover(const string& uuid, const std
 // Send the Probe directly (unicast UDP) to each target on port 3702 and collect
 // any ProbeMatch responses. One socket: blast all probes, then read replies until
 // the receive window goes quiet. Same response format as the multicast path.
+static const size_t UNICAST_PROBE_BURST = 16;
+static const chrono::milliseconds UNICAST_PROBE_PAUSE(50);
+
 static vector<r_onvif::discovery_reply> _probe_unicast(const vector<string>& targets, const string& broadcast_message, const std::function<bool()>& should_continue)
 {
     vector<r_onvif::discovery_reply> discovered;
@@ -737,12 +740,18 @@ static vector<r_onvif::discovery_reply> _probe_unicast(const vector<string>& tar
         sock.set_send_timeout(PROBE_SEND_TIMEOUT);
         sock.bind(0);
 
+        // Paced: a subnet's worth of datagrams back to back (each unused
+        // address also an ARP broadcast) can crowd out cameras' video on Wi-Fi.
+        size_t sent = 0;
         for (const auto& tip : targets)
         {
             if (should_continue && !should_continue())
                 break;
             if (!r_onvif::is_ipv4_literal(tip))
                 continue;
+            if (sent > 0 && sent % UNICAST_PROBE_BURST == 0)
+                std::this_thread::sleep_for(UNICAST_PROBE_PAUSE);
+            ++sent;
             r_socket_address dst(WS_DISCOVERY_PORT, tip);
             sock.sendto((const uint8_t*)broadcast_message.c_str(), broadcast_message.length(), dst, true);
         }

@@ -58,6 +58,45 @@ using namespace std::chrono;
 using namespace std::placeholders;
 using json = nlohmann::json;
 
+// What a smaller-stream setup asked for from elsewhere does here (r_substream_setup.h): it asks the camera with its
+// saved credentials, as the camera's properties do, saves what it found, and starts the camera's recording again.
+static substream_setup_hooks _substream_setup_hooks(r_devices& devices, r_agent& agent, r_stream_keeper& stream_keeper)
+{
+    substream_setup_hooks hooks;
+    hooks.get_camera = [&devices](const string& camera_id) { return devices.get_camera_by_id(camera_id); };
+    hooks.find = [&devices, &agent](r_camera& camera) {
+        auto creds = devices.get_credentials(camera.id);
+        pair<uint16_t, uint16_t> size {0, 0};
+        if(!camera.video_codec.is_null() && !camera.video_codec_parameters.is_null())
+            size = r_disco::main_picture_size(camera.video_codec.value(), camera.video_codec_parameters.value());
+        agent.find_camera_substream(camera, creds.first, creds.second, size.first, size.second);
+    };
+    hooks.save_camera = [&devices](const r_camera& camera) { devices.save_camera(camera); };
+    hooks.changed = [&stream_keeper](const string& camera_id) { stream_keeper.bounce(camera_id); };
+    return hooks;
+}
+
+// A camera's smaller stream as a reply carries it: what /cameras says of it. sub_away: the stream isn't delivering
+// video just now (the stream keeper's status), so the recording is from the main stream meanwhile. motion: where the
+// keeper last found its motion; recording: the camera is being recorded, or is starting again after a change.
+static json _substream_state_json(const r_camera& c, bool sub_away, const motion_source_view& motion, bool recording)
+{
+    const bool analysis = !c.sub_analysis.is_null() && c.sub_analysis.value() != 0;
+    const auto found = motion_source_shown(analysis, recording, motion);
+    return json{
+        {"sub_mode", r_disco::substream_on(c) ? "on" : "off"},
+        {"sub_status", c.sub_status.is_null() ? "" : c.sub_status.value()},
+        {"sub_profile", c.sub_onvif_profile_token.is_null() ? "" : c.sub_onvif_profile_token.value()},
+        {"record_from", r_disco::record_from_sub(c) ? "sub" : "main"},
+        {"record_from_effective", recording_from_sub(c, sub_away) ? "sub" : "main"},
+        // Set to find motion in the smaller stream (r_camera::sub_analysis); where it is found now, and for a camera
+        // set to the smaller stream whose motion is found in main, a short code for why (motion_source_view).
+        {"sub_analysis", analysis},
+        {"analysis_effective", found.from_sub ? "sub" : "main"},
+        {"analysis_reason", found.reason}
+    };
+}
+
 // The camera with this id: 404 for one this recorder doesn't have, rather than an empty answer.
 static r_camera _camera_or_404(r_devices& devices, const string& camera_id)
 {
@@ -163,6 +202,7 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/doorbell_mail_login", &r_ws::_post_doorbell_mail_login);
     route(METHOD_POST, "/doorbell_press_test", &r_ws::_post_doorbell_press_test);
     route(METHOD_GET, "/analytics", &r_ws::_get_analytics);
+    route(METHOD_GET, "/thumbnails", &r_ws::_get_thumbnails);
 
     route(METHOD_GET, "/key_frame", &r_ws::_get_key_frame);
     route(METHOD_GET, "/recap", &r_ws::_get_recap);
@@ -194,6 +234,7 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/configure_camera", &r_ws::_post_configure_camera);
     route(METHOD_POST, "/remove_camera", &r_ws::_post_remove_camera);
     route(METHOD_POST, "/update_camera_properties", &r_ws::_post_update_camera_properties);
+    route(METHOD_POST, "/camera_substream", &r_ws::_post_camera_substream);
     route(METHOD_POST, "/forget_camera", &r_ws::_post_forget_camera);
     route(METHOD_POST, "/camera_move_confirm", &r_ws::_post_camera_move_confirm);
     route(METHOD_POST, "/camera_move_dismiss", &r_ws::_post_camera_move_dismiss);
@@ -255,6 +296,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     _devices(devices),
     _agent(agent),
     _stream_keeper(stream_keeper),
+    _substream_setups(_substream_setup_hooks(devices, agent, stream_keeper)),
     // Plain HTTP is always loopback only: this machine's web UI, vision, the
     // MCP bridge and plugins. HTTPS is loopback only too unless the user has
     // turned on remote access, in which case it listens on every interface so
@@ -360,6 +402,10 @@ void r_ws::stop()
             th.join();
         _measure_ths.clear();
     }
+    // A smaller-stream setup under way saves and restarts nothing from here on; the one that already began to is
+    // waited for while the stream keeper's thread, which serves its restart, is still running.
+    _substream_setups.stop();
+
     // A storage operation runs to its end (only a move's copy can stop early);
     // its suspend/resume are served by the stream keeper's thread, which is
     // still running here.
@@ -568,7 +614,7 @@ r_http::r_server_response r_ws::_get_jpg(r_utils::r_socket_base&, const r_http::
                 {
                     auto sub_kf = _stream_keeper.latest_substream_key_frame(args["camera_id"]);
                     auto maybe_camera = sub_kf.is_null() ? r_nullable<r_disco::r_camera>() : _devices.get_camera_by_id(args["camera_id"]);
-                    if(!maybe_camera.is_null() && _stream_keeper.substreams_enabled() && r_disco::substream_on(maybe_camera.value()))
+                    if(!maybe_camera.is_null() && r_disco::substream_on(maybe_camera.value()))
                     {
                         const auto& cam = maybe_camera.value();
                         auto main_size = (cam.video_codec.is_null() || cam.video_codec_parameters.is_null()) ?
@@ -822,7 +868,7 @@ r_http::r_server_response r_ws::_get_contents(r_utils::r_socket_base&, const r_h
 
 // Which build this is, and which recorder, for the web UI, the cloud plugin and support:
 //   {"version": "0.0.31-dirty", "build_number": 273, "build_time": "2026-10-15T20:01:02Z",
-//    "git_revision": "abc1234", "recorder_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+//    "git_revision": "abc1234", "build_type": "Release", "recorder_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
 //    "plugins": [{"name": "...", "version": "0.9.2"}]}
 // A plugin that doesn't report its version has "version": null. recorder_id
 // (r_utils/r_recorder_id.h) is null if it couldn't be kept. It identifies
@@ -843,6 +889,7 @@ r_http::r_server_response r_ws::_get_version(r_utils::r_socket_base&, const r_ht
             {"build_number", revere_build_number()},
             {"build_time", revere_build_time()},
             {"git_revision", revere_git_revision()},
+            {"build_type", revere_build_type()},
             {"recorder_id", _recorder_id.empty() ? json(nullptr) : json(_recorder_id)},
             {"plugins", plugins}
         };
@@ -876,8 +923,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
         json j;
         j["cameras"] = json::array();
 
-        for(auto c : cameras)
+        for(auto stored : cameras)
         {
+            // While its smaller stream is being set up from elsewhere, the camera reads as that: sub_status "pending".
+            auto c = _substream_setups.view(stored);
             bool do_motion_detection = (c.do_motion_detection.is_null())?false:c.do_motion_detection.value();
             auto src = _camera_source_info(_top_dir, c);
             const auto& res = src.resolution;
@@ -890,6 +939,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             std::string sub_id_mount;
             bool sub_away = false;
             int64_t sub_retry_in_ms = 0;
+            motion_source_view motion_view;
+            // Being recorded (a status that isn't a failure), or starting again after a change made from elsewhere.
+            bool recording_now = _substream_setups.restarting(c.id);
+            const bool sub_analysis_on = !c.sub_analysis.is_null() && c.sub_analysis.value() != 0;
             bool stream_failed = false;
             int64_t storage_write_lag_ms = 0;
             int64_t storage_timeline_lag_ms = 0;
@@ -903,6 +956,8 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                 receiving_video = sit->second.receiving_video;
                 sub_fresh = sit->second.sub_fresh;
                 sub_away = sit->second.sub_away;
+                motion_view = sit->second.motion_view;
+                recording_now = recording_now || !sit->second.failed;
                 sub_retry_in_ms = sit->second.sub_retry_in_ms;
                 mount = sit->second.mount;
                 sub_mount = sit->second.sub_mount;
@@ -937,7 +992,7 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"episodes", il.episodes},
                     {"lag_reconnects_1h", sit->second.lag_reconnects_1h},
                     {"falling_behind", sit->second.falling_behind},
-                    {"message", sit->second.falling_behind ? lag_flag_message(sit->second.camera, _stream_keeper.substreams_enabled()) : string()}
+                    {"message", sit->second.falling_behind ? lag_flag_message(sit->second.camera) : string()}
                 };
                 const auto& mt = sit->second.motion_tier;
                 motion_tier = {
@@ -1016,14 +1071,20 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"onvif_protocol", (c.onvif_protocol.is_null())?"":c.onvif_protocol.value()},
                     // The substream (r_camera::sub_*): sub_mode "on" or "off", sub_status "ok",
                     // "pending" or "none:<reason>"; "" / 0 when unknown.
-                    {"sub_mode", (_stream_keeper.substreams_enabled() && r_disco::substream_on(c))?"on":"off"},
+                    {"sub_mode", r_disco::substream_on(c)?"on":"off"},
                     {"sub_status", (c.sub_status.is_null())?"":c.sub_status.value()},
                     {"sub_profile", (c.sub_onvif_profile_token.is_null())?"":c.sub_onvif_profile_token.value()},
                     {"sub_codec", (c.sub_video_codec.is_null())?"":c.sub_video_codec.value()},
                     {"sub_width", (c.sub_width.is_null())?0:c.sub_width.value()},
                     {"sub_height", (c.sub_height.is_null())?0:c.sub_height.value()},
-                    // Motion is found in the smaller stream (r_camera::sub_analysis).
-                    {"sub_analysis", !c.sub_analysis.is_null() && c.sub_analysis.value() != 0},
+                    // Set to find motion in the smaller stream (r_camera::sub_analysis). That is the setting: where
+                    // motion is found now is analysis_effective, "main" or "sub", and analysis_reason says why it is
+                    // main for a camera set to the smaller stream ("" otherwise): "substream_off", "substream_down",
+                    // "motion_off", "camera_motion", "size_unknown", "shape", "key_frames" (motion_on_sub_blocker), or
+                    // "starting" while the smaller stream proves steady (seconds), or "not_recording".
+                    {"sub_analysis", sub_analysis_on},
+                    {"analysis_effective", motion_source_shown(sub_analysis_on, recording_now, motion_view).from_sub ? "sub" : "main"},
+                    {"analysis_reason", motion_source_shown(sub_analysis_on, recording_now, motion_view).reason},
                     // The substream ring got a frame within the last few seconds (r_substream_recorder::fresh):
                     // /video?stream=sub has live video.
                     {"sub_fresh", sub_fresh},
@@ -1046,13 +1107,13 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     // "camera" or "doorbell" (r_disco::camera_kind): what it was set to, or what its model says.
                     {"kind", r_disco::camera_kind(c)},
                     // Which stream it records from, as it was set: "main" or "sub". "sub" only takes effect while
-                    // record_from_available (the camera's smaller stream works and smaller streams are on here).
+                    // record_from_available (the camera's smaller stream works).
                     {"record_from", r_disco::record_from_sub(c) ? "sub" : "main"},
-                    {"record_from_available", substream_usable(c, _stream_keeper.substreams_enabled())},
+                    {"record_from_available", substream_usable(c)},
                     // "sub" while it records from the smaller stream, "main" otherwise: set to "sub" with the smaller
                     // stream away, it records from main (and says so below) and goes back when the stream does.
-                    {"record_from_effective", recording_from_sub(c, _stream_keeper.substreams_enabled(), sub_away) ? "sub" : "main"},
-                    {"record_from_note", !(r_disco::record_from_sub(c) && !recording_from_sub(c, _stream_keeper.substreams_enabled(), sub_away)) ? string() :
+                    {"record_from_effective", recording_from_sub(c, sub_away) ? "sub" : "main"},
+                    {"record_from_note", !(r_disco::record_from_sub(c) && !recording_from_sub(c, sub_away)) ? string() :
                         (sub_away ? string("Set to record from the smaller stream, which isn't delivering video: recording from the main stream, and trying the smaller one again in about ") +
                                         to_string((sub_retry_in_ms + 59999) / 60000) + " minutes." :
                                     string("Set to record from the smaller stream, which isn't available now: recording from the main stream."))},
@@ -1559,6 +1620,75 @@ r_http::r_server_response r_ws::_get_analytics(r_utils::r_socket_base&, const r_
 }
 
 
+// A camera's thumbnail strip for a span, all in one answer (r_storage/r_thumb_storage_file.h): for each picture its time
+// (8 bytes, ms since the epoch, big-endian), the length of what is known of it (2 bytes, big-endian) and that as JSON
+// ({"why":"coverage","w":320,"h":180,...}: thumbnail_about), the length of its image (4 bytes, big-endian) and its image
+// (a WebP; a JPEG from a file written before pictures were kept as WebP: its first bytes say which).
+// every_s thins it to at most one picture per that many seconds, for a wide span. An empty body when there are none.
+// X-Strip-From says where the camera's strip begins, so an empty answer for an older time is known to be "no strip
+// then". kind=events gives the camera's event pictures in the same form.
+r_http::r_server_response r_ws::_get_thumbnails(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    try
+    {
+        auto args = request.get_uri().get_get_args();
+
+        if(args.find("camera_id") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing camera_id."));
+
+        if(args.find("start_time") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing start_time."));
+        auto start_tp = request_time(args["start_time"], "start_time");
+
+        if(args.find("end_time") == args.end())
+            R_STHROW(r_http_400_exception, ("Missing end_time."));
+        auto end_tp = request_time(args["end_time"], "end_time");
+
+        int64_t every_s = 0;
+        if(args.find("every_s") != args.end())
+        {
+            const auto& text = args["every_s"];
+            if(text.empty() || text.size() > 6 || text.find_first_not_of("0123456789") != string::npos)
+                R_STHROW(r_http_400_exception, ("every_s must be a whole number of seconds."));
+            every_s = stoll(text);
+        }
+
+        // kind=events reads the camera's event pictures (the frames its motion and object detection decoded) in place
+        // of its strip. Each picture says why it was kept either way.
+        bool event_pictures = false;
+        if(args.find("kind") != args.end())
+        {
+            if(args["kind"] == "events")
+                event_pictures = true;
+            else if(args["kind"] != "coverage")
+                R_STHROW(r_http_400_exception, ("kind must be coverage or events."));
+        }
+
+        auto strip = query_get_thumbnails(_top_dir, _devices, args["camera_id"], start_tp, end_tp, every_s * 1000, event_pictures);
+        const auto& pictures = strip.pictures;
+        auto body = r_storage::pack_thumbnails(pictures);
+
+        r_server_response response;
+        response.set_content_type("application/octet-stream");
+        response.add_additional_header("X-Thumbnail-Count", std::to_string(pictures.size()));
+        // Where this camera's strip begins (ms since the epoch), 0 for a camera with none: before it, an empty answer
+        // means no strip was kept then, and the picture is asked of the recording (/jpg) instead.
+        response.add_additional_header("X-Strip-From", std::to_string(strip.strip_from_ms));
+        // 1 when the span holds more pictures than one answer does (these are its oldest), else 0.
+        response.add_additional_header("X-Thumbnail-More", strip.more ? "1" : "0");
+        // None in the span is an empty body, not an error.
+        response.set_body(std::move(body));
+        return response;
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+
+    R_STHROW(r_http_500_exception, ("Failed to read thumbnails."));
+}
+
 static json _press_test_json(const r_press_test& t)
 {
     json sources = json::array();
@@ -1856,12 +1986,7 @@ r_http::r_server_response r_ws::_get_video(r_utils::r_socket_base&, const r_http
         if(args.find("stream") != args.end())
         {
             if(args["stream"] == "sub")
-            {
-                // Smaller streams are off for this computer until they're turned on in Settings: nothing is recorded.
-                if(!_stream_keeper.substreams_enabled())
-                    throw r_utils::r_not_found_exception("Smaller streams are off.");
                 substream = true;
-            }
             else if(args["stream"] != "main")
                 R_STHROW(r_http_400_exception, ("Unknown stream: %s", args["stream"].c_str()));
         }
@@ -4179,6 +4304,26 @@ r_http::r_server_response r_ws::_post_configure_camera(r_utils::r_socket_base&, 
         j["camera_id"] = camera_id;
         j["status"] = "assigned";
 
+        // use_substream: also set up the camera's smaller stream (as POST /camera_substream with sub_mode "on" does),
+        // behind this reply. Off unless asked. "substream" says it was started ("pending"), or why it wasn't.
+        // The camera is added by now: anything but true leaves it be, and a setup that couldn't be started is said
+        // here, not as this request's failure.
+        if(req.contains("use_substream") && req["use_substream"].is_boolean() && req["use_substream"].get<bool>())
+        {
+            try
+            {
+                substream_change change;
+                change.sub_mode.set_value("on");
+                auto plan = _substream_setups.request(camera_id, change);
+                j["substream"] = !plan.ok ? plan.code : (plan.set_up ? "pending" : "ok");
+            }
+            catch(const std::exception& ex)
+            {
+                R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+                j["substream"] = "failed";
+            }
+        }
+
         r_server_response response;
         response.set_content_type("text/json");
         response.set_body(j.dump());
@@ -4268,10 +4413,10 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
             if(!req["record_from"].is_string())
                 R_STHROW(r_http_400_exception, ("record_from must be main or sub."));
             record_from.set_value(req["record_from"].get<string>());
-            // Also needs smaller streams to be on for this computer (query_update_camera_properties checks the camera).
+            // The substream has to be usable now (query_update_camera_properties checks the camera).
             auto maybe_camera = _devices.get_camera_by_id(camera_id);
             if(!maybe_camera.is_null() && record_from.value() == "sub" && !r_disco::record_from_sub(maybe_camera.value()) &&
-               !substream_usable(maybe_camera.value(), _stream_keeper.substreams_enabled()))
+               !substream_usable(maybe_camera.value()))
                 R_STHROW(r_http_400_exception, ("The camera's smaller stream isn't available, so it can't record from it."));
         }
 
@@ -4296,6 +4441,91 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
         R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
     }
     R_STHROW(r_http_500_exception, ("Failed to update camera properties."));
+}
+
+// A camera's smaller stream, from elsewhere than this computer's own window (the cloud plugin, for the app and the
+// portal): body {camera_id, sub_mode?: "on" | "off", record_from?: "main" | "sub", sub_analysis?: true | false}, at
+// least one of the three. sub_analysis (find motion in the smaller stream) is for a smaller stream that is on. Turning
+// it on, or choosing to record from it while it isn't working, sets it up (r_substream_setup.h) behind this reply:
+// the camera then reads sub_status "pending" here and in /cameras, and "ok" or "none: <reason>" once that is done.
+// Turning it off puts a camera that records from it back on its main stream. Nothing else about the camera changes.
+// The reply is {"ok": true, "state": {sub_mode, sub_status, sub_profile, record_from, record_from_effective,
+// sub_analysis, analysis_effective, analysis_reason}} or
+// {"ok": false, "code": "no_camera" | "busy" | "no_substream"}; a body that asks for nothing it can do is a 400.
+r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+
+    string camera_id;
+    substream_change change;
+    bool bad_analysis = false;
+    try
+    {
+        auto req = request_json(request.get_body_as_string());
+        if(req.contains("camera_id") && req["camera_id"].is_string())
+            camera_id = req["camera_id"].get<string>();
+        if(req.contains("sub_analysis"))
+        {
+            if(req["sub_analysis"].is_boolean())
+                change.sub_analysis.set_value(req["sub_analysis"].get<bool>());
+            else bad_analysis = true;
+        }
+        if(req.contains("sub_mode"))
+            change.sub_mode.set_value(req["sub_mode"].is_string() ? req["sub_mode"].get<string>() : string());
+        if(req.contains("record_from"))
+            change.record_from.set_value(req["record_from"].is_string() ? req["record_from"].get<string>() : string());
+    }
+    catch(const std::exception&)
+    {
+    }
+    if(camera_id.empty())
+        R_STHROW(r_http_400_exception, ("Missing camera_id."));
+    const char* const ASK = "Give sub_mode (on or off), record_from (main or sub), sub_analysis (true or false), or several; not off with sub or with sub_analysis true.";
+    if(bad_analysis)
+        R_STHROW(r_http_400_exception, ("%s", ASK));
+
+    json j;
+    try
+    {
+        auto plan = _substream_setups.request(camera_id, change);
+        if(!plan.ok && plan.code == "invalid")
+            R_STHROW(r_http_400_exception, ("%s", ASK));
+        j["ok"] = plan.ok;
+        if(!plan.ok)
+            j["code"] = plan.code;
+        else
+        {
+            auto camera = _devices.get_camera_by_id(camera_id);
+            if(!camera.is_null())
+            {
+                // As /cameras has it: a smaller stream that is away records from main meanwhile.
+                bool sub_away = false;
+                motion_source_view motion_view;
+                for(auto& status : _stream_keeper.fetch_stream_status())
+                {
+                    if(status.camera.id == camera_id)
+                    {
+                        sub_away = status.sub_away;
+                        motion_view = status.motion_view;
+                    }
+                }
+                // The change just made started its recording again, or left it as it was: either way it isn't
+                // "not_recording" on that account.
+                j["state"] = _substream_state_json(_substream_setups.view(camera.value()), sub_away, motion_view, true);
+            }
+        }
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+        j = json{{"ok", false}, {"code", "failed"}};
+    }
+
+    r_server_response response;
+    response.set_content_type("text/json");
+    response.set_body(j.dump());
+    return response;
 }
 
 r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
@@ -4560,12 +4790,17 @@ r_http::r_server_response r_ws::_get_storage_info(r_utils::r_socket_base&, const
         int64_t nb = camera.n_record_file_blocks.is_null() ? 0 : camera.n_record_file_blocks.value();
         int64_t bs = camera.record_file_block_size.is_null() ? 0 : camera.record_file_block_size.value();
 
+        // What the camera takes of the disk: its recording file and its picture files (its thumbnail strip and its event
+        // pictures), one size (as the dialogs show).
+        const string record_path = camera.record_file_path.is_null() ? string() : storage_path(_top_dir, camera.record_file_path.value());
+        const int64_t strip_bytes = record_path.empty() ? 0 : (int64_t)r_storage::camera_pictures_bytes_on_disk(record_path);
+
         json j;
         j["camera_id"] = camera.id;
-        j["record_file_path"] = camera.record_file_path.is_null() ? string() : storage_path(_top_dir, camera.record_file_path.value());
+        j["record_file_path"] = record_path;
         j["byte_rate"] = bps;
-        j["file_size"] = nb * bs;
-        j["file_size_text"] = human_readable_file_size((double)(nb * bs));
+        j["file_size"] = nb * bs + strip_bytes;
+        j["file_size_text"] = human_readable_file_size((double)(nb * bs + strip_bytes));
         // The days the file holds at the current bitrate (as the desktop shows).
         j["retention_days"] = (bps > 0 && nb > 0 && bs > 0) ? ((double)(nb * bs) / (double)bps / 86400.0) : 0.0;
 
@@ -4576,8 +4811,11 @@ r_http::r_server_response r_ws::_get_storage_info(r_utils::r_socket_base&, const
             if(bps > 0 && days > 0.0)
             {
                 auto sz = required_file_size_for_retention_hours((int64_t)(days * 24.0), bps);
-                j["new_file_size"] = sz.first * sz.second;
-                j["new_file_size_text"] = human_readable_file_size((double)(sz.first * sz.second));
+                // With the picture files that are made again for the same days.
+                const bool motion = !camera.do_motion_detection.is_null() && camera.do_motion_detection.value();
+                const int64_t new_size = sz.first * sz.second + (int64_t)r_storage::camera_pictures_bytes_for_days(days, motion);
+                j["new_file_size"] = new_size;
+                j["new_file_size_text"] = human_readable_file_size((double)new_size);
             }
         }
 
@@ -4605,7 +4843,8 @@ r_http::r_server_response r_ws::_get_storage_summary(r_utils::r_socket_base&, co
             int64_t nb = camera.n_record_file_blocks.is_null() ? 0 : camera.n_record_file_blocks.value();
             int64_t bs = camera.record_file_block_size.is_null() ? 0 : camera.record_file_block_size.value();
             auto path = storage_path(_top_dir, camera.record_file_path.value());
-            cams.push_back({std::filesystem::u8path(path).parent_path().u8string(), nb * bs, _camera_byte_rate(_stream_keeper, camera.id)});
+            cams.push_back({std::filesystem::u8path(path).parent_path().u8string(), nb * bs, _camera_byte_rate(_stream_keeper, camera.id),
+                            (int64_t)r_storage::camera_pictures_bytes_on_disk(path)});
         }
         auto summary = summarize_storage(cams);
 
@@ -4724,8 +4963,8 @@ r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket
         auto top_dir = _top_dir;
         auto& stream_keeper = _stream_keeper;
         auto& devices = _devices;
-        bool started = _start_storage_op("retention", camera, [top_dir, &stream_keeper, &devices, camera, sz](r_storage_op& op){
-            storage_change_retention(top_dir, stream_keeper, devices, camera, sz.first, sz.second, op);
+        bool started = _start_storage_op("retention", camera, [top_dir, &stream_keeper, &devices, camera, sz, days](r_storage_op& op){
+            storage_change_retention(top_dir, stream_keeper, devices, camera, sz.first, sz.second, days, op);
         });
         if(!started)
             return _json_error(response_bad_request, "Another storage operation is still running.");
@@ -4984,7 +5223,8 @@ r_http::r_server_response r_ws::_post_system_plugin_action(r_utils::r_socket_bas
 //  "download_url": the release page, for builds that can't install it themselves,
 //  "update_check": "not_checked"|"checking"|"available"|"unavailable", for a plugin
 //  that needs updating: "available" means the UI asks the user, and POST updates it,
-//  "update_version": the release the update comes from, "update_detail": why there's none}
+//  "update_version": the release the update comes from, "update_detail": why there's none,
+//  "auto_updating": revere may still update it by itself, or is doing so now: the UI doesn't ask yet}
 // The Plugins page, as both UIs read it. A plugin entry's own settings and status are not here: they stay in
 // /system_plugins and the plugin's own actions.
 static json _plugin_store_json(r_stream_keeper& keeper)
@@ -5168,6 +5408,7 @@ static json _cloud_install_json(const r_cloud_install_status& s)
         {"update_check", cloud_update_check_name(s.update_check)},
         {"update_version", s.update_version},
         {"update_detail", s.update_detail},
+        {"auto_updating", s.auto_updating},
         {"download_url", is_release_version(version) ? "https://github.com/dicroce/revere/releases/tag/v" + version
                                                      : string("https://github.com/dicroce/revere/releases/latest")}
     };

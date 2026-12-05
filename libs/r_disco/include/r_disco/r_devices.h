@@ -18,6 +18,7 @@
 #include <thread>
 #include <string>
 #include <map>
+#include <memory>
 
 namespace r_disco
 {
@@ -119,7 +120,8 @@ private:
     void _entry_point();
 
     void _create_db(const std::string& top_dir) const;
-    r_db::r_sqlite_conn _open_db(const std::string& top_dir, bool rw = true) const;
+    // The worker thread's connection to cameras.db, opened if conn_slot is empty.
+    const r_db::r_sqlite_conn& _held_db(std::unique_ptr<r_db::r_sqlite_conn>& conn_slot) const;
     void _upgrade_db(const r_db::r_sqlite_conn& conn) const;
     std::set<std::string> _camera_columns(const r_db::r_sqlite_conn& conn) const;
     void _log_failed_write(std::exception_ptr e);
@@ -168,7 +170,8 @@ private:
     bool _write_failures_logged {false};
     int _write_failures_unlogged {0};
     std::chrono::steady_clock::time_point _last_write_failure_log;
-    void _update_caches();
+    void _checkpoint(const r_db::r_sqlite_conn& conn, const char* mode) const;
+    void _update_caches(std::unique_ptr<r_db::r_sqlite_conn>& conn_slot);
 
     // In-memory per-camera alert messages — see set_camera_alert() above.
     mutable std::mutex _camera_alerts_mutex;

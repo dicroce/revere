@@ -7,6 +7,8 @@
 #include "r_utils/r_secure_store.h"
 #include "r_utils/r_credential_crypto.h"
 #include "r_utils/r_socket.h"
+#include "r_utils/r_logger.h"
+#include "r_utils/3rdparty/json/json.h"
 #include <thread>
 #include <algorithm>
 #include <iterator>
@@ -341,11 +343,11 @@ vector<r_camera> r_devices::get_assigned_cameras_removed(const vector<r_camera>&
     return removed_cameras;
 }
 
-void r_devices::_update_caches()
+void r_devices::_update_caches(unique_ptr<r_sqlite_conn>& conn_slot)
 {
     try
     {
-        auto conn = _open_db(_top_dir, false);
+        auto& conn = _held_db(conn_slot);
 
         auto all_result = _get_all_cameras(conn);
         auto assigned_result = _get_assigned_cameras(conn);
@@ -360,6 +362,7 @@ void r_devices::_update_caches()
     catch(const std::exception& e)
     {
         R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
+        conn_slot.reset();
     }
 }
 
@@ -391,8 +394,15 @@ void r_devices::_entry_point()
     };
     create_db();
 
+    // One connection, used by this thread only, held open until it ends. In WAL mode the last connection to close
+    // deletes the -wal and -shm files, so opening one per command wrote them anew (about 32 KB) every time.
+    // Held open, nothing checkpoints on close, so each write is followed by a checkpoint: cameras.db alone stays
+    // current for whoever copies or reads the file.
+    // Dropped after any failure, and opened again for the next use.
+    unique_ptr<r_sqlite_conn> held;
+
     // Initialize caches immediately on startup
-    _update_caches();
+    _update_caches(held);
 
     while(_running)
     {
@@ -403,76 +413,83 @@ void r_devices::_entry_point()
 
             try
             {
-                // XXX how about open for read only for the read only operations?
-
                 if(cmd.first.type == INSERT_OR_UPDATE_DEVICES)
                 {
-                    auto conn = _open_db(_top_dir);
-                    cmd.second.set_value(_insert_or_update_devices(conn, cmd.first.configs));
+                    auto& conn = _held_db(held);
+                    auto written = _insert_or_update_devices(conn, cmd.first.configs);
+                    _checkpoint(conn, "PASSIVE");
+                    cmd.second.set_value(written);
                 }
                 else if(cmd.first.type == GET_CAMERA_BY_ID)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     cmd.second.set_value(_get_camera_by_id(conn, cmd.first.id));
                 }
                 else if(cmd.first.type == GET_ALL_CAMERAS)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     cmd.second.set_value(_get_all_cameras(conn));
                 }
                 else if(cmd.first.type == GET_ASSIGNED_CAMERAS)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     cmd.second.set_value(_get_assigned_cameras(conn));
                 }
                 else if(cmd.first.type == SAVE_CAMERA)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     if(cmd.first.cameras.empty())
                         R_THROW(("No cameras passed to SAVE_CAMERA."));
-                    cmd.second.set_value(_save_camera(conn, cmd.first.cameras.front()));
+                    auto written = _save_camera(conn, cmd.first.cameras.front());
+                    _checkpoint(conn, "PASSIVE");
+                    cmd.second.set_value(written);
                 }
                 else if(cmd.first.type == REMOVE_CAMERA)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     if(cmd.first.cameras.empty())
                         R_THROW(("No cameras passed to REMOVE_CAMERA."));
-                    cmd.second.set_value(_remove_camera(conn, cmd.first.cameras.front()));
+                    auto written = _remove_camera(conn, cmd.first.cameras.front());
+                    _checkpoint(conn, "PASSIVE");
+                    cmd.second.set_value(written);
                 }
                 else if(cmd.first.type == GET_MODIFIED_CAMERAS)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     cmd.second.set_value(_get_modified_cameras(conn, cmd.first.cameras));
                 }
                 else if(cmd.first.type == GET_ASSIGNED_CAMERAS_ADDED)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     cmd.second.set_value(_get_assigned_cameras_added(conn, cmd.first.cameras));
                 }
                 else if(cmd.first.type == GET_ASSIGNED_CAMERAS_REMOVED)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     cmd.second.set_value(_get_assigned_cameras_removed(conn, cmd.first.cameras));
                 }
                 else if(cmd.first.type == GET_CREDENTIALS_BY_ID)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     cmd.second.set_value(_get_credentials(conn, cmd.first.id));
                 }
                 else if(cmd.first.type == GET_TALK_CAPABILITIES)
                 {
-                    auto conn = _open_db(_top_dir);
+                    auto& conn = _held_db(held);
                     cmd.second.set_value(_get_talk_capabilities(conn));
                 }
                 else if(cmd.first.type == SET_TALK_CAPABILITY)
                 {
-                    auto conn = _open_db(_top_dir);
-                    cmd.second.set_value(_set_talk_capability(conn, cmd.first.id, cmd.first.talk));
+                    auto& conn = _held_db(held);
+                    auto written = _set_talk_capability(conn, cmd.first.id, cmd.first.talk);
+                    _checkpoint(conn, "PASSIVE");
+                    cmd.second.set_value(written);
                 }
                 else R_THROW(("Unknown work q command."));
             }
             catch(...)
             {
+                held.reset();
                 // Nobody waits on these: without a log line a failed save is silent.
                 if(cmd.first.type == INSERT_OR_UPDATE_DEVICES)
                     _log_failed_write(current_exception());
@@ -492,7 +509,24 @@ void r_devices::_entry_point()
         // Update caches periodically (every 2 seconds when poll times out, or after processing commands)
         if(!db_created && chrono::steady_clock::now() >= next_create)
             create_db();
-        _update_caches();
+        _update_caches(held);
+    }
+
+    // Everything into cameras.db and the -wal emptied, even if some other connection is open and keeps the files.
+    if(held)
+        _checkpoint(*held, "TRUNCATE");
+}
+
+void r_devices::_checkpoint(const r_sqlite_conn& conn, const char* mode) const
+{
+    // The write is already committed, so a checkpoint that fails doesn't fail the command.
+    try
+    {
+        conn.exec(string("PRAGMA wal_checkpoint(") + mode + ");");
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
     }
 }
 
@@ -582,10 +616,11 @@ void r_devices::_create_db(const std::string& top_dir) const
     R_LOG_INFO("Cameras database: %s (schema version %d, was %d)", (db_dir + PATH_SLASH + "cameras.db").c_str(), _get_db_version(conn), found_version);
 }
 
-r_sqlite_conn r_devices::_open_db(const std::string& top_dir, bool rw) const
+const r_sqlite_conn& r_devices::_held_db(unique_ptr<r_sqlite_conn>& conn_slot) const
 {
-    auto db_dir = top_dir + PATH_SLASH + "db";
-    return r_sqlite_conn(db_dir + PATH_SLASH + "cameras.db", rw);
+    if(!conn_slot)
+        conn_slot = make_unique<r_sqlite_conn>(_top_dir + PATH_SLASH + "db" + PATH_SLASH + "cameras.db");
+    return *conn_slot;
 }
 
 // The columns each schema version added to the cameras table, in order. To
@@ -639,6 +674,30 @@ const camera_column CAMERA_COLUMNS[] = {
 };
 
 const int CAMERA_DB_VERSION = 14;
+
+// Smaller streams are each camera's own choice. Before that, a switch for the whole computer (saved in
+// config/substreams.json, off unless turned on) kept every camera's choice from taking effect while off. The step that
+// carries that over is marked done in the database by name, not by the version number: a database can already be at the
+// next version from another build.
+const char* const SUBSTREAM_PER_CAMERA_STEP = "substream_per_camera";
+
+bool _substream_switch_was_on(const string& top_dir)
+{
+    const auto path = top_dir + PATH_SLASH + "config" + PATH_SLASH + "substreams.json";
+    try
+    {
+        if(!r_fs::file_exists(path))
+            return false;
+        auto buf = r_fs::read_file(path);
+        auto j = nlohmann::json::parse(string((char*)buf.data(), buf.size()), nullptr, false);
+        return j.is_object() && j.contains("enabled") && j["enabled"].is_boolean() && j["enabled"].get<bool>();
+    }
+    catch(const exception& ex)
+    {
+        R_LOG_WARNING("Couldn't read %s, taking smaller streams as off: %s", path.c_str(), ex.what());
+        return false;
+    }
+}
 }
 
 void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
@@ -668,6 +727,18 @@ void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
         {
             if(existing.count(c.name) == 0)
                 conn.exec(string("ALTER TABLE cameras ADD COLUMN ") + c.name + " " + c.type + ";");
+        }
+        // Once, so that nothing changes on upgrade where the switch was off: no camera starts using a smaller
+        // stream it was not using. What was found about the stream is kept, for choosing it again.
+        conn.exec("CREATE TABLE IF NOT EXISTS applied_steps (name TEXT PRIMARY KEY NOT NULL);");
+        if(conn.exec(string("SELECT name FROM applied_steps WHERE name='") + SUBSTREAM_PER_CAMERA_STEP + "';").empty())
+        {
+            if(!_substream_switch_was_on(_top_dir))
+            {
+                conn.exec("UPDATE cameras SET sub_mode='off', sub_analysis=0 WHERE sub_mode='on';");
+                conn.exec("UPDATE cameras SET record_from='main' WHERE record_from='sub';");
+            }
+            conn.exec(string("INSERT INTO applied_steps (name) VALUES ('") + SUBSTREAM_PER_CAMERA_STEP + "');");
         }
         if(current_version < CAMERA_DB_VERSION)
             _set_db_version(conn, CAMERA_DB_VERSION);

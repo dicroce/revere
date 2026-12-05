@@ -26,6 +26,7 @@ public:
       TEST(test_r_plugin_store::test_auto_update);
       TEST(test_r_plugin_store::test_auto_update_waits);
       TEST(test_r_plugin_store::test_auto_update_backoff);
+      TEST(test_r_plugin_store::test_auto_updating);
       TEST(test_r_plugin_store::test_legacy_terms);
     RTF_FIXTURE_END();
 
@@ -56,5 +57,6 @@ public:
     void test_auto_update();
     void test_auto_update_waits();
     void test_auto_update_backoff();
+    void test_auto_updating();
     void test_legacy_terms();
 };

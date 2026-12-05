@@ -1,6 +1,7 @@
 #include "r_disco/r_substream.h"
 #include "r_pipeline/r_stream_info.h"
 #include "r_utils/r_logger.h"
+#include "r_utils/r_string_utils.h"
 #include <algorithm>
 #include <exception>
 
@@ -67,11 +68,23 @@ r_substream_choice r_disco::find_substream(
     return choice;
 }
 
+pair<uint16_t, uint16_t> r_disco::recorded_picture_size(const r_camera& camera)
+{
+    if(record_from_sub(camera) && !camera.sub_width.is_null() && !camera.sub_height.is_null() &&
+       camera.sub_width.value() > 0 && camera.sub_height.value() > 0)
+        return {(uint16_t)camera.sub_width.value(), (uint16_t)camera.sub_height.value()};
+    if(camera.video_codec.is_null() || camera.video_codec_parameters.is_null())
+        return {0, 0};
+    return main_picture_size(camera.video_codec.value(), camera.video_codec_parameters.value());
+}
+
 pair<uint16_t, uint16_t> r_disco::main_picture_size(const string& codec, const string& parameters)
 {
     try
     {
-        if(codec == "H264")
+        // A camera's codec is stored and passed around in small letters ("h264"); ONVIF writes it in capitals.
+        const auto name = r_utils::r_string_utils::to_lower(codec);
+        if(name == "h264")
         {
             auto sps = r_pipeline::get_h264_sps(parameters);
             if(!sps.is_null())
@@ -80,7 +93,7 @@ pair<uint16_t, uint16_t> r_disco::main_picture_size(const string& codec, const s
                 return {info.width, info.height};
             }
         }
-        else if(codec == "H265")
+        else if(name == "h265")
         {
             auto sps = r_pipeline::get_h265_sps(parameters);
             if(!sps.is_null())
@@ -152,6 +165,14 @@ void r_disco::substream_copy(const r_camera& from, r_camera& to)
     to.sub_analysis = from.sub_analysis;
 }
 
+bool r_disco::stored_size_is(int stored, int picture)
+{
+    if(stored == picture)
+        return true;
+    // The coded size: the picture's, padded up to whole coding blocks of 8 or 16 pixels.
+    return picture > 0 && stored > picture && stored - picture < 16 && stored % 8 == 0;
+}
+
 bool r_disco::substream_follow(r_camera& camera, const string& url, const string& codec, const string& parameters)
 {
     if(!substream_on(camera))
@@ -161,15 +182,22 @@ bool r_disco::substream_follow(r_camera& camera, const string& url, const string
     auto size = main_picture_size(codec, parameters);
     const bool size_known = size.first > 0 && size.second > 0;
     const bool same =
-        !camera.sub_video_codec.is_null() && camera.sub_video_codec.value() == codec &&
-        (!size_known || (!camera.sub_width.is_null() && camera.sub_width.value() == size.first &&
-                         !camera.sub_height.is_null() && camera.sub_height.value() == size.second));
+        !camera.sub_video_codec.is_null() &&
+        r_utils::r_string_utils::to_lower(camera.sub_video_codec.value()) == r_utils::r_string_utils::to_lower(codec) &&
+        (!size_known || (!camera.sub_width.is_null() && stored_size_is(camera.sub_width.value(), size.first) &&
+                         !camera.sub_height.is_null() && stored_size_is(camera.sub_height.value(), size.second)));
     if(!same)
     {
         substream_clear(camera, "camera changed the stream");
         return false;
     }
 
+    // A size stored as the coded one is put right.
+    if(size_known)
+    {
+        camera.sub_width.set_value(size.first);
+        camera.sub_height.set_value(size.second);
+    }
     camera.sub_rtsp_url.set_value(url);
     // Parameters without the SPS don't replace ones that have it.
     if(size_known || camera.sub_video_codec_parameters.is_null())

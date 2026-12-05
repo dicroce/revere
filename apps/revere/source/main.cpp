@@ -1,4 +1,5 @@
 
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_utils/r_file.h"
 #include <atomic>
 #include <cstdlib>
@@ -45,6 +46,7 @@
 #include "r_utils/r_socket.h"
 #include "r_utils/r_process.h"
 #include "r_utils/r_restart.h"
+#include "r_utils/r_malloc_tuning.h"
 #include "r_utils/r_args.h"
 #include "r_utils/r_startup.h"
 #include "r_utils/r_time_utils.h"
@@ -693,6 +695,22 @@ void _delete_camera_files(const r_disco::r_camera& camera)
                 R_LOG_ERROR("Failed to delete substream file %s: %s", ring_path.c_str(), e.what());
             }
         }
+
+        // Its thumbnail strip and its event pictures, with their catalogs and journals (r_storage/r_thumb_storage_file.h).
+        for(const auto& thumb_file : r_storage::camera_picture_files(storage_path))
+        {
+            if(!r_fs::file_exists(thumb_file))
+                continue;
+            try
+            {
+                r_fs::remove_file(thumb_file);
+                R_LOG_INFO("Deleted camera thumbnail file: %s", thumb_file.c_str());
+            }
+            catch(const std::exception& e)
+            {
+                R_LOG_ERROR("Failed to delete thumbnail file %s: %s", thumb_file.c_str(), e.what());
+            }
+        }
     }
 
     // Delete motion detection files (.mdb and .mdnts)
@@ -810,6 +828,7 @@ struct storage_op_state : r_vss::r_storage_op
     bool delete_confirmed{false};
 
     // Change-retention op: target ring geometry derived from byte_rate + days.
+    bool motion_detection{false};
     double retention_days{0.0};
     int64_t byte_rate{0};
     int64_t new_num_blocks{0};
@@ -889,9 +908,9 @@ static void _do_locate_storage(r_vss::r_stream_keeper& stream_keeper, r_disco::r
     r_vss::storage_locate(_storage_top_dir(), stream_keeper, devices, camera, nts_path, op);
 }
 
-static void _do_change_retention(r_vss::r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, int64_t new_num_blocks, int64_t new_block_size, storage_op_state& op)
+static void _do_change_retention(r_vss::r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, int64_t new_num_blocks, int64_t new_block_size, double retention_days, storage_op_state& op)
 {
-    r_vss::storage_change_retention(_storage_top_dir(), stream_keeper, devices, camera, new_num_blocks, new_block_size, op);
+    r_vss::storage_change_retention(_storage_top_dir(), stream_keeper, devices, camera, new_num_blocks, new_block_size, retention_days, op);
 }
 
 void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup_wizard, r_disco::r_devices& devices, revere_ui_state& ui_state, r_vss::r_stream_keeper& streamKeeper)
@@ -914,7 +933,9 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     uint64_t fs_free = 0;
     r_fs::get_fs_usage(video_path, fs_size, fs_free);
 
-    if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()))
+    // The recording file and the camera's picture files, made together below: what the dialog said it needs.
+    const uint64_t strip_bytes = r_storage::camera_pictures_bytes_for_days(as.continuous_retention_days, as.do_motion_detection);
+    if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()) + strip_bytes)
     {
         as.error_message = "Not enough free space on storage device.";
         camera_setup_wizard.next("error_modal");
@@ -937,6 +958,7 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     camera_setup_wizard.cancel();
 
     r_storage::r_storage_file::allocate(storage_path, as.storage_file_block_size.value(), as.num_storage_file_blocks.value());
+    r_vss::allocate_camera_pictures(storage_path, as.continuous_retention_days, as.do_motion_detection);
 
     // Store full path in file_name so it gets saved to database
     as.file_name = storage_path;
@@ -2004,6 +2026,7 @@ void configure_camera_setup_wizard(
                 "Change retention",
                 s_storage_op.camera_name,
                 s_storage_op.byte_rate,
+                s_storage_op.motion_detection,
                 s_storage_op.retention_days,
                 s_storage_op.delete_confirmed,
                 s_storage_op.new_num_blocks,
@@ -2028,8 +2051,9 @@ void configure_camera_setup_wizard(
                     auto camera = maybe_camera.value();
                     int64_t nb = s_storage_op.new_num_blocks;
                     int64_t bs = s_storage_op.new_block_size;
-                    std::thread([&stream_keeper, &devices, camera, nb, bs](){
-                        _do_change_retention(stream_keeper, devices, camera, nb, bs, s_storage_op);
+                    double days = s_storage_op.retention_days;
+                    std::thread([&stream_keeper, &devices, camera, nb, bs, days](){
+                        _do_change_retention(stream_keeper, devices, camera, nb, bs, days, s_storage_op);
                     }).detach();
                 },
                 [&](){
@@ -2572,6 +2596,7 @@ static std::string _help_text()
         "\n"
         "General:\n"
         "  --help, -h               Show this message and exit.\n"
+        "  --version                Show the version and build type, then exit.\n"
         "  --start_minimized        Start minimized to the system tray.\n"
         "  --quit                   Signal a running instance to quit, then exit.\n"
         "\n"
@@ -2730,6 +2755,9 @@ int main(int argc, char** argv)
 #endif
     auto args = r_args::parse_arguments(argc, &argv[0]);
 
+    // Before anything allocates large buffers; logged once the logger is up.
+    const auto malloc_note = r_utils::r_malloc_tuning::apply();
+
     // Started by r_restart::restart() (uninstalling a plugin): the copy that
     // started this one must be gone first, with its lock, ports and plugins.
     r_utils::r_restart::wait_for_predecessor();
@@ -2737,6 +2765,12 @@ int main(int argc, char** argv)
     if(r_args::check_argument(args, "--help") || r_args::check_argument(args, "-h"))
     {
         _emit_console_text(_help_text());
+        return 0;
+    }
+
+    if(r_args::check_argument(args, "--version"))
+    {
+        _emit_console_text(r_vss::revere_build_summary() + "\n");
         return 0;
     }
 
@@ -2849,6 +2883,8 @@ int main(int argc, char** argv)
     revere::sub_dir("config");  // Ensure config dir exists for plugins
 
     r_logger::install_logger(r_fs::platform_path(log_path), "revere_log_");
+    if(!malloc_note.empty())
+        R_LOG_INFO("%s", malloc_note.c_str());
 
     // "Start at login" written by an older revere may launch a path that's
     // gone (an AppImage's temporary mount); bring it up to date.
@@ -2868,6 +2904,8 @@ int main(int argc, char** argv)
 
     // UI state needs to be created before we can register the log callback
     // We'll register it after creating ui_state
+
+    R_LOG_INFO("%s", r_vss::revere_build_summary().c_str());
 
     // Debug: Log all parsed arguments
     R_LOG_INFO("argc = %d", argc);
@@ -3412,7 +3450,7 @@ int main(int argc, char** argv)
         as.wizard_step = 1;
         as.wizard_total_steps = 9;
         as.sub_can_ask = false;
-        as.use_substream = true;
+        as.use_substream = false;
         as.sub_found = r_disco::r_camera();
         as.sub_line.clear();
 
@@ -3548,14 +3586,11 @@ int main(int argc, char** argv)
 
         string record_path;
         bool can_sync_time = false;
-        // The camera's smaller stream works as saved (and smaller streams are on here): "Record from" can be set to it.
-        bool record_from_available = false;
         {
             auto camera_opt = devices.get_camera_by_id(camera_id.value());
             if(!camera_opt.is_null())
             {
                 const auto& c = camera_opt.value();
-                record_from_available = r_vss::substream_usable(c, streamKeeper.substreams_enabled());
                 if(!c.record_file_path.is_null())
                     record_path = _get_storage_path(c.record_file_path.value());
                 can_sync_time = !c.ipv4.is_null() && !c.xaddrs.is_null();
@@ -3611,6 +3646,7 @@ int main(int argc, char** argv)
                     s_storage_op.camera_id = c.id;
                     s_storage_op.camera_name = c.friendly_name.is_null() ? c.camera_name.value() : c.friendly_name.value();
                     s_storage_op.byte_rate = bps;
+                    s_storage_op.motion_detection = !c.do_motion_detection.is_null() && c.do_motion_detection.value();
                     s_storage_op.retention_days = (cap_days > 0.0) ? cap_days : 1.0;
                     s_storage_op.new_num_blocks = nb;
                     s_storage_op.new_block_size = bs;
@@ -3633,6 +3669,14 @@ int main(int argc, char** argv)
             auto cid = ui_state.selected_camera_id();
             if(cid.is_null())
                 return;
+            {
+                std::lock_guard<std::mutex> g(streams.m);
+                // A set up while another check runs is ignored below: nothing to remember.
+                if(!(streams.working && op == "set_up"))
+                    revere::streams_note_click(streams, op);
+            }
+            if(op == "undo")
+                return;
             if(op == "analysis")
             {
                 std::lock_guard<std::mutex> g(streams.m);
@@ -3653,16 +3697,17 @@ int main(int argc, char** argv)
             auto maybe_camera = devices.get_camera_by_id(cid.value());
             if(maybe_camera.is_null())
                 return;
-            uint64_t gen = 0;
+            uint64_t gen = 0, attempt = 0;
             {
                 std::lock_guard<std::mutex> g(streams.m);
                 if(streams.working)
                     return;
                 streams.working = true;
                 gen = streams.generation;
+                attempt = ++streams.attempt;
             }
             // Asking the camera and probing its streams takes seconds; off the UI thread.
-            std::thread([&agent, &devices, &streams, camera = maybe_camera.value(), token, gen]() mutable {
+            std::thread([&agent, &devices, &streams, camera = maybe_camera.value(), token, gen, attempt]() mutable {
                 try
                 {
                     auto creds = devices.get_credentials(camera.id);
@@ -3677,7 +3722,7 @@ int main(int argc, char** argv)
                     r_disco::substream_clear(camera, "couldn't ask the camera");
                 }
                 std::lock_guard<std::mutex> g(streams.m);
-                if(streams.generation != gen)
+                if(streams.generation != gen || streams.attempt != attempt)
                     return;
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = true;
@@ -3757,7 +3802,6 @@ int main(int argc, char** argv)
             ui_state.rtsp_transport,
             ui_state.rtsp_transport_status,
             ui_state.record_from,
-            record_from_available,
             record_path,
             streams,
             can_sync_time,
@@ -3869,7 +3913,6 @@ int main(int argc, char** argv)
                 std::lock_guard<std::mutex> g(streams.m);
                 gen = ++streams.generation;
                 streams.onvif = !camera.xaddrs.is_null() && !camera.ipv4.is_null();
-                streams.gateway_on = streamKeeper.substreams_enabled();
                 ask = streams.onvif;
                 streams.recording.clear();
                 if(!camera.video_codec.is_null() && !camera.video_codec_parameters.is_null())
@@ -3878,10 +3921,12 @@ int main(int argc, char** argv)
                     streams.recording = _stream_title(camera.video_codec.value(), size.first, size.second);
                 }
                 streams.candidates.clear();
+                streams.list_failed = false;
                 streams.sub = r_disco::r_camera();
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = false;
                 streams.working = false;
+                streams.set_up_for_record = false;
                 streams.loading = ask;
             }
             if(ask)
@@ -3889,6 +3934,7 @@ int main(int argc, char** argv)
                 std::thread([&agent, &devices, &streams, camera, gen](){
                     std::vector<revere::streams_state::candidate> list;
                     std::string main_title;
+                    bool failed = false;
                     try
                     {
                         auto creds = devices.get_credentials(camera.id);
@@ -3901,11 +3947,13 @@ int main(int argc, char** argv)
                     catch(const std::exception& e)
                     {
                         R_LOG_INFO("substream: couldn't list the camera's streams: %s", e.what());
+                        failed = true;
                     }
                     std::lock_guard<std::mutex> g(streams.m);
                     if(streams.generation != gen)
                         return;
                     streams.candidates = list;
+                    streams.list_failed = failed;
                     if(streams.recording.empty())
                         streams.recording = main_title;
                     streams.loading = false;
@@ -4394,12 +4442,6 @@ int main(int argc, char** argv)
             [&](){
                 camera_setup_wizard.next("about_revere");
             },
-            [&]() -> bool {
-                return streamKeeper.substreams_enabled();
-            },
-            [&](bool enabled){
-                streamKeeper.set_substreams_enabled(enabled);
-            },
             [&](){
                 // The window was opened: the only thing that asks for the plugin list.
                 streamKeeper.plugin_store().open();
@@ -4549,13 +4591,14 @@ int main(int argc, char** argv)
 
         // Revere Cloud was built for an older Revere and its update was found: ask
         // the user once a run, when no other dialog is up. A minimized window asks
-        // when it's shown.
+        // when it's shown. Not while revere may still update it by itself
+        // (auto_updating): then there is nothing to ask, and it ends up installed.
         if(!cloud_update_asked && !camera_setup_wizard.active() &&
            chrono::steady_clock::now() - cloud_update_checked_at >= chrono::seconds(1))
         {
             cloud_update_checked_at = chrono::steady_clock::now();
             auto cloud = streamKeeper.get_cloud_install_status();
-            if(cloud.state == r_vss::r_cloud_state::needs_update && cloud.can_install &&
+            if(cloud.state == r_vss::r_cloud_state::needs_update && cloud.can_install && !cloud.auto_updating &&
                cloud.update_check == r_vss::r_cloud_update_check::available)
             {
                 cloud_update_asked = true;

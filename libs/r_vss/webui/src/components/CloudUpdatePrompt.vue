@@ -99,12 +99,13 @@ async function poll() {
     return
   }
   if (c.state !== 'needs_update') return   // nothing to update (installed, not installed, ...)
-  if (c.update_check === 'available' && c.can_install && !dismissed(c)) {
+  // Revere may still update it by itself (auto_updating): nothing to ask yet, and usually nothing at all.
+  if (c.update_check === 'available' && c.can_install && !c.auto_updating && !dismissed(c)) {
     open.value = true
     return
   }
-  // The check revere starts at launch may still be running.
-  if (c.update_check === 'not_checked' || c.update_check === 'checking') pollId = setTimeout(poll, 5000)
+  // The check revere starts at launch, or its own update, may still be running.
+  if (c.auto_updating || c.update_check === 'not_checked' || c.update_check === 'checking') pollId = setTimeout(poll, 5000)
 }
 
 async function update(acceptTerms) {

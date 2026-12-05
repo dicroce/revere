@@ -7,6 +7,8 @@ add_executable(
     source/test_r_substream.cpp
     include/test_r_discovery_health.h
     source/test_r_discovery_health.cpp
+    include/test_r_sweep_backoff.h
+    source/test_r_sweep_backoff.cpp
 )
 
 target_include_directories(

@@ -648,6 +648,12 @@ int64_t r_recording_context::_watch_lag(int64_t pts)
     return lag.lag_ms;
 }
 
+void r_recording_context::accept_ingest_lag()
+{
+    std::lock_guard<std::mutex> g(_lag_lok);
+    _lag.reanchor();
+}
+
 r_lag_snapshot r_recording_context::ingest_lag() const
 {
     auto now_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -1027,7 +1033,8 @@ void r_recording_context::on_camera_transition(const r_cameras::r_camera_transit
         return;
     auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
     // Tier 1's windows are MOG2's (the stream keeper tells the plugins of those); on tiers 2 and 3 they're the camera's.
-    const bool camera_owns_motion = _sk->motion_tier(_camera.id) != motion_tier_1;
+    const int tier = _sk->motion_tier(_camera.id);
+    const bool camera_owns_motion = tier != motion_tier_1;
     std::lock_guard<std::mutex> g(_camera_motion_lock);
     if(t.active)
     {
@@ -1037,7 +1044,9 @@ void r_recording_context::on_camera_transition(const r_cameras::r_camera_transit
             if(camera_owns_motion)
             {
                 _camera_motion_notified = true;
-                _sk->notify_motion(_camera.id, true, now);
+                // On tier 2 nothing looks at the video: the window's first and last pictures are made on purpose.
+                _camera_motion_pictures = tier == motion_tier_2;
+                _sk->notify_motion(_camera.id, true, now, _camera_motion_pictures);
             }
         }
         _camera_motion_sources.insert(t.source);
@@ -1049,7 +1058,7 @@ void r_recording_context::on_camera_transition(const r_cameras::r_camera_transit
     if(_camera_motion_notified)
     {
         _camera_motion_notified = false;
-        _sk->notify_motion(_camera.id, false, now);
+        _sk->notify_motion(_camera.id, false, now, _camera_motion_pictures);
     }
     // Written only on tiers 2 and 3 (the ring is open); on tier 1 MOG2 writes it.
     if(_camera_motion_ring)
@@ -1109,7 +1118,7 @@ void r_recording_context::_close_camera_motion_ring()
     if(_camera_motion_notified)
     {
         _camera_motion_notified = false;
-        _sk->notify_motion(_camera.id, false, duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+        _sk->notify_motion(_camera.id, false, duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count(), _camera_motion_pictures);
     }
     if(!_camera_motion_ring)
         return;

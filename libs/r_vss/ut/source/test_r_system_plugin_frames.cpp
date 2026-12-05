@@ -1,5 +1,6 @@
 #include "test_r_system_plugin_frames.h"
 #include "r_vss/r_system_plugin_host.h"
+#include "plugin_host_dirs.h"
 #include "r_vss/r_plugin_states.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_vss/r_system_plugin.h"
@@ -70,7 +71,7 @@ void test_r_system_plugin_frames::teardown()
 void test_r_system_plugin_frames::test_a_plugin_gets_the_host_functions()
 {
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     auto l = _lines(_top + "/frames.txt");
     RTF_ASSERT_EQUAL(l.size(), (size_t)1);
@@ -95,7 +96,7 @@ static void _add_plugin(const string& top, const char* path)
 void test_r_system_plugin_frames::test_a_plugin_publishes_its_state()
 {
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     const string guid = "com.revere.test.frames";
 
@@ -134,7 +135,7 @@ void test_r_system_plugin_frames::test_only_the_cloud_plugin_reads_the_states()
 {
     _add_plugin(_top, TEST_FRAMES_CLOUD_PLUGIN);
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1}"));
     const string expected = "{\"plugins\":{\"com.revere.test.frames\":{\"v\":1}},\"version\":1}";
@@ -161,7 +162,7 @@ void test_r_system_plugin_frames::test_a_plugin_action_is_queued_for_the_ui_thre
     _add_plugin(_top, TEST_NO_ACTION_PLUGIN);
     _add_plugin(_top, TEST_FRAMES_CLOUD_PLUGIN);
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
 
     const string act = "{\"action\":\"set_mode\",\"camera\":\"c1\"}";
@@ -210,7 +211,7 @@ void test_r_system_plugin_frames::test_an_action_through_plugin_action_says_it_c
 {
     _add_plugin(_top, TEST_ACTION_PLUGIN);
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     // None, a lie ("local"), a null, an object, a number: all become "remote".
     for(const string from : {string(""), string(",\"from\":\"local\""), string(",\"from\":null"), string(",\"from\":{\"x\":1}"), string(",\"from\":7")})
@@ -231,7 +232,7 @@ void test_r_system_plugin_frames::test_an_action_through_plugin_action_says_it_c
 void test_r_system_plugin_frames::test_set_plugin_state_does_not_ask_the_plugin_whether_it_is_enabled()
 {
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "enabledcalls:reset"));
     RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1}"));
@@ -255,7 +256,7 @@ void test_r_system_plugin_frames::test_set_plugin_state_does_not_ask_the_plugin_
 void test_r_system_plugin_frames::test_a_disabled_or_stopped_plugin_has_no_state()
 {
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "state:{\"v\":1}"));
     RTF_ASSERT_EQUAL(host.plugin_states_version(), (int64_t)1);
@@ -297,7 +298,7 @@ void test_r_system_plugin_frames::test_a_plugin_reads_a_cameras_frames()
     });
 
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam1:-:" + to_string(R_FRAME_VIDEO | R_FRAME_AUDIO)));
     RTF_ASSERT_EQUAL(feeds.feeds(), (size_t)1);
@@ -328,7 +329,7 @@ void test_r_system_plugin_frames::test_an_older_r_frame_is_not_overrun()
     // A plugin whose r_frame ends before the stream field gets the rest, and the host
     // writes nothing past its struct_size; a full one gets stream and nothing past it.
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam1:sub:" + to_string(R_FRAME_VIDEO)));
     _video(feeds, "cam1", 30, true, 5);
@@ -347,7 +348,7 @@ void test_r_system_plugin_frames::test_an_older_r_frame_is_not_overrun()
 void test_r_system_plugin_frames::test_unknown_cameras_streams_and_media()
 {
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam2:-:" + to_string(R_FRAME_VIDEO)));                   // not recording here
     RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam1:secondary:" + to_string(R_FRAME_VIDEO)));           // no such stream
@@ -364,7 +365,7 @@ void test_r_system_plugin_frames::test_stopping_closes_what_a_plugin_left()
     // at once), and freed when the host goes.
     r_frame_feeds feeds;
     {
-        r_system_plugin_host host(_top);
+        r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
         host.set_frame_source(&feeds, _recording("cam1"));
         RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam1:-:" + to_string(R_FRAME_VIDEO)));
         _video(feeds, "cam1", 10, true, 1);
@@ -380,7 +381,7 @@ void test_r_system_plugin_frames::test_stopping_closes_what_a_plugin_left()
 void test_r_system_plugin_frames::test_without_a_frame_source_no_functions()
 {
     // A host nobody gave a frame source (an older caller): the plugin gets no table.
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam1:-:1"));
     auto l = _lines(_top + "/frames.txt");
     RTF_ASSERT_EQUAL(l.size(), (size_t)1);
@@ -391,7 +392,7 @@ void test_r_system_plugin_frames::test_a_small_bound_still_fits_a_key_frame()
 {
     // A plugin asking for a 1000-byte queue gets 1 MB: a 200 KB key frame still comes.
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam1:-:" + to_string(R_FRAME_VIDEO) + ":1000"));
     _video(feeds, "cam1", 200000, true, 7);
@@ -403,7 +404,7 @@ void test_r_system_plugin_frames::test_a_small_bound_still_fits_a_key_frame()
 void test_r_system_plugin_frames::test_at_most_16_feeds_a_plugin()
 {
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "subs:cam1:20"));
     RTF_ASSERT(_lines(_top + "/frames.txt").back() == "subs got=16");
@@ -415,7 +416,7 @@ void test_r_system_plugin_frames::test_unsubscribe_wakes_a_waiting_reader()
     // A plugin thread waiting in next_frame while another unsubscribes: it returns -1 at
     // once, and the feed is freed only after it has.
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam1:-:" + to_string(R_FRAME_VIDEO)));
     RTF_ASSERT(host.run_plugin_action(_name(), "wake"));
@@ -427,7 +428,7 @@ void test_r_system_plugin_frames::test_an_old_handle_reads_as_closed()
 {
     // next_frame on a handle already unsubscribed says closed, not whatever is in freed memory.
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "sub:cam1:-:" + to_string(R_FRAME_VIDEO)));
     _video(feeds, "cam1", 10, true, 1);
@@ -441,7 +442,7 @@ void test_r_system_plugin_frames::test_concurrent_subscribes_keep_the_cap()
     for(int round = 0; round < 20; ++round)
     {
         r_frame_feeds feeds;
-        r_system_plugin_host host(_top);
+        r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
         host.set_frame_source(&feeds, _recording("cam1"));
         RTF_ASSERT(host.run_plugin_action(_name(), "race:cam1:8:4"));
         RTF_ASSERT(_lines(_top + "/frames.txt").back() == "race got=16");
@@ -454,7 +455,7 @@ void test_r_system_plugin_frames::test_unsubscribe_races_a_reading_thread()
     // A plugin thread reading frames as fast as they come while another unsubscribes it,
     // 200 times: every reader ends with -1, and (under ASan) nothing it reads was freed.
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     atomic<bool> stop {false};
     thread poster([&]() {
@@ -479,7 +480,7 @@ void test_r_system_plugin_frames::test_a_plugin_starts_at_the_newest_key_frame()
     // Version 2: subscribe_frames_from with R_SUBSCRIBE_FROM_NEWEST_KEY, given the GOP at
     // the next frame; a flag the host doesn't know is refused.
     r_frame_feeds feeds;
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.set_frame_source(&feeds, _recording("cam1"));
     RTF_ASSERT(host.run_plugin_action(_name(), "subfrom:cam1:-:" + to_string(R_FRAME_VIDEO) + ":0:" + to_string(1u << 7)));
     RTF_ASSERT(host.run_plugin_action(_name(), "subfrom:cam1:-:" + to_string(R_FRAME_VIDEO) + ":0:" + to_string(R_SUBSCRIBE_FROM_NEWEST_KEY)));
@@ -502,7 +503,7 @@ void test_r_system_plugin_frames::test_a_plugin_talks_through_the_host()
     // Without a talk manager the host still gives the functions: nothing can talk.
     {
         r_frame_feeds feeds;
-        r_system_plugin_host host(_top);
+        r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
         host.set_frame_source(&feeds, _recording("cam1"));
         RTF_ASSERT(host.run_plugin_action(_name(), "talkcap:door"));
         RTF_ASSERT(host.run_plugin_action(_name(), "talkopen:door"));
@@ -528,7 +529,7 @@ void test_r_system_plugin_frames::test_a_plugin_talks_through_the_host()
     talk.probe_now();
     {
         r_frame_feeds feeds;
-        r_system_plugin_host host(_top);
+        r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
         host.set_talk_manager(&talk);
         host.set_frame_source(&feeds, _recording("cam1"));
         RTF_ASSERT(host.run_plugin_action(_name(), "talkcap:garage"));

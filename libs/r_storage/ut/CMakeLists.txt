@@ -5,6 +5,8 @@ add_executable(
     r_storage_ut
     include/test_r_storage.h
     source/test_r_storage.cpp
+    include/test_r_thumb_storage.h
+    source/test_r_thumb_storage.cpp
 )
 
 target_include_directories(

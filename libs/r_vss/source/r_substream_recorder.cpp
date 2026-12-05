@@ -58,21 +58,21 @@ string r_vss::view_mount_path(const string& label, const string& main_mount, con
     return friendly_mount_path(label);
 }
 
-bool r_vss::substream_usable(const r_camera& camera, bool computer_on)
+bool r_vss::substream_usable(const r_camera& camera)
 {
-    return computer_on && r_disco::substream_on(camera) && !camera.sub_status.is_null() && camera.sub_status.value() == "ok";
+    return r_disco::substream_on(camera) && !camera.sub_status.is_null() && camera.sub_status.value() == "ok";
 }
 
-bool r_vss::recording_from_sub(const r_camera& camera, bool computer_on, bool away)
+bool r_vss::recording_from_sub(const r_camera& camera, bool away)
 {
-    return !away && r_disco::record_from_sub(camera) && substream_usable(camera, computer_on) &&
+    return !away && r_disco::record_from_sub(camera) && substream_usable(camera) &&
            !camera.sub_rtsp_url.is_null() && !camera.sub_rtsp_url.value().empty();
 }
 
-r_camera r_vss::recording_camera(const r_camera& camera, bool computer_on, bool away)
+r_camera r_vss::recording_camera(const r_camera& camera, bool away)
 {
     auto c = camera;
-    if(!recording_from_sub(camera, computer_on, away))
+    if(!recording_from_sub(camera, away))
         return c;
     c.rtsp_url = camera.sub_rtsp_url;
     c.video_codec = camera.sub_video_codec;
@@ -87,18 +87,18 @@ r_camera r_vss::recording_camera(const r_camera& camera, bool computer_on, bool 
     return c;
 }
 
-bool r_vss::substream_in_use(const r_camera& camera, bool computer_on)
+bool r_vss::substream_in_use(const r_camera& camera)
 {
-    return substream_usable(camera, computer_on) && !recording_from_sub(camera, computer_on);
+    return substream_usable(camera) && !recording_from_sub(camera);
 }
 
-vector<string> r_vss::cameras_on_the_wrong_stream(const map<string, bool>& running, const vector<r_camera>& cameras, bool computer_on, const set<string>& away)
+vector<string> r_vss::cameras_on_the_wrong_stream(const map<string, bool>& running, const vector<r_camera>& cameras, const set<string>& away)
 {
     vector<string> wrong;
     for(const auto& c : cameras)
     {
         auto it = running.find(c.id);
-        if(it != running.end() && it->second != recording_from_sub(c, computer_on, away.count(c.id) > 0))
+        if(it != running.end() && it->second != recording_from_sub(c, away.count(c.id) > 0))
             wrong.push_back(c.id);
     }
     return wrong;
@@ -179,19 +179,19 @@ void r_sub_record_governor::forget(const string& camera_id)
     _cameras.erase(camera_id);
 }
 
-string r_vss::lag_flag_message(const r_camera& camera, bool computer_on)
+string r_vss::lag_flag_message(const r_camera& camera)
 {
     // Already recording from the smaller stream: it is the stream that can't be carried, and only a better link helps.
-    if(recording_from_sub(camera, computer_on))
+    if(recording_from_sub(camera))
         return "network can't keep up with this stream: use a wired link";
-    if(substream_usable(camera, computer_on))
+    if(substream_usable(camera))
         return "network can't keep up with this stream: record from the substream in the camera's properties, or use a wired link";
     return LAG_FLAG_MESSAGE;
 }
 
-bool r_vss::substream_wanted(const r_camera& camera, bool computer_on)
+bool r_vss::substream_wanted(const r_camera& camera)
 {
-    return substream_in_use(camera, computer_on) && !camera.sub_rtsp_url.is_null() && !camera.sub_rtsp_url.value().empty() && !camera.record_file_path.is_null();
+    return substream_in_use(camera) && !camera.sub_rtsp_url.is_null() && !camera.sub_rtsp_url.value().empty() && !camera.record_file_path.is_null();
 }
 
 string r_vss::substream_mount_path(const r_camera& camera)
@@ -200,21 +200,62 @@ string r_vss::substream_mount_path(const r_camera& camera)
     return friendly_mount_path(camera.friendly_name.is_null() ? camera.id : camera.friendly_name.value()) + "/sub";
 }
 
-bool r_vss::motion_on_sub_possible(const motion_source_inputs& in)
+string r_vss::motion_on_sub_blocker(const motion_source_inputs& in)
 {
-    if(!in.sub_analysis || !in.sub_in_use || !in.sub_fresh || !in.do_motion || !in.tier_1)
-        return false;
+    if(!in.sub_analysis)
+        return "off";
+    if(!in.sub_in_use)
+        return "substream_off";
+    if(!in.sub_fresh)
+        return "substream_down";
+    if(!in.do_motion)
+        return "motion_off";
+    if(!in.tier_1)
+        return "camera_motion";
     // The boxes motion finds are in the picture's letterbox: main's shape, or they mean something else on main.
     if(in.sub_w <= 0 || in.sub_h <= 0 || in.main_w <= 0 || in.main_h <= 0)
-        return false;
+        return "size_unknown";
     const double sub_aspect = (double)in.sub_w / in.sub_h;
     const double main_aspect = (double)in.main_w / in.main_h;
     if(fabs(sub_aspect - main_aspect) / main_aspect > 0.04)
-        return false;
+        return "shape";
     // Key frames at least as often as main's, or detection would slow down; both known.
     if(in.sub_key_interval_ms < 0 || in.main_key_interval_ms < 0)
-        return false;
-    return in.sub_key_interval_ms <= in.main_key_interval_ms + MOTION_KEY_INTERVAL_SLACK_MS;
+        return "key_frames";
+    return in.sub_key_interval_ms <= in.main_key_interval_ms + MOTION_KEY_INTERVAL_SLACK_MS ? "" : "key_frames";
+}
+
+bool r_vss::motion_on_sub_possible(const motion_source_inputs& in)
+{
+    return motion_on_sub_blocker(in).empty();
+}
+
+motion_source_view r_vss::motion_source_view_of(const motion_source_inputs& in, motion_source applied)
+{
+    motion_source_view view;
+    view.from_sub = applied == motion_source::sub;
+    if(view.from_sub || !in.sub_analysis)
+        return view;
+    view.reason = motion_on_sub_blocker(in);
+    if(view.reason.empty())
+        view.reason = "starting";
+    return view;
+}
+
+motion_source_view r_vss::motion_source_shown(bool sub_analysis, bool recording, const motion_source_view& last)
+{
+    motion_source_view shown;
+    if(!sub_analysis)
+        return shown;
+    if(!recording)
+    {
+        shown.reason = "not_recording";
+        return shown;
+    }
+    shown.from_sub = last.from_sub;
+    if(!shown.from_sub)
+        shown.reason = last.reason.empty() ? "starting" : last.reason;
+    return shown;
 }
 
 motion_source r_motion_source_governor::pass(const string& camera_id, const motion_source_inputs& in, int64_t now_ms)

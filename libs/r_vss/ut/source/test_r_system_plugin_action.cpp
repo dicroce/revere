@@ -1,5 +1,6 @@
 #include "test_r_system_plugin_action.h"
 #include "r_vss/r_system_plugin_host.h"
+#include "plugin_host_dirs.h"
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -37,7 +38,7 @@ void test_r_system_plugin_action::teardown()
 
 void test_r_system_plugin_action::test_runs_the_plugins_action()
 {
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     auto name = fs::path(TEST_ACTION_PLUGIN).stem().string();
     RTF_ASSERT(host.run_plugin_action(name, "reset:cam1"));
     RTF_ASSERT(host.run_plugin_action(name, "other"));
@@ -46,7 +47,7 @@ void test_r_system_plugin_action::test_runs_the_plugins_action()
 
 void test_r_system_plugin_action::test_no_export_or_no_plugin()
 {
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     RTF_ASSERT(!host.run_plugin_action(fs::path(TEST_NO_ACTION_PLUGIN).stem().string(), "reset:cam1"));
     RTF_ASSERT(!host.run_plugin_action("not_loaded", "reset:cam1"));
     RTF_ASSERT(!fs::exists(_top + "/actions.txt"));
@@ -54,7 +55,7 @@ void test_r_system_plugin_action::test_no_export_or_no_plugin()
 
 void test_r_system_plugin_action::test_queued_action_waits_for_the_ui_thread()
 {
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     auto name = fs::path(TEST_ACTION_PLUGIN).stem().string();
 
     // Asked for from another thread (the web's): queued, and the plugin hears nothing yet.
@@ -76,7 +77,7 @@ void test_r_system_plugin_action::test_queued_action_waits_for_the_ui_thread()
 
 void test_r_system_plugin_action::test_nothing_queued_without_an_action_export()
 {
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     RTF_ASSERT(!host.queue_plugin_action(fs::path(TEST_NO_ACTION_PLUGIN).stem().string(), "reset:cam1"));
     RTF_ASSERT(!host.queue_plugin_action("not_loaded", "reset:cam1"));
     RTF_ASSERT(host.run_queued_plugin_actions() == 0);

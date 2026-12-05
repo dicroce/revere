@@ -31,8 +31,11 @@ public:
       TEST(test_r_disco::test_db_upgrade_repairs_a_missing_column);
       TEST(test_r_disco::test_db_upgrade_keeps_a_newer_version);
       TEST(test_r_disco::test_db_upgrade_twice);
+      TEST(test_r_disco::test_db_upgrade_keeps_substreams_unused_where_the_switch_was_off);
+      TEST(test_r_disco::test_db_upgrade_keeps_substreams_where_the_switch_was_on);
       TEST(test_r_disco::test_db_upgrade_from_version_7);
       TEST(test_r_disco::test_startup_logs_the_database);
+      TEST(test_r_disco::test_database_is_held_open);
       TEST(test_r_disco::test_failed_writes_are_logged);
       TEST(test_r_disco::test_quote_in_a_discovered_name);
       TEST(test_r_disco::test_sql_in_a_discovered_name);
@@ -80,8 +83,11 @@ public:
     void test_db_upgrade_repairs_a_missing_column();
     void test_db_upgrade_keeps_a_newer_version();
     void test_db_upgrade_twice();
+    void test_db_upgrade_keeps_substreams_unused_where_the_switch_was_off();
+    void test_db_upgrade_keeps_substreams_where_the_switch_was_on();
     void test_db_upgrade_from_version_7();
     void test_startup_logs_the_database();
+    void test_database_is_held_open();
     void test_failed_writes_are_logged();
     void test_quote_in_a_discovered_name();
     void test_sql_in_a_discovered_name();

@@ -48,9 +48,30 @@ void test_camera_properties_state::test_what_record_from_says()
     RTF_ASSERT(record_from_description("main").find("main stream") != string::npos);
     RTF_ASSERT(record_from_description("sub").find("never opens its main stream") != string::npos);
     // Nothing to add when it is as set; a line when it is not.
-    RTF_ASSERT(record_from_status("main", true).empty() && record_from_status("sub", true).empty());
-    RTF_ASSERT(record_from_status("sub", false).find("records from the main stream") != string::npos);
-    RTF_ASSERT(record_from_status("main", false).find("has to be set up and working first") != string::npos);
+    using s = record_sub_state;
+    RTF_ASSERT(record_from_status("main", s::ready).empty() && record_from_status("sub", s::ready).empty());
+    RTF_ASSERT(record_from_status("sub", s::failed).find("records from the main stream") != string::npos);
+    RTF_ASSERT(record_from_status("main", s::no_stream).find("no smaller stream") != string::npos);
+    RTF_ASSERT(record_from_status("main", s::failed, "no video").find("no video") != string::npos);
+    for(auto state : {s::ready, s::set_up, s::checking, s::looking, s::no_stream, s::failed, s::by_address})
+        RTF_ASSERT(record_from_status("main", state).find("Settings") == string::npos);
+
+    r_disco::r_camera none;
+    RTF_ASSERT(record_sub_state_of(true, false, false, true, false, none) == s::set_up);
+    RTF_ASSERT(record_sub_state_of(true, false, false, false, true, none) == s::set_up);     // the list failed: try anyway
+    RTF_ASSERT(record_sub_state_of(true, false, false, false, false, none) == s::no_stream);
+    RTF_ASSERT(record_sub_state_of(true, true, false, false, false, none) == s::looking);
+    RTF_ASSERT(record_sub_state_of(true, false, true, true, false, none) == s::checking);
+    RTF_ASSERT(record_sub_state_of(false, false, false, false, false, none) == s::by_address);
+    r_disco::r_camera set;
+    set.sub_mode.set_value("on");
+    set.sub_status.set_value("ok");
+    RTF_ASSERT(record_sub_state_of(true, true, false, false, false, set) == s::ready);
+    set.sub_mode.set_value("off");                                                          // turned off: set up again
+    RTF_ASSERT(record_sub_state_of(true, false, false, true, false, set) == s::set_up);
+    set.sub_status.set_value("none: no video");
+    RTF_ASSERT(record_sub_state_of(true, false, false, true, false, set) == s::failed);
+    RTF_ASSERT(record_sub_choosable(s::set_up) && !record_sub_choosable(s::no_stream) && !record_sub_choosable(s::failed));
 }
 
 void test_camera_properties_state::test_hours_count_only_with_pruning()

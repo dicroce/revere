@@ -258,7 +258,7 @@ Pass these to the build script (which forwards them to CMake) as `-D<name>=<valu
 
 | Option | Default | Purpose |
 |--------|---------|---------|
-| `CMAKE_BUILD_TYPE` | `Release` | `Release` or `Debug`. |
+| `CMAKE_BUILD_TYPE` | `Release` | `Release` or `Debug`. Used by single-config generators (Make, Ninja), also when you run `cmake` yourself. Visual Studio and Xcode ignore it: choose with `cmake --build . --config Release`. |
 | `EXTERNAL_PLUGIN_REPOS` | (none) | Semicolon-separated paths to plugin repos. |
 | `REVERE_PORTABLE_BUILD` | `OFF` | Drop `-march=native` so the binary runs on other CPUs (for redistributables / AppImage). |
 | `PACKAGED_BUILD` | `OFF` | Use FHS install paths (`bin`/`lib`) instead of the single `/usr/local/revere` directory; used by the snap/flatpak builds. |

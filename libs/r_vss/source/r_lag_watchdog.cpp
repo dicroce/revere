@@ -79,6 +79,14 @@ r_lag_watchdog::r_lag_event r_lag_watchdog::frame(int64_t camera_ms, int64_t arr
     else
         _reconnect_since = -1;
 
+    if(_lag_ms >= RECONNECT_LAG_MS)
+    {
+        if(_stuck_since < 0)
+            _stuck_since = arrival_ms;
+    }
+    else if(_lag_ms < RECONNECT_LAG_MS - DRAIN_MARGIN_MS)
+        _stuck_since = -1;
+
     return event;
 }
 
@@ -86,6 +94,7 @@ void r_lag_watchdog::_reset_episode()
 {
     _over_since = -1;
     _reconnect_since = -1;
+    _stuck_since = -1;
     _lagging = false;
 }
 
@@ -100,7 +109,14 @@ bool r_lag_watchdog::wants_reconnect() const
     if(_reconnect_since >= 0 && _last_arrival_ms - _reconnect_since >= RECONNECT_SUSTAIN_MS &&
        _lag_ms >= _reconnect_peak - DRAIN_MARGIN_MS)
         return true;
-    return _over_since >= 0 && _last_arrival_ms - _over_since >= STUCK_MS;
+    return _stuck_since >= 0 && _last_arrival_ms - _stuck_since >= STUCK_MS && rate() <= DRAINING_RATE;
+}
+
+void r_lag_watchdog::reanchor()
+{
+    _baseline += (double)_lag_ms;
+    _lag_ms = 0;
+    _reset_episode();
 }
 
 double r_lag_watchdog::rate() const
@@ -124,6 +140,29 @@ r_lag_snapshot r_lag_watchdog::snapshot(int64_t now_ms) const
     s.wants_reconnect = wants_reconnect();
     s.episodes = _episodes;
     return s;
+}
+
+r_lag_action r_lag_reconnects::decide(const string& camera_id, const r_lag_snapshot& lag, int64_t now_ms)
+{
+    if(!lag.wants_reconnect)
+        return lag_wait;
+
+    bool repeat = false;
+    {
+        lock_guard<mutex> g(_mtx);
+        auto it = _cameras.find(camera_id);
+        repeat = it != _cameras.end() && !it->second.times.empty() && now_ms - it->second.times.back() <= REPEAT_MS;
+    }
+
+    if(repeat)
+    {
+        if(lag.behind_for_ms < SETTLE_MS || lag.rate > r_lag_watchdog::DRAINING_RATE)
+            return lag_wait;
+        if(lag.rate >= STEADY_RATE)
+            return lag_accept;
+    }
+
+    return try_reconnect(camera_id, now_ms) ? lag_reconnect : lag_wait;
 }
 
 bool r_lag_reconnects::try_reconnect(const string& camera_id, int64_t now_ms)

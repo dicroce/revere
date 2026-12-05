@@ -19,6 +19,7 @@
 #include "r_av/r_video_decoder.h"
 #include "r_av/r_video_encoder.h"
 #include "r_av/r_muxer.h"
+#include "r_storage/r_thumb_storage_file.h"
 #include <algorithm>
 #include <functional>
 #include <regex>
@@ -86,6 +87,52 @@ static void _fit_inside(uint16_t src_w, uint16_t src_h, uint16_t& w, uint16_t& h
 // scaled to fit inside while preserving aspect ratio, and w/h are overwritten
 // with the actual output dimensions (so callers can size their encoder to match).
 // When false, the frame is scaled to exactly w x h (legacy stretch behavior).
+// The one picture in `frame`, from a decoder that is ready for it: scaled to w x h (a bounding box with
+// preserve_aspect, which rewrites them with the size given). Null when it gives none.
+static shared_ptr<vector<uint8_t>> _decode_one(
+    r_video_decoder& decoder,
+    const vector<uint8_t>& frame,
+    AVPixelFormat output_format,
+    uint16_t& w,
+    uint16_t& h,
+    bool preserve_aspect,
+    uint16_t* source_w = nullptr,
+    uint16_t* source_h = nullptr)
+{
+    decoder.attach_buffer(frame.data(), frame.size());
+
+    int attempts = 0;
+    auto ds = decoder.decode();
+    while(ds != R_CODEC_STATE_HAS_OUTPUT && ds != R_CODEC_STATE_AGAIN_HAS_OUTPUT && attempts < 10)
+    {
+        ds = decoder.decode();
+        ++attempts;
+    }
+
+    // If decoder accepted data but hasn't produced output yet, flush to force output
+    if(ds == R_CODEC_STATE_HUNGRY)
+    {
+        while(ds != R_CODEC_STATE_HAS_OUTPUT && ds != R_CODEC_STATE_AGAIN_HAS_OUTPUT && attempts < 20)
+        {
+            ds = decoder.flush();
+            ++attempts;
+        }
+    }
+
+    if(ds == R_CODEC_STATE_HAS_OUTPUT || ds == R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+    {
+        if(source_w)
+            *source_w = decoder.input_width();
+        if(source_h)
+            *source_h = decoder.input_height();
+        if(preserve_aspect)
+            _fit_inside(decoder.input_width(), decoder.input_height(), w, h);
+        return decoder.get(output_format, w, h, 1);
+    }
+
+    return nullptr;
+}
+
 static shared_ptr<vector<uint8_t>> _decode_single_frame(
     const string& video_codec_name,
     const string& video_codec_parameters,
@@ -127,38 +174,7 @@ static shared_ptr<vector<uint8_t>> _decode_single_frame(
     if(!_has_inline_sps(frame))
         decoder.set_extradata(r_pipeline::get_video_codec_extradata(video_codec_name, video_codec_parameters));
 
-    decoder.attach_buffer(frame.data(), frame.size());
-
-    int attempts = 0;
-    auto ds = decoder.decode();
-    while(ds != R_CODEC_STATE_HAS_OUTPUT && ds != R_CODEC_STATE_AGAIN_HAS_OUTPUT && attempts < 10)
-    {
-        ds = decoder.decode();
-        ++attempts;
-    }
-
-    // If decoder accepted data but hasn't produced output yet, flush to force output
-    if(ds == R_CODEC_STATE_HUNGRY)
-    {
-        while(ds != R_CODEC_STATE_HAS_OUTPUT && ds != R_CODEC_STATE_AGAIN_HAS_OUTPUT && attempts < 20)
-        {
-            ds = decoder.flush();
-            ++attempts;
-        }
-    }
-
-    if(ds == R_CODEC_STATE_HAS_OUTPUT || ds == R_CODEC_STATE_AGAIN_HAS_OUTPUT)
-    {
-        if(source_w)
-            *source_w = decoder.input_width();
-        if(source_h)
-            *source_h = decoder.input_height();
-        if(preserve_aspect)
-            _fit_inside(decoder.input_width(), decoder.input_height(), w, h);
-        return decoder.get(output_format, w, h, 1);
-    }
-
-    return nullptr;
+    return _decode_one(decoder, frame, output_format, w, h, preserve_aspect, source_w, source_h);
 }
 
 namespace
@@ -262,6 +278,82 @@ vector<uint8_t> r_vss::encode_key_frame_jpg(const string& codec_name, const stri
     R_THROW(("Unable to JPG fail."));
 }
 
+vector<uint8_t> r_vss::yuv420_to_webp(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h, int quality, int effort)
+{
+    if(yuv == nullptr || w == 0 || h == 0 || (w & 1) || (h & 1) || bytes < (size_t)w * h * 3 / 2)
+        return {};
+    // Opened here and not through r_video_encoder: the WebP encoder has no rate control (a bit rate means nothing to
+    // it), and takes its quality and its effort as it is opened.
+    const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_WEBP);
+    if(codec == nullptr)
+        return {};
+    AVCodecContext* context = avcodec_alloc_context3(codec);
+    AVFrame* frame = av_frame_alloc();
+    AVPacket* packet = av_packet_alloc();
+    vector<uint8_t> webp;
+    if(context != nullptr && frame != nullptr && packet != nullptr)
+    {
+        context->width = w;
+        context->height = h;
+        context->pix_fmt = AV_PIX_FMT_YUV420P;
+        context->time_base.num = 1;
+        context->time_base.den = 1;
+        if(quality >= 0)
+        {
+            context->flags |= AV_CODEC_FLAG_QSCALE;
+            context->global_quality = (quality > 100 ? 100 : quality) * FF_QP2LAMBDA;
+        }
+        if(effort >= 0)
+            context->compression_level = effort > 6 ? 6 : effort;
+        if(avcodec_open2(context, codec, nullptr) == 0)
+        {
+            // The caller's planes, not copied here: the encoder takes its own copy of a frame it doesn't own.
+            uint8_t* planes = const_cast<uint8_t*>(yuv);
+            frame->format = AV_PIX_FMT_YUV420P;
+            frame->width = w;
+            frame->height = h;
+            frame->pts = 0;
+            frame->data[0] = planes;
+            frame->linesize[0] = w;
+            frame->data[1] = planes + (size_t)w * h;
+            frame->linesize[1] = w / 2;
+            frame->data[2] = frame->data[1] + (size_t)(w / 2) * (h / 2);
+            frame->linesize[2] = w / 2;
+            if(avcodec_send_frame(context, frame) == 0)
+            {
+                int rc = avcodec_receive_packet(context, packet);
+                if(rc == AVERROR(EAGAIN))
+                {
+                    avcodec_send_frame(context, nullptr);
+                    rc = avcodec_receive_packet(context, packet);
+                }
+                if(rc == 0 && packet->data != nullptr && packet->size > 0)
+                    webp.assign(packet->data, packet->data + packet->size);
+            }
+        }
+    }
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    avcodec_free_context(&context);
+    return webp;
+}
+
+vector<uint8_t> r_vss::encode_key_frame_webp(const string& codec_name, const string& codec_parameters, const vector<uint8_t>& data, uint16_t w, uint16_t h, int quality, int effort)
+{
+    // Treat w/h as a bounding box; _decode_single_frame rewrites them with the
+    // aspect-preserved output dimensions, which the encoder must then match.
+    uint16_t ow = w, oh = h;
+    auto decoded = _decode_single_frame(codec_name, codec_parameters, data, AV_PIX_FMT_YUV420P, ow, oh, true);
+    if(decoded)
+    {
+        auto webp = yuv420_to_webp(decoded->data(), decoded->size(), ow, oh, quality, effort);
+        if(!webp.empty())
+            return webp;
+    }
+
+    R_THROW(("Unable to webp fail."));
+}
+
 vector<uint8_t> r_vss::jpg_from_live_key_frame(const string& camera_id, const r_live_key_frame& key_frame, uint16_t w, uint16_t h)
 {
     return _snapshots().get(_snapshot_key("jpg-live", camera_id, key_frame.ts, w, h), [&]() {
@@ -269,9 +361,117 @@ vector<uint8_t> r_vss::jpg_from_live_key_frame(const string& camera_id, const r_
     });
 }
 
+bool r_vss::kept_picture_fits(uint16_t picture_w, uint16_t picture_h, uint16_t source_w, uint16_t source_h, uint16_t w, uint16_t h)
+{
+    if(picture_w == 0 || picture_h == 0 || w == 0 || h == 0)
+        return false;
+    // As big as what it was made from: a decode gives no more.
+    if(source_w > 0 && source_h > 0 && picture_w + 1 >= source_w && picture_h + 1 >= source_h)
+        return true;
+    // The box's scale of the picture: more than one, and the decode would give a bigger picture than the one kept.
+    const double scale = min((double)w / (double)picture_w, (double)h / (double)picture_h);
+    return scale <= 1.0 + 1e-6;
+}
+
+vector<uint8_t> r_vss::kept_picture_as(const vector<uint8_t>& image, uint16_t w, uint16_t h, bool webp)
+{
+    const auto format = picture_format(image.data(), image.size());
+    uint16_t pw = 0, ph = 0;
+    if(!picture_size(image.data(), image.size(), pw, ph))
+        return {};
+    uint16_t ow = w, oh = h;
+    _fit_inside(pw, ph, ow, oh);
+    if(ow == pw && oh == ph && format == (webp ? picture_webp : picture_jpeg))
+        return image;
+    try
+    {
+        // Decoded in software like a key frame (see _decode_single_frame), and from there on the same picture path.
+        r_video_decoder decoder(format == picture_webp ? AV_CODEC_ID_WEBP : AV_CODEC_ID_MJPEG, r_av::r_hw_accel::none, false);
+        auto decoded = _decode_one(decoder, image, webp ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_YUVJ420P, ow, oh, false);
+        if(!decoded)
+            return {};
+        if(webp)
+            return yuv420_to_webp(decoded->data(), decoded->size(), ow, oh);
+        r_video_encoder encoder(AV_CODEC_ID_MJPEG, 0 /* MJPEG is constant-quality; bitrate unused */, ow, oh, {1,1}, AV_PIX_FMT_YUVJ420P, 0, 1, 0, 0);
+        encoder.attach_buffer(decoded->data(), decoded->size(), 0);
+        if(encoder.encode() != R_CODEC_STATE_HAS_OUTPUT)
+            return {};
+        auto pi = encoder.get();
+        return vector<uint8_t>(pi.data, pi.data + pi.size);
+    }
+    catch(const exception&)
+    {
+        return {};
+    }
+}
+
+namespace
+{
+
+// A picture of the camera at ts from its event pictures (r_storage/r_thumb_storage_file.h), in the (w,h) box: one taken
+// within KEPT_PICTURE_NEAR_MS of it, when the box asks for no more than it has. Empty for none: the caller decodes.
+// A time that is a strip picture's own is a key frame's own time, and that frame is its answer: a picture kept of
+// another frame near it is not, so one who shows a strip picture and asks for its time gets the frame it shows.
+vector<uint8_t> _kept_picture(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point ts,
+                              uint16_t w, uint16_t h, bool webp, int64_t* frame_ts, int64_t& near_ms)
+{
+    near_ms = 0;
+    try
+    {
+        const string recording = _recording_path(top_dir, devices, camera_id);
+        const string path = event_pictures_file_path(recording);
+        if(!r_fs::file_exists(path))
+            return {};
+        const int64_t ts_ms = r_time_utils::tp_to_epoch_millis(ts);
+        r_thumbnail picture;
+        if(!nearest_thumbnail(path, ts_ms, KEPT_PICTURE_NEAR_MS, picture))
+            return {};
+        r_thumbnail own;
+        if(picture.ts_ms != ts_ms && nearest_thumbnail(thumb_file_path(recording), ts_ms, 0, own))
+            return {};
+        near_ms = picture.ts_ms;
+        uint16_t pw = 0, ph = 0;
+        if(!picture_size(picture.image.data(), picture.image.size(), pw, ph) ||
+           !kept_picture_fits(pw, ph, picture.source_width, picture.source_height, w, h))
+            return {};
+        auto out = _snapshots().get(_snapshot_key(webp ? "webp-kept" : "jpg-kept", camera_id, picture.ts_ms, w, h), [&]() {
+            auto made = kept_picture_as(picture.image, w, h, webp);
+            if(made.empty())
+                R_THROW(("The kept picture couldn't be made over."));
+            return made;
+        });
+        if(frame_ts)
+            *frame_ts = picture.ts_ms;
+        return out;
+    }
+    catch(const exception&)
+    {
+        // No recording, no file, or a picture that wouldn't be made over: the key frame is decoded, as before.
+        return {};
+    }
+}
+
+}
+
+namespace
+{
+// The time whose key frame answers a picture asked for at ts and decoded: the time of the event picture kept near it
+// (near_ms, 0 for none) when there is one that couldn't answer the box, so that a time is answered with the same
+// frame at every size. One who shows the small picture and then asks for the large one sees nothing move.
+system_clock::time_point _frame_time(system_clock::time_point ts, int64_t near_ms)
+{
+    return near_ms > 0 ? r_time_utils::epoch_millis_to_tp(near_ms) : ts;
+}
+}
+
 vector<uint8_t> r_vss::query_get_jpg(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t w, uint16_t h, int64_t* frame_ts)
 {
-    auto kf = _find_key_frame(top_dir, devices, camera_id, ts);
+    int64_t near_ms = 0;
+    auto kept = _kept_picture(top_dir, devices, camera_id, ts, w, h, false, frame_ts, near_ms);
+    if(!kept.empty())
+        return kept;
+
+    auto kf = _find_key_frame(top_dir, devices, camera_id, _frame_time(ts, near_ms));
     if(frame_ts)
         *frame_ts = kf.ts;
 
@@ -414,10 +614,13 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
     r_fs::get_fs_usage(video_path, fs_size, fs_free);
     // Refused, not a server fault: 507 with the sizes, so the person sees why (the web server answers an
     // r_http_exception with its own status and {"error"}).
-    if(fs_free < (uint64_t)(block_size * num_blocks))
+    // The recording file and the camera's picture files (its thumbnail strip, and with motion detection its event
+    // pictures), made together below: one size, as the setup shows it.
+    const uint64_t needed = (uint64_t)(block_size * num_blocks) + r_storage::camera_pictures_bytes_for_days(retention_days, do_motion_detection);
+    if(fs_free < needed)
         throw r_http::r_http_exception(r_http::response_insufficient_storage,
                                        "Not enough free disk space for this camera's recording: it needs %s and %s is free.",
-                                       r_storage::human_readable_file_size((double)(block_size * num_blocks)).c_str(),
+                                       r_storage::human_readable_file_size((double)needed).c_str(),
                                        r_storage::human_readable_file_size((double)fs_free).c_str());
 
     string motion_path;
@@ -430,6 +633,7 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
     }
 
     r_storage_file::allocate(storage_path, block_size, num_blocks);
+    allocate_camera_pictures(storage_path, retention_days, do_motion_detection);
 
     // Populate the camera row and flip it to "assigned"; the stream keeper's
     // poll loop (~2s) notices the new assignment and starts recording.
@@ -537,35 +741,17 @@ void r_vss::query_update_camera_properties(const string& top_dir, r_devices& dev
 
 vector<uint8_t> r_vss::query_get_webp(const string& top_dir, r_devices& devices, const string& camera_id, chrono::system_clock::time_point ts, uint16_t w, uint16_t h, int64_t* frame_ts)
 {
-    auto kf = _find_key_frame(top_dir, devices, camera_id, ts);
+    int64_t near_ms = 0;
+    auto kept = _kept_picture(top_dir, devices, camera_id, ts, w, h, true, frame_ts, near_ms);
+    if(!kept.empty())
+        return kept;
+
+    auto kf = _find_key_frame(top_dir, devices, camera_id, _frame_time(ts, near_ms));
     if(frame_ts)
         *frame_ts = kf.ts;
 
     return _snapshots().get(_snapshot_key("webp", camera_id, kf.ts, w, h), [&]() {
-        // Treat w/h as a bounding box; _decode_single_frame rewrites them with the
-        // aspect-preserved output dimensions, which the encoder must then match.
-        uint16_t ow = w, oh = h;
-        auto decoded = _decode_single_frame(kf.codec_name, kf.codec_parameters, kf.data, AV_PIX_FMT_YUV420P, ow, oh, true);
-
-        if(decoded)
-        {
-            r_video_encoder encoder(AV_CODEC_ID_WEBP, 100000, ow, oh, {1,1}, AV_PIX_FMT_YUV420P, 0, 1, 0, 0);
-            encoder.attach_buffer(decoded->data(), decoded->size(), 0);
-            auto es = encoder.encode();
-            if(es != R_CODEC_STATE_HAS_OUTPUT)
-                es = encoder.flush();
-
-            if(es == R_CODEC_STATE_HAS_OUTPUT)
-            {
-                auto pi = encoder.get();
-
-                vector<uint8_t> result(pi.size);
-                memcpy(result.data(), pi.data, pi.size);
-                return result;
-            }
-        }
-
-        R_THROW(("Unable to webp fail."));
+        return encode_key_frame_webp(kf.codec_name, kf.codec_parameters, kf.data, w, h);
     });
 }
 
@@ -819,6 +1005,54 @@ r_nullable<system_clock::time_point> r_vss::query_get_last_ts(const std::string&
         result = r_time_utils::epoch_millis_to_tp(last_ts.value());
 
     return result;
+}
+
+r_vss::thumbnails r_vss::query_get_thumbnails(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end, int64_t every_ms, bool event_pictures)
+{
+    auto maybe_camera = devices.get_camera_by_id(camera_id);
+    if(maybe_camera.is_null())
+        R_STHROW(r_not_found_exception, ("Unknown camera id: %s", camera_id.c_str()));
+
+    if(maybe_camera.value().record_file_path.is_null())
+        R_STHROW(r_not_found_exception, ("Camera has no recording file."));
+
+    auto record_path = _get_storage_path(maybe_camera.value().record_file_path.value(), top_dir);
+    auto start_ms = r_time_utils::tp_to_epoch_millis(start);
+    const auto end_ms = r_time_utils::tp_to_epoch_millis(end);
+    const auto thumb_path = event_pictures ? event_pictures_file_path(record_path) : thumb_file_path(record_path);
+
+    thumbnails out;
+    out.strip_from_ms = thumb_oldest_ts(thumb_path);
+    if(out.strip_from_ms == 0)
+        return out;   // no strip (none could be made), or nothing in it yet
+
+    // Not from before the recording itself: that video is gone, though the strip may still hold a block of it.
+    try
+    {
+        r_storage_file_reader sfr(record_path);
+        auto first_ts = sfr.first_ts();
+        if(!first_ts.is_null())
+        {
+            if(first_ts.value() > out.strip_from_ms)
+                out.strip_from_ms = first_ts.value();
+            if(first_ts.value() > start_ms)
+                start_ms = first_ts.value();
+        }
+    }
+    catch(const exception&)
+    {
+        // No recording to read: no pictures of it either.
+        return out;
+    }
+
+    // One more than an answer holds, to know whether the span has more.
+    out.pictures = read_thumbnails(thumb_path, start_ms, end_ms, every_ms < 0 ? 0 : every_ms, THUMB_READ_MAX + 1);
+    if(out.pictures.size() > THUMB_READ_MAX)
+    {
+        out.pictures.resize(THUMB_READ_MAX);
+        out.more = true;
+    }
+    return out;
 }
 
 vector<r_camera> r_vss::query_get_cameras(r_devices& devices)
