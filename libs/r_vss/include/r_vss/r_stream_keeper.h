@@ -598,7 +598,7 @@ private:
     r_lag_reconnects _lag_reconnects;
     // Logs a teardown stuck past TEARDOWN_STUCK_MS, once per 30 s of it.
     void _warn_stuck_teardowns();
-    bool _lag_reconnect(const std::string& camera_id, const r_recording_context& rc);
+    bool _lag_reconnect(const std::string& camera_id, r_recording_context& rc);
     r_utils::r_work_q<r_stream_keeper_cmd, r_stream_keeper_result> _cmd_q;
 
     // Cached stream status for non-blocking reads from GUI thread

@@ -1507,8 +1507,9 @@ void r_stream_keeper::post_frame_to_motion_engine(r_pipeline::r_gst_buffer buffe
 // A camera whose watchdog wants a reconnect is dropped here and started again
 // on the next pass, like a dead one: that throws its backlog away. Lag
 // reconnects back off (r_lag_reconnects); while held off the camera stays
-// connected, behind, and flagged.
-bool r_stream_keeper::_lag_reconnect(const string& camera_id, const r_recording_context& rc)
+// connected, behind, and flagged. Lag that a reconnect didn't remove is
+// accepted instead (r_lag_reconnects::decide).
+bool r_stream_keeper::_lag_reconnect(const string& camera_id, r_recording_context& rc)
 {
     auto lag = rc.ingest_lag();
     if(!lag.wants_reconnect)
@@ -1517,7 +1518,15 @@ bool r_stream_keeper::_lag_reconnect(const string& camera_id, const r_recording_
     auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
     auto c = rc.camera();
     auto name = c.friendly_name.is_null() ? camera_id : c.friendly_name.value();
-    if(!_lag_reconnects.try_reconnect(camera_id, now_ms))
+    const auto action = _lag_reconnects.decide(camera_id, lag, now_ms);
+    if(action == lag_accept)
+    {
+        rc.accept_ingest_lag();
+        R_LOG_WARNING("ingest lag[%s]: still %lld ms behind live, steadily (camera time at %.2fx real time), soon after a lag reconnect; "
+                      "keeping the stream and measuring from here",
+                      name.c_str(), (long long)lag.lag_ms, lag.rate);
+    }
+    if(action != lag_reconnect)
         return false;
 
     R_LOG_WARNING("ingest lag[%s]: %lld ms behind live for %lld ms (camera time at %.2fx real time); reconnecting to drop the backlog "

@@ -317,6 +317,8 @@ public:
     // wants_reconnect: far enough behind, for long enough, that the stream
     // keeper should reconnect it to drop the backlog (it decides, with backoff).
     R_API r_lag_snapshot ingest_lag() const;
+    // Takes the current lag as live (r_lag_watchdog::reanchor).
+    R_API void accept_ingest_lag();
 
     R_API r_storage::r_md_storage_file& metadata_storage();
 

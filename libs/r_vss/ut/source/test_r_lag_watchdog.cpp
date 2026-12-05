@@ -163,21 +163,16 @@ void test_r_lag_watchdog::test_backlog_lags_then_reconnects()
 
 void test_r_lag_watchdog::test_stuck_behind_reconnects()
 {
-    // An 800 ms stall, then frames at the live rate but 800 ms late: behind
-    // and not draining. Lagging after 2 s; never over 2 s, so the reconnect
-    // comes from STUCK_MS, at 10 s and not before.
+    // An 800 ms stall, then frames at the live rate but 800 ms late: lagging,
+    // but under RECONNECT_LAG_MS, so never a reconnect.
     stream s;
     s.run(MIN);
     s.stall(800);
     auto t0 = s.now();
-    s.run(9 * SEC);
+    s.run(2 * MIN);
     RTF_ASSERT(s.first_lagging - t0 >= 2000);
     RTF_ASSERT(s.first_lagging - t0 <= 2100);
     RTF_ASSERT_EQUAL(s.first_reconnect, (int64_t)-1);
-    RTF_ASSERT(!s.w.wants_reconnect());
-    s.run(2 * SEC);
-    RTF_ASSERT(s.first_reconnect - t0 >= 10000);
-    RTF_ASSERT(s.first_reconnect - t0 <= 10100);
     RTF_ASSERT(s.w.lag_ms() < W::RECONNECT_LAG_MS);
 }
 
@@ -223,16 +218,16 @@ void test_r_lag_watchdog::test_blips_that_drain()
         RTF_ASSERT_EQUAL(s.first_reconnect, (int64_t)-1);
         RTF_ASSERT_EQUAL(s.caught_up, 1);
     }
-    // A 6 s stall draining at 1.5x: falling, so not the fast reconnect, but
-    // over 500 ms for ~11 s: STUCK_MS is the backstop.
+    // A 6 s stall draining at 1.5x: over 500 ms for ~11 s, catching up the
+    // whole time, so no reconnect.
     {
         stream s;
         s.run(MIN);
         s.stall(6000);
-        auto t0 = s.now();
         s.drain(1.5);
-        RTF_ASSERT(s.first_reconnect - t0 >= 10000);
-        RTF_ASSERT(s.first_reconnect - t0 <= 10100);
+        s.run(MIN);
+        RTF_ASSERT_EQUAL(s.first_reconnect, (int64_t)-1);
+        RTF_ASSERT_EQUAL(s.caught_up, 1);
     }
 }
 
@@ -249,20 +244,20 @@ void test_r_lag_watchdog::test_stuck_over_2s_reconnects()
         RTF_ASSERT(s.first_reconnect - t0 >= 1000);
         RTF_ASSERT(s.first_reconnect - t0 <= 1100);
     }
-    // Draining, then stuck again before it gets under 2 s: once it stops
-    // falling from its peak it waits for STUCK_MS rather than reconnecting
-    // straight away, as it is still under the peak.
+    // Drained from 4 s to about 2.5 s, then stuck there: under the peak, so
+    // not the fast reconnect; STUCK_MS after it went over 2 s.
     {
         stream s;
         s.run(MIN);
         s.stall(4000);
         auto t0 = s.now();
-        s.drain(2.0, 3000);
-        s.run(8 * SEC);
+        while(s.w.lag_ms() > 2500 || s.now() == t0)
+            s.frame(2.0);
+        s.run(25 * SEC);
         RTF_ASSERT_EQUAL(s.first_reconnect, (int64_t)-1);
-        s.run(3 * SEC);
-        RTF_ASSERT(s.first_reconnect - t0 >= 10000);
-        RTF_ASSERT(s.first_reconnect - t0 <= 10100);
+        s.run(6 * SEC);
+        RTF_ASSERT(s.first_reconnect - t0 >= W::STUCK_MS);
+        RTF_ASSERT(s.first_reconnect - t0 <= W::STUCK_MS + 200);
     }
 }
 
@@ -472,4 +467,75 @@ void test_r_lag_watchdog::test_newest_frame_gate()
     g.forget("a");
     RTF_ASSERT(!g.skip("a", a1, 60 * SEC));
     RTF_ASSERT_EQUAL(g.posted("a"), (uint64_t)1);
+}
+
+void test_r_lag_watchdog::test_draining_is_not_stuck()
+{
+    // 60 s behind, draining at 1.2x: still over 2 s after STUCK_MS, but
+    // catching up, so left to. Once it stops draining, it is stuck.
+    stream s;
+    s.run(MIN);
+    s.stall(60 * SEC);
+    s.frame(1.2);
+    auto t0 = s.now();
+    while(s.now() - t0 < 60 * SEC)
+        s.frame(1.2);
+    RTF_ASSERT(s.w.lag_ms() > W::RECONNECT_LAG_MS);
+    RTF_ASSERT(!s.w.wants_reconnect());
+    s.run(10 * SEC);
+    RTF_ASSERT(s.w.wants_reconnect());
+}
+
+void test_r_lag_watchdog::test_reanchor()
+{
+    stream s;
+    s.run(MIN);
+    s.stall(5000);
+    s.run(10 * SEC);
+    RTF_ASSERT(s.w.wants_reconnect());
+    s.w.reanchor();
+    RTF_ASSERT_EQUAL(s.w.lag_ms(), (int64_t)0);
+    RTF_ASSERT(!s.w.lagging());
+    RTF_ASSERT(!s.w.wants_reconnect());
+    s.run(MIN);
+    RTF_ASSERT(s.w.lag_ms() < 100);
+    // Lag from here on still counts.
+    s.stall(3000);
+    s.run(3 * SEC);
+    RTF_ASSERT(s.w.wants_reconnect());
+}
+
+void test_r_lag_watchdog::test_repeat_reconnect_decisions()
+{
+    r_lag_snapshot lag;
+    lag.rate = 1.0;
+    lag.behind_for_ms = 1000;
+
+    r_lag_reconnects r;
+    int64_t t = 10 * MIN;
+    RTF_ASSERT_EQUAL((int)r.decide("a", lag, t), (int)lag_wait);   // not wanted
+    lag.wants_reconnect = true;
+    // The first is immediate, whatever the rate.
+    RTF_ASSERT_EQUAL((int)r.decide("a", lag, t), (int)lag_reconnect);
+
+    // Behind again soon after: nothing until it has settled.
+    t += MIN;
+    RTF_ASSERT_EQUAL((int)r.decide("a", lag, t), (int)lag_wait);
+    lag.behind_for_ms = r_lag_reconnects::SETTLE_MS;
+    // Steady: accepted, and not counted as a reconnect.
+    RTF_ASSERT_EQUAL((int)r.decide("a", lag, t), (int)lag_accept);
+    RTF_ASSERT_EQUAL(r.recent("a", t), 1);
+    // Draining: left alone.
+    lag.rate = 1.5;
+    RTF_ASSERT_EQUAL((int)r.decide("a", lag, t), (int)lag_wait);
+    // Still falling behind: reconnected.
+    lag.rate = 0.6;
+    RTF_ASSERT_EQUAL((int)r.decide("a", lag, t), (int)lag_reconnect);
+    RTF_ASSERT_EQUAL(r.recent("a", t), 2);
+
+    // Long after the last one, steady lag gets a reconnect again.
+    t += r_lag_reconnects::REPEAT_MS + 1;
+    lag.rate = 1.0;
+    lag.behind_for_ms = 1000;
+    RTF_ASSERT_EQUAL((int)r.decide("a", lag, t), (int)lag_reconnect);
 }
