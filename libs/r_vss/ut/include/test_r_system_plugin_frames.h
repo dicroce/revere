@@ -25,6 +25,7 @@ public:
       TEST(test_r_system_plugin_frames::test_concurrent_subscribes_keep_the_cap);
       TEST(test_r_system_plugin_frames::test_unsubscribe_races_a_reading_thread);
       TEST(test_r_system_plugin_frames::test_a_plugin_starts_at_the_newest_key_frame);
+      TEST(test_r_system_plugin_frames::test_a_stuck_plugin_is_cut_off_from_the_host);
     RTF_FIXTURE_END();
 
     virtual ~test_r_system_plugin_frames() throw() {}
@@ -52,6 +53,7 @@ public:
     void test_concurrent_subscribes_keep_the_cap();
     void test_unsubscribe_races_a_reading_thread();
     void test_a_plugin_starts_at_the_newest_key_frame();
+    void test_a_stuck_plugin_is_cut_off_from_the_host();
 
 private:
     std::string _top;
