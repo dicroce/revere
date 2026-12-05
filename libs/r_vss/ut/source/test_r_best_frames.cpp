@@ -400,7 +400,8 @@ void test_r_best_frames::test_a_motion_split_into_events_gives_each_its_own_best
     // finds and carrying its own bounds.
     fake_store s;
     r_best_frame_keeper k(s.deps());
-    k.set(1);
+    // Up to two each: the frames held for the motion (up to HELD_FACTOR times that) are shared between its events.
+    k.set(2);
     k.looked("cam-a", T0 + 1000, 0.5, s.picture(1));
     k.looked("cam-a", T0 + 86000, 0.4, s.picture(2));
     k.looked("cam-a", T0 + 90000, 0.3, s.picture(3));
@@ -408,18 +409,24 @@ void test_r_best_frames::test_a_motion_split_into_events_gives_each_its_own_best
         {T0, T0 + 6000, {found(T0 + 1000, 320, 320, 0.9f)}},
         {T0 + 81000, T0 + 95000, {found(T0 + 86000, 64, 64, 0.6f, "cat"), found(T0 + 90000, 320, 320, 0.9f, "cat")}},
     };
-    RTF_ASSERT_EQUAL(k.ended("cam-a", events), 2u);
+    RTF_ASSERT_EQUAL(k.ended("cam-a", events), 3u);
     RTF_ASSERT_EQUAL(k.held("cam-a"), 0u);
-    RTF_ASSERT_EQUAL(s.kept.size(), 2u);
+    RTF_ASSERT_EQUAL(s.kept.size(), 3u);
     RTF_ASSERT_EQUAL(s.kept[0].second.ts_ms, T0 + 1000);
     RTF_ASSERT_EQUAL(s.kept[0].second.event_start_ms, T0);
     RTF_ASSERT_EQUAL(s.kept[0].second.event_end_ms, T0 + 6000);
     RTF_ASSERT(s.kept[0].second.classes == "person");
-    // The cat's own best (its surest find), not the frame held at the higher score.
-    RTF_ASSERT_EQUAL(s.kept[1].second.ts_ms, T0 + 90000);
-    RTF_ASSERT_EQUAL(s.kept[1].second.event_start_ms, T0 + 81000);
-    RTF_ASSERT_EQUAL(s.kept[1].second.event_end_ms, T0 + 95000);
-    RTF_ASSERT(s.kept[1].second.classes == "cat");
+    // The cat's two, ranked by its own record: its surest find first, though held at the lower score.
+    for(size_t c = 1; c < 3; ++c)
+    {
+        RTF_ASSERT_EQUAL(s.kept[c].second.event_start_ms, T0 + 81000);
+        RTF_ASSERT_EQUAL(s.kept[c].second.event_end_ms, T0 + 95000);
+        RTF_ASSERT(s.kept[c].second.classes == "cat");
+    }
+    RTF_ASSERT_EQUAL(s.kept[1].second.ts_ms, T0 + 86000);
+    RTF_ASSERT_EQUAL(s.kept[1].second.rank, 1);
+    RTF_ASSERT_EQUAL(s.kept[2].second.ts_ms, T0 + 90000);
+    RTF_ASSERT_EQUAL(s.kept[2].second.rank, 0);
     // An event with an empty record keeps nothing, and the others still do.
     s.kept.clear();
     k.looked("cam-a", T0 + 1000, 0.5, s.picture(4));
