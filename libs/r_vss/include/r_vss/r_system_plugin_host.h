@@ -317,6 +317,13 @@ private:
     void _on_api_result(const char* name, const char* json);
     static void _api_result_bridge(const char* result_type, const char* json, void* user_data);
     struct frame_api;
+    // What a plugin's API result callback is given: the way back to the host. Like frame_api, a stuck plugin's is closed
+    // and never freed.
+    struct result_sink
+    {
+        r_call_gate calls;
+        r_system_plugin_host* host {nullptr};
+    };
     struct plugin_info
     {
         std::unique_ptr<r_utils::r_dynamic_library> library;
@@ -345,6 +352,7 @@ private:
         // Detections inside this plugin right now (a stuck one is still counted after stop_all() gave up on it).
         std::shared_ptr<std::atomic<int>> detections_inside = std::make_shared<std::atomic<int>>(0);
         std::shared_ptr<frame_api> frames;   // its live-frame functions, once set_frame_source() gave them
+        std::shared_ptr<result_sink> results = std::make_shared<result_sink>();
         std::string path;   // the file it was loaded from
         std::shared_ptr<const r_plugin_setup> setup;   // its manifest's setup declaration; null if it has none
     };
