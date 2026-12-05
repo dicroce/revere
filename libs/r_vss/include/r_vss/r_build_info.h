@@ -32,7 +32,10 @@ R_API std::string revere_git_revision();
 // git describe as it is, with its leading v ("v0.0.31-4-gabc1234"), or "unknown".
 R_API std::string revere_git_describe();
 
-// One line for support: "Revere 0.0.31 (build 273) · built 2026-10-15T20:01:02Z · abc1234".
+// The CMake configuration this was compiled as: "Release", "Debug", ...
+R_API std::string revere_build_type();
+
+// One line for support: "Revere 0.0.31 (build 273) · built 2026-10-15T20:01:02Z · abc1234 · Release".
 R_API std::string revere_build_summary();
 
 }

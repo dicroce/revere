@@ -147,6 +147,10 @@ R_API contents query_get_contents(const std::string& top_dir, r_disco::r_devices
 
 R_API r_utils::r_nullable<std::chrono::system_clock::time_point> query_get_first_ts(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id);
 
+// The time of the oldest frame stored in either stream, which can be audio from before query_get_first_ts()'s first
+// video: where pruning starts.
+R_API r_utils::r_nullable<std::chrono::system_clock::time_point> query_get_oldest_media_ts(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id);
+
 // The time of the newest frame recorded for the camera; null when nothing is.
 R_API r_utils::r_nullable<std::chrono::system_clock::time_point> query_get_last_ts(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id);
 

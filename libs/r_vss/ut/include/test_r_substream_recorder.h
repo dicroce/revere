@@ -23,6 +23,7 @@ public:
       TEST(test_r_substream_recorder::test_keeps_its_newest_key_frame_for_snapshots);
       TEST(test_r_substream_recorder::test_key_interval);
       TEST(test_r_substream_recorder::test_motion_on_sub_possible);
+      TEST(test_r_substream_recorder::test_motion_source_says_why_it_is_main);
       TEST(test_r_substream_recorder::test_motion_source_governor);
       TEST(test_r_substream_recorder::test_feeds_motion_key_frames_only_when_told);
       TEST(test_r_substream_recorder::test_governor_starts_after_main_and_backs_off);
@@ -56,6 +57,7 @@ public:
     void test_keeps_its_newest_key_frame_for_snapshots();
     void test_key_interval();
     void test_motion_on_sub_possible();
+    void test_motion_source_says_why_it_is_main();
     void test_motion_source_governor();
     void test_feeds_motion_key_frames_only_when_told();
     void test_governor_starts_after_main_and_backs_off();

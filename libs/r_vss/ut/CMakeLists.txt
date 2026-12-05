@@ -55,6 +55,8 @@ add_executable(
     source/test_r_storage_summary.cpp
     include/test_r_detection_cap.h
     source/test_r_detection_cap.cpp
+    include/test_r_event_split.h
+    source/test_r_event_split.cpp
     include/test_r_recording_context.h
     source/test_r_recording_context.cpp
     include/test_r_ptz_session.h
@@ -103,6 +105,8 @@ add_executable(
     source/test_r_camera_kind.cpp
     include/test_r_record_from.h
     source/test_r_record_from.cpp
+    include/test_r_prune.h
+    source/test_r_prune.cpp
     include/test_r_doorbell_rings.h
     include/test_r_measure_slots.h
     source/test_r_measure_slots.cpp
@@ -136,6 +140,8 @@ add_executable(
     source/test_r_talk.cpp
     include/test_r_substream_recorder.h
     source/test_r_substream_recorder.cpp
+    include/test_r_substream_setup.h
+    source/test_r_substream_setup.cpp
     include/test_r_system_plugin_action.h
     source/test_r_system_plugin_action.cpp
     include/test_r_plugin_notifier.h
@@ -207,6 +213,7 @@ target_compile_definitions(r_vss_ut PRIVATE
 target_compile_definitions(r_vss_ut PRIVATE
     REVERE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     REVERE_GIT_EXECUTABLE="${GIT_EXECUTABLE}"
+    REVERE_UT_BUILD_TYPE="$<CONFIG>"
 )
 
 target_include_directories(

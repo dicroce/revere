@@ -11,6 +11,7 @@
 #include "r_utils/r_macro.h"
 #include "r_disco/r_devices.h"
 #include "r_disco/r_agent.h"
+#include "r_vss/r_substream_setup.h"
 #include "r_storage/r_storage_file.h"
 #include "r_vss/r_query.h"
 #include "r_vss/r_storage_ops.h"
@@ -246,6 +247,7 @@ private:
     r_http::r_server_response _post_update_camera_properties(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _post_forget_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_camera_substream(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_camera_move_confirm(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_camera_move_dismiss(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _get_camera_move_policy(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
@@ -324,6 +326,8 @@ private:
     r_disco::r_devices& _devices;
     r_disco::r_agent& _agent;
     r_stream_keeper& _stream_keeper;
+    // The smaller-stream setups asked for from elsewhere (POST /camera_substream), which run behind their requests.
+    r_substream_setups _substream_setups;
     // Plain HTTP on loopback only: the desktop web UI (http://localhost is a
     // secure context, so no certificate warning), the in-process cloud plugin,
     // vision and local MCP clients. HTTPS carries the same routes for remote

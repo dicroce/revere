@@ -389,6 +389,47 @@ void test_r_substream::test_follow_without_an_sps_is_not_a_change()
     RTF_ASSERT(!substream_on(camera));
 }
 
+// A substream found while a stream's coded size was read (640 x 368 for a 640 x 360 picture) is still that stream: it
+// is kept, and its stored size put right. The names are in small letters, as a camera's codec is stored.
+void test_r_substream::test_follow_keeps_a_stream_stored_with_its_coded_size()
+{
+    // x264's SPS and PPS for a 640 x 360 picture.
+    const string params = "sprop-parameter-sets=Z0LAFtkAoC/5cBEAAAMAAQAAAwAeDxYuSA==,aMuDyyA=";
+    auto size = main_picture_size("h264", params);
+    RTF_ASSERT_EQUAL(size.first, 640);
+    RTF_ASSERT_EQUAL(size.second, 360);
+
+    r_substream_choice choice;
+    choice.found = true;
+    choice.profile = _profile("sub_1", 640, 360);
+    choice.rtsp_url = "rtsp://10.0.0.5/sub";
+    choice.probe = _good(640, 368);
+
+    r_camera camera;
+    substream_set(camera, choice, "h264", params, 90000);
+    RTF_ASSERT_EQUAL(camera.sub_height.value(), 368);
+
+    RTF_ASSERT(substream_follow(camera, "rtsp://10.0.0.9/sub", "h264", params));
+    RTF_ASSERT(substream_on(camera));
+    RTF_ASSERT(camera.sub_rtsp_url.value() == "rtsp://10.0.0.9/sub");
+    RTF_ASSERT_EQUAL(camera.sub_width.value(), 640);
+    RTF_ASSERT_EQUAL(camera.sub_height.value(), 360);
+
+    // Stored at another size altogether, it is a different stream, in small letters too.
+    camera.sub_height.set_value(480);
+    RTF_ASSERT(!substream_follow(camera, "rtsp://10.0.0.9/sub", "h264", params));
+    RTF_ASSERT(camera.sub_status.value() == "none: camera changed the stream");
+
+    RTF_ASSERT(stored_size_is(360, 360));
+    RTF_ASSERT(stored_size_is(368, 360));    // H.264: whole 16-pixel macroblocks
+    RTF_ASSERT(stored_size_is(1088, 1080));
+    RTF_ASSERT(!stored_size_is(376, 360));   // a whole block more than padding adds
+    RTF_ASSERT(!stored_size_is(365, 360));   // not a size a stream is coded at
+    RTF_ASSERT(!stored_size_is(352, 360));   // smaller than the picture
+    RTF_ASSERT(!stored_size_is(480, 360));
+    RTF_ASSERT(!stored_size_is(8, 0));
+}
+
 // Which profile is main: the one with the stored token; else the largest, the first of equals.
 void test_r_substream::test_main_profile_index()
 {
@@ -416,6 +457,13 @@ void test_r_substream::test_main_picture_size()
     auto size = main_picture_size("H264", params);
     RTF_ASSERT_EQUAL(size.first, expected.width);
     RTF_ASSERT_EQUAL(size.second, expected.height);
+
+    // As a camera's codec is stored and passed: in small letters.
+    auto stored = main_picture_size("h264", params);
+    RTF_ASSERT_EQUAL(stored.first, expected.width);
+    RTF_ASSERT_EQUAL(stored.second, expected.height);
+    RTF_ASSERT_EQUAL(main_picture_size("h265", "sprop-sps=QgEBBAgAAAMAnggAAAMAAD+QAKBALSyys0kmV4C3AgIABAAAAwAEAAADADwg").second, 360);
+    RTF_ASSERT_EQUAL(main_picture_size("h265", params).first, 0);
 
     // An H.265 stream's size comes from its own SPS (a 640 x 360 one, from x265).
     auto h265 = main_picture_size("H265", "sprop-sps=QgEBBAgAAAMAnggAAAMAAD+QAKBALSyys0kmV4C3AgIABAAAAwAEAAADADwg");

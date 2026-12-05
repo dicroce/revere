@@ -46,6 +46,7 @@
 #include "r_utils/r_socket.h"
 #include "r_utils/r_process.h"
 #include "r_utils/r_restart.h"
+#include "r_utils/r_malloc_tuning.h"
 #include "r_utils/r_args.h"
 #include "r_utils/r_startup.h"
 #include "r_utils/r_time_utils.h"
@@ -2595,6 +2596,7 @@ static std::string _help_text()
         "\n"
         "General:\n"
         "  --help, -h               Show this message and exit.\n"
+        "  --version                Show the version and build type, then exit.\n"
         "  --start_minimized        Start minimized to the system tray.\n"
         "  --quit                   Signal a running instance to quit, then exit.\n"
         "\n"
@@ -2753,6 +2755,9 @@ int main(int argc, char** argv)
 #endif
     auto args = r_args::parse_arguments(argc, &argv[0]);
 
+    // Before anything allocates large buffers; logged once the logger is up.
+    const auto malloc_note = r_utils::r_malloc_tuning::apply();
+
     // Started by r_restart::restart() (uninstalling a plugin): the copy that
     // started this one must be gone first, with its lock, ports and plugins.
     r_utils::r_restart::wait_for_predecessor();
@@ -2760,6 +2765,12 @@ int main(int argc, char** argv)
     if(r_args::check_argument(args, "--help") || r_args::check_argument(args, "-h"))
     {
         _emit_console_text(_help_text());
+        return 0;
+    }
+
+    if(r_args::check_argument(args, "--version"))
+    {
+        _emit_console_text(r_vss::revere_build_summary() + "\n");
         return 0;
     }
 
@@ -2872,6 +2883,8 @@ int main(int argc, char** argv)
     revere::sub_dir("config");  // Ensure config dir exists for plugins
 
     r_logger::install_logger(r_fs::platform_path(log_path), "revere_log_");
+    if(!malloc_note.empty())
+        R_LOG_INFO("%s", malloc_note.c_str());
 
     // "Start at login" written by an older revere may launch a path that's
     // gone (an AppImage's temporary mount); bring it up to date.
@@ -2891,6 +2904,8 @@ int main(int argc, char** argv)
 
     // UI state needs to be created before we can register the log callback
     // We'll register it after creating ui_state
+
+    R_LOG_INFO("%s", r_vss::revere_build_summary().c_str());
 
     // Debug: Log all parsed arguments
     R_LOG_INFO("argc = %d", argc);

@@ -175,6 +175,9 @@ struct r_stream_status
     // Set to record from the smaller stream, which is not delivering: on main for now, and tried again later.
     bool sub_away {false};
     int64_t sub_retry_in_ms {0};
+    // Where its motion is found as of the keeper's last pass, and why that is main for a camera set to the smaller
+    // stream (motion_source_view_of).
+    motion_source_view motion_view;
 };
 
 // Passes MOG2's events on to the motion plugins, and tells the stream keeper
@@ -582,6 +585,8 @@ private:
     // Which stream feeds each camera's motion engine (r_motion_source_governor) and which has been applied to it.
     r_motion_source_governor _motion_governor;
     std::map<std::string, motion_source> _motion_applied;
+    // The same as each camera's status says it (r_stream_status::motion_view).
+    std::map<std::string, motion_source_view> _motion_views;
 
     // Last-seen set of assigned camera ids, to notify system plugins only when
     // the assignment actually changes (a camera added or forgotten) — not on the
@@ -630,7 +635,7 @@ private:
     r_lag_reconnects _lag_reconnects;
     // Logs a teardown stuck past TEARDOWN_STUCK_MS, once per 30 s of it.
     void _warn_stuck_teardowns();
-    bool _lag_reconnect(const std::string& camera_id, const r_recording_context& rc);
+    bool _lag_reconnect(const std::string& camera_id, r_recording_context& rc);
     r_utils::r_work_q<r_stream_keeper_cmd, r_stream_keeper_result> _cmd_q;
 
     // Cached stream status for non-blocking reads from GUI thread

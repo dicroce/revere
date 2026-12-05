@@ -69,6 +69,7 @@ public:
       TEST(test_r_utils::test_app_instance_quit_when_not_running);
       TEST(test_r_utils::test_direct_file_write);
       TEST(test_r_utils::test_platform_names);
+      TEST(test_r_utils::test_malloc_tuning_choice);
       TEST(test_r_utils::test_ssl_server_config_generate);
       TEST(test_r_utils::test_ssl_server_config_rejects_mismatched_key);
       TEST(test_r_utils::test_ssl_server_socket_roundtrip);
@@ -268,4 +269,5 @@ public:
     void test_app_instance_quit_when_not_running();
     void test_direct_file_write();
     void test_platform_names();
+    void test_malloc_tuning_choice();
 };

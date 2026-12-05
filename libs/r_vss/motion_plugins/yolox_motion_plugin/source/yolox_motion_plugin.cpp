@@ -7,6 +7,7 @@
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_std_utils.h"
 #include "r_vss/r_detection_cap.h"
+#include "r_vss/r_event_split.h"
 #include <memory>
 #include <vector>
 #include <algorithm>
@@ -267,6 +268,13 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
                 _camera_chain_index[msg.camera_id] = 0;
                 _camera_chain_start_seen.erase(msg.camera_id);
             }
+            // The records' chain: on into this piece only if the last record ran to the cut.
+            if (continues && _camera_record_chain_open.count(msg.camera_id))
+                ++_camera_record_chain[msg.camera_id].index;
+            else
+                _camera_record_chain[msg.camera_id] = {msg.ts, 0};
+            _camera_record_chain_open.erase(msg.camera_id);
+
             // Clear any existing detections for this camera (handle missing end events)
             _camera_detections[msg.camera_id].clear();
             _camera_disproven_classes[msg.camera_id].clear();
@@ -761,107 +769,125 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
                    class_name, pair.second, confidence * 100);
     }
 
-    // Convert timestamps to ISO 8601 format (UTC)
-    auto start_tp = r_time_utils::epoch_millis_to_tp(start_time_ms);
-    auto end_tp = r_time_utils::epoch_millis_to_tp(end_time_ms);
-    std::string start_time_str = r_time_utils::tp_to_iso_8601(start_tp, true);
-    std::string end_time_str = r_time_utils::tp_to_iso_8601(end_tp, true);
+    // One motion that went on past the engine's max event length is several pieces back to back, a chain: when the
+    // chain started, and which one of it this is (0 for the first). Each record of this piece has its own place
+    // (r_vss::chain_parts): an appearance only joins the chain it carries on.
+    auto chain_it = _camera_record_chain.find(camera_id);
+    const r_vss::r_event_chain piece_chain = (chain_it != _camera_record_chain.end()) ? chain_it->second : r_vss::r_event_chain{start_time_ms, 0};
 
-    // Construct JSON metadata object with analytics schema
-    std::string json_metadata = R"({"analytics": {"motion_start_time": ")" + start_time_str +
-                                R"(", "motion_end_time": ")" + end_time_str + "\"";
-    // One motion that went on past the engine's max event length is several events back to back, a chain: when the
-    // chain started (this event's own start for its first), and which one of it this is (0 for the first).
-    auto chain_it = _camera_chain_start.find(camera_id);
-    int64_t chain_start_ms = (chain_it != _camera_chain_start.end()) ? chain_it->second : start_time_ms;
-    int chain_index = (chain_it != _camera_chain_start.end()) ? _camera_chain_index[camera_id] : 0;
-    json_metadata += R"(, "chain_start_time": ")" + r_time_utils::tp_to_iso_8601(r_time_utils::epoch_millis_to_tp(chain_start_ms), true) +
-                     R"(", "chain_index": )" + std::to_string(chain_index) +
-                     R"(, "detections": [)";
-
-    // The event's detections, and the ones the record keeps: a long busy
-    // event is capped (whole frames, see r_vss::cap_event_detections) so the
-    // record fits its metadata block. total_detections stays the full count.
+    // The event's detections: all but the disproven and the static ones.
     std::vector<const Detection*> valid;
-    std::vector<r_vss::r_capped_detection> for_cap;
+    std::vector<r_vss::r_split_detection> for_split;
     for (const auto& detection : it->second) {
         if (disproven.find(detection.class_id) != disproven.end()) continue;
         if (is_static_detection(detection)) continue;
         valid.push_back(&detection);
-        for_cap.push_back({detection.timestamp, get_class_name(detection.class_id), detection.score,
-                           (detection.x2 - detection.x1) * (detection.y2 - detection.y1)});
+        for_split.push_back({detection.timestamp, get_class_name(detection.class_id)});
     }
-    const auto keep = r_vss::cap_event_detections(for_cap);
-    const int valid_detection_count = (int)valid.size();
-    const size_t dropped = (size_t)std::count(keep.begin(), keep.end(), false);
-
-    bool first = true;
-    int64_t first_detection_ts = start_time_ms;
-    for (size_t i = 0; i < valid.size(); ++i) {
-        if (!keep[i]) continue;
-        const auto& detection = *valid[i];
-
-        if (!first) {
-            json_metadata += ", ";
-        }
-        if (first) first_detection_ts = detection.timestamp;
-        first = false;
-
-        auto det_tp = r_time_utils::epoch_millis_to_tp(detection.timestamp);
-        std::string det_time_str = r_time_utils::tp_to_iso_8601(det_tp, true);
-        const char* class_name = get_class_name(detection.class_id);
-
-        // Format confidence to 3 decimal places
-        char conf_buf[32];
-        snprintf(conf_buf, sizeof(conf_buf), "%.3f", detection.score);
-
-        char x1_buf[16], y1_buf[16], x2_buf[16], y2_buf[16];
-        snprintf(x1_buf, sizeof(x1_buf), "%.4f", detection.x1 / 640.0f);
-        snprintf(y1_buf, sizeof(y1_buf), "%.4f", detection.y1 / 640.0f);
-        snprintf(x2_buf, sizeof(x2_buf), "%.4f", detection.x2 / 640.0f);
-        snprintf(y2_buf, sizeof(y2_buf), "%.4f", detection.y2 / 640.0f);
-
-        json_metadata += R"({"timestamp": ")" + det_time_str +
-                        R"(", "class_name": ")" + class_name +
-                        R"(", "confidence": )" + conf_buf +
-                        R"(, "x1": )" + x1_buf +
-                        R"(, "y1": )" + y1_buf +
-                        R"(, "x2": )" + x2_buf +
-                        R"(, "y2": )" + y2_buf + "}";
-    }
-
-    json_metadata += R"(], "total_detections": )" + std::to_string(valid_detection_count);
-    if (dropped > 0)
-        json_metadata += R"(, "detections_dropped": )" + std::to_string(dropped);
 
     // Only write metadata and emit detections if we have valid detections
-    if (valid_detection_count > 0) {
-        // When each stage happened, by the wall clock (frame ts can't say when work ran).
-        auto timing_it = _camera_timing.find(camera_id);
-        json_metadata += r_vss::event_timing_json_members(
-            timing_it != _camera_timing.end() ? timing_it->second : r_vss::r_event_timing(), r_vss::wall_clock_ms());
+    if (valid.empty())
+        return;
+
+    // When each stage happened, by the wall clock (frame ts can't say when work ran).
+    auto timing_it = _camera_timing.find(camera_id);
+    const std::string timing_members = r_vss::event_timing_json_members(
+        timing_it != _camera_timing.end() ? timing_it->second : r_vss::r_event_timing(), r_vss::wall_clock_ms());
+
+    // The motion is written as one event for each appearance in it (r_vss::split_event): a person passing and an
+    // animal arriving a minute later are two events, each with its own bounds.
+    auto& stream_keeper = _host->get_stream_keeper();
+    const auto parts = r_vss::split_event(start_time_ms, end_time_ms, for_split);
+    bool carried_on = false;
+    const auto chains = r_vss::chain_parts(piece_chain, start_time_ms, end_time_ms, parts, &carried_on);
+    // If the motion goes on in a next piece, it carries on the last record's chain only if that record ran to the cut.
+    _camera_record_chain[camera_id] = chains.back();
+    if (carried_on)
+        _camera_record_chain_open.insert(camera_id);
+    else
+        _camera_record_chain_open.erase(camera_id);
+    for (size_t p = 0; p < parts.size(); ++p) {
+        const auto& part = parts[p];
+        const int64_t chain_start_ms = chains[p].start_ms;
+        const int chain_index = chains[p].index;
+        std::string json_metadata = R"({"analytics": {"motion_start_time": ")" + r_time_utils::tp_to_iso_8601(r_time_utils::epoch_millis_to_tp(part.start_ms), true) +
+                                    R"(", "motion_end_time": ")" + r_time_utils::tp_to_iso_8601(r_time_utils::epoch_millis_to_tp(part.end_ms), true) + "\"";
+        json_metadata += R"(, "chain_start_time": ")" + r_time_utils::tp_to_iso_8601(r_time_utils::epoch_millis_to_tp(chain_start_ms), true) +
+                         R"(", "chain_index": )" + std::to_string(chain_index) +
+                         R"(, "detections": [)";
+
+        // The part's detections, and the ones the record keeps: a long busy
+        // event is capped (whole frames, see r_vss::cap_event_detections) so the
+        // record fits its metadata block. total_detections stays the full count.
+        std::vector<r_vss::r_capped_detection> for_cap;
+        for (auto i : part.detections) {
+            const auto& detection = *valid[i];
+            for_cap.push_back({detection.timestamp, get_class_name(detection.class_id), detection.score,
+                               (detection.x2 - detection.x1) * (detection.y2 - detection.y1)});
+        }
+        const auto keep = r_vss::cap_event_detections(for_cap);
+        const size_t dropped = (size_t)std::count(keep.begin(), keep.end(), false);
+
+        bool first = true;
+        int64_t first_detection_ts = part.start_ms;
+        for (size_t k = 0; k < part.detections.size(); ++k) {
+            if (!keep[k]) continue;
+            const auto& detection = *valid[part.detections[k]];
+
+            if (!first) {
+                json_metadata += ", ";
+            }
+            if (first) first_detection_ts = detection.timestamp;
+            first = false;
+
+            auto det_tp = r_time_utils::epoch_millis_to_tp(detection.timestamp);
+            std::string det_time_str = r_time_utils::tp_to_iso_8601(det_tp, true);
+            const char* class_name = get_class_name(detection.class_id);
+
+            // Format confidence to 3 decimal places
+            char conf_buf[32];
+            snprintf(conf_buf, sizeof(conf_buf), "%.3f", detection.score);
+
+            char x1_buf[16], y1_buf[16], x2_buf[16], y2_buf[16];
+            snprintf(x1_buf, sizeof(x1_buf), "%.4f", detection.x1 / 640.0f);
+            snprintf(y1_buf, sizeof(y1_buf), "%.4f", detection.y1 / 640.0f);
+            snprintf(x2_buf, sizeof(x2_buf), "%.4f", detection.x2 / 640.0f);
+            snprintf(y2_buf, sizeof(y2_buf), "%.4f", detection.y2 / 640.0f);
+
+            json_metadata += R"({"timestamp": ")" + det_time_str +
+                            R"(", "class_name": ")" + class_name +
+                            R"(", "confidence": )" + conf_buf +
+                            R"(, "x1": )" + x1_buf +
+                            R"(, "y1": )" + y1_buf +
+                            R"(, "x2": )" + x2_buf +
+                            R"(, "y2": )" + y2_buf + "}";
+        }
+
+        json_metadata += R"(], "total_detections": )" + std::to_string(part.detections.size());
+        if (dropped > 0)
+            json_metadata += R"(, "detections_dropped": )" + std::to_string(dropped);
+        json_metadata += timing_members;
         json_metadata += "}}";
 
-        auto& stream_keeper = _host->get_stream_keeper();
         stream_keeper.write_metadata(camera_id, "yolox_motion_plugin", json_metadata, first_detection_ts);
+    }
 
-        for (const auto& detection : it->second) {
-            if (disproven.find(detection.class_id) != disproven.end()) continue;
-            if (is_static_detection(detection)) continue;
-            // Already on the bus, sent early.
-            if (_early.sent_early(camera_id, get_class_name(detection.class_id), detection.timestamp)) continue;
+    for (const auto& detection : it->second) {
+        if (disproven.find(detection.class_id) != disproven.end()) continue;
+        if (is_static_detection(detection)) continue;
+        // Already on the bus, sent early.
+        if (_early.sent_early(camera_id, get_class_name(detection.class_id), detection.timestamp)) continue;
 
-            r_vss::r_detection det;
-            det.camera_id  = camera_id;
-            det.ts         = detection.timestamp;
-            det.class_name = get_class_name(detection.class_id);
-            det.confidence = detection.score;
-            det.x1         = detection.x1;
-            det.y1         = detection.y1;
-            det.x2         = detection.x2;
-            det.y2         = detection.y2;
-            _host->emit_detection(det);
-        }
+        r_vss::r_detection det;
+        det.camera_id  = camera_id;
+        det.ts         = detection.timestamp;
+        det.class_name = get_class_name(detection.class_id);
+        det.confidence = detection.score;
+        det.x1         = detection.x1;
+        det.y1         = detection.y1;
+        det.x2         = detection.x2;
+        det.y2         = detection.y2;
+        _host->emit_detection(det);
     }
 }
 

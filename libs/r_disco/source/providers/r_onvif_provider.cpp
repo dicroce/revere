@@ -918,11 +918,16 @@ vector<r_stream_config> r_onvif_provider::_fetch_configs(const string& top_dir, 
         //     Sweep the local subnet(s) so it's re-discovered by stable id at
         //     its new address; the agent's background re-interrogation then
         //     rewrites the rtsp_url and the stream rebuilds automatically.
-        //     This re-runs each poll (~60s) while a camera stays missing — e.g.
-        //     one that's powered off — so the burst is intentionally bounded:
-        //     capped host count, a ~2s receive window, and aborts on shutdown.
+        //     A camera that stays missing (powered off, say) is swept for less
+        //     and less often (r_sweep_backoff), and each sweep is bounded:
+        //     capped host count, paced probes, a ~2s receive window, and aborts
+        //     on shutdown.
         auto still = assigned_still_missing();
-        if(!still.empty() && (!should_continue || should_continue()))
+        std::vector<std::string> still_ids;
+        for(auto& c : still)
+            still_ids.push_back(c.id);
+        const bool sweep_due = _sweep_backoff.due(still_ids, duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+        if(sweep_due && (!should_continue || should_continue()))
         {
             auto sweep_targets = _subnet_sweep_targets();
             if(!sweep_targets.empty())

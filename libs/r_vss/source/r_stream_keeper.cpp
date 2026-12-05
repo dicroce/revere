@@ -1,6 +1,7 @@
 
 // winsock2.h before anything that reaches <windows.h> (see r_storage/r_storage_file.h).
 #include "r_utils/r_socket.h"
+#include "r_vss/r_event_split.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_rtsp_auth.h"
 #include "r_vss/r_early_alerts.h"
@@ -26,6 +27,7 @@
 #include "r_utils/r_time_utils.h"
 
 #include <algorithm>
+#include <cstdint>
 
 // How long stop() waits for the sessions open on the RTSP server to end.
 enum { RTSP_SESSIONS_END_MS = 5000 };
@@ -1449,7 +1451,24 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
     if(kept.empty())
         return;
 
-    write_metadata(session.camera_id, "detection_pass", analytics_json(session.start_ms, session.end_ms, kept, "detection_pass"), kept.front().ts);
+    // One event for each appearance in the session (split_event): a person passing and an animal arriving a minute
+    // later are two events, each with its own bounds.
+    {
+        vector<r_split_detection> for_split;
+        for(auto& d : kept)
+            for_split.push_back({d.ts, d.class_name});
+        for(auto& part : split_event(session.start_ms, session.end_ms, for_split))
+        {
+            vector<r_detection> own;
+            int64_t first_ts = INT64_MAX;
+            for(auto i : part.detections)
+            {
+                own.push_back(kept[i]);
+                first_ts = std::min(first_ts, kept[i].ts);
+            }
+            write_metadata(session.camera_id, "detection_pass", analytics_json(part.start_ms, part.end_ms, own, "detection_pass"), first_ts);
+        }
+    }
 
     for(auto& d : kept)
     {
@@ -1805,8 +1824,9 @@ void r_stream_keeper::post_frame_to_motion_engine(r_pipeline::r_gst_buffer buffe
 // A camera whose watchdog wants a reconnect is dropped here and started again
 // on the next pass, like a dead one: that throws its backlog away. Lag
 // reconnects back off (r_lag_reconnects); while held off the camera stays
-// connected, behind, and flagged.
-bool r_stream_keeper::_lag_reconnect(const string& camera_id, const r_recording_context& rc)
+// connected, behind, and flagged. Lag that a reconnect didn't remove is
+// accepted instead (r_lag_reconnects::decide).
+bool r_stream_keeper::_lag_reconnect(const string& camera_id, r_recording_context& rc)
 {
     auto lag = rc.ingest_lag();
     if(!lag.wants_reconnect)
@@ -1815,7 +1835,15 @@ bool r_stream_keeper::_lag_reconnect(const string& camera_id, const r_recording_
     auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
     auto c = rc.camera();
     auto name = c.friendly_name.is_null() ? camera_id : c.friendly_name.value();
-    if(!_lag_reconnects.try_reconnect(camera_id, now_ms))
+    const auto action = _lag_reconnects.decide(camera_id, lag, now_ms);
+    if(action == lag_accept)
+    {
+        rc.accept_ingest_lag();
+        R_LOG_WARNING("ingest lag[%s]: still %lld ms behind live, steadily (camera time at %.2fx real time), soon after a lag reconnect; "
+                      "keeping the stream and measuring from here",
+                      name.c_str(), (long long)lag.lag_ms, lag.rate);
+    }
+    if(action != lag_reconnect)
         return false;
 
     R_LOG_WARNING("ingest lag[%s]: %lld ms behind live for %lld ms (camera time at %.2fx real time); reconnecting to drop the backlog "
@@ -2418,6 +2446,7 @@ void r_stream_keeper::_entry_point()
                     _substream_governor.forget(cmd.first.id);
                     _motion_governor.forget(cmd.first.id);
                     _motion_applied.erase(cmd.first.id);
+                    _motion_views.erase(cmd.first.id);
                     _substreams.erase(cmd.first.id);
                     _frame_feeds.substream_fresh(cmd.first.id, false);
                     _forget_substream_key_frame(cmd.first.id);
@@ -2741,6 +2770,7 @@ void r_stream_keeper::_tend_substreams()
             _substream_governor.forget(it->first);
             _motion_governor.forget(it->first);
             _motion_applied.erase(it->first);
+            _motion_views.erase(it->first);
             it->second->set_feeds_motion(false);
             doomed.push_back(std::move(it->second));
             it = _substreams.erase(it);
@@ -2857,6 +2887,7 @@ void r_stream_keeper::_tend_substreams()
                 c.context->set_motion_from_sub(false);
             }
             _motion_applied[id] = (want == motion_source::sub && have_rec) ? motion_source::sub : motion_source::main;
+            _motion_views[id] = motion_source_view_of(mi, _motion_applied[id]);
         }
     }
 
@@ -2976,6 +3007,11 @@ vector<r_stream_status> r_stream_keeper::_fetch_stream_status() const
                 const auto steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
                 s.sub_away = _sub_record_governor.away(c.first, steady_ms);
                 s.sub_retry_in_ms = _sub_record_governor.retry_in_ms(c.first, steady_ms);
+            }
+            {
+                auto view = _motion_views.find(c.first);
+                if(view != _motion_views.end())
+                    s.motion_view = view->second;
             }
             return s;
         }

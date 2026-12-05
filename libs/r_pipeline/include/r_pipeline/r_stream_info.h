@@ -121,6 +121,7 @@ struct r_h264_sps
 {
     uint8_t profile_idc {0};
     uint8_t level_idc {0};
+    // The picture's size: the coded size less the SPS's cropping (1080, not the 1088 it is coded as).
     uint16_t width {0};
     uint16_t height {0};
     // constraint_set0_flag to constraint_set5_flag as the SPS's second byte holds them: set0 is 0x80, set5 is 0x04.
@@ -137,6 +138,7 @@ struct r_h265_sps
 {
     uint8_t profile_idc {0};
     uint8_t level_idc {0};
+    // The picture's size: the coded size less the SPS's conformance window.
     uint16_t width {0};
     uint16_t height {0};
     // The sample aspect ratio from the VUI; 0:0 when the SPS doesn't give one.
