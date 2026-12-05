@@ -97,11 +97,12 @@ public:
     // it can't): called before this returns, with no lock held, and only when the frame is among the best held.
     // Returns whether the frame is held. `confidence` is its most confident find's: the most confident frame held so
     // far is never the one that makes room for another, as it may be the event's hero. `kinds` are its kinds
-    // (frame_kinds): for each kind, the frame most confidently of it is never the one that makes room either. A motion
-    // may be written as several events (r_vss::split_event), each choosing from its own finds: a cat seen after a
-    // person, less surely and in smaller boxes, would otherwise find none of its frames held. So a camera holds up to
-    // HELD_FACTOR times the number to keep, and over that only frames kept for their kinds (at most one a kind). Any
-    // thread.
+    // (frame_kinds): for each kind, the frame most confidently of it is never the one that makes room either, within
+    // each run of sightings. A motion may be written as several events (r_vss::split_event: sightings more than
+    // EVENT_JOIN_GAP_MS apart start a new one), each choosing from its own finds: a cat seen after a person, less
+    // surely and in smaller boxes, or a second person after the first had gone, would otherwise find none of its
+    // frames held. So a camera holds up to HELD_FACTOR times the number to keep, and over that only frames kept for
+    // their kinds (at most one a kind in each run). Frames are looked at in time order. Any thread.
     R_API bool looked(const std::string& camera_id, int64_t ts_ms, double score, const std::function<std::vector<uint8_t>()>& picture,
                       double confidence = 0.0, const std::map<std::string, double>& kinds = {});
 
@@ -127,21 +128,31 @@ private:
         double confidence {0.0};
         std::map<std::string, double> kinds;
         std::vector<uint8_t> jpeg;
+        int run {0};
+    };
+
+    // Where a camera's sightings are: its current run of them (split_event's events), and its last sighting.
+    struct runs
+    {
+        int run {0};
+        int64_t last_ms {0};
+        bool any {false};
     };
 
     // Whether a frame of this score would be held among these: there is room, it beats the lowest, it is more
     // confident than every one held, or it is more confidently of a kind than every one held.
-    bool _would_hold(const std::vector<held_frame>& frames, double score, double confidence, const std::map<std::string, double>& kinds) const;
+    bool _would_hold(const std::vector<held_frame>& frames, double score, double confidence, const std::map<std::string, double>& kinds, int run) const;
     // The most confident of these (the first of equals), or their count when none has a confidence.
     static size_t _most_confident(const std::vector<held_frame>& frames);
-    // Which of these never make room: the most confident, and for each kind the one most confidently of it (the
-    // first of equals).
+    // Which of these never make room: the most confident, and for each kind the one most confidently of it in each run
+    // (the first of equals).
     static std::vector<bool> _protected(const std::vector<held_frame>& frames);
 
     r_best_frame_deps _deps;
     mutable std::mutex _lock;
     size_t _per_event {0};
     std::map<std::string, std::vector<held_frame>> _held;   // each camera's, in the order they came
+    std::map<std::string, runs> _runs;
 };
 
 }

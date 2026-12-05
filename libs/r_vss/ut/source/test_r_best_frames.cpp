@@ -1,5 +1,6 @@
 #include "test_r_best_frames.h"
 #include "r_vss/r_best_frames.h"
+#include "r_vss/r_event_split.h"
 #include "r_vss/r_query.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_av/r_video_encoder.h"
@@ -520,4 +521,77 @@ void test_r_best_frames::test_over_the_limit_only_one_frame_a_kind_is_held()
         look(one, s2, found(T0 + i * 1000, 64.0f + (float)i * 10.0f, 64, 0.5f + 0.02f * (float)i), (uint8_t)i);
         RTF_ASSERT(one.held("cam-a") <= 2u);
     }
+}
+
+void test_r_best_frames::test_a_frame_looked_at_again_surer_of_a_kind_is_that_kinds_surest()
+{
+    // Two an event, four held: two person frames (the first the hero), then two cat frames, the second the surer, so
+    // the first may go.
+    fake_store s;
+    r_best_frame_keeper k(s.deps());
+    k.set(2);
+    RTF_ASSERT(look(k, s, found(T0, 320, 320, 0.9f), 1));
+    RTF_ASSERT(look(k, s, found(T0 + 500, 200, 200, 0.7f), 6));
+    const auto first_cat = found(T0 + 1000, 16, 16, 0.5f, "cat");
+    RTF_ASSERT(look(k, s, first_cat, 2));
+    RTF_ASSERT(look(k, s, found(T0 + 2000, 64, 64, 0.6f, "cat"), 3));
+    // The first cat frame is looked at again, and found surer this time: it is now the cat's surest, and kept so.
+    const auto again = found(T0 + 1000, 16, 16, 0.8f, "cat");
+    RTF_ASSERT(look(k, s, again, 4));
+    RTF_ASSERT_EQUAL(s.made, 4);
+    // A person frame makes room: the other cat frame goes, not this one, though it scores lowest of all.
+    RTF_ASSERT(look(k, s, found(T0 + 3000, 320, 320, 0.7f), 5));
+    RTF_ASSERT_EQUAL(k.ended("cam-a", {{T0 + 500, T0 + 1500, {again}}}), 1u);
+    RTF_ASSERT_EQUAL(s.kept.size(), 1u);
+    RTF_ASSERT_EQUAL(s.kept[0].second.ts_ms, T0 + 1000);
+}
+
+void test_r_best_frames::test_of_two_frames_as_sure_of_a_kind_the_first_is_kept()
+{
+    fake_store s;
+    r_best_frame_keeper k(s.deps());
+    k.set(1);
+    RTF_ASSERT(look(k, s, found(T0, 320, 320, 0.9f), 1));
+    const auto first_cat = found(T0 + 1000, 16, 16, 0.6f, "cat");
+    RTF_ASSERT(look(k, s, first_cat, 2));
+    // As sure, in a larger box: it scores higher and is looked at, but the cat's surest is the first, which stays.
+    RTF_ASSERT(!look(k, s, found(T0 + 2000, 64, 64, 0.6f, "cat"), 3));
+    RTF_ASSERT_EQUAL(k.held("cam-a"), 2u);
+    // As sure and scoring lowest of all: not the surest of anything, so its picture isn't even made.
+    const int made = s.made;
+    RTF_ASSERT(!look(k, s, found(T0 + 3000, 8, 8, 0.6f, "cat"), 4));
+    RTF_ASSERT_EQUAL(s.made, made);
+    RTF_ASSERT_EQUAL(k.ended("cam-a", {{T0 + 500, T0 + 3500, {first_cat}}}), 1u);
+    RTF_ASSERT_EQUAL(s.kept[0].second.ts_ms, T0 + 1000);
+}
+
+void test_r_best_frames::test_a_second_person_after_a_gap_still_has_its_frame_held()
+{
+    // A person close up, then nothing seen for over 30 s, then another person far off and less sure: two events
+    // (split_event). The second person's frame is the surest of its run, and held though it scores lowest of all.
+    fake_store s;
+    r_best_frame_keeper k(s.deps());
+    k.set(1);
+    const auto near_one = found(T0, 320, 320, 0.9f);
+    RTF_ASSERT(look(k, s, near_one, 1));
+    RTF_ASSERT(look(k, s, found(T0 + 4000, 320, 320, 0.85f), 2));
+    const auto far_one = found(T0 + 4000 + EVENT_JOIN_GAP_MS + 1, 32, 32, 0.6f);
+    RTF_ASSERT(look(k, s, far_one, 3));
+    RTF_ASSERT_EQUAL(k.held("cam-a"), 2u);
+    vector<r_best_frame_event> events = {{T0 - 1000, T0 + 9000, {near_one}}, {far_one.ts - 5000, far_one.ts + 5000, {far_one}}};
+    RTF_ASSERT_EQUAL(k.ended("cam-a", events), 2u);
+    RTF_ASSERT_EQUAL(s.kept[1].second.ts_ms, far_one.ts);
+
+    // Exactly 30 s after: the same run, and the same event, so it isn't held over the first person's.
+    fake_store s2;
+    r_best_frame_keeper same(s2.deps());
+    same.set(1);
+    RTF_ASSERT(look(same, s2, near_one, 1));
+    RTF_ASSERT(look(same, s2, found(T0 + 4000, 320, 320, 0.85f), 2));
+    RTF_ASSERT(!look(same, s2, found(T0 + 4000 + EVENT_JOIN_GAP_MS, 32, 32, 0.6f), 3));
+    // A new motion starts its runs again.
+    RTF_ASSERT_EQUAL(same.ended("cam-a", T0, T0 + 40000, {near_one}), 1u);
+    RTF_ASSERT(look(same, s2, found(T0 + 100000, 320, 320, 0.9f), 4));
+    RTF_ASSERT(look(same, s2, found(T0 + 101000, 320, 320, 0.8f), 5));
+    RTF_ASSERT(!look(same, s2, found(T0 + 102000, 32, 32, 0.6f), 6));
 }
