@@ -655,7 +655,16 @@ void r_plugin_store::auto_update()
     lock_guard<mutex> g(_lock);
     if(_auto_thread.joinable())
         return;   // already running (it ends itself when there's nothing left to try)
+    // Set here, not in the thread: auto_updating() is true from the moment this returns.
+    _auto_working = true;
+    _auto_left.clear();
     _auto_thread = std::thread(&r_plugin_store::_run_auto_update, this);
+}
+
+bool r_plugin_store::auto_updating(const string& id) const
+{
+    lock_guard<mutex> g(_lock);
+    return _auto_working && find(_auto_left.begin(), _auto_left.end(), id) == _auto_left.end();
 }
 
 void r_plugin_store::_run_auto_update()
@@ -704,6 +713,7 @@ void r_plugin_store::_run_auto_update()
                     if(_needs_terms(e))
                     {
                         R_LOG_INFO("Plugin %s needs updating, but its terms changed: waiting for the Plugins page", e.id.c_str());
+                        _auto_left.push_back(e.id);
                         continue;
                     }
                 }
@@ -720,6 +730,7 @@ void r_plugin_store::_run_auto_update()
                         if(find(_asks_more.begin(), _asks_more.end(), e.id) == _asks_more.end())
                             _asks_more.push_back(e.id);
                         R_LOG_INFO("Plugin %s needs updating, but the new version asks for more: waiting for the Plugins page", e.id.c_str());
+                        _auto_left.push_back(e.id);
                         continue;
                     }
                     if(!_installing_id.empty())
@@ -740,17 +751,22 @@ void r_plugin_store::_run_auto_update()
                 else
                 {
                     _failures.push_back({e.id, kind, detail});
+                    _auto_left.push_back(e.id);
                     retry = true;
                 }
                 _installing_id.clear();
             }
         }
+        unique_lock<mutex> g(_lock);
+        // This try is over: what it didn't update, a person may be asked about (auto_updating()).
+        _auto_working = false;
         if(!retry)
             return;
         // Waits, and wakes early only to stop: a failed fetch is retried with a backoff, never in a tight loop.
-        unique_lock<mutex> g(_lock);
         if(_wake.wait_for(g, chrono::milliseconds(backoff), [this]() { return _stop; }))
             return;
         backoff = min(backoff * 2, _deps.max_backoff_ms);
+        _auto_working = true;
+        _auto_left.clear();
     }
 }

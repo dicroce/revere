@@ -1,6 +1,7 @@
 #ifndef __revere_camera_properties_state_h
 #define __revere_camera_properties_state_h
 
+#include "r_disco/r_substream.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -396,16 +397,61 @@ inline std::string record_from_description(const std::string& record_from)
         : "Records from the camera's main stream. Choose the smaller stream for a camera on a weak link that keeps falling behind.";
 }
 
-// A line under it when what is set is not what happens: set to the smaller stream, which can't be used now (it is off,
-// not found, or smaller streams are off for this computer), so the camera records from its main stream and goes back
-// when the smaller one works. `available`: the camera's smaller stream works as saved.
-inline std::string record_from_status(const std::string& record_from, bool available)
+// What "Smaller stream" can do, going by the Streams state as the dialog has it.
+enum class record_sub_state
 {
-    if(record_from == "sub" && !available)
+    ready,       // the smaller stream works: choosing it is all there is to do
+    set_up,      // not set up (or turned off): choosing it finds the camera's smaller stream and tests it
+    checking,    // that is under way; Save waits for it
+    looking,     // the camera is still being asked what it has
+    no_stream,   // the camera has none to use
+    failed,      // a check found none usable (Find again asks again)
+    by_address   // added by its address: Revere can't ask it
+};
+
+inline record_sub_state record_sub_state_of(bool onvif, bool loading, bool working, bool any_candidates, bool list_failed,
+                                            const r_disco::r_camera& sub)
+{
+    if(working)
+        return record_sub_state::checking;
+    if(r_disco::substream_on(sub) && !sub.sub_status.is_null() && sub.sub_status.value() == "ok")
+        return record_sub_state::ready;
+    if(!onvif)
+        return record_sub_state::by_address;
+    if(!r_disco::substream_none_reason(sub).empty())
+        return record_sub_state::failed;
+    if(loading)
+        return record_sub_state::looking;
+    if(!any_candidates && !list_failed)
+        return record_sub_state::no_stream;
+    return record_sub_state::set_up;
+}
+
+inline bool record_sub_choosable(record_sub_state s)
+{
+    return s == record_sub_state::ready || s == record_sub_state::set_up || s == record_sub_state::checking;
+}
+
+// A line under "Record from" about the smaller stream: what choosing it will do, why it can't be, or, when the camera
+// is set to it and it can't be used, that the camera records from its main stream meanwhile. `reason`: why the check
+// failed (r_disco::substream_none_reason).
+inline std::string record_from_status(const std::string& record_from, record_sub_state s, const std::string& reason = std::string())
+{
+    if(s == record_sub_state::checking)
+        return "Checking the camera's smaller stream. Save when it's done.";
+    if(s == record_sub_state::ready)
+        return std::string();
+    if(record_from == "sub")
         return "The camera's smaller stream isn't available now, so it records from the main stream; it goes back to the smaller one when that works.";
-    if(record_from != "sub" && !available)
-        return "The smaller stream has to be set up and working first (Streams and connection, below; smaller streams also have to be on in Settings), and saved.";
-    return std::string();
+    switch(s)
+    {
+        case record_sub_state::set_up: return "Choosing the smaller stream sets it up: Revere finds it on the camera and tests it.";
+        case record_sub_state::looking: return "Looking for a smaller stream on the camera...";
+        case record_sub_state::no_stream: return "This camera has no smaller stream Revere can use.";
+        case record_sub_state::failed: return "No usable smaller stream: " + reason + ". Find again is in Streams and connection, below.";
+        case record_sub_state::by_address: return "This camera was added by its address, so Revere can't look for a smaller stream.";
+        default: return std::string();
+    }
 }
 
 }

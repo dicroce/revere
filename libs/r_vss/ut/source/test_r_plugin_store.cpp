@@ -912,6 +912,100 @@ void test_r_plugin_store::test_auto_update_backoff()
     RTF_ASSERT(chrono::steady_clock::now() - begin < chrono::seconds(5));
 }
 
+// auto_updating(id) is what keeps a UI from asking the person about an update that revere then does anyway: true
+// while auto_update() may still update that plugin by itself, false once it won't.
+void test_r_plugin_store::test_auto_updating()
+{
+    {
+        // Nothing needs updating, or auto_update() was never called: false.
+        world w;
+        w.entries = {_plugin("a", "a.dll")};
+        w.loaded = {"a"};
+        r_plugin_store store(w.make());
+        RTF_ASSERT(!store.auto_updating("a"));
+        store.auto_update();
+        RTF_ASSERT(!store.auto_updating("a"));
+        RTF_ASSERT(w.fetches == 0);
+    }
+    {
+        // True from the moment auto_update() returns, through the install, and false once it's done.
+        world w;
+        w.entries = {_plugin("a", "a.dll")};
+        w.skipped = {_skip("a", r_plugin_check::wrong_version)};
+        w.hold_install = true;
+        r_plugin_store store(w.make());
+        store.auto_update();
+        RTF_ASSERT(store.auto_updating("a"));
+        RTF_ASSERT(_until([&]() { return w.installs == 1; }));
+        RTF_ASSERT(store.auto_updating("a"));   // installing now
+        w.release_install();
+        RTF_ASSERT(_until([&]() { return !store.auto_updating("a"); }));
+        lock_guard<mutex> g(w.lock);
+        RTF_ASSERT(w.loaded.count("a") > 0);
+    }
+    {
+        // A plugin left for the person (changed terms, or asking for more) is false while the rest of the same try
+        // still runs: the UI may ask about it straight away.
+        world w;
+        w.entries = {_plugin("cloud", "cloud.dll", 2), _plugin("second", "second.dll"), _plugin("third", "third.dll")};
+        w.skipped = {_skip("cloud", r_plugin_check::wrong_version), _skip("second", r_plugin_check::wrong_version), _skip("third", r_plugin_check::wrong_version)};
+        w.hold_install = true;
+        auto d = w.make();
+        d.asks_for_more = [](const r_catalog_entry& e, const string&) { return e.id == "second"; };
+        r_plugin_store store(d);
+        store.auto_update();
+        RTF_ASSERT(_until([&]() { return w.installs == 1; }));   // third's, held
+        RTF_ASSERT(!store.auto_updating("cloud"));
+        RTF_ASSERT(!store.auto_updating("second"));
+        RTF_ASSERT(store.auto_updating("third"));
+        w.release_install();
+        RTF_ASSERT(_until([&]() { return !store.auto_updating("third"); }));
+        RTF_ASSERT(!store.auto_updating("cloud"));
+    }
+    {
+        // An install that failed is false while it waits to try again: the person may be asked meanwhile.
+        world w;
+        w.entries = {_plugin("a", "a.dll")};
+        w.skipped = {_skip("a", r_plugin_check::wrong_version)};
+        w.install_fails = true;
+        auto d = w.make();
+        d.first_backoff_ms = 60 * 1000;
+        d.max_backoff_ms = 60 * 1000;
+        r_plugin_store store(d);
+        store.auto_update();
+        RTF_ASSERT(_until([&]() { return !store.auto_updating("a"); }));
+        RTF_ASSERT(w.installs == 1);
+    }
+    {
+        // So is a catalog that couldn't be fetched.
+        world w;
+        w.entries = {_plugin("a", "a.dll")};
+        w.skipped = {_skip("a", r_plugin_check::wrong_version)};
+        w.fetch_failures = 1000;
+        auto d = w.make();
+        d.first_backoff_ms = 60 * 1000;
+        d.max_backoff_ms = 60 * 1000;
+        r_plugin_store store(d);
+        store.auto_update();
+        RTF_ASSERT(_until([&]() { return !store.auto_updating("a"); }));
+        RTF_ASSERT(w.installs == 0);
+    }
+    {
+        // And the next try, after the backoff, is true again until it ends.
+        world w;
+        w.entries = {_plugin("a", "a.dll")};
+        w.skipped = {_skip("a", r_plugin_check::wrong_version)};
+        w.fetch_failures = 1;
+        w.hold_install = true;
+        r_plugin_store store(w.make());   // backoff 5 ms
+        store.auto_update();
+        RTF_ASSERT(_until([&]() { return w.installs == 1; }));   // the second try got as far as installing
+        RTF_ASSERT(store.auto_updating("a"));
+        w.release_install();
+        RTF_ASSERT(_until([&]() { return !store.auto_updating("a"); }));
+    }
+}
+
 void test_r_plugin_store::test_legacy_terms()
 {
     // Terms accepted before the store kept them (Revere Cloud's own file) count, so the first update after the

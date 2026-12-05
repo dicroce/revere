@@ -141,7 +141,7 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         // Revere Cloud's earlier install kept its accepted terms in revere_cloud_terms.json: the version of its terms
         // that the catalog's entry numbers 1 (scripts/release/plugin_catalog_entries.json).
         d.legacy_terms = [top_dir](const std::string& id) -> uint32_t {
-            if(id != "revere_cloud")
+            if(id != REVERE_CLOUD_CATALOG_ID)
                 return 0;
             try
             {
@@ -182,7 +182,6 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         return d;
     }()),
     _keep_awake(top_dir),
-    _substream_setting(top_dir),
     _ws(top_dir, _devices, _agent, *this),
     _prune(_top_dir, _devices)
 {
@@ -254,11 +253,13 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         }
     }
 
-    // A Revere Cloud built for an older revere wasn't loaded: see whether this
-    // release has its update, so the UIs can offer it.
-    _cloud_install.check_for_update();
     // A plugin built for an older revere that the catalog has an update for is updated now, in the background.
+    // Started before the check below, so there is no moment when the check has found Revere Cloud's update and
+    // the UIs can't yet tell that it is being installed for them (get_cloud_install_status()).
     _plugin_store.auto_update();
+    // A Revere Cloud built for an older revere wasn't loaded: see whether this
+    // release has its update, so the UIs can offer it if it doesn't update by itself.
+    _cloud_install.check_for_update();
 }
 
 r_stream_keeper::~r_stream_keeper() noexcept
@@ -1822,7 +1823,7 @@ bool r_stream_keeper::_lag_reconnect(const string& camera_id, const r_recording_
                   name.c_str(), (long long)lag.lag_ms, (long long)lag.behind_for_ms, lag.rate,
                   _lag_reconnects.recent(camera_id, now_ms), (long long)(_lag_reconnects.held_off_ms(camera_id, now_ms) / 1000),
                   _lag_reconnects.flagged(camera_id, now_ms) ? ": " : "",
-                  _lag_reconnects.flagged(camera_id, now_ms) ? lag_flag_message(c, substreams_enabled()).c_str() : "");
+                  _lag_reconnects.flagged(camera_id, now_ms) ? lag_flag_message(c).c_str() : "");
     return true;
 }
 
@@ -2027,7 +2028,11 @@ std::string r_stream_keeper::get_system_plugin_version(const std::string& plugin
 
 r_cloud_install_status r_stream_keeper::get_cloud_install_status() const
 {
-    return _cloud_install.status();
+    auto s = _cloud_install.status();
+    // Asked here and not inside r_cloud_install: the store asks r_cloud_install for its status while it holds its
+    // own lock (other_install_running), so the two mustn't call each other both ways.
+    s.auto_updating = s.state == r_cloud_state::needs_update && _plugin_store.auto_updating(REVERE_CLOUD_CATALOG_ID);
+    return s;
 }
 
 bool r_stream_keeper::start_cloud_install(const std::string& accepted_terms_version, std::string& why)
@@ -2545,14 +2550,13 @@ vector<r_camera> r_stream_keeper::_cameras_held_for_address(const vector<r_camer
 vector<r_camera> r_stream_keeper::_cameras_on_the_wrong_stream()
 {
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    const bool on = substreams_enabled();
     auto assigned = _devices.get_assigned_cameras();
 
     // A camera set to the smaller stream, which works as stored: is that stream delivering? A camera whose context is
     // on it and gets no video for a couple of minutes, or has none to get it on, goes to main for a while.
     for(const auto& c : assigned)
     {
-        if(!recording_from_sub(c, on))
+        if(!recording_from_sub(c))
         {
             _sub_record_governor.forget(c.id);
             continue;
@@ -2577,7 +2581,7 @@ vector<r_camera> r_stream_keeper::_cameras_on_the_wrong_stream()
             running[s.first] = from->second;
     }
     vector<r_camera> wrong;
-    for(const auto& id : cameras_on_the_wrong_stream(running, assigned, on, _sub_record_governor.away_cameras(now_ms)))
+    for(const auto& id : cameras_on_the_wrong_stream(running, assigned, _sub_record_governor.away_cameras(now_ms)))
     {
         for(const auto& c : assigned)
         {
@@ -2671,8 +2675,8 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
             // From the camera's smaller stream when it is set to record from it and that works: its address and details
             // stand in for main's, and main is not opened.
             const bool sub_away = _sub_record_governor.away(camera.id, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-            const bool from_sub = recording_from_sub(camera, substreams_enabled(), sub_away);
-            _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, substreams_enabled(), sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols, &_md_writers);
+            const bool from_sub = recording_from_sub(camera, sub_away);
+            _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols, &_md_writers);
             _recording_from_sub[camera.id] = from_sub;
             if(from_sub)
                 R_LOG_INFO("Camera %s records from its smaller stream", camera.id.c_str());
@@ -2750,7 +2754,7 @@ void r_stream_keeper::_tend_substreams()
         auto& cam = c.camera;
         // This is the context's copy of the camera, as old as the context: a give-up saved to the camera is held off
         // by the governor until the context is replaced.
-        bool wanted = substream_wanted(cam, substreams_enabled());
+        bool wanted = substream_wanted(cam);
         auto running = _substreams.find(id);
         const bool is_running = running != _substreams.end();
 
@@ -2810,7 +2814,7 @@ void r_stream_keeper::_tend_substreams()
             const bool have_rec = sub_rec != _substreams.end();
             motion_source_inputs mi;
             mi.sub_analysis = !cam.sub_analysis.is_null() && cam.sub_analysis.value() != 0;
-            mi.sub_in_use = substream_in_use(cam, substreams_enabled());
+            mi.sub_in_use = substream_in_use(cam);
             mi.sub_fresh = have_rec && sub_rec->second->fresh();
             mi.do_motion = !cam.do_motion_detection.is_null() && cam.do_motion_detection.value();
             mi.tier_1 = motion_tier(id) == motion_tier_1;

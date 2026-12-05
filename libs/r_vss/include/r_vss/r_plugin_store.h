@@ -156,6 +156,13 @@ public:
     // Whether an install (a person's, or an automatic update) is running now.
     R_API bool installing() const;
 
+    // Whether auto_update() may still update the catalog entry `id` by itself: it is fetching the catalog, working
+    // through it, or installing. A UI that would ask the person to update that plugin waits while this is true, so
+    // they aren't asked about an update that then happens anyway. False once this try has left the plugin for the
+    // person (its terms changed, or the new version asks for more), failed to install it, or ended; and false between
+    // tries, while a failure waits out its backoff.
+    R_API bool auto_updating(const std::string& id) const;
+
     // The plugins that are found but not loaded because they need updating (built for another revere): what the
     // UIs badge and what a plugin's status line says ("Not running: needs an update"). Needs no catalog, so no request.
     R_API std::vector<std::string> not_running() const;
@@ -185,6 +192,8 @@ private:
     std::string _installed_release;
     std::vector<std::string> _asks_more;   // ids whose update asks for more, worked out where the catalog is fetched
     std::vector<std::string> _auto_updated;
+    bool _auto_working {false};            // auto_update() is in a try, not waiting to retry and not done
+    std::vector<std::string> _auto_left;   // ids this try won't update by itself: left for the person, or failed
     bool _stop {false};
     std::condition_variable _wake;
     std::thread _fetch_thread;

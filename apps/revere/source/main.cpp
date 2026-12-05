@@ -3435,7 +3435,7 @@ int main(int argc, char** argv)
         as.wizard_step = 1;
         as.wizard_total_steps = 9;
         as.sub_can_ask = false;
-        as.use_substream = true;
+        as.use_substream = false;
         as.sub_found = r_disco::r_camera();
         as.sub_line.clear();
 
@@ -3571,14 +3571,11 @@ int main(int argc, char** argv)
 
         string record_path;
         bool can_sync_time = false;
-        // The camera's smaller stream works as saved (and smaller streams are on here): "Record from" can be set to it.
-        bool record_from_available = false;
         {
             auto camera_opt = devices.get_camera_by_id(camera_id.value());
             if(!camera_opt.is_null())
             {
                 const auto& c = camera_opt.value();
-                record_from_available = r_vss::substream_usable(c, streamKeeper.substreams_enabled());
                 if(!c.record_file_path.is_null())
                     record_path = _get_storage_path(c.record_file_path.value());
                 can_sync_time = !c.ipv4.is_null() && !c.xaddrs.is_null();
@@ -3657,6 +3654,14 @@ int main(int argc, char** argv)
             auto cid = ui_state.selected_camera_id();
             if(cid.is_null())
                 return;
+            {
+                std::lock_guard<std::mutex> g(streams.m);
+                // A set up while another check runs is ignored below: nothing to remember.
+                if(!(streams.working && op == "set_up"))
+                    revere::streams_note_click(streams, op);
+            }
+            if(op == "undo")
+                return;
             if(op == "analysis")
             {
                 std::lock_guard<std::mutex> g(streams.m);
@@ -3677,16 +3682,17 @@ int main(int argc, char** argv)
             auto maybe_camera = devices.get_camera_by_id(cid.value());
             if(maybe_camera.is_null())
                 return;
-            uint64_t gen = 0;
+            uint64_t gen = 0, attempt = 0;
             {
                 std::lock_guard<std::mutex> g(streams.m);
                 if(streams.working)
                     return;
                 streams.working = true;
                 gen = streams.generation;
+                attempt = ++streams.attempt;
             }
             // Asking the camera and probing its streams takes seconds; off the UI thread.
-            std::thread([&agent, &devices, &streams, camera = maybe_camera.value(), token, gen]() mutable {
+            std::thread([&agent, &devices, &streams, camera = maybe_camera.value(), token, gen, attempt]() mutable {
                 try
                 {
                     auto creds = devices.get_credentials(camera.id);
@@ -3701,7 +3707,7 @@ int main(int argc, char** argv)
                     r_disco::substream_clear(camera, "couldn't ask the camera");
                 }
                 std::lock_guard<std::mutex> g(streams.m);
-                if(streams.generation != gen)
+                if(streams.generation != gen || streams.attempt != attempt)
                     return;
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = true;
@@ -3781,7 +3787,6 @@ int main(int argc, char** argv)
             ui_state.rtsp_transport,
             ui_state.rtsp_transport_status,
             ui_state.record_from,
-            record_from_available,
             record_path,
             streams,
             can_sync_time,
@@ -3893,7 +3898,6 @@ int main(int argc, char** argv)
                 std::lock_guard<std::mutex> g(streams.m);
                 gen = ++streams.generation;
                 streams.onvif = !camera.xaddrs.is_null() && !camera.ipv4.is_null();
-                streams.gateway_on = streamKeeper.substreams_enabled();
                 ask = streams.onvif;
                 streams.recording.clear();
                 if(!camera.video_codec.is_null() && !camera.video_codec_parameters.is_null())
@@ -3902,10 +3906,12 @@ int main(int argc, char** argv)
                     streams.recording = _stream_title(camera.video_codec.value(), size.first, size.second);
                 }
                 streams.candidates.clear();
+                streams.list_failed = false;
                 streams.sub = r_disco::r_camera();
                 r_disco::substream_copy(camera, streams.sub);
                 streams.changed = false;
                 streams.working = false;
+                streams.set_up_for_record = false;
                 streams.loading = ask;
             }
             if(ask)
@@ -3913,6 +3919,7 @@ int main(int argc, char** argv)
                 std::thread([&agent, &devices, &streams, camera, gen](){
                     std::vector<revere::streams_state::candidate> list;
                     std::string main_title;
+                    bool failed = false;
                     try
                     {
                         auto creds = devices.get_credentials(camera.id);
@@ -3925,11 +3932,13 @@ int main(int argc, char** argv)
                     catch(const std::exception& e)
                     {
                         R_LOG_INFO("substream: couldn't list the camera's streams: %s", e.what());
+                        failed = true;
                     }
                     std::lock_guard<std::mutex> g(streams.m);
                     if(streams.generation != gen)
                         return;
                     streams.candidates = list;
+                    streams.list_failed = failed;
                     if(streams.recording.empty())
                         streams.recording = main_title;
                     streams.loading = false;
@@ -4418,12 +4427,6 @@ int main(int argc, char** argv)
             [&](){
                 camera_setup_wizard.next("about_revere");
             },
-            [&]() -> bool {
-                return streamKeeper.substreams_enabled();
-            },
-            [&](bool enabled){
-                streamKeeper.set_substreams_enabled(enabled);
-            },
             [&](){
                 // The window was opened: the only thing that asks for the plugin list.
                 streamKeeper.plugin_store().open();
@@ -4573,13 +4576,14 @@ int main(int argc, char** argv)
 
         // Revere Cloud was built for an older Revere and its update was found: ask
         // the user once a run, when no other dialog is up. A minimized window asks
-        // when it's shown.
+        // when it's shown. Not while revere may still update it by itself
+        // (auto_updating): then there is nothing to ask, and it ends up installed.
         if(!cloud_update_asked && !camera_setup_wizard.active() &&
            chrono::steady_clock::now() - cloud_update_checked_at >= chrono::seconds(1))
         {
             cloud_update_checked_at = chrono::steady_clock::now();
             auto cloud = streamKeeper.get_cloud_install_status();
-            if(cloud.state == r_vss::r_cloud_state::needs_update && cloud.can_install &&
+            if(cloud.state == r_vss::r_cloud_state::needs_update && cloud.can_install && !cloud.auto_updating &&
                cloud.update_check == r_vss::r_cloud_update_check::available)
             {
                 cloud_update_asked = true;
