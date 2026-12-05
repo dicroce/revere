@@ -20,6 +20,7 @@ public:
       TEST(test_r_lag_watchdog::test_newest_frame_gate);
       TEST(test_r_lag_watchdog::test_draining_is_not_stuck);
       TEST(test_r_lag_watchdog::test_reanchor);
+      TEST(test_r_lag_watchdog::test_stuck_around_2s);
       TEST(test_r_lag_watchdog::test_repeat_reconnect_decisions);
     RTF_FIXTURE_END();
 
@@ -44,5 +45,6 @@ public:
     void test_newest_frame_gate();
     void test_draining_is_not_stuck();
     void test_reanchor();
+    void test_stuck_around_2s();
     void test_repeat_reconnect_decisions();
 };

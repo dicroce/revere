@@ -58,7 +58,8 @@ struct r_lag_snapshot
 //  - lagging(): lag over LAG_MS for LAG_SUSTAIN_MS. Logged and counted.
 //  - wants_reconnect(): lag over RECONNECT_LAG_MS for RECONNECT_SUSTAIN_MS
 //    and not falling (within DRAIN_MARGIN_MS of its peak since it went over),
-//    or over RECONNECT_LAG_MS for STUCK_MS while camera time isn't running
+//    or over RECONNECT_LAG_MS for STUCK_MS (a dip of up to DRAIN_MARGIN_MS
+//    under it doesn't start that over) while camera time isn't running
 //    over DRAINING_RATE (a camera that is catching up is left to). Reconnecting
 //    drops the backlog and returns to live, but the dropped frames are never
 //    recorded and it costs seconds (RTSP setup, then waiting for a key
@@ -132,6 +133,7 @@ private:
     int64_t _over_since {-1};      // arrival when lag went over LAG_MS
     int64_t _reconnect_since {-1}; // arrival when lag went over RECONNECT_LAG_MS
     int64_t _reconnect_peak {0};   // peak lag since then
+    int64_t _stuck_since {-1};     // the same for STUCK_MS, kept through short dips
     int64_t _last_episode_ms {0};
     bool _lagging {false};
     int _episodes {0};

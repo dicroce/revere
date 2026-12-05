@@ -539,3 +539,32 @@ void test_r_lag_watchdog::test_repeat_reconnect_decisions()
     lag.behind_for_ms = 1000;
     RTF_ASSERT_EQUAL((int)r.decide("a", lag, t), (int)lag_reconnect);
 }
+
+void test_r_lag_watchdog::test_stuck_around_2s()
+{
+    // Lag swinging between 2.1 s and `low`, never over 2 s for long enough for
+    // the fast reconnect. Returns how long until a reconnect, or -1 in 2 min.
+    auto reconnect_after = [](int64_t low) -> int64_t {
+        stream s;
+        s.run(MIN);
+        auto t0 = s.now();
+        s.stall(2100);
+        while(s.now() - t0 < 2 * MIN)
+        {
+            s.run(400);
+            while(s.w.lag_ms() > low)
+                s.frame(2.0);
+            s.run(400);
+            s.stall(2100 - s.w.lag_ms());
+        }
+        return s.first_reconnect < 0 ? -1 : s.first_reconnect - t0;
+    };
+
+    // Short dips just under 2 s don't start the wait over.
+    auto after = reconnect_after(1900);
+    // From t0: the 2.1 s stall, then STUCK_MS.
+    RTF_ASSERT(after >= W::STUCK_MS + 2100);
+    RTF_ASSERT(after <= W::STUCK_MS + 3 * SEC);
+    // Dips well under do.
+    RTF_ASSERT_EQUAL(reconnect_after(1500), (int64_t)-1);
+}

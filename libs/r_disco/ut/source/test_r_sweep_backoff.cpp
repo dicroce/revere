@@ -38,6 +38,10 @@ void test_r_sweep_backoff::test_a_camera_that_comes_and_goes_is_remembered()
     RTF_ASSERT(b.due({"a"}, 2 * MIN));   // the next wait: 4 minutes
     RTF_ASSERT(!b.due({}, 3 * MIN));     // found
     RTF_ASSERT(!b.due({"a"}, 4 * MIN));  // and gone again
-    // Not missed for over FORGET_MS: it starts over.
-    RTF_ASSERT(b.due({"a"}, 4 * MIN + r_sweep_backoff::FORGET_MS + 1));
+    // Not missed for over 10 minutes: it starts over.
+    const int64_t again = 15 * MIN;
+    RTF_ASSERT(b.due({"a"}, again));
+    // The wait after it is the first one again (8 minutes had it been remembered).
+    RTF_ASSERT(!b.due({"a"}, again + r_sweep_backoff::FIRST_DELAY_MS - 1));
+    RTF_ASSERT(b.due({"a"}, again + r_sweep_backoff::FIRST_DELAY_MS));
 }
