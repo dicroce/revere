@@ -207,6 +207,7 @@ target_compile_definitions(r_vss_ut PRIVATE
 target_compile_definitions(r_vss_ut PRIVATE
     REVERE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     REVERE_GIT_EXECUTABLE="${GIT_EXECUTABLE}"
+    REVERE_UT_BUILD_TYPE="$<CONFIG>"
 )
 
 target_include_directories(

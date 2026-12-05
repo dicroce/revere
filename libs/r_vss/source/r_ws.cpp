@@ -868,7 +868,7 @@ r_http::r_server_response r_ws::_get_contents(r_utils::r_socket_base&, const r_h
 
 // Which build this is, and which recorder, for the web UI, the cloud plugin and support:
 //   {"version": "0.0.31-dirty", "build_number": 273, "build_time": "2026-10-15T20:01:02Z",
-//    "git_revision": "abc1234", "recorder_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+//    "git_revision": "abc1234", "build_type": "Release", "recorder_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
 //    "plugins": [{"name": "...", "version": "0.9.2"}]}
 // A plugin that doesn't report its version has "version": null. recorder_id
 // (r_utils/r_recorder_id.h) is null if it couldn't be kept. It identifies
@@ -889,6 +889,7 @@ r_http::r_server_response r_ws::_get_version(r_utils::r_socket_base&, const r_ht
             {"build_number", revere_build_number()},
             {"build_time", revere_build_time()},
             {"git_revision", revere_git_revision()},
+            {"build_type", revere_build_type()},
             {"recorder_id", _recorder_id.empty() ? json(nullptr) : json(_recorder_id)},
             {"plugins", plugins}
         };

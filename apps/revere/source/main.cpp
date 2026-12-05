@@ -2595,6 +2595,7 @@ static std::string _help_text()
         "\n"
         "General:\n"
         "  --help, -h               Show this message and exit.\n"
+        "  --version                Show the version and build type, then exit.\n"
         "  --start_minimized        Start minimized to the system tray.\n"
         "  --quit                   Signal a running instance to quit, then exit.\n"
         "\n"
@@ -2763,6 +2764,12 @@ int main(int argc, char** argv)
         return 0;
     }
 
+    if(r_args::check_argument(args, "--version"))
+    {
+        _emit_console_text(r_vss::revere_build_summary() + "\n");
+        return 0;
+    }
+
     auto maybe_quit = r_args::check_argument(args, "--quit");
 
     // Path overrides must be applied before anything resolves top_dir() or the
@@ -2891,6 +2898,8 @@ int main(int argc, char** argv)
 
     // UI state needs to be created before we can register the log callback
     // We'll register it after creating ui_state
+
+    R_LOG_INFO("%s", r_vss::revere_build_summary().c_str());
 
     // Debug: Log all parsed arguments
     R_LOG_INFO("argc = %d", argc);

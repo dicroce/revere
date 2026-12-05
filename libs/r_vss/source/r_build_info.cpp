@@ -44,8 +44,14 @@ string r_vss::revere_git_describe()
     return build_stamp::describe;
 }
 
+string r_vss::revere_build_type()
+{
+    return R_BUILD_TYPE;
+}
+
 string r_vss::revere_build_summary()
 {
     return "Revere " + revere_version() + " (build " + to_string(revere_build_number()) + ")" +
-           " \xC2\xB7 built " + revere_build_time() + " \xC2\xB7 " + revere_git_revision();
+           " \xC2\xB7 built " + revere_build_time() + " \xC2\xB7 " + revere_git_revision() +
+           " \xC2\xB7 " + revere_build_type();
 }

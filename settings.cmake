@@ -50,8 +50,17 @@ else()
     add_compile_definitions(IS_LITTLE_ENDIAN)
 endif()
 
-if(NOT CMAKE_BUILD_TYPE)
-    set (CMAKE_BUILD_TYPE Debug)
+# A single-config generator (Make, Ninja) given no build type builds Release:
+# a recorder built without one must not run unoptimized. Multi-config
+# generators (Visual Studio, Xcode) choose at build time (--config), so none is
+# set for them.
+if(CMAKE_CONFIGURATION_TYPES)
+    message(STATUS "Build type: chosen at build time (--config)")
+else()
+    if(NOT CMAKE_BUILD_TYPE)
+        set(CMAKE_BUILD_TYPE Release)
+    endif()
+    message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 endif()
 
 # Set RPATH for all targets to find libraries in the same directory
