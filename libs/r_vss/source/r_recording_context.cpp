@@ -648,6 +648,12 @@ int64_t r_recording_context::_watch_lag(int64_t pts)
     return lag.lag_ms;
 }
 
+void r_recording_context::accept_ingest_lag()
+{
+    std::lock_guard<std::mutex> g(_lag_lok);
+    _lag.reanchor();
+}
+
 r_lag_snapshot r_recording_context::ingest_lag() const
 {
     auto now_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();

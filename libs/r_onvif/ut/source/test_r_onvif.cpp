@@ -161,6 +161,17 @@ void test_r_onvif::test_r_onvif_probes_stop_at_once()
     RTF_ASSERT(multicast_ms < 500);
 }
 
+// A sweep's probes go out a few at a time: 321 targets are 20 pauses of 50 ms,
+// then the 2 s wait for replies.
+void test_r_onvif::test_unicast_probes_are_paced()
+{
+    std::vector<std::string> targets(321, "127.0.0.1");
+    auto started = std::chrono::steady_clock::now();
+    r_onvif::discover_unicast(r_uuid::generate(), targets);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    RTF_ASSERT(ms >= 2900);
+}
+
 namespace
 {
 std::string probe_match(const std::string& xaddrs, const std::string& address = "urn:uuid:11111111-2222-3333-4444-555555555555")

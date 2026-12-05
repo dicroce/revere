@@ -4,6 +4,7 @@
 
 #include "r_disco/r_discovery_health.h"
 #include "r_disco/r_stream_config.h"
+#include "r_disco/r_sweep_backoff.h"
 #include "r_utils/r_nullable.h"
 #include "r_utils/r_macro.h"
 #include "r_onvif/r_onvif_session.h"
@@ -176,6 +177,7 @@ private:
     void _cache_check_expiration(const std::string& id);
     std::string _top_dir;
     r_discovery_health _discovery_health;
+    r_sweep_backoff _sweep_backoff;
     r_agent* _agent;
 
     struct _r_onvif_provider_cache_entry
