@@ -433,3 +433,83 @@ void test_r_best_frames::test_a_motion_split_into_events_gives_each_its_own_best
     RTF_ASSERT_EQUAL(k.ended("cam-a", {{T0, T0 + 6000, {}}, {T0 + 81000, T0 + 95000, {found(T0 + 1000, 320, 320, 0.9f)}}}), 1u);
     RTF_ASSERT_EQUAL(s.kept[0].second.event_start_ms, T0 + 81000);
 }
+
+void test_r_best_frames::test_a_frames_kinds_are_its_finds_groups_at_their_surest()
+{
+    auto kinds = frame_kinds({found(T0, 64, 64, 0.6f, "cat"), found(T0, 64, 64, 0.8f, "dog"), found(T0, 64, 64, 0.7f, "person"),
+                              found(T0, 64, 64, 0.9f, "bowl"), found(T0, 64, 64, 0.5f, "car")});
+    RTF_ASSERT_EQUAL(kinds.size(), 3u);
+    RTF_ASSERT(near(kinds["animal"], (double)0.8f));
+    RTF_ASSERT(near(kinds["person"], (double)0.7f));
+    RTF_ASSERT(near(kinds["vehicle"], (double)0.5f));
+    RTF_ASSERT(frame_kinds({found(T0, 64, 64, 0.9f, "bowl")}).empty());
+    RTF_ASSERT(frame_kinds({}).empty());
+}
+
+namespace
+{
+// A frame's look, as the detection pass makes it: its score, confidence and kinds from its finds.
+bool look(r_best_frame_keeper& k, fake_store& s, const r_detection& d, uint8_t which)
+{
+    return k.looked("cam-a", d.ts, frame_score({d}), s.picture(which), frame_confidence({d}), frame_kinds({d}));
+}
+}
+
+void test_r_best_frames::test_a_quieter_kind_after_a_busy_one_still_has_its_frame_held()
+{
+    // One frame an event, so two held: a person in large boxes fills them, then a cat arrives 85 s later, small and
+    // less sure. Its frame scores lower than every one held, and is held all the same: the cat's event chooses from it.
+    fake_store s;
+    r_best_frame_keeper k(s.deps());
+    k.set(1);
+    vector<r_detection> person = {found(T0, 320, 320, 0.9f), found(T0 + 4000, 320, 400, 0.8f), found(T0 + 8000, 400, 400, 0.85f)};
+    for(size_t i = 0; i < person.size(); ++i)
+        look(k, s, person[i], (uint8_t)i);
+    RTF_ASSERT_EQUAL(k.held("cam-a"), 2u);
+    const auto cat = found(T0 + 93000, 48, 48, 0.6f, "cat");
+    RTF_ASSERT(look(k, s, cat, 9));
+    // It takes the place of the person's frame that is neither the person's surest nor the hero.
+    RTF_ASSERT_EQUAL(k.held("cam-a"), 2u);
+    // A surer sighting of the cat takes the first one's place.
+    const auto surer = found(T0 + 105000, 40, 40, 0.75f, "cat");
+    RTF_ASSERT(look(k, s, surer, 10));
+    RTF_ASSERT_EQUAL(k.held("cam-a"), 2u);
+    // A less sure one is not held: the cat has its frame.
+    RTF_ASSERT(!look(k, s, found(T0 + 110000, 40, 40, 0.5f, "cat"), 11));
+
+    vector<r_best_frame_event> events = {
+        {T0 - 1000, T0 + 13000, person},
+        {T0 + 88000, T0 + 115000, {cat, surer}},
+    };
+    RTF_ASSERT_EQUAL(k.ended("cam-a", events), 2u);
+    RTF_ASSERT_EQUAL(s.kept.size(), 2u);
+    RTF_ASSERT_EQUAL(s.kept[0].second.ts_ms, T0);
+    RTF_ASSERT_EQUAL(s.kept[1].second.ts_ms, T0 + 105000);
+    RTF_ASSERT(s.kept[1].second.classes == "cat");
+    RTF_ASSERT(s.kept[1].second.jpeg == (vector<uint8_t>{0xff, 0xd8, 10}));
+}
+
+void test_r_best_frames::test_over_the_limit_only_one_frame_a_kind_is_held()
+{
+    // Two held at most, then over that only the surest of each kind: a person, a car and a dog, many frames of each,
+    // never hold more than the two plus one a kind.
+    fake_store s;
+    r_best_frame_keeper k(s.deps());
+    k.set(1);
+    const char* classes[] = {"person", "car", "dog"};
+    for(int i = 0; i < 60; ++i)
+    {
+        const float conf = 0.5f + 0.4f * (float)((i * 7) % 11) / 10.0f;
+        look(k, s, found(T0 + i * 1000, 64.0f + (float)((i * 13) % 17) * 10.0f, 64, conf, classes[i % 3]), (uint8_t)i);
+        RTF_ASSERT(k.held("cam-a") <= 2u + 3u);
+    }
+    // One kind only: no more than the two, as before.
+    fake_store s2;
+    r_best_frame_keeper one(s2.deps());
+    one.set(1);
+    for(int i = 0; i < 20; ++i)
+    {
+        look(one, s2, found(T0 + i * 1000, 64.0f + (float)i * 10.0f, 64, 0.5f + 0.02f * (float)i), (uint8_t)i);
+        RTF_ASSERT(one.held("cam-a") <= 2u);
+    }
+}

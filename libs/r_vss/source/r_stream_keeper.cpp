@@ -554,7 +554,7 @@ void r_stream_keeper::start()
                 if(_best_frames && frame.large && !out.empty())
                     _best_frames->looked(camera_id, frame.ts, frame_score(out), [&frame]() {
                         return yuvj420p_to_jpg(frame.large->data(), frame.large->size(), frame.large_w, frame.large_h);
-                    }, frame_confidence(out));
+                    }, frame_confidence(out), frame_kinds(out));
                 return looked;
             },
             [this](const string& camera_id) -> string { return _camera_name(camera_id); },

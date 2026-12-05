@@ -1,4 +1,5 @@
 #include "r_vss/r_best_frames.h"
+#include "r_vss/r_camera_stats.h"
 #include "r_utils/3rdparty/json/json.h"
 #include <algorithm>
 #include <set>
@@ -30,6 +31,23 @@ double r_vss::frame_confidence(const vector<r_detection>& finds)
     for(const auto& d : finds)
         best = max(best, (double)d.confidence);
     return best;
+}
+
+map<string, double> r_vss::frame_kinds(const vector<r_detection>& finds)
+{
+    map<string, double> kinds;
+    for(const auto& d : finds)
+    {
+        const string g = detection_group(d.class_name);
+        if(g != "person" && g != "vehicle" && g != "animal")
+            continue;
+        auto it = kinds.find(g);
+        if(it == kinds.end())
+            kinds[g] = d.confidence;
+        else
+            it->second = max(it->second, (double)d.confidence);
+    }
+    return kinds;
 }
 
 bool r_vss::hero_frame_time(const vector<r_detection>& finds, int64_t& ts_ms)
@@ -108,10 +126,23 @@ size_t r_best_frame_keeper::per_event() const
     return _per_event;
 }
 
-bool r_best_frame_keeper::_would_hold(const vector<held_frame>& frames, double score, double confidence) const
+bool r_best_frame_keeper::_would_hold(const vector<held_frame>& frames, double score, double confidence, const map<string, double>& kinds) const
 {
     if(frames.size() < _per_event * HELD_FACTOR)
         return true;
+    // The surest frame of a kind so far is held: it may be all an event of that kind has.
+    for(const auto& k : kinds)
+    {
+        bool surest = true;
+        for(const auto& f : frames)
+        {
+            auto it = f.kinds.find(k.first);
+            if(it != f.kinds.end() && it->second >= k.second)
+                surest = false;
+        }
+        if(surest)
+            return true;
+    }
     bool most_confident = confidence > 0.0;
     for(const auto& f : frames)
     {
@@ -123,6 +154,27 @@ bool r_best_frame_keeper::_would_hold(const vector<held_frame>& frames, double s
     return most_confident;
 }
 
+vector<bool> r_best_frame_keeper::_protected(const vector<held_frame>& frames)
+{
+    vector<bool> kept(frames.size(), false);
+    const size_t hero = _most_confident(frames);
+    if(hero < frames.size())
+        kept[hero] = true;
+    map<string, size_t> surest;
+    for(size_t i = 0; i < frames.size(); ++i)
+    {
+        for(const auto& k : frames[i].kinds)
+        {
+            auto it = surest.find(k.first);
+            if(it == surest.end() || k.second > frames[it->second].kinds.at(k.first))
+                surest[k.first] = i;
+        }
+    }
+    for(const auto& s : surest)
+        kept[s.second] = true;
+    return kept;
+}
+
 size_t r_best_frame_keeper::_most_confident(const vector<held_frame>& frames)
 {
     size_t best = frames.size();
@@ -132,7 +184,8 @@ size_t r_best_frame_keeper::_most_confident(const vector<held_frame>& frames)
     return best;
 }
 
-bool r_best_frame_keeper::looked(const string& camera_id, int64_t ts_ms, double score, const function<vector<uint8_t>()>& picture, double confidence)
+bool r_best_frame_keeper::looked(const string& camera_id, int64_t ts_ms, double score, const function<vector<uint8_t>()>& picture, double confidence,
+                                 const map<string, double>& kinds)
 {
     {
         lock_guard<mutex> g(_lock);
@@ -148,9 +201,11 @@ bool r_best_frame_keeper::looked(const string& camera_id, int64_t ts_ms, double 
                     continue;
                 f.score = max(f.score, score);
                 f.confidence = max(f.confidence, confidence);
+                for(const auto& k : kinds)
+                    f.kinds[k.first] = max(f.kinds.count(k.first) ? f.kinds[k.first] : 0.0, k.second);
                 return true;
             }
-            if(!_would_hold(it->second, score, confidence))
+            if(!_would_hold(it->second, score, confidence, kinds))
                 return false;
         }
     }
@@ -164,20 +219,21 @@ bool r_best_frame_keeper::looked(const string& camera_id, int64_t ts_ms, double 
     if(_per_event == 0)
         return false;
     auto& frames = _held[camera_id];
-    if(!_would_hold(frames, score, confidence))
+    if(!_would_hold(frames, score, confidence, kinds))
         return false;
-    frames.push_back({ts_ms, score, confidence, std::move(jpeg)});
+    frames.push_back({ts_ms, score, confidence, kinds, std::move(jpeg)});
     // One too many: the lowest goes, and of two that score the same the later one. Never the most confident frame so
-    // far: it may be the event's hero.
+    // far (it may be the event's hero), nor the surest of a kind (it may be all an event of that kind has): when only
+    // those are left, all are held.
     if(frames.size() > _per_event * HELD_FACTOR)
     {
-        const size_t hero = _most_confident(frames);
+        const auto kept = _protected(frames);
         size_t lowest = frames.size();
         for(size_t i = 0; i < frames.size(); ++i)
-            if(i != hero && (lowest == frames.size() || frames[i].score <= frames[lowest].score))
+            if(!kept[i] && (lowest == frames.size() || frames[i].score <= frames[lowest].score))
                 lowest = i;
         if(lowest == frames.size())
-            lowest = frames.size() - 1;
+            return true;
         const bool was_this = lowest == frames.size() - 1;
         frames.erase(frames.begin() + (ptrdiff_t)lowest);
         return !was_this;
