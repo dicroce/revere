@@ -1,5 +1,6 @@
 
 #include "r_disco/r_devices.h"
+#include "r_disco/r_record_file.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_exception.h"
@@ -194,6 +195,19 @@ void r_devices::remove_camera(const r_camera& camera)
 
 void r_devices::assign_camera(r_camera& camera)
 {
+    // Two cameras writing one recording file would corrupt both: refused, and said.
+    if(!camera.record_file_path.is_null())
+    {
+        auto assigned = get_assigned_cameras();
+        auto owner = record_file_owner(assigned, camera.record_file_path.value(), camera.id);
+        if(owner)
+        {
+            R_LOG_ERROR("Not assigning camera %s: its recording file %s is already used by camera %s",
+                camera.id.c_str(), camera.record_file_path.value().c_str(), owner->id.c_str());
+            R_STHROW(r_utils::r_invalid_argument_exception, ("The recording file %s is already used by another camera.", camera.record_file_path.value().c_str()));
+        }
+    }
+
     camera.state = "assigned";
     save_camera(camera);
 }

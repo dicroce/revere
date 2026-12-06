@@ -8,6 +8,7 @@
 #include "r_utils/r_file.h"
 #include "r_utils/r_blob_tree.h"
 #include "r_disco/r_camera.h"
+#include "r_disco/r_record_file.h"
 #include "r_storage/r_storage_file.h"
 #include "r_http/r_http_exception.h"
 #include "r_http/r_status_codes.h"
@@ -620,7 +621,10 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
     auto stem = _safe_file_stem(friendly_name.empty() ? camera_id : friendly_name);
     auto file_name = stem + ".nts";
     auto storage_path = video_path + PATH_SLASH + file_name;
-    for(int n = 1; r_fs::file_exists(storage_path); ++n)
+    // Taken by a file on disk, or by another assigned camera whose file is gone (one two cameras would then write).
+    auto assigned = devices.get_assigned_cameras();
+    auto taken = [&](const string& path) { return r_fs::file_exists(path) || r_disco::record_file_owner(assigned, path, camera_id) != nullptr; };
+    for(int n = 1; taken(storage_path); ++n)
     {
         file_name = stem + "_" + to_string(n) + ".nts";
         storage_path = video_path + PATH_SLASH + file_name;
@@ -673,7 +677,15 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
     if(do_motion_detection)
         camera.motion_detection_file_path.set_value(motion_path);
 
-    devices.assign_camera(camera);
+    // Refuses (409) a recording file another assigned camera has taken since the name was chosen above.
+    try
+    {
+        devices.assign_camera(camera);
+    }
+    catch(const r_utils::r_invalid_argument_exception& e)
+    {
+        throw r_http::r_http_exception(r_http::response_conflict, "%s", e.what());
+    }
 }
 
 void r_vss::query_remove_camera(const string& top_dir, r_devices& devices, const string& camera_id, bool delete_files)

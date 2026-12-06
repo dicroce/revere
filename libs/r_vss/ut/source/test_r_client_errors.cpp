@@ -2,6 +2,7 @@
 #include "r_vss/r_ws_client_errors.h"
 #include "r_vss/r_query.h"
 #include "r_disco/r_devices.h"
+#include "r_disco/r_record_file.h"
 #include "r_http/r_web_server.h"
 #include "r_http/r_client_request.h"
 #include "r_http/r_client_response.h"
@@ -212,6 +213,94 @@ void test_r_client_errors::test_a_full_disk_is_507()
         status = e.get_status();
     }
     RTF_ASSERT_EQUAL(status, 409);
+}
+
+void test_r_client_errors::test_two_cameras_never_share_a_recording_file()
+{
+    // One file, spelled as a bare name, as a full path, and with the other slash.
+    RTF_ASSERT(r_disco::same_record_file("Garage.nts", "Garage.nts"));
+    RTF_ASSERT(r_disco::same_record_file("D:\\revere\\video\\Garage.nts", "D:/revere/video/Garage.nts"));
+    RTF_ASSERT(r_disco::same_record_file("Garage.nts", "/home/x/video/Garage.nts"));
+    RTF_ASSERT(!r_disco::same_record_file("Garage.nts", "/home/x/other/Garage.nts"));
+    RTF_ASSERT(!r_disco::same_record_file("Garage.nts", "Garage_1.nts"));
+    RTF_ASSERT(!r_disco::same_record_file("", ""));
+
+    devices_fixture fx;
+
+    // The recording Garage, and a stale entry for it (found, never assigned) naming the same file.
+    r_disco::r_camera garage;
+    garage.id = "cam-garage";
+    garage.state = "assigned";
+    garage.rtsp_url.set_value("rtsp://10.0.0.5/stream1");
+    garage.record_file_path.set_value("D:\\revere\\video\\Garage.nts");
+    fx.devices->save_camera(garage);
+
+    r_disco::r_camera stale;
+    stale.id = "cam-stale";
+    stale.state = "discovered";
+    stale.rtsp_url.set_value("rtsp://10.0.0.6/stream1");
+    stale.record_file_path.set_value("D:/revere/video/Garage.nts");
+    fx.devices->save_camera(stale);
+
+    auto owner_of = [&](const string& path, const string& except) {
+        auto assigned = fx.devices->get_assigned_cameras();
+        auto owner = r_disco::record_file_owner(assigned, path, except);
+        return owner ? owner->id : string();
+    };
+    RTF_ASSERT_EQUAL(owner_of("D:/revere/video/Garage.nts", "cam-stale"), string("cam-garage"));
+    // A camera is not its own other user, and a discovered entry holds nothing.
+    RTF_ASSERT_EQUAL(owner_of("D:/revere/video/Garage.nts", "cam-garage"), string());
+
+    // Assigning the stale entry is refused, and it stays unassigned.
+    bool refused = false;
+    try
+    {
+        fx.devices->assign_camera(stale);
+    }
+    catch(const r_invalid_argument_exception&)
+    {
+        refused = true;
+    }
+    RTF_ASSERT(refused);
+    RTF_ASSERT_EQUAL(fx.devices->get_camera_by_id("cam-stale").value().state, string("discovered"));
+
+    // With its own file it is assigned.
+    stale.record_file_path.set_value("D:/revere/video/Garage_1.nts");
+    fx.devices->assign_camera(stale);
+    RTF_ASSERT_EQUAL(fx.devices->get_camera_by_id("cam-stale").value().state, string("assigned"));
+}
+
+void test_r_client_errors::test_a_new_camera_named_like_another_gets_its_own_file()
+{
+    devices_fixture fx;
+
+    auto configure = [&](const string& id, const string& name) {
+        query_configure_camera(TOP, *fx.devices, id, r_nullable<string>(), r_nullable<string>(), name, false, 1.0, 1000);
+        return fx.devices->get_camera_by_id(id).value().record_file_path.value();
+    };
+
+    r_disco::r_camera other;
+    other.id = "cam-other";
+    other.state = "discovered";
+    other.rtsp_url.set_value("rtsp://10.0.0.7/stream1");
+    fx.devices->save_camera(other);
+
+    auto first = configure("cam-known", "Front Door");
+    auto second = configure("cam-other", "Front Door");
+    RTF_ASSERT(first != second);
+    RTF_ASSERT(first.find("Front_Door.nts") != string::npos);
+    RTF_ASSERT(second.find("Front_Door_1.nts") != string::npos);
+
+    // The first camera's file gone from the disk (a moved drive): its name still holds, so a third is not given it.
+    std::filesystem::remove(first);
+    r_disco::r_camera third;
+    third.id = "cam-third";
+    third.state = "discovered";
+    third.rtsp_url.set_value("rtsp://10.0.0.8/stream1");
+    fx.devices->save_camera(third);
+    auto path3 = configure("cam-third", "Front Door");
+    RTF_ASSERT(!r_disco::same_record_file(path3, first));
+    RTF_ASSERT(!r_disco::same_record_file(path3, second));
 }
 
 void test_r_client_errors::test_server_answers_client_errors_with_json()

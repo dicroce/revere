@@ -1,0 +1,76 @@
+#ifndef r_disco_r_record_file_h
+#define r_disco_r_record_file_h
+
+#include "r_disco/r_camera.h"
+#include <algorithm>
+#include <cctype>
+#include <string>
+#include <vector>
+
+// Two cameras must never write one recording file. A camera's record_file_path is either a bare file name (kept in
+// the video directory) or a full path, so two spellings can name one file.
+
+namespace r_disco
+{
+
+namespace record_file_detail
+{
+
+inline std::string normalized(std::string p)
+{
+    std::replace(p.begin(), p.end(), '\\', '/');
+#ifdef IS_WINDOWS
+    std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+#endif
+    return p;
+}
+
+inline bool has_dir(const std::string& p) { return p.find('/') != std::string::npos; }
+
+inline std::string leaf(const std::string& p) { return p.substr(p.find_last_of('/') + 1); }
+
+// The directory a full path sits in, by its last name ("" when there is none).
+inline std::string parent_name(const std::string& p)
+{
+    auto end = p.find_last_of('/');
+    if(end == std::string::npos || end == 0)
+        return std::string();
+    auto begin = p.find_last_of('/', end - 1);
+    return p.substr(begin == std::string::npos ? 0 : begin + 1, end - (begin == std::string::npos ? 0 : begin + 1));
+}
+
+}
+
+// True when both name one recording file. A bare name is the same as a full path to that name in a "video"
+// directory (where a bare name lives).
+inline bool same_record_file(const std::string& a, const std::string& b)
+{
+    using namespace record_file_detail;
+    auto x = normalized(a), y = normalized(b);
+    if(x.empty() || y.empty())
+        return false;
+    if(x == y)
+        return true;
+    if(has_dir(x) == has_dir(y))
+        return false;
+    const auto& bare = has_dir(x) ? y : x;
+    const auto& full = has_dir(x) ? x : y;
+    return leaf(full) == bare && parent_name(full) == "video";
+}
+
+// The camera in `assigned`, other than `except_id`, that records to `path` (nullptr when none does).
+inline const r_camera* record_file_owner(const std::vector<r_camera>& assigned, const std::string& path, const std::string& except_id)
+{
+    for(const auto& c : assigned)
+    {
+        if(c.id == except_id || c.state != "assigned" || c.record_file_path.is_null())
+            continue;
+        if(same_record_file(c.record_file_path.value(), path))
+            return &c;
+    }
+    return nullptr;
+}
+
+}
+
+#endif
