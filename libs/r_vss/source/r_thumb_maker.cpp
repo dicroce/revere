@@ -2,6 +2,7 @@
 #include "r_utils/r_logger.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_exception.h"
+#include "r_utils/r_string_utils.h"
 #include <chrono>
 #include <set>
 
@@ -182,6 +183,36 @@ bool r_thumb_maker::_make(camera_state& st, const string& camera_id, int64_t now
     R_LOG_INFO("thumbnail strips: camera %s: a strip for %.0f day of pictures to start with, %llu MB", camera_id.c_str(), STARTER_DAYS,
                (unsigned long long)(bytes >> 20));
     return true;
+}
+
+void r_thumb_maker::_note_kept(camera_state& st, const string& camera_id, int64_t now, const string& why)
+{
+    if(why.empty())
+    {
+        if(st.stalled)
+        {
+            R_LOG_INFO("thumbnail strips: camera %s: keeps pictures again, after %lld s without",
+                       camera_id.c_str(), (long long)((now - st.kept_at_ms) / 1000));
+            if(_deps.on_stall)
+                _deps.on_stall(camera_id, string());
+        }
+        st.kept_at_ms = now;
+        st.keys_moved = false;
+        st.why_not.clear();
+        st.stalled = false;
+        return;
+    }
+    if(st.kept_at_ms < 0)
+        st.kept_at_ms = now;
+    st.why_not = why;
+    if(!st.stalled && st.keys_moved && now - st.kept_at_ms >= STALL_MS)
+    {
+        st.stalled = true;
+        R_LOG_WARNING("thumbnail strips: camera %s: no picture kept for %lld s while its stream goes on: %s",
+                      camera_id.c_str(), (long long)((now - st.kept_at_ms) / 1000), why.c_str());
+        if(_deps.on_stall)
+            _deps.on_stall(camera_id, why);
+    }
 }
 
 bool r_thumb_maker::_resize_begin(camera_state& st, const string& camera_id, int64_t now, int64_t upto_ms, remake& plan)
@@ -416,14 +447,34 @@ size_t r_thumb_maker::run_once()
                     throw;
                 }
             }
+            // Whether the stream is still bringing key frames, for a strip that keeps none of them (STALL_MS).
+            if(kf.value().ts != st.looked_key_ts)
+            {
+                if(st.looked_key_ts != 0)
+                    st.keys_moved = true;
+                st.looked_key_ts = kf.value().ts;
+            }
             // The same key frame as last time (a camera that sends one rarely, or one that stopped): nothing new to keep.
             if(kf.value().ts <= st.file->last_ts())
+            {
+                _note_kept(st, cam.camera_id, now, r_string_utils::format("its key frame is no newer than the strip's newest picture (%lld ms, newest %lld ms)",
+                                                                     (long long)kf.value().ts, (long long)st.file->last_ts()));
                 continue;
+            }
             auto image = _deps.encode(kf.value());
             if(image.empty())
+            {
+                _note_kept(st, cam.camera_id, now, "its key frame couldn't be made into a picture");
                 continue;
-            if(st.file->write(kf.value().ts, image.data(), image.size()))
+            }
+            string why;
+            if(st.file->write(kf.value().ts, image.data(), image.size(), &why))
+            {
                 ++written;
+                _note_kept(st, cam.camera_id, now, string());
+            }
+            else
+                _note_kept(st, cam.camera_id, now, why);
         }
         catch(const exception& e)
         {

@@ -1,7 +1,9 @@
 #include "r_storage/r_thumb_storage_file.h"
+#include "r_storage/r_nanots_read.h"
 #include <cstring>
 #include "r_utils/r_exception.h"
 #include "r_utils/r_file.h"
+#include "r_utils/r_string_utils.h"
 #include "r_utils/3rdparty/json/json.h"
 #include <algorithm>
 #include <chrono>
@@ -410,7 +412,7 @@ r_thumb_storage_file::r_thumb_storage_file(const string& thumb_path) :
     {
         const int64_t now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
         nanots_reader reader(thumb_path);
-        reader.read(THUMB_STREAM, now_ms - THUMB_OPEN_LOOKBACK_MS, NANOTS_SEC_KEY_UNSET, LLONG_MAX, INT64_MAX,
+        read_in_time_order(reader, THUMB_STREAM, now_ms - THUMB_OPEN_LOOKBACK_MS, LLONG_MAX,
             [&](const uint8_t*, size_t, uint32_t, int64_t timestamp, int64_t, int64_t, const string&) {
                 if(timestamp > _last_ts)
                     _last_ts = timestamp;
@@ -428,33 +430,52 @@ r_thumb_storage_file::~r_thumb_storage_file() noexcept
 {
 }
 
-bool r_thumb_storage_file::write(int64_t ts_ms, const uint8_t* image, size_t size)
+bool r_thumb_storage_file::write(int64_t ts_ms, const uint8_t* image, size_t size, string* why)
 {
     if(image == nullptr || size == 0)
+    {
+        if(why)
+            *why = "the picture is empty";
         return false;
+    }
     r_thumbnail picture;
     picture.ts_ms = ts_ms;
     picture.image.assign(image, image + size);
-    return write(picture);
+    return write(picture, why);
 }
 
-bool r_thumb_storage_file::write(const r_thumbnail& picture)
+bool r_thumb_storage_file::write(const r_thumbnail& picture, string* why)
 {
     if(picture.image.empty())
+    {
+        if(why)
+            *why = "the picture is empty";
         return false;
+    }
     const auto record = thumb_record_pack(picture);
     if(record.size() > THUMB_FRAME_MAX)
+    {
+        if(why)
+            *why = r_string_utils::format("the picture is too big (%zu bytes)", record.size());
         return false;
+    }
     lock_guard<mutex> g(_lock);
     if(picture.ts_ms <= _last_ts)
+    {
+        if(why)
+            *why = r_string_utils::format("it is no newer than the strip's newest picture (%lld ms, newest %lld ms)",
+                                          (long long)picture.ts_ms, (long long)_last_ts);
         return false;
+    }
     try
     {
         _writer->write(*_ctx, record.data(), record.size(), 0, picture.ts_ms);
     }
-    catch(const nanots_exception&)
+    catch(const nanots_exception& e)
     {
-        // The file wouldn't take it (its times must go forward): not kept.
+        // The file wouldn't take it (its times must go forward, or it had no block to write into): not kept.
+        if(why)
+            *why = r_string_utils::format("the strip file refused it (%s)", e.what());
         return false;
     }
     _last_ts = picture.ts_ms;
@@ -497,9 +518,15 @@ vector<r_thumbnail> r_storage::read_thumbnails(const string& thumb_path, int64_t
             const int64_t to = (end_ms - from > step) ? from + step - 1 : end_ms;
             try
             {
-                reader.read(THUMB_STREAM, from, NANOTS_SEC_KEY_UNSET, to, INT64_MAX,
+                // A segment at a time: a step reaching across a restart, or a stream started again, has all of each
+                // one's pictures (r_nanots_read.h).
+                read_in_time_order(reader, THUMB_STREAM, from, to,
                     [&](const uint8_t* data, size_t size, uint32_t, int64_t timestamp, int64_t, int64_t, const string&) {
-                        if(out.size() >= max_count || timestamp < from || timestamp > to)
+                        if(out.size() >= max_count)
+                            return;
+                        // Oldest first, each time once: of segments that overlap in time (a camera's clock set back),
+                        // a picture no newer than the last kept is left out.
+                        if(last_kept != LLONG_MIN && timestamp <= last_kept)
                             return;
                         if(every_ms > 0 && last_kept != LLONG_MIN && timestamp - last_kept < every_ms)
                             return;
@@ -556,7 +583,7 @@ bool r_storage::nearest_thumbnail(const string& thumb_path, int64_t ts_ms, int64
     try
     {
         nanots_reader reader(thumb_path);
-        reader.read(THUMB_STREAM, ts_ms - within_ms, NANOTS_SEC_KEY_UNSET, ts_ms + within_ms, INT64_MAX,
+        read_in_time_order(reader, THUMB_STREAM, ts_ms - within_ms, ts_ms + within_ms,
             [&](const uint8_t* data, size_t size, uint32_t, int64_t timestamp, int64_t, int64_t, const string&) {
                 const int64_t off = timestamp > ts_ms ? timestamp - ts_ms : ts_ms - timestamp;
                 if(off > within_ms || (found && off >= best))

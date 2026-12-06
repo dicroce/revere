@@ -55,6 +55,9 @@ struct r_thumb_maker_deps
     std::function<int64_t()> now_ms;
     // Optional, for the tests: told as a bigger or smaller strip's file is about to be allocated, with no lock held.
     std::function<void(const std::string& camera_id)> on_making;
+    // Optional, for the tests: told as a camera's strip is said to have stopped (with why), and again, with an empty
+    // why, as it keeps a picture again (STALL_MS).
+    std::function<void(const std::string& camera_id, const std::string& why)> on_stall;
 };
 
 // Keeps every recording camera's thumbnail strip (r_storage/r_thumb_storage_file.h): one small picture per camera every
@@ -129,6 +132,9 @@ public:
     static constexpr double RESIZE_FACTOR = 1.5;
     // A strip file that can't be opened this many times running is deleted and made again.
     static constexpr int OPEN_FAILURES_MAX = 3;
+    // A camera whose stream goes on bringing new key frames, but whose strip has kept no picture for this long, is
+    // said to have stopped (a warning, with why its last picture wasn't kept), and said again once one is kept.
+    static constexpr int64_t STALL_MS = 2 * 60 * 1000;
 
     // The room a disk of `disk_size` bytes must have free for a strip of `strip_bytes` to be made on it.
     R_API static uint64_t room_needed(uint64_t strip_bytes);
@@ -192,6 +198,12 @@ private:
         // The strip's size is looked at again (made again if wrong) not before this.
         int64_t resize_at_ms {0};
         int64_t since_ms {-1};        // when the camera was first seen
+        // Pictures missed while its stream goes on (see STALL_MS).
+        int64_t kept_at_ms {-1};      // when a picture was last kept (or the camera first looked at)
+        int64_t looked_key_ts {0};    // the key frame the last look was given
+        bool keys_moved {false};      // a newer key frame came since the last picture was kept
+        std::string why_not;          // why the last picture due wasn't kept
+        bool stalled {false};         // said so (and said again once one is kept)
         // The pictures of a strip that was deleted to be made again at another size, when the new one couldn't be
         // made: they go into the strip the camera gets next.
         std::vector<r_storage::r_thumbnail> carry;
@@ -226,6 +238,8 @@ private:
     std::string _resize_allocate(const std::string& camera_id, const std::string& thumb_path, const remake& plan);
     void _resize_finish(camera_state& st, const std::string& camera_id, const remake& plan);
     static void _drop_carry(camera_state& st);
+    // A picture that was due wasn't kept (why), or was (an empty why): says when the strip stops, and goes again.
+    void _note_kept(camera_state& st, const std::string& camera_id, int64_t now, const std::string& why);
     void _keep_samples(const std::string& camera_id, const camera_state& st, int64_t now);
 
     r_thumb_maker_deps _deps;

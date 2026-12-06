@@ -9,6 +9,8 @@ public:
       TEST(test_r_thumb_storage::test_a_read_is_a_span_thinned_and_capped);
       TEST(test_r_thumb_storage::test_only_newer_pictures_are_kept);
       TEST(test_r_thumb_storage::test_a_strip_opened_again_goes_on_after_its_newest);
+      TEST(test_r_thumb_storage::test_a_span_across_two_openings_has_both);
+      TEST(test_r_thumb_storage::test_overlapping_openings_are_read_rising_with_no_repeats);
       TEST(test_r_thumb_storage::test_an_old_strip_is_not_read_through_when_opened);
       TEST(test_r_thumb_storage::test_a_strip_says_where_its_pictures_begin);
       TEST(test_r_thumb_storage::test_a_strips_blocks_are_read_back_and_its_files_removed);
@@ -38,6 +40,8 @@ public:
     void test_a_read_is_a_span_thinned_and_capped();
     void test_only_newer_pictures_are_kept();
     void test_a_strip_opened_again_goes_on_after_its_newest();
+    void test_a_span_across_two_openings_has_both();
+    void test_overlapping_openings_are_read_rising_with_no_repeats();
     void test_an_old_strip_is_not_read_through_when_opened();
     void test_a_strip_says_where_its_pictures_begin();
     void test_a_strips_blocks_are_read_back_and_its_files_removed();

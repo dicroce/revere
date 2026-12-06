@@ -66,6 +66,9 @@ struct fake_recorder
     // Each camera's key frames fall at their own moments (cam-b's 7 ms after cam-a's).
     map<string, int64_t> key_ts {{"cam-a", T0}, {"cam-b", T0 + 7}};
     string failing;      // a camera whose picture can't be made
+    string blank;        // a camera whose key frames decode to nothing
+    // What the maker said of strips that stopped and went again: (camera, why), why empty for one going again.
+    vector<pair<string, string>> stalls;
     int encoded {0};
     // Every recording: one that has filled (it writes over its oldest video, so its oldest frame moves on with the
     // clock) and holds span_days; or one that hasn't, whose oldest frame stays at `born`.
@@ -107,6 +110,8 @@ struct fake_recorder
         d.encode = [this](const r_live_key_frame& kf) {
             if(!failing.empty() && key_ts[failing] == kf.ts)
                 throw runtime_error("no room on the disk");
+            if(!blank.empty() && key_ts[blank] == kf.ts)
+                return vector<uint8_t>();
             ++encoded;
             return vector<uint8_t>(6300, (uint8_t)(kf.ts & 0xff));
         };
@@ -125,6 +130,7 @@ struct fake_recorder
             if(on_making)
                 on_making(id);
         };
+        d.on_stall = [this](const string& id, const string& why) { stalls.push_back({id, why}); };
         return d;
     }
 
@@ -966,3 +972,46 @@ void test_r_thumb_maker::test_the_query_clips_to_the_recording_and_says_where_th
     RTF_ASSERT_THROWS(query_get_thumbnails(QUERY_TOP, devices, "cam-nope", at(base), at(now), 0), r_not_found_exception);
     devices.stop();
 }
+
+void test_r_thumb_maker::test_a_strip_that_keeps_nothing_while_its_stream_goes_on_says_so()
+{
+    fake_recorder r;
+    r_thumb_maker maker(r.deps());
+    RTF_ASSERT_EQUAL(maker.run_once(), 2u);
+    // cam-a's key frames go on coming, but none can be made into a picture.
+    r.blank = "cam-a";
+    auto go = [&](int64_t until) {
+        while(r.now < until)
+        {
+            r.pass(r_thumb_maker::TICK_MS);
+            maker.run_once();
+        }
+    };
+    go(T0 + r_thumb_maker::STALL_MS - r_thumb_maker::TICK_MS);
+    RTF_ASSERT(r.stalls.empty());
+    // Past STALL_MS it is said, once, with why; cam-b goes on as ever.
+    go(T0 + r_thumb_maker::STALL_MS + 3 * r_thumb_maker::INTERVAL_MS);
+    RTF_ASSERT_EQUAL(r.stalls.size(), 1u);
+    RTF_ASSERT_EQUAL(r.stalls[0].first, string("cam-a"));
+    RTF_ASSERT(r.stalls[0].second.find("couldn't be made into a picture") != string::npos);
+    RTF_ASSERT_EQUAL(held(RECS[0]), 1u);
+    RTF_ASSERT(held(RECS[1]) > 5u);
+    // Mended: the next picture is kept, and that is said too.
+    r.blank.clear();
+    go(r.now + r_thumb_maker::INTERVAL_MS);
+    RTF_ASSERT_EQUAL(held(RECS[0]), 2u);
+    RTF_ASSERT_EQUAL(r.stalls.size(), 2u);
+    RTF_ASSERT_EQUAL(r.stalls[1].first, string("cam-a"));
+    RTF_ASSERT(r.stalls[1].second.empty());
+
+    // A camera whose stream brings nothing new (stopped, or a key frame now and then) has no picture to miss: nothing
+    // is said of it, however long.
+    for(int64_t until = r.now + 3 * r_thumb_maker::STALL_MS; r.now < until;)
+    {
+        r.now += r_thumb_maker::TICK_MS;
+        r.key_ts["cam-a"] += r_thumb_maker::TICK_MS;
+        maker.run_once();
+    }
+    RTF_ASSERT_EQUAL(r.stalls.size(), 2u);
+}
+

@@ -24,6 +24,7 @@ public:
       TEST(test_r_thumb_maker::test_no_strip_without_room_and_a_look_a_day);
       TEST(test_r_thumb_maker::test_a_large_disk_its_recordings_fill_still_gets_strips);
       TEST(test_r_thumb_maker::test_a_strip_file_that_never_opens_is_made_again);
+      TEST(test_r_thumb_maker::test_a_strip_that_keeps_nothing_while_its_stream_goes_on_says_so);
       TEST(test_r_thumb_maker::test_it_starts_and_stops);
       TEST(test_r_thumb_maker::test_the_query_clips_to_the_recording_and_says_where_the_strip_begins);
     RTF_FIXTURE_END();
@@ -53,6 +54,7 @@ public:
     void test_no_strip_without_room_and_a_look_a_day();
     void test_a_large_disk_its_recordings_fill_still_gets_strips();
     void test_a_strip_file_that_never_opens_is_made_again();
+    void test_a_strip_that_keeps_nothing_while_its_stream_goes_on_says_so();
     void test_it_starts_and_stops();
     void test_the_query_clips_to_the_recording_and_says_where_the_strip_begins();
 };

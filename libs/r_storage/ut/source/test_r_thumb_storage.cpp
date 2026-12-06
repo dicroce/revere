@@ -159,6 +159,56 @@ void test_r_thumb_storage::test_a_strip_opened_again_goes_on_after_its_newest()
     RTF_ASSERT_EQUAL(read_thumbnails(STRIP, 0, now + 100 * STEP).size(), 6u);
 }
 
+// A strip opened again (a restart, a stream started again) writes a segment of its own. A read reaching from the older
+// segment into the newer has both: nanots alone gave the newer one's first block first, came to a picture past the
+// end, and stopped, so all of the older segment's pictures in the span were missed.
+void test_r_thumb_storage::test_a_span_across_two_openings_has_both()
+{
+    {
+        _make();
+        r_thumb_storage_file f(STRIP);
+        _fill(f, 300);   // three blocks; months old, so the next opening doesn't look for them
+    }
+    {
+        r_thumb_storage_file again(STRIP);
+        _fill(again, 5, T0 + 300 * STEP + 5000);
+    }
+    // From the older segment's last block to just inside the newer one.
+    auto across = read_thumbnails(STRIP, T0 + 250 * STEP, T0 + 302 * STEP, 0, 100000);
+    RTF_ASSERT_EQUAL(across.size(), 52u);
+    RTF_ASSERT_EQUAL(across.front().ts_ms, T0 + 250 * STEP);
+    RTF_ASSERT_EQUAL(across.back().ts_ms, T0 + 301 * STEP + 5000);
+    for(size_t i = 1; i < across.size(); ++i)
+        RTF_ASSERT(across[i - 1].ts_ms < across[i].ts_ms);
+    // And the nearest picture to a time near the boundary is found in either.
+    r_thumbnail near;
+    RTF_ASSERT(nearest_thumbnail(STRIP, T0 + 299 * STEP + 1000, 2 * STEP, near));
+    RTF_ASSERT_EQUAL(near.ts_ms, T0 + 299 * STEP);
+}
+
+// Two openings whose pictures overlap in time (a camera's clock set back): each segment's part of a span takes in the
+// other's blocks too, but a read still gives its pictures oldest first, each once.
+void test_r_thumb_storage::test_overlapping_openings_are_read_rising_with_no_repeats()
+{
+    {
+        _make();
+        r_thumb_storage_file f(STRIP);
+        _fill(f, 5, T0 + 10 * STEP);   // months old: the next opening doesn't look for them
+    }
+    {
+        r_thumb_storage_file again(STRIP);
+        RTF_ASSERT_EQUAL(again.last_ts(), (int64_t)0);
+        auto p = _picture(7);
+        RTF_ASSERT(again.write(T0 + 11 * STEP + 1000, p.data(), p.size()));
+        RTF_ASSERT(again.write(T0 + 12 * STEP, p.data(), p.size()));   // a time the first opening holds too
+        RTF_ASSERT(again.write(T0 + 13 * STEP + 1000, p.data(), p.size()));
+    }
+    auto all = read_thumbnails(STRIP, 0, T0 + 100 * STEP, 0, 100000);
+    RTF_ASSERT(!all.empty());
+    for(size_t i = 1; i < all.size(); ++i)
+        RTF_ASSERT(all[i - 1].ts_ms < all[i].ts_ms);
+}
+
 // An old strip isn't read through to find its newest picture when it is opened: only its last few minutes are looked
 // at. The recorder's pictures are always newer than what a strip holds, and they go in after it.
 void test_r_thumb_storage::test_an_old_strip_is_not_read_through_when_opened()

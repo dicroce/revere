@@ -177,10 +177,11 @@ public:
     r_thumb_storage_file& operator=(const r_thumb_storage_file&) = delete;
 
     // Keeps a picture taken at ts_ms. False (and nothing written) for one that isn't newer than the last kept, or is
-    // empty or too big for a block. Safe from any thread.
-    R_API bool write(int64_t ts_ms, const uint8_t* image, size_t size);
+    // empty or too big for a block, or that the file wouldn't take (no block it could write into); then *why, when
+    // given, says which. Safe from any thread.
+    R_API bool write(int64_t ts_ms, const uint8_t* image, size_t size, std::string* why = nullptr);
     // The same, with what is known of the picture (thumb_record_pack).
-    R_API bool write(const r_thumbnail& picture);
+    R_API bool write(const r_thumbnail& picture, std::string* why = nullptr);
 
     // The newest picture's time as far as this opening knows: of those it wrote, or found from the last
     // THUMB_OPEN_LOOKBACK_MS when it was opened; 0 for none. An older strip's newest picture is not looked for (that
