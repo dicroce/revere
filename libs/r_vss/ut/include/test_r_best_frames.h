@@ -15,6 +15,12 @@ public:
       TEST(test_r_best_frames::test_a_kept_frame_answers_a_smaller_box_by_being_made_over);
       TEST(test_r_best_frames::test_posting_how_many_best_frames_are_kept);
       TEST(test_r_best_frames::test_a_motion_split_into_events_gives_each_its_own_best_frames);
+      TEST(test_r_best_frames::test_a_frames_kinds_are_its_finds_groups_at_their_surest);
+      TEST(test_r_best_frames::test_a_quieter_kind_after_a_busy_one_still_has_its_frame_held);
+      TEST(test_r_best_frames::test_over_the_limit_only_one_frame_a_kind_is_held);
+      TEST(test_r_best_frames::test_a_frame_looked_at_again_surer_of_a_kind_is_that_kinds_surest);
+      TEST(test_r_best_frames::test_of_two_frames_as_sure_of_a_kind_the_first_is_kept);
+      TEST(test_r_best_frames::test_a_second_person_after_a_gap_still_has_its_frame_held);
     RTF_FIXTURE_END();
 
     virtual ~test_r_best_frames() throw() {}
@@ -33,4 +39,10 @@ public:
     void test_a_kept_frame_answers_a_smaller_box_by_being_made_over();
     void test_posting_how_many_best_frames_are_kept();
     void test_a_motion_split_into_events_gives_each_its_own_best_frames();
+    void test_a_frames_kinds_are_its_finds_groups_at_their_surest();
+    void test_a_quieter_kind_after_a_busy_one_still_has_its_frame_held();
+    void test_over_the_limit_only_one_frame_a_kind_is_held();
+    void test_a_frame_looked_at_again_surer_of_a_kind_is_that_kinds_surest();
+    void test_of_two_frames_as_sure_of_a_kind_the_first_is_kept();
+    void test_a_second_person_after_a_gap_still_has_its_frame_held();
 };
