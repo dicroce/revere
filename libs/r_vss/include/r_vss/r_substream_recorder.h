@@ -81,6 +81,12 @@ constexpr int64_t MOTION_KEY_INTERVAL_SLACK_MS = 500;
 // The substream must have been usable this long before motion moves to it. It moves back to main at once.
 constexpr int64_t MOTION_SUB_STEADY_MS = 10000;
 
+// The main picture's size for motion_source_inputs: from the stream being recorded (the codec name and parameters its
+// newest key frame was stored with, "" before the first), and otherwise from the camera's stored description. That
+// description is the one the camera gave when it was added, and for a camera that sends its SPS only in the stream it
+// has no size in it. 0 x 0 when neither says.
+R_API std::pair<uint16_t, uint16_t> motion_main_size(const r_disco::r_camera& camera, const std::string& running_codec, const std::string& running_parameters);
+
 struct motion_source_inputs
 {
     // The camera's setting, and whether its smaller stream is in use and getting frames.

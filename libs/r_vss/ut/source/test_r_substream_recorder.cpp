@@ -808,6 +808,32 @@ static motion_source_inputs _motion_ok()
     return in;
 }
 
+void test_r_substream_recorder::test_motion_main_size_comes_from_the_running_stream()
+{
+    // 640x360, as x264 writes it; the description a camera gives when it is added often has no SPS at all.
+    const string with_sps = "packetization-mode=1, profile-level-id=42c016, sprop-parameter-sets=Z0LAFtkAoC/5cBEAAAMAAQAAAwAeDxYuSA==,aMuDyyA=";
+    const string without = "control=stream=0, framerate=15, packetization-mode=1, profile-level-id=42c01f";
+
+    r_camera camera;
+    camera.video_codec.set_value("h264");
+    camera.video_codec_parameters.set_value(without);
+    auto size = motion_main_size(camera, "", "");
+    RTF_ASSERT(size.first == 0 && size.second == 0);                    // nothing recorded yet, and no SPS stored
+    size = motion_main_size(camera, "h264", with_sps);
+    RTF_ASSERT(size.first == 640 && size.second == 360);                // the stream being recorded says
+
+    // The stored description is used while the stream hasn't said, or when its parameters carry no size.
+    camera.video_codec_parameters.set_value(with_sps);
+    size = motion_main_size(camera, "", "");
+    RTF_ASSERT(size.first == 640 && size.second == 360);
+    size = motion_main_size(camera, "h264", without);
+    RTF_ASSERT(size.first == 640 && size.second == 360);
+
+    // A camera with neither.
+    size = motion_main_size(r_camera(), "", "");
+    RTF_ASSERT(size.first == 0 && size.second == 0);
+}
+
 void test_r_substream_recorder::test_motion_on_sub_possible()
 {
     RTF_ASSERT(motion_on_sub_possible(_motion_ok()));
