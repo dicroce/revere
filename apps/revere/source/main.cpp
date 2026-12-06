@@ -1620,8 +1620,13 @@ void configure_camera_setup_wizard(
                     }
                     catch(const std::exception& e)
                     {
-                        // The file is another camera's (r_disco/r_record_file.h): logged, and the camera stays unassigned.
+                        // The file is another camera's (r_disco/r_record_file.h): the camera stays unassigned, and the
+                        // error is shown.
                         R_LOG_ERROR("Could not assign camera: %s", e.what());
+                        as.error_message = e.what();
+                        ImGuiFileDialog::Instance()->Close();
+                        camera_setup_wizard.next("error_modal");
+                        return;
                     }
 
                     ui_state.reset_selection();

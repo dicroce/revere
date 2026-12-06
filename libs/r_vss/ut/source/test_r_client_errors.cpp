@@ -15,6 +15,8 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <set>
+#include <vector>
 #include <string>
 #include <thread>
 
@@ -250,6 +252,22 @@ void test_r_client_errors::test_two_cameras_never_share_a_recording_file()
     RTF_ASSERT_EQUAL(owner_of("D:/revere/video/Garage.nts", "cam-stale"), string("cam-garage"));
     // A camera is not its own other user, and a discovered entry holds nothing.
     RTF_ASSERT_EQUAL(owner_of("D:/revere/video/Garage.nts", "cam-garage"), string());
+
+    // The stream keeper starts one of two cameras on a file, and blocks the other only while that one runs.
+    auto cam_of = [](const string& id) { r_disco::r_camera c; c.id = id; c.state = "assigned"; c.record_file_path.set_value("Same.nts"); return c; };
+    vector<r_disco::r_camera> pair = { cam_of("a"), cam_of("b") };
+    set<string> running;
+    auto is_running = [&](const string& id) { return running.count(id) > 0; };
+    RTF_ASSERT(r_disco::record_file_blocked_by(pair, pair[1], is_running) == nullptr);
+    running.insert("a");
+    auto blocker = r_disco::record_file_blocked_by(pair, pair[1], is_running);
+    RTF_ASSERT(blocker != nullptr && blocker->id == "a");
+    RTF_ASSERT(r_disco::record_file_blocked_by(pair, pair[0], is_running) == nullptr);
+    running.erase("a");
+    RTF_ASSERT(r_disco::record_file_blocked_by(pair, pair[1], is_running) == nullptr);
+    pair[0].record_file_path.set_value("Other.nts");
+    running.insert("a");
+    RTF_ASSERT(r_disco::record_file_blocked_by(pair, pair[1], is_running) == nullptr);
 
     // Assigning the stale entry is refused, and it stays unassigned.
     bool refused = false;

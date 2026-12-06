@@ -2656,18 +2656,15 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
 
         // Another assigned camera records to this camera's file and is running: two writers would corrupt both, so this
         // one is not started, and its card says why.
-        if(auto owner = r_disco::record_file_owner(all_assigned, camera.record_file_path.is_null() ? string() : camera.record_file_path.value(), camera.id))
+        if(auto owner = r_disco::record_file_blocked_by(all_assigned, camera, [this](const string& id) { return _streams.count(id) > 0; }))
         {
-            if(_streams.count(owner->id) > 0)
-            {
-                auto& fc = _failed_cameras[camera.id];
-                fc.friendly_name = name;
-                fc.last_error = "Its recording file is already used by another camera, so it is not recording.";
-                fc.next_retry_time = now;
-                if(_record_file_clash_logged.insert(camera.id).second)
-                    R_LOG_ERROR("Not starting camera %s: its recording file %s is already used by camera %s", camera.id.c_str(), camera.record_file_path.value().c_str(), owner->id.c_str());
-                continue;
-            }
+            auto& fc = _failed_cameras[camera.id];
+            fc.friendly_name = name;
+            fc.last_error = "Its recording file is already used by another camera, so it is not recording.";
+            fc.next_retry_time = now;
+            if(_record_file_clash_logged.insert(camera.id).second)
+                R_LOG_ERROR("Not starting camera %s: its recording file %s is already used by camera %s", camera.id.c_str(), camera.record_file_path.value().c_str(), owner->id.c_str());
+            continue;
         }
         _record_file_clash_logged.erase(camera.id);
 

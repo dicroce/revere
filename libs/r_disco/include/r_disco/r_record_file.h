@@ -4,6 +4,7 @@
 #include "r_disco/r_camera.h"
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,7 @@ namespace record_file_detail
 inline std::string normalized(std::string p)
 {
     std::replace(p.begin(), p.end(), '\\', '/');
-#ifdef IS_WINDOWS
+#if defined(IS_WINDOWS) || defined(IS_MACOS)
     std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return (char)std::tolower(c); });
 #endif
     return p;
@@ -66,6 +67,22 @@ inline const r_camera* record_file_owner(const std::vector<r_camera>& assigned, 
         if(c.id == except_id || c.state != "assigned" || c.record_file_path.is_null())
             continue;
         if(same_record_file(c.record_file_path.value(), path))
+            return &c;
+    }
+    return nullptr;
+}
+
+// The running camera that keeps `camera` from starting: another assigned camera on the same file that is_running
+// (nullptr when none; two cameras on one file block the second only while the first runs).
+inline const r_camera* record_file_blocked_by(const std::vector<r_camera>& assigned, const r_camera& camera, const std::function<bool(const std::string&)>& is_running)
+{
+    if(camera.record_file_path.is_null())
+        return nullptr;
+    for(const auto& c : assigned)
+    {
+        if(c.id == camera.id || c.state != "assigned" || c.record_file_path.is_null() || !is_running(c.id))
+            continue;
+        if(same_record_file(c.record_file_path.value(), camera.record_file_path.value()))
             return &c;
     }
     return nullptr;
