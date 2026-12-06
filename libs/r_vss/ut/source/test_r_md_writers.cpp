@@ -437,3 +437,31 @@ void test_r_md_writers::test_a_lag_reconnect_keeps_the_writer()
     RTF_ASSERT_EQUAL(_blocks_used(rig.rec), 1);
     RTF_ASSERT_EQUAL(r_md_storage_file_reader(rig.rec).query_all(0, ts + 1).size(), (size_t)15);
 }
+
+// A recording's analytics written by two openings (a recorder restarted) are two segments. A read reaching from the
+// older into the newer has both: nanots alone read the newer one's first block first, came to an entry past the end,
+// and stopped, missing every entry of the older one in the span.
+void test_r_md_writers::test_a_read_across_two_openings_has_both()
+{
+    const string rec = "md_across.nts";
+    _remove(rec);
+    const int64_t t0 = 1790000000000LL;
+    const string pad(1000, 'x');
+    r_md_storage_file::allocate(rec, 64 * 1024, 40);
+    {
+        r_md_storage_file md(rec);
+        for(int i = 0; i < 300; ++i)   // several blocks
+            md.write_metadata("analytics", "{\"i\":" + to_string(i) + ",\"pad\":\"" + pad + "\"}", t0 + i * 1000);
+    }
+    {
+        r_md_storage_file md(rec);
+        for(int i = 0; i < 5; ++i)
+            md.write_metadata("analytics", "{\"j\":" + to_string(i) + "}", t0 + 300500 + i * 1000);
+    }
+    RTF_ASSERT(_segments(rec) >= 2);
+    auto across = r_md_storage_file_reader(rec).query_stream("analytics", t0 + 250000, t0 + 301000);
+    RTF_ASSERT_EQUAL(across.size(), (size_t)51);
+    RTF_ASSERT_EQUAL(across.front().timestamp_ms, t0 + 250000);
+    RTF_ASSERT_EQUAL(across.back().timestamp_ms, t0 + 300500);
+    _remove(rec);
+}
