@@ -100,7 +100,10 @@ typedef void (*system_plugin_cameras_changed_func)(r_system_plugin_handle);
 
 void r_system_plugin_host::_api_result_bridge(const char* name, const char* json, void* user_data)
 {
-    reinterpret_cast<r_system_plugin_host*>(user_data)->_on_api_result(name, json);
+    auto sink = static_cast<result_sink*>(user_data);
+    r_call_gate_scope call(sink->calls);
+    if(call.entered())
+        sink->host->_on_api_result(name, json);
 }
 
 // One live-frame feed a plugin holds: its r_frame_feeds id, and the frame its
@@ -124,7 +127,10 @@ struct r_system_plugin_host::frame_api
     std::function<bool(const std::string&)> camera_recording;
     std::string guid;
     r_system_plugin_host_api table {};
-    // The host, for the plugin-state calls; it outlives its plugins' tables.
+    // The calls the plugin is inside. For a plugin left loaded (stuck) the gate is closed before the host goes and this
+    // object is never freed: what the plugin calls afterwards is refused here, without touching the host, feeds or talk.
+    r_call_gate calls;
+    // The host, for the plugin-state calls; it outlives the calls the gate lets in.
     r_system_plugin_host* owner {nullptr};
     // The plugin's feeds by handle. next() holds its own reference while it reads, so an
     // unsubscribe from another thread meanwhile only drops the map's: the last one frees it.
@@ -137,6 +143,9 @@ struct r_system_plugin_host::frame_api
     static int talk_capable(void* host, const char* camera_id)
     {
         auto api = static_cast<frame_api*>(host);
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
+            return 0;
         if(!api->talk || !camera_id)
             return 0;
         return api->talk->talk_capable(camera_id);
@@ -147,7 +156,8 @@ struct r_system_plugin_host::frame_api
         auto api = static_cast<frame_api*>(host);
         int why = R_TALK_UNAVAILABLE;
         uint64_t id = 0;
-        if(api->talk && camera_id)
+        r_call_gate_scope call(api->calls);
+        if(call.entered() && api->talk && camera_id)
             id = api->talk->open(camera_id, why);
         if(id == 0)
         {
@@ -169,6 +179,9 @@ struct r_system_plugin_host::frame_api
     {
         auto api = static_cast<frame_api*>(host);
         auto id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
+            return R_TALK_ENDED_CLOSED;
         {
             std::lock_guard<std::mutex> g(api->lock);
             if(!api->talk || !codec || api->talks.count(id) == 0)
@@ -181,6 +194,9 @@ struct r_system_plugin_host::frame_api
     {
         auto api = static_cast<frame_api*>(host);
         auto id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
+            return;
         {
             std::lock_guard<std::mutex> g(api->lock);
             if(api->talks.erase(id) == 0)
@@ -201,7 +217,12 @@ struct r_system_plugin_host::frame_api
             return nullptr;
         bool from_newest_key = (flags & R_SUBSCRIBE_FROM_NEWEST_KEY) != 0;
         auto api = static_cast<frame_api*>(host);
-        if(!api || !camera_id || !api->feeds)
+        if(!api)
+            return nullptr;
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
+            return nullptr;
+        if(!camera_id || !api->feeds)
             return nullptr;
         std::string camera = camera_id;
         std::string s = stream ? stream : "";
@@ -236,7 +257,12 @@ struct r_system_plugin_host::frame_api
     static int next(void* host, r_frame_subscription_handle sub, int timeout_ms, r_frame* frame)
     {
         auto api = static_cast<frame_api*>(host);
-        if(!api || !sub || !frame || !api->feeds)
+        if(!api)
+            return -1;
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
+            return -1;
+        if(!sub || !frame || !api->feeds)
             return -1;
         std::shared_ptr<r_frame_subscription> s;
         {
@@ -277,7 +303,12 @@ struct r_system_plugin_host::frame_api
     static int set_plugin_state(void* host, const char* state_json)
     {
         auto api = static_cast<frame_api*>(host);
-        if(!api || !api->owner || !state_json || api->guid.empty())
+        if(!api)
+            return -1;
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
+            return -1;
+        if(!api->owner || !state_json || api->guid.empty())
             return -1;
         // A plugin that is disabled, or stopping, has no state to tell: what it says is not true of it now.
         if(!api->owner->_may_publish_state(api->guid))
@@ -291,7 +322,12 @@ struct r_system_plugin_host::frame_api
     static int get_plugin_states(void* host, char* buf, size_t capacity)
     {
         auto api = static_cast<frame_api*>(host);
-        if(!api || !api->owner || api->guid != PLUGIN_STATES_READER_GUID)
+        if(!api)
+            return -1;
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
+            return -1;
+        if(!api->owner || api->guid != PLUGIN_STATES_READER_GUID)
             return -1;
         return copy_out(api->owner->_states.json(), buf, capacity);
     }
@@ -299,7 +335,12 @@ struct r_system_plugin_host::frame_api
     static int plugin_action(void* host, const char* plugin_guid, const char* action_json, char* result, size_t capacity)
     {
         auto api = static_cast<frame_api*>(host);
-        if(!api || !api->owner)
+        if(!api)
+            return -1;
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
+            return -1;
+        if(!api->owner)
             return -1;
         if(api->guid != PLUGIN_STATES_READER_GUID)
             return copy_out("{\"error\":\"not allowed\",\"ok\":false}", result, capacity);
@@ -310,6 +351,9 @@ struct r_system_plugin_host::frame_api
     {
         auto api = static_cast<frame_api*>(host);
         if(!api || !sub)
+            return;
+        r_call_gate_scope call(api->calls);
+        if(!call.entered())
             return;
         std::shared_ptr<r_frame_subscription> s;
         {
@@ -761,8 +805,9 @@ bool r_system_plugin_host::_load(const std::string& path, std::string& why)
         p.setup = setup;
 
         // Wired up before anything else can see it.
+        p.results->host = this;
         if (set_api_result_cb_func && _api_result_fn)
-            set_api_result_cb_func(plugin_handle, _api_result_bridge, this);
+            set_api_result_cb_func(plugin_handle, _api_result_bridge, p.results.get());
         _give_frames(p);
 
         {
@@ -893,21 +938,8 @@ r_system_plugin_host::~r_system_plugin_host()
     // Stop and destroy all plugins
     stop_all();
 
-    for(auto& p : _plugins)
-    {
-        // Its notification thread goes first: it calls into the plugin.
-        p.notifier.reset();
-        if (p.plugin_handle && p.destroy_func)
-        {
-            try
-            {
-                p.destroy_func(p.plugin_handle);
-            }
-            catch (const std::exception& e)
-            {
-                R_LOG_ERROR("Error destroying system plugin %s: %s", p.name.c_str(), e.what());
-            }
-        }
+    // keep_frames: a call still inside the plugin may be reading the frame its last next_frame returned.
+    auto close_feeds_and_talks = [this](plugin_info& p, bool keep_frames) {
         // Feeds a plugin never unsubscribed: closed when it stopped, freed now.
         if(p.frames)
         {
@@ -915,7 +947,8 @@ r_system_plugin_host::~r_system_plugin_host()
             for(auto& sub : p.frames->subs)
                 if(_feeds)
                     _feeds->unsubscribe(sub.second->id);
-            p.frames->subs.clear();
+            if(!keep_frames)
+                p.frames->subs.clear();
         }
         // Talks it never closed: closed now.
         if(p.frames)
@@ -929,6 +962,51 @@ r_system_plugin_host::~r_system_plugin_host()
                 for(auto id : talks)
                     p.frames->talk->close(id);
         }
+    };
+
+    for(auto& p : _plugins)
+    {
+        // A call that never returned (stop_all() gave up on it) is still inside the plugin: its code must stay loaded
+        // and its handle alive, or the call runs on into freed memory when it does return. Both are left as they are
+        // (the library is never closed), and the notification thread is let go instead of joined.
+        const bool stuck = p.detections_inside->load() > 0 || (p.notifier && p.notifier->running());
+        // Its notification thread goes first: it calls into the plugin.
+        if(p.notifier)
+            p.notifier->shutdown(stuck ? std::chrono::milliseconds(0) : _stop_wait);
+        p.notifier.reset();
+        if(stuck)
+        {
+            R_LOG_ERROR("System plugin %s did not return from a call; it is left loaded.", p.name.c_str());
+            p.library.release();
+            // What it calls from here on is refused (the calls it is inside now are waited for), and what it holds a
+            // pointer to is never freed.
+            if(p.frames)
+            {
+                if(!p.frames->calls.close_and_wait(_stop_wait))
+                    R_LOG_ERROR("System plugin %s did not return from a call into revere.", p.name.c_str());
+                new std::shared_ptr<frame_api>(p.frames);
+            }
+            if(p.results)
+            {
+                if(!p.results->calls.close_and_wait(_stop_wait))
+                    R_LOG_ERROR("System plugin %s did not return from a result callback.", p.name.c_str());
+                new std::shared_ptr<result_sink>(p.results);
+            }
+            close_feeds_and_talks(p, true);
+            continue;
+        }
+        if (p.plugin_handle && p.destroy_func)
+        {
+            try
+            {
+                p.destroy_func(p.plugin_handle);
+            }
+            catch (const std::exception& e)
+            {
+                R_LOG_ERROR("Error destroying system plugin %s: %s", p.name.c_str(), e.what());
+            }
+        }
+        close_feeds_and_talks(p, false);
     }
     std::lock_guard<std::mutex> g(_list_lock);
     _plugins.clear();
@@ -938,10 +1016,7 @@ void r_system_plugin_host::start_all()
 {
     std::lock_guard<std::mutex> g(_ops_lock);
     _started = true;
-    {
-        std::unique_lock<std::shared_mutex> w(_dispatch_gate);
-        _dispatch_open = true;
-    }
+    _dispatch_gate->open();
     for(auto p : _snapshot())
     {
         if (p->plugin_handle && p->start_func)
@@ -964,16 +1039,16 @@ void r_system_plugin_host::stop_all()
 {
     std::lock_guard<std::mutex> g(_ops_lock);
     _started = false;
-    {
-        // Detections stop here, and the ones inside a plugin finish, before it is told to stop.
-        std::unique_lock<std::shared_mutex> w(_dispatch_gate);
-        _dispatch_open = false;
-    }
+    // Detections stop here, and the ones inside a plugin are waited for (a while), before a plugin is told to stop.
+    const bool detections_done = _dispatch_gate->close_and_wait(_stop_wait);
+    if(!detections_done)
+        R_LOG_ERROR("A system plugin did not return from a detection within %lld ms; stopping anyway.", (long long)_stop_wait.count());
     for(auto p : _snapshot())
     {
         // No more notifications for a plugin that is stopping.
-        if (p->notifier)
-            p->notifier->accept(false);
+        if (p->notifier && !p->notifier->accept(false, _stop_wait))
+            R_LOG_ERROR("System plugin %s did not return from a notification within %lld ms; stopping it anyway.",
+                        p->name.c_str(), (long long)_stop_wait.count());
         if (p->plugin_handle && p->stop_func)
         {
             try
@@ -1249,11 +1324,8 @@ bool r_system_plugin_host::_may_publish_state(const std::string& guid)
 
 bool r_system_plugin_host::_plugin_on(const std::string& guid)
 {
-    {
-        std::shared_lock<std::shared_mutex> r(_dispatch_gate);
-        if(!_dispatch_open)
-            return false;
-    }
+    if(!_dispatch_gate->is_open())
+        return false;
     std::lock_guard<std::mutex> g(_enabled_lock);
     auto it = _enabled_by_guid.find(guid);
     return it != _enabled_by_guid.end() && it->second;
@@ -1483,7 +1555,7 @@ void r_system_plugin_host::connect_detection_bus(r_motion_event_plugin_host& mep
 {
     meph.register_detection_consumer(
         [](void* userdata, const r_detection& det, int64_t posted_at_ms) {
-            reinterpret_cast<r_system_plugin_host*>(userdata)->_dispatch_detection(det, posted_at_ms);
+            reinterpret_cast<r_system_plugin_host*>(userdata)->dispatch_detection(det, posted_at_ms);
         },
         this
     );
@@ -1496,7 +1568,7 @@ void r_system_plugin_host::set_api_result_fn(std::function<void(const std::strin
     for(auto p : _snapshot())
     {
         if(p->set_api_result_cb_func && p->plugin_handle)
-            p->set_api_result_cb_func(p->plugin_handle, _api_result_bridge, this);
+            p->set_api_result_cb_func(p->plugin_handle, _api_result_bridge, p->results.get());
     }
 }
 
@@ -1610,20 +1682,44 @@ void r_system_plugin_host::notify_cameras_changed()
     }
 }
 
-void r_system_plugin_host::_dispatch_detection(const r_detection& det, int64_t posted_at_ms)
+void r_system_plugin_host::dispatch_detection(const r_detection& det, int64_t posted_at_ms)
 {
-    std::shared_lock<std::shared_mutex> gate(_dispatch_gate);
-    if (!_dispatch_open)
+    // A plugin that never returns from this call can return after the host is gone (the host leaves it loaded). So
+    // once in, this touches nothing of the host's: the gate and the counters are shared, and what is called is copied.
+    auto gate_ptr = _dispatch_gate;
+    r_call_gate_scope gate(*gate_ptr);
+    if (!gate.entered())
         return;
-    for (auto p : _snapshot())
+    struct target
     {
+        r_system_plugin_handle handle;
+        system_plugin_post_detection_func v1;
+        system_plugin_post_detection_v2_func v2;
+        std::string name;
+        std::shared_ptr<std::atomic<int>> inside;   // counted, so that a plugin that never returns is known at shutdown
+    };
+    std::vector<target> targets;
+    for (auto p : _snapshot())
+        targets.push_back({p->plugin_handle, p->post_detection_func, p->post_detection_v2_func, p->name, p->detections_inside});
+    for (auto& t : targets)
+    {
+        // A plugin that did not return in time (stop_all() went on without it) can return after the host has closed
+        // the libraries of the plugins behind it in the list: the stop closed the gate first, so it ends here.
+        if (!gate_ptr->is_open())
+            return;
+        struct inside_scope
+        {
+            std::shared_ptr<std::atomic<int>> n;
+            explicit inside_scope(std::shared_ptr<std::atomic<int>> c) : n(std::move(c)) { ++*n; }
+            ~inside_scope() { --*n; }
+        } inside(t.inside);
         try
         {
-            post_detection_to_plugin(p->plugin_handle, p->post_detection_func, p->post_detection_v2_func, det, posted_at_ms);
+            post_detection_to_plugin(t.handle, t.v1, t.v2, det, posted_at_ms);
         }
         catch (const std::exception& e)
         {
-            R_LOG_ERROR("Error dispatching detection to system plugin %s: %s", p->name.c_str(), e.what());
+            R_LOG_ERROR("Error dispatching detection to system plugin %s: %s", t.name.c_str(), e.what());
         }
     }
 }

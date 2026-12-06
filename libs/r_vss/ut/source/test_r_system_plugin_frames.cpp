@@ -1,11 +1,13 @@
 #include "test_r_system_plugin_frames.h"
 #include "r_vss/r_system_plugin_host.h"
+#include "r_vss/r_motion_event_plugin_host.h"
 #include "plugin_host_dirs.h"
 #include "r_vss/r_plugin_states.h"
 #include "r_vss/r_frame_feeds.h"
 #include "r_vss/r_system_plugin.h"
 #include "r_vss/r_talk_manager.h"
 #include "r_utils/r_logger.h"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <atomic>
@@ -565,4 +567,62 @@ void test_r_system_plugin_frames::test_a_plugin_talks_through_the_host()
     auto t = talk.open("door", error);
     RTF_ASSERT(t != 0 && error == 0);
     talk.close(t);
+}
+
+// A plugin still inside a call when the host gives up on it is left loaded: its feed and talk are closed, and when the
+// call returns, what it calls is refused without reaching the host that is gone.
+void test_r_system_plugin_frames::test_a_stuck_plugin_is_cut_off_from_the_host()
+{
+    r_disco::r_camera door;
+    door.id = "door";
+    door.kind.set_value("doorbell");
+    door.rtsp_url.set_value("rtsp://127.0.0.1:1/x");
+    r_talk_manager::options o;
+    o.io_timeout_ms = 500;
+    auto talk = make_unique<r_talk_manager>(
+        [&](const string&) { return r_utils::r_nullable<r_disco::r_camera>(door); },
+        [&]() { return vector<r_disco::r_camera>{door}; }, o);
+    talk->probe_now();
+
+    auto feeds = make_unique<r_frame_feeds>();
+    atomic<int> results {0};
+    auto host = make_unique<r_system_plugin_host>(_top, test_plugin_dirs(_top), false);
+    host->set_api_result_fn([&](const string&, const string&) { ++results; });
+    host->set_talk_manager(talk.get());
+    host->set_frame_source(feeds.get(), _recording("cam1"));
+    host->set_stop_wait(chrono::milliseconds(100));
+    host->start_all();
+    RTF_ASSERT(host->run_plugin_action(_name(), "sub:cam1:-:" + to_string(R_FRAME_VIDEO)));
+    RTF_ASSERT(host->run_plugin_action(_name(), "talkopen:door"));
+    RTF_ASSERT(_lines(_top + "/frames.txt").back() == "talkopen ok");
+    _video(*feeds, "cam1", 10, true, 7);
+
+    r_detection det;
+    det.camera_id = "stuck";
+    det.class_name = "person";
+    thread caller([&]() { host->dispatch_detection(det, 1); });
+    this_thread::sleep_for(chrono::milliseconds(150));
+    host.reset();
+
+    const size_t feeds_left = feeds->feeds();
+    int error = 0;
+    auto id = talk->open("door", error);
+    if(id != 0)
+        talk->close(id);
+    // Gone before the call returns, as at revere's exit: anything it still reaches is freed memory.
+    feeds.reset();
+    talk.reset();
+    caller.join();
+
+    RTF_ASSERT_EQUAL(feeds_left, (size_t)0);
+    RTF_ASSERT(id != 0);
+    RTF_ASSERT_EQUAL(results.load(), 0);
+    auto l = _lines(_top + "/frames.txt");
+    auto late = find(l.begin(), l.end(), "late held=7");
+    RTF_ASSERT(late != l.end());
+    vector<string> want = {"late held=7", "late next=-1", "late sub null", "late talkcap 0",
+                           "late talkopen err=" + to_string(R_TALK_UNAVAILABLE),
+                           "late talkpush " + to_string(R_TALK_ENDED_CLOSED), "late state -1", "late states -1", "late act -1",
+                           "late done"};
+    RTF_ASSERT(vector<string>(late, l.end()) == want);
 }

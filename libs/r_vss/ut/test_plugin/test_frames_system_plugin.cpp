@@ -19,6 +19,9 @@
 //   talkopen:<camera>               talk_open: "talkopen ok" or its error
 //   talkpush:<n>                    n 20 ms packets of 8 kHz s16le; talk_push's last result
 //   talkclose                       talk_close
+//   results                         (not an action) system_plugin_set_api_result_cb is exported
+// A detection for the camera "stuck" reads a frame from the feed it has, takes half a second, and then uses that frame,
+// calls every host function and posts an API result: for a host that gave up on it and went.
 #include "r_vss/r_system_plugin.h"
 #include <cstddef>
 #include <cstdio>
@@ -39,6 +42,8 @@ struct test_plugin
     const r_system_plugin_host_api* api {nullptr};
     r_frame_subscription_handle sub {nullptr};
     r_talk_handle talk {nullptr};
+    system_plugin_api_result_cb result_cb {nullptr};
+    void* result_user_data {nullptr};
 };
 
 void note(test_plugin* p, const std::string& line)
@@ -116,6 +121,43 @@ R_API void system_plugin_set_host_api(r_system_plugin_handle h, const r_system_p
     p->api = api;
     note(p, "api version=" + std::to_string(api ? api->version : 0) + " size_ok=" +
             std::to_string(api && api->struct_size >= sizeof(r_system_plugin_host_api) ? 1 : 0));
+}
+
+R_API void system_plugin_set_api_result_cb(r_system_plugin_handle h, system_plugin_api_result_cb cb, void* user_data)
+{
+    auto p = static_cast<test_plugin*>(h);
+    p->result_cb = cb;
+    p->result_user_data = user_data;
+}
+
+R_API void system_plugin_post_detection(r_system_plugin_handle h, const char* camera_id, int64_t, const char*,
+                                        float, float, float, float, float)
+{
+    auto p = static_cast<test_plugin*>(h);
+    if(std::string(camera_id) != "stuck" || !p->api)
+        return;
+    auto api = p->api;
+    r_frame fr;
+    memset(&fr, 0, sizeof(fr));
+    fr.struct_size = sizeof(fr);
+    const int got = api->next_frame(api->host, p->sub, 0, &fr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    note(p, "late held=" + std::to_string(got == 1 ? (int)fr.data[0] : -1));
+    note(p, "late next=" + std::to_string(api->next_frame(api->host, p->sub, 0, &fr)));
+    note(p, api->subscribe_frames(api->host, "cam1", nullptr, R_FRAME_VIDEO, 0) ? "late sub ok" : "late sub null");
+    note(p, "late talkcap " + std::to_string(api->talk_capable(api->host, "door")));
+    int error = 0;
+    note(p, api->talk_open(api->host, "door", &error) ? "late talkopen ok" : "late talkopen err=" + std::to_string(error));
+    uint8_t pcm[320] = {};
+    note(p, "late talkpush " + std::to_string(api->talk_push(api->host, p->talk, "s16le", 8000, pcm, sizeof(pcm))));
+    note(p, "late state " + std::to_string(api->set_plugin_state(api->host, "{}")));
+    note(p, "late states " + std::to_string(api->get_plugin_states(api->host, nullptr, 0)));
+    note(p, "late act " + std::to_string(api->plugin_action(api->host, "com.revere.test.frames", "{}", nullptr, 0)));
+    api->unsubscribe(api->host, p->sub);
+    api->talk_close(api->host, p->talk);
+    if(p->result_cb)
+        p->result_cb("late", "{}", p->result_user_data);
+    note(p, "late done");
 }
 
 R_API void system_plugin_action(r_system_plugin_handle h, const char* action)
