@@ -12,6 +12,7 @@
 #include "r_vss/r_playback_restream.h"
 #include "r_vss/r_storage_ops.h"
 #include "r_disco/r_substream.h"
+#include "r_disco/r_record_file.h"
 #include "r_vss/r_query.h"
 #include "r_storage/r_storage_file_reader.h"
 #include "r_utils/r_exception.h"
@@ -2639,6 +2640,7 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
     if(_stopping)
         return;
     auto now = std::chrono::steady_clock::now();
+    const auto all_assigned = _devices.get_assigned_cameras();
     for(const auto& camera : cameras)
     {
         if(_streams.count(camera.id) > 0 || _suspended_cameras.count(camera.id) > 0)
@@ -2651,6 +2653,20 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         auto name = camera.friendly_name.is_null() ?
             (camera.camera_name.is_null() ? camera.id : camera.camera_name.value()) :
             camera.friendly_name.value();
+
+        // Another assigned camera records to this camera's file and is running: two writers would corrupt both, so this
+        // one is not started, and its card says why.
+        if(auto owner = r_disco::record_file_blocked_by(all_assigned, camera, [this](const string& id) { return _streams.count(id) > 0; }))
+        {
+            auto& fc = _failed_cameras[camera.id];
+            fc.friendly_name = name;
+            fc.last_error = "Its recording file is already used by another camera, so it is not recording.";
+            fc.next_retry_time = now;
+            if(_record_file_clash_logged.insert(camera.id).second)
+                R_LOG_ERROR("Not starting camera %s: its recording file %s is already used by camera %s", camera.id.c_str(), camera.record_file_path.value().c_str(), owner->id.c_str());
+            continue;
+        }
+        _record_file_clash_logged.erase(camera.id);
 
         // A different device answers at the camera's address (r_address_check.h): not started, until a person confirms
         // it is the camera. Shown on its card like an alert; unlike one, a re-interrogation does not clear it.

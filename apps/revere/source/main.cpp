@@ -96,6 +96,7 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "r_vss/r_camera_stats.h"
 #include "r_vss/r_motion_engine.h"
 #include "assignment_state.h"
+#include "r_disco/r_record_file.h"
 #include "streams_state.h"
 #include "configure_state.h"
 #include "scope_end.h"
@@ -929,6 +930,14 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
         return;
     }
 
+    // A file another camera records to, even one gone from the disk, is not for this camera too.
+    if(r_disco::record_file_owner(devices.get_assigned_cameras(), storage_path, c.id))
+    {
+        as.error_message = "Another camera already uses this storage file";
+        camera_setup_wizard.next("error_modal");
+        return;
+    }
+
     uint64_t fs_size = 0;
     uint64_t fs_free = 0;
     r_fs::get_fs_usage(video_path, fs_size, fs_free);
@@ -963,7 +972,14 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     // Store full path in file_name so it gets saved to database
     as.file_name = storage_path;
 
-    _assign_camera(as, devices);
+    try
+    {
+        _assign_camera(as, devices);
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_ERROR("Could not assign camera %s: %s", c.id.c_str(), e.what());
+    }
 
     _update_list_ui(ui_state, devices, streamKeeper);
 }
@@ -1598,7 +1614,20 @@ void configure_camera_setup_wizard(
                         as.motion_detection_file_path = mdbPathName;  // Store full path
                     }
 
-                    _assign_camera(as, devices);
+                    try
+                    {
+                        _assign_camera(as, devices);
+                    }
+                    catch(const std::exception& e)
+                    {
+                        // The file is another camera's (r_disco/r_record_file.h): the camera stays unassigned, and the
+                        // error is shown.
+                        R_LOG_ERROR("Could not assign camera: %s", e.what());
+                        as.error_message = e.what();
+                        ImGuiFileDialog::Instance()->Close();
+                        camera_setup_wizard.next("error_modal");
+                        return;
+                    }
 
                     ui_state.reset_selection();
 

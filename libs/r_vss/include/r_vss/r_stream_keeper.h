@@ -621,6 +621,8 @@ private:
         std::string last_error;
     };
     std::map<std::string, _failed_camera_state> _failed_cameras;
+    // Cameras whose shared recording file has been logged (once each, not on every poll).
+    std::set<std::string> _record_file_clash_logged;
     // Per camera, kept across reconnects; protected by _streams_mutex
     std::map<std::string, r_rtsp_transport> _rtsp_transports;
     // Per camera: how soon a stream that died may start again (r_restart_backoff).
