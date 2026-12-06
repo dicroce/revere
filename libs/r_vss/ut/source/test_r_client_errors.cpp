@@ -61,7 +61,7 @@ int _status_of(const std::function<void()>& body)
     catch(const r_http_exception& e) { return e.get_status(); }
     catch(const r_not_found_exception&) { return 404; }
     catch(const r_invalid_argument_exception&) { return 400; }
-    return -1;
+    catch(...) { return -1; }
 }
 
 struct devices_fixture
