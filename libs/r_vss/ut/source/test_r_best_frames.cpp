@@ -440,9 +440,9 @@ void test_r_best_frames::test_a_frames_kinds_are_its_finds_groups_at_their_sures
     auto kinds = frame_kinds({found(T0, 64, 64, 0.6f, "cat"), found(T0, 64, 64, 0.8f, "dog"), found(T0, 64, 64, 0.7f, "person"),
                               found(T0, 64, 64, 0.9f, "bowl"), found(T0, 64, 64, 0.5f, "car")});
     RTF_ASSERT_EQUAL(kinds.size(), 3u);
-    RTF_ASSERT(near(kinds["animal"], (double)0.8f));
-    RTF_ASSERT(near(kinds["person"], (double)0.7f));
-    RTF_ASSERT(near(kinds["vehicle"], (double)0.5f));
+    RTF_ASSERT(nearly(kinds["animal"], (double)0.8f));
+    RTF_ASSERT(nearly(kinds["person"], (double)0.7f));
+    RTF_ASSERT(nearly(kinds["vehicle"], (double)0.5f));
     RTF_ASSERT(frame_kinds({found(T0, 64, 64, 0.9f, "bowl")}).empty());
     RTF_ASSERT(frame_kinds({}).empty());
 }
