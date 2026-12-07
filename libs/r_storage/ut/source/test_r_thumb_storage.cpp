@@ -181,9 +181,9 @@ void test_r_thumb_storage::test_a_span_across_two_openings_has_both()
     for(size_t i = 1; i < across.size(); ++i)
         RTF_ASSERT(across[i - 1].ts_ms < across[i].ts_ms);
     // And the nearest picture to a time near the boundary is found in either.
-    r_thumbnail near;
-    RTF_ASSERT(nearest_thumbnail(STRIP, T0 + 299 * STEP + 1000, 2 * STEP, near));
-    RTF_ASSERT_EQUAL(near.ts_ms, T0 + 299 * STEP);
+    r_thumbnail closest;
+    RTF_ASSERT(nearest_thumbnail(STRIP, T0 + 299 * STEP + 1000, 2 * STEP, closest));
+    RTF_ASSERT_EQUAL(closest.ts_ms, T0 + 299 * STEP);
 }
 
 // Two openings whose pictures overlap in time (a camera's clock set back): each segment's part of a span takes in the
