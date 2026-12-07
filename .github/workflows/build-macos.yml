@@ -94,7 +94,7 @@ jobs:
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             tag="${GITHUB_REF_NAME}"
-            if gh api "repos/dicroce/revere_cloud/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            if gh api "repos/revere-video/revere_cloud/git/ref/tags/${tag}" >/dev/null 2>&1; then
               echo "ref=${tag}" >> "$GITHUB_OUTPUT"
             else
               echo "::error::revere_cloud is missing tag '${tag}'. Tag it too:"
@@ -108,7 +108,7 @@ jobs:
       - name: Checkout revere_cloud
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: dicroce/revere_cloud
+          repository: revere-video/revere_cloud
           ref: ${{ steps.cloudref.outputs.ref }}
           path: revere_cloud
           fetch-depth: 0
