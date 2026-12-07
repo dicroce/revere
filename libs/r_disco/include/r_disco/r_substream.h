@@ -61,9 +61,14 @@ R_API r_substream_choice find_substream(
     const r_substream_camera& camera
 );
 
-// Main's picture size from its stream's codec ("H264" or "H265") and parameters (the SPS in them); 0 x 0 when they
-// don't say.
+// Main's picture size from its stream's codec ("h264" or "h265", in small letters or capitals) and parameters (the
+// SPS in them); 0 x 0 when they don't say.
 R_API std::pair<uint16_t, uint16_t> main_picture_size(const std::string& codec, const std::string& parameters);
+
+// The size of the pictures in the camera's recording: its smaller stream's when it is set to record from that (and
+// the size is known), main's otherwise; 0 x 0 when not known. Not the size of the frames its motion is found in,
+// which may be the smaller stream's while main is recorded.
+R_API std::pair<uint16_t, uint16_t> recorded_picture_size(const r_camera& camera);
 
 // Records a found substream on the camera: sub_mode "on", sub_status "ok", and the profile, address, codec and size
 // the camera's settings show. codec, parameters and timebase are the substream's, from its SDP.
@@ -78,12 +83,17 @@ R_API void substream_set(
 // No substream: sub_mode "off", sub_status "none: <reason>", and the rest cleared. The camera uses its main stream.
 R_API void substream_clear(r_camera& camera, const std::string& reason);
 
+// Whether a stored width or height is this picture's. A substream found while Revere read a stream's coded size has
+// that stored: the picture's padded up to whole coding blocks (368 for 360, 1088 for 1080). Both count as the same.
+R_API bool stored_size_is(int stored, int picture);
+
 // After the camera's address changed: the substream's stream address, codec and codec parameters as the camera gives
 // them now. When it is still the same stream (the same codec, and the same picture size when the parameters say
 // one: a description without the SPS can't, and isn't taken as a change), the stored address and parameters
 // are updated and this returns true. When the camera changed it, the substream goes back to "none: camera changed the
 // stream" (substream_clear) and this returns false; the pick doesn't rerun by itself. A camera whose substream is off
-// is left alone.
+// is left alone. A stored size that is the picture's coded size (stored_size_is) is the same stream, and is replaced
+// by the picture's.
 R_API bool substream_follow(r_camera& camera, const std::string& url, const std::string& codec, const std::string& parameters);
 
 // The camera's main profile among its ONVIF profiles: the one with `token`, else the largest (the first of equals),

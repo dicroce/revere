@@ -399,8 +399,11 @@ struct r_h264_sps r_pipeline::parse_h264_sps(const vector<uint8_t>& sps)
     r_h264_sps result;
     result.profile_idc = sps_info.profile_idc;
     result.level_idc = sps_info.level_idc;
-    result.width = (uint16_t)sps_info.width;
-    result.height = (uint16_t)sps_info.height;
+    // The picture, not the coded size: H.264 codes whole 16-pixel macroblocks and says what to crop, so 1920x1080 is
+    // coded as 1920x1088 and 640x360 as 640x368.
+    const bool cropped = sps_info.frame_cropping_flag && sps_info.crop_rect_width > 0 && sps_info.crop_rect_height > 0;
+    result.width = (uint16_t)(cropped ? sps_info.crop_rect_width : sps_info.width);
+    result.height = (uint16_t)(cropped ? sps_info.crop_rect_height : sps_info.height);
     result.constraint_flags = (uint8_t)((sps_info.constraint_set0_flag ? 0x80 : 0) | (sps_info.constraint_set1_flag ? 0x40 : 0) |
                                         (sps_info.constraint_set2_flag ? 0x20 : 0) | (sps_info.constraint_set3_flag ? 0x10 : 0) |
                                         (sps_info.constraint_set4_flag ? 0x08 : 0) | (sps_info.constraint_set5_flag ? 0x04 : 0));
@@ -435,8 +438,11 @@ struct r_h265_sps r_pipeline::parse_h265_sps(const vector<uint8_t>& sps)
     r_h265_sps result;
     result.profile_idc = sps_info.profile_tier_level.profile_idc;
     result.level_idc = sps_info.profile_tier_level.level_idc;
-    result.width = (uint16_t)sps_info.width;
-    result.height = (uint16_t)sps_info.height;
+    // The picture, not the coded size: an encoder with 16-pixel coding blocks codes 1920x1080 as 1920x1088 and says
+    // what to crop (the conformance window).
+    const bool cropped = sps_info.conformance_window_flag && sps_info.crop_rect_width > 0 && sps_info.crop_rect_height > 0;
+    result.width = (uint16_t)(cropped ? sps_info.crop_rect_width : sps_info.width);
+    result.height = (uint16_t)(cropped ? sps_info.crop_rect_height : sps_info.height);
     if(sps_info.vui_parameters_present_flag && sps_info.vui_params.aspect_ratio_info_present_flag)
     {
         result.sar_num = (uint16_t)sps_info.vui_params.par_n;

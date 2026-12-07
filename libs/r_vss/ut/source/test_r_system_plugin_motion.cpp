@@ -1,5 +1,7 @@
 #include "test_r_system_plugin_motion.h"
 #include "r_vss/r_system_plugin_host.h"
+#include "r_vss/r_motion_event_plugin_host.h"
+#include "plugin_host_dirs.h"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -62,7 +64,7 @@ static void install(const string& top, const char* plugin)
 void test_r_system_plugin_motion::test_plugin_gets_motion_start_end_and_state_changes()
 {
     install(_top, TEST_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.start_all();
 
     host.notify_motion("cam1", true, 1000);
@@ -79,7 +81,7 @@ void test_r_system_plugin_motion::test_plugin_gets_motion_start_end_and_state_ch
 void test_r_system_plugin_motion::test_a_plugin_started_later_gets_each_cameras_latest_state()
 {
     install(_top, TEST_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
 
     // The keeper knows the cameras before the plugin is started: it hears each one's latest, and no motion from before.
     host.notify_camera_state("cam1", false, false);
@@ -96,7 +98,7 @@ void test_r_system_plugin_motion::test_a_plugin_started_later_gets_each_cameras_
 void test_r_system_plugin_motion::test_a_forgotten_camera_is_not_replayed()
 {
     install(_top, TEST_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.notify_camera_state("cam1", true, false);
     host.notify_camera_state("cam2", true, false);
     host.forget_camera_state("cam1");
@@ -107,7 +109,7 @@ void test_r_system_plugin_motion::test_a_forgotten_camera_is_not_replayed()
 void test_r_system_plugin_motion::test_nothing_before_start_or_after_stop()
 {
     install(_top, TEST_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.notify_motion("cam1", true, 1);
     host.start_all();
     host.notify_motion("cam1", true, 2);
@@ -124,7 +126,7 @@ void test_r_system_plugin_motion::test_nothing_before_start_or_after_stop()
 void test_r_system_plugin_motion::test_a_plugin_without_the_exports_loads_and_is_left_alone()
 {
     install(_top, TEST_NO_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     RTF_ASSERT_EQUAL(host.get_loaded_plugins().size(), (size_t)1);
     host.start_all();
     host.notify_camera_state("cam1", true, false);
@@ -135,10 +137,39 @@ void test_r_system_plugin_motion::test_a_plugin_without_the_exports_loads_and_is
     RTF_ASSERT(read_file(_top + "/state.txt").empty());
 }
 
+void test_r_system_plugin_motion::test_a_plugin_in_the_working_directory_is_not_a_tests()
+{
+    // A folder to stand in for a full build's bin directory, with a plugin in its "system_plugins".
+    const string elsewhere = _top + "_cwd";
+    fs::create_directories(fs::path(elsewhere) / "system_plugins");
+    install(elsewhere, TEST_MOTION_PLUGIN);
+
+    struct in_directory
+    {
+        fs::path was {fs::current_path()};
+        explicit in_directory(const string& dir) { fs::current_path(dir); }
+        ~in_directory() { error_code ec; fs::current_path(was, ec); }
+    };
+    {
+        in_directory there(elsewhere);
+        // The host as revere makes it loads the plugin beside it.
+        r_system_plugin_host real(_top);
+        RTF_ASSERT_EQUAL(real.get_loaded_plugins().size(), (size_t)1);
+        // A test's host has only what the test installed: nothing here, then its own.
+        r_system_plugin_host none(_top, test_plugin_dirs(_top), false);
+        RTF_ASSERT_EQUAL(none.get_loaded_plugins().size(), (size_t)0);
+        install(_top, TEST_NO_MOTION_PLUGIN);
+        r_system_plugin_host own(_top, test_plugin_dirs(_top), false);
+        RTF_ASSERT_EQUAL(own.get_loaded_plugins().size(), (size_t)1);
+    }
+    error_code ec;
+    fs::remove_all(elsewhere, ec);
+}
+
 void test_r_system_plugin_motion::test_a_slow_plugin_does_not_hold_up_the_caller()
 {
     install(_top, TEST_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.start_all();
 
     // Each of these takes the plugin half a second: 40 of them is 20 s if the caller waited for them.
@@ -154,7 +185,7 @@ void test_r_system_plugin_motion::test_a_slow_plugin_does_not_hold_up_the_caller
 void test_r_system_plugin_motion::test_a_plugin_loaded_after_start_gets_each_cameras_latest_state()
 {
     // The host is running, with no plugin yet; the keeper has told it about two cameras.
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.start_all();
     host.notify_camera_state("cam1", false, false);
     host.notify_camera_state("cam1", true, false);
@@ -172,7 +203,7 @@ void test_r_system_plugin_motion::test_a_plugin_loaded_after_start_gets_each_cam
 void test_r_system_plugin_motion::test_stop_all_waits_for_a_call_in_the_plugin()
 {
     install(_top, TEST_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.start_all();
 
     // "slow" calls take the plugin half a second, and write their line at the end. One that is running when stop_all
@@ -186,10 +217,115 @@ void test_r_system_plugin_motion::test_stop_all_waits_for_a_call_in_the_plugin()
     RTF_ASSERT_EQUAL(read_file(_top + "/motion.txt"), string("slow1 1 1\n"));
 }
 
+void test_r_system_plugin_motion::test_stop_all_gives_up_on_a_call_that_does_not_return()
+{
+    install(_top, TEST_MOTION_PLUGIN);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
+    host.set_stop_wait(milliseconds(100));
+    host.start_all();
+
+    // A "slow" call takes the plugin half a second: longer than stop_all is willing to wait, so it goes on without it.
+    host.notify_motion("slow1", true, 1);
+    this_thread::sleep_for(milliseconds(150));
+    auto start = steady_clock::now();
+    host.stop_all();
+    auto took = steady_clock::now() - start;
+    RTF_ASSERT(took >= milliseconds(90));
+    RTF_ASSERT(took < milliseconds(400));
+    RTF_ASSERT(read_file(_top + "/motion.txt").empty());   // the call was still running
+}
+
+void test_r_system_plugin_motion::test_destroying_the_host_leaves_a_plugin_in_a_call_loaded()
+{
+    install(_top, TEST_MOTION_PLUGIN);
+    auto host = make_unique<r_system_plugin_host>(_top, test_plugin_dirs(_top), false);
+    host->set_stop_wait(milliseconds(100));
+    host->start_all();
+
+    // A "slow" call takes the plugin half a second, so it is still inside the plugin when the host is destroyed.
+    host->notify_motion("slow1", true, 1);
+    this_thread::sleep_for(milliseconds(150));
+    auto start = steady_clock::now();
+    host.reset();
+    auto took = steady_clock::now() - start;
+    const string at_once = read_file(_top + "/motion.txt");
+
+    // The call returns into the plugin's code after the host is gone: had the library been closed it would run on
+    // unmapped code, and this process would not be here to read the line it writes at the end.
+    const string later = eventually_reads(_top + "/motion.txt", "slow1 1 1\n");
+    RTF_ASSERT(at_once.empty());   // still in the call when the host was gone
+    RTF_ASSERT(took < seconds(2));   // and destroying the host did not wait for it
+    RTF_ASSERT_EQUAL(later, string("slow1 1 1\n"));
+}
+
+void test_r_system_plugin_motion::test_destroying_the_host_leaves_a_plugin_in_a_detection_loaded()
+{
+    install(_top, TEST_MOTION_PLUGIN);
+    auto host = make_unique<r_system_plugin_host>(_top, test_plugin_dirs(_top), false);
+    host->set_stop_wait(milliseconds(100));
+    host->start_all();
+
+    // A detection for a "slow" camera blocks in the plugin for half a second, on a thread of its own as the bus's would.
+    r_detection det;
+    det.camera_id = "slow1";
+    det.ts = 5;
+    det.class_name = "person";
+    det.confidence = 0.9f;
+    det.x1 = det.y1 = det.x2 = det.y2 = 0.0f;
+    thread caller([&]() { host->dispatch_detection(det, 5); });
+    this_thread::sleep_for(milliseconds(150));
+
+    auto start = steady_clock::now();
+    host.reset();
+    auto took = steady_clock::now() - start;
+    // The plugin is still inside the call: it was not destroyed (destroyed.txt is its destroy running) and its code is
+    // still there to return into. Look now, and let the call finish before judging.
+    const bool destroyed = fs::exists(fs::path(_top) / "destroyed.txt");
+    const string at_once = read_file(_top + "/detection.txt");
+    caller.join();
+    const string later = read_file(_top + "/detection.txt");
+    RTF_ASSERT(!destroyed);
+    RTF_ASSERT(at_once.empty());
+    RTF_ASSERT(took < seconds(2));
+    RTF_ASSERT_EQUAL(later, string("slow1 5 person\n"));
+    RTF_ASSERT(!fs::exists(fs::path(_top) / "destroyed.txt"));
+}
+
+void test_r_system_plugin_motion::test_a_late_detection_does_not_go_on_to_the_next_plugin()
+{
+    // Two plugins, each of which takes half a second over a detection for a "slow" camera and writes a line when it has
+    // it. The host is destroyed while the first is still inside; the second has not been called and its library is
+    // closed by the time the first returns, so it must not be called then: one line, not two.
+    install(_top, TEST_MOTION_PLUGIN);
+    install(_top, TEST_NO_MOTION_PLUGIN);
+    auto host = make_unique<r_system_plugin_host>(_top, test_plugin_dirs(_top), false);
+    host->set_stop_wait(milliseconds(100));
+    host->start_all();
+
+    r_detection det;
+    det.camera_id = "slow1";
+    det.ts = 6;
+    det.class_name = "person";
+    det.confidence = 0.9f;
+    det.x1 = det.y1 = det.x2 = det.y2 = 0.0f;
+    thread caller([&]() { host->dispatch_detection(det, 6); });
+    this_thread::sleep_for(milliseconds(150));
+    host.reset();
+    caller.join();
+    // Give a wrongly made second call time to write its line.
+    this_thread::sleep_for(milliseconds(700));
+    // detection_calls.txt has a line for each call as it started (it needs no handle, so a call into the second plugin
+    // after its destroy shows too, unless the process is gone with its library).
+    const string calls = read_file(_top + "/detection_calls.txt");
+    const string lines = read_file(_top + "/detection.txt");
+    RTF_ASSERT_EQUAL(calls, string("slow1\n"));
+    RTF_ASSERT_EQUAL(lines, string("slow1 6 person\n"));
+}
+
 void test_r_system_plugin_motion::test_plugin_gets_doorbell_rings_in_order_with_motion()
 {
     install(_top, TEST_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.start_all();
 
     host.notify_motion("door", true, 1000);
@@ -205,7 +341,7 @@ void test_r_system_plugin_motion::test_plugin_gets_doorbell_rings_in_order_with_
 void test_r_system_plugin_motion::test_a_plugin_without_the_ring_export_is_left_alone()
 {
     install(_top, TEST_NO_MOTION_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.start_all();
     host.notify_doorbell_ring("door", 1200);
     this_thread::sleep_for(milliseconds(100));
@@ -216,7 +352,7 @@ void test_r_system_plugin_motion::test_a_plugin_without_the_ring_export_is_left_
 void test_r_system_plugin_motion::test_a_plugin_with_only_the_ring_export_gets_rings()
 {
     install(_top, TEST_RING_ONLY_PLUGIN);
-    r_system_plugin_host host(_top);
+    r_system_plugin_host host(_top, test_plugin_dirs(_top), false);
     host.start_all();
     host.notify_motion("door", true, 1000);
     host.notify_doorbell_ring("door", 1200);

@@ -1,4 +1,5 @@
 #include "r_storage/r_md_storage_file_reader.h"
+#include "r_storage/r_nanots_read.h"
 #include "r_utils/r_exception.h"
 #include <memory>
 #include <algorithm>
@@ -29,8 +30,8 @@ vector<r_metadata_entry> r_md_storage_file_reader::query_stream(const string& st
     vector<r_metadata_entry> results;
     
     try {
-        // Use the nanots reader callback interfac
-        _reader->read(stream_tag, start_ts, NANOTS_SEC_KEY_UNSET, end_ts, INT64_MAX,
+        // A segment at a time: a span reaching across a restart has all of each one's entries (r_nanots_read.h).
+        read_in_time_order(*_reader, stream_tag, start_ts, end_ts,
             [&](const uint8_t* data, size_t size, uint32_t flags, int64_t timestamp, int64_t sec_key, int64_t block_sequence, const string& metadata) {
                 r_metadata_entry entry;
                 entry.stream_tag = stream_tag;

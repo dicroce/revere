@@ -61,7 +61,14 @@ public:
     R_API std::vector<int64_t> key_frame_start_times(r_storage_media_type media_type, int64_t start_ts = 0, int64_t end_ts = LLONG_MAX);
 
     R_API r_utils::r_nullable<int64_t> last_ts();
+    // The oldest video frame's time: where what can be watched begins. A stream's blocks are reused only as that
+    // stream fills new ones, and a block of audio lasts far longer than one of video (about 70 minutes), so a full
+    // recording holds audio from well before its oldest video. Audio's oldest only when there's no video.
     R_API r_utils::r_nullable<int64_t> first_ts();
+
+    // The oldest frame stored in either stream: for what frees space, which must reach the audio from before the
+    // oldest video. Not where playback begins (first_ts()).
+    R_API r_utils::r_nullable<int64_t> oldest_media_ts();
 
 private:
     // Helper structure to hold frame data during merging

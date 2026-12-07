@@ -42,7 +42,7 @@ void test_r_disco::teardown()
     r_logger::clear_log_callback();
     // The r_devices tests leave a database behind.
     auto db_dir = string("top_dir") + PATH_SLASH + "db";
-    for(auto f : {"cameras.db", "cameras.db-wal", "cameras.db-shm", "cameras.db-journal"})
+    for(auto f : {"cameras.db", "cameras.db-wal", "cameras.db-shm", "cameras.db-journal", "first-shm", "copy.db", "copy.db-wal", "copy.db-shm"})
     {
         auto path = db_dir + PATH_SLASH + f;
         if(r_fs::file_exists(path))
@@ -50,6 +50,10 @@ void test_r_disco::teardown()
     }
     if(r_fs::file_exists(db_dir))
         r_fs::rmdir(db_dir);
+    // The old smaller-streams switch the upgrade tests write.
+    auto switch_file = string("top_dir") + PATH_SLASH + "config" + PATH_SLASH + "substreams.json";
+    if(r_fs::file_exists(switch_file))
+        r_fs::remove_file(switch_file);
     // test_camera_move_policy_file's setting, also when an assert stopped it part way.
     auto policy_dir = string("top_dir") + PATH_SLASH + "camera_moves_ut";
     auto policy_file = policy_dir + PATH_SLASH + "config" + PATH_SLASH + "camera_moves.json";
@@ -892,7 +896,7 @@ static string cameras_db_path()
 // versions 2 to 7, then the given extra columns, at the given user_version.
 static void make_cameras_db(int version, const vector<string>& extra_columns, const string& drop = string())
 {
-    r_fs::mkdir(string("top_dir") + PATH_SLASH + "db");
+    r_fs::mkdir_p(string("top_dir") + PATH_SLASH + "db");
     r_db::r_sqlite_conn conn(cameras_db_path(), true);
     conn.exec(
         "CREATE TABLE cameras ("
@@ -1005,6 +1009,60 @@ void test_r_disco::test_db_upgrade_keeps_a_newer_version()
     RTF_ASSERT_EQUAL(db_version(), 15);
 }
 
+// The camera's substream choice after an upgrade from the given version, with the old computer-wide switch's file as given
+// (none when empty).
+static r_camera upgraded_substream_camera(const string& switch_file, int version = 14)
+{
+    if(r_fs::file_exists(cameras_db_path()))
+        r_fs::remove_file(cameras_db_path());
+    make_cameras_db(version, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "sub_mode TEXT",
+                         "sub_status TEXT", "sub_rtsp_url TEXT", "sub_analysis INTEGER", "record_from TEXT"});
+    {
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET sub_mode='on', sub_status='ok', sub_rtsp_url='rtsp://10.0.0.5/sub', sub_analysis=1, record_from='sub';");
+    }
+    const auto config = string("top_dir") + PATH_SLASH + "config";
+    const auto path = config + PATH_SLASH + "substreams.json";
+    r_fs::mkdir_p(config);
+    if(r_fs::file_exists(path))
+        r_fs::remove_file(path);
+    if(!switch_file.empty())
+        r_fs::atomic_write_file((const uint8_t*)switch_file.c_str(), switch_file.size(), path);
+    return start_and_save_device_info().value();
+}
+
+void test_r_disco::test_db_upgrade_keeps_substreams_unused_where_the_switch_was_off()
+{
+    for(const char* off : {"", "{\"enabled\":false}", "not json"})
+    {
+        auto camera = upgraded_substream_camera(off);
+        RTF_ASSERT(camera.sub_mode.value() == "off");
+        RTF_ASSERT(camera.record_from.value() == "main");
+        RTF_ASSERT(camera.sub_analysis.value() == 0);
+        // What was found about the stream stays, for choosing it again.
+        RTF_ASSERT(camera.sub_status.value() == "ok" && camera.sub_rtsp_url.value() == "rtsp://10.0.0.5/sub");
+    }
+
+    // A database another build has already taken past this version gets the step too.
+    RTF_ASSERT(upgraded_substream_camera("", 15).sub_mode.value() == "off");
+
+    // Once only: a choice made afterwards survives the next start.
+    {
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET sub_mode='on', record_from='sub';");
+    }
+    auto again = start_and_save_device_info().value();
+    RTF_ASSERT(again.sub_mode.value() == "on" && again.record_from.value() == "sub");
+}
+
+void test_r_disco::test_db_upgrade_keeps_substreams_where_the_switch_was_on()
+{
+    auto camera = upgraded_substream_camera("{\"enabled\":true}");
+    RTF_ASSERT(camera.sub_mode.value() == "on");
+    RTF_ASSERT(camera.record_from.value() == "sub");
+    RTF_ASSERT(camera.sub_analysis.value() == 1);
+}
+
 void test_r_disco::test_db_upgrade_twice()
 {
     // A new database, then a second start on it: nothing to add, nothing fails.
@@ -1071,6 +1129,57 @@ void test_r_disco::test_startup_logs_the_database()
     RTF_ASSERT_EQUAL(lines.size(), (size_t)1);
     RTF_ASSERT(lines[0].find(string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "cameras.db") != string::npos);
     RTF_ASSERT(lines[0].find("(schema version 14, was 0)") != string::npos);
+}
+
+static r_stream_config discovered(const string& id, const string& name);
+
+void test_r_disco::test_database_is_held_open()
+{
+    // SQLite deletes a WAL database's -shm file when its last writer closes, and the next open writes a new one. With
+    // the connection held, the file stays the same one however many commands run. A second name for it (a hard link)
+    // tells whether it was replaced.
+    const auto db = string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "cameras.db";
+    const auto first_shm = string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "first-shm";
+    r_devices devices("top_dir");
+    devices.start();
+    auto sc = discovered("cam-1", "Front");
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    RTF_ASSERT(!devices.get_camera_by_id("cam-1").is_null());
+    filesystem::create_hard_link(db + "-shm", first_shm);
+    for(int i = 0; i < 5; ++i)
+        RTF_ASSERT(!devices.get_camera_by_id("cam-1").is_null());
+    RTF_ASSERT(filesystem::equivalent(db + "-shm", first_shm));
+
+    // The held connection sees what another one writes.
+    {
+        r_db::r_sqlite_conn other(db, true);
+        other.exec("UPDATE cameras SET camera_name='Back' WHERE id='cam-1';");
+    }
+    RTF_ASSERT(devices.get_camera_by_id("cam-1").value().camera_name.value() == "Back");
+
+    // A write is in cameras.db itself by the time its command has run, so a copy of that file alone has it.
+    auto name_in_a_copy = [&](){
+        const auto copy = string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "copy.db";
+        for(auto suffix : {"", "-wal", "-shm"})
+            filesystem::remove(copy + suffix);
+        filesystem::copy_file(db, copy);
+        r_db::r_sqlite_conn conn(copy, true);
+        return conn.exec("SELECT camera_name FROM cameras WHERE id='cam-1';").at(0).at("camera_name").value();
+    };
+    auto camera = devices.get_camera_by_id("cam-1").value();
+    camera.camera_name = "Side";
+    devices.save_camera(camera);
+    RTF_ASSERT(name_in_a_copy() == "Side");
+
+    sc.camera_name = "Yard";
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    RTF_ASSERT(devices.get_camera_by_id("cam-1").value().camera_name.value() == "Yard");
+    RTF_ASSERT(name_in_a_copy() == "Yard");
+
+    // stop() closes it: the last connection out takes the -wal and -shm files with it.
+    devices.stop();
+    RTF_ASSERT(!r_fs::file_exists(db + "-shm"));
+    RTF_ASSERT(!r_fs::file_exists(db + "-wal"));
 }
 
 void test_r_disco::test_failed_writes_are_logged()

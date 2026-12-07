@@ -18,7 +18,7 @@ cmake --build build
 cmake --install build --prefix build/stage
 ```
 
-Name the build type: without one the repo builds Debug, unoptimised, and the harness's timings, CPU and memory figures then say little about a real recorder. Don't compare figures from Debug and optimised builds.
+Use `RelWithDebInfo` so the recorder is optimised and keeps its debug symbols: a crash or a slow stretch found by a run can then be read from the binary. (A plain `cmake -B build` builds Release, which is optimised too but has no symbols.) Don't compare figures from a Debug build with figures from an optimised one. The harness container builds `RelWithDebInfo` as well, then strips the symbols from the image's copy of the recorder.
 
 The harness looks for the recorder in `build/stage/revere` by default. It falls back to `/usr/local/revere`. Use `--revere-dir DIR` to override this path.
 

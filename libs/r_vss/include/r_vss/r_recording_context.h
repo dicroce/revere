@@ -317,6 +317,8 @@ public:
     // wants_reconnect: far enough behind, for long enough, that the stream
     // keeper should reconnect it to drop the backlog (it decides, with backoff).
     R_API r_lag_snapshot ingest_lag() const;
+    // Takes the current lag as live (r_lag_watchdog::reanchor).
+    R_API void accept_ingest_lag();
 
     R_API r_storage::r_md_storage_file& metadata_storage();
 
@@ -399,6 +401,7 @@ private:
     std::unique_ptr<r_ring_storage_sink> _camera_motion_ring;
     std::set<std::string> _camera_motion_sources;   // sources in motion now
     bool _camera_motion_notified {false};          // a window the system plugins were told opened (tiers 2 and 3)
+    bool _camera_motion_pictures {false};          // that window's first and last pictures are made on purpose (tier 2)
     int64_t _camera_motion_start_ms {0};
     int64_t _camera_motion_first_ts {0};
     int64_t _camera_motion_last_s {-1};

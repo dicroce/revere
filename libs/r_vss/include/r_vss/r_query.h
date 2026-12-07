@@ -6,6 +6,7 @@
 #include "r_utils/r_nullable.h"
 #include "r_disco/r_devices.h"
 #include "r_storage/r_md_storage_file_reader.h"
+#include "r_storage/r_thumb_storage_file.h"
 #include "r_storage/r_ring.h"
 #include "r_vss/r_display_key_frame.h"
 #include <vector>
@@ -49,10 +50,31 @@ struct measured_camera
 // ts: before the first frame it's the first key frame.
 // A key frame as a JPEG that fits w x h (a bounding box: the picture's aspect is kept).
 R_API std::vector<uint8_t> encode_key_frame_jpg(const std::string& codec_name, const std::string& codec_parameters, const std::vector<uint8_t>& data, uint16_t w, uint16_t h);
+// And as a WebP (quality and effort as yuv420_to_webp's).
+R_API std::vector<uint8_t> encode_key_frame_webp(const std::string& codec_name, const std::string& codec_parameters, const std::vector<uint8_t>& data, uint16_t w, uint16_t h, int quality = -1, int effort = -1);
+// A planar YUV 4:2:0 picture (w and h even) as a WebP: the encoder every WebP here comes from. Empty when it can't
+// be made. `quality` is 0 to 100 and `effort` 0 (fastest) to 6 (smallest); under 0, the encoder's own (75 and 4). A
+// still has no bit rate: its size follows from the quality and the picture.
+R_API std::vector<uint8_t> yuv420_to_webp(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h, int quality = -1, int effort = -1);
 
 // The same for a key frame held in memory (a substream's newest), cached like query_get_jpg's by the camera, the
 // frame's ts and the box.
 R_API std::vector<uint8_t> jpg_from_live_key_frame(const std::string& camera_id, const r_live_key_frame& key_frame, uint16_t w, uint16_t h);
+
+// A snapshot asked for at a time is answered from the camera's event pictures (r_storage/r_thumb_storage_file.h) when
+// one was taken within this of it: the same moment, with no key frame read or decoded. A box the kept picture can't
+// answer gets that picture's own key frame decoded, so a time is answered with the same frame at every size. A time
+// that is a strip picture's own is answered with its own key frame, whatever is kept near it.
+constexpr int64_t KEPT_PICTURE_NEAR_MS = 2000;
+
+// Whether a kept picture of picture_w x picture_h, made from a frame of source_w x source_h (0: not known), is all a
+// snapshot in the (w,h) box asks for: the box fits inside it, or the picture is as big as its source.
+R_API bool kept_picture_fits(uint16_t picture_w, uint16_t picture_h, uint16_t source_w, uint16_t source_h, uint16_t w, uint16_t h);
+
+// A kept picture (a WebP, or a JPEG from an older file) as the snapshot for the (w,h) box, as a decoded key frame
+// would be sized: itself when it is that size and of the kind wanted (a WebP with `webp`, else a JPEG), else decoded,
+// scaled down and encoded again. Empty when it can't be made.
+R_API std::vector<uint8_t> kept_picture_as(const std::vector<uint8_t>& image, uint16_t w, uint16_t h, bool webp);
 
 R_API std::vector<uint8_t> query_get_jpg(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t w, uint16_t h, int64_t* frame_ts = nullptr);
 
@@ -83,13 +105,34 @@ struct r_letterboxed_frame
     int64_t ts {0};             // the key frame's time
     std::vector<uint8_t> rgb;   // size * size * 3
     uint16_t size {640};
+    // The same decoded picture at a larger size, when one was asked for (large_edge): YUVJ420P, large_w x large_h,
+    // its aspect kept and never bigger than the frame itself. Null when none was asked for or it couldn't be made.
+    std::shared_ptr<std::vector<uint8_t>> large;
+    uint16_t large_w {0};
+    uint16_t large_h {0};
 };
 
-// Throws if the frame doesn't decode.
-R_API r_letterboxed_frame decode_letterboxed_key_frame(const std::string& video_codec_name, const std::string& video_codec_parameters, const std::vector<uint8_t>& frame, uint16_t size = 640);
+// Throws if the frame doesn't decode. With large_edge, the one decode also gives the picture at up to that many
+// pixels on its longer side (r_letterboxed_frame::large): a second scaling of the decoded frame, not a second decode.
+// The letterbox is the same picture with or without it.
+R_API r_letterboxed_frame decode_letterboxed_key_frame(const std::string& video_codec_name, const std::string& video_codec_parameters, const std::vector<uint8_t>& frame, uint16_t size = 640, uint16_t large_edge = 0);
 
 // The stored key frame at or before ts, letterboxed.
-R_API r_letterboxed_frame query_get_letterboxed_key_frame(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t size = 640);
+R_API r_letterboxed_frame query_get_letterboxed_key_frame(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t size = 640, uint16_t large_edge = 0);
+
+// A YUVJ420P picture (r_letterboxed_frame::large) as a JPEG; empty when it can't be made.
+R_API std::vector<uint8_t> yuvj420p_to_jpg(const uint8_t* yuv, size_t bytes, uint16_t w, uint16_t h);
+
+// A snapshot asked for at a time is answered from the camera's best frames (r_best_frames.h) when one was kept within
+// this of it: the frame object detection looked at, at full size. Narrower than KEPT_PICTURE_NEAR_MS: a best frame is
+// asked for by the time of what was found in it.
+constexpr int64_t BEST_FRAME_NEAR_MS = 500;
+
+// The best frames kept of the camera between start and end (an event's span), oldest first, without their pictures:
+// each one's time, what was found in it and when its event started. Empty for a camera that keeps none. At most
+// BEST_FRAME_LIST_MAX.
+constexpr size_t BEST_FRAME_LIST_MAX = 64;
+R_API std::vector<r_storage::r_thumbnail> query_get_best_frames(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 
 R_API std::vector<uint8_t> query_get_bgr24_frame(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t w, uint16_t h);
 
@@ -103,6 +146,13 @@ R_API std::vector<uint8_t> query_get_video(const std::string& top_dir, r_disco::
 R_API contents query_get_contents(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 
 R_API r_utils::r_nullable<std::chrono::system_clock::time_point> query_get_first_ts(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id);
+
+// Frees the camera's audio blocks lying wholly in [start, end], leaving its video.
+R_API void query_remove_audio_blocks(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
+
+// The time of the oldest frame stored in either stream, which can be audio from before query_get_first_ts()'s first
+// video: where pruning starts.
+R_API r_utils::r_nullable<std::chrono::system_clock::time_point> query_get_oldest_media_ts(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id);
 
 // The time of the newest frame recorded for the camera; null when nothing is.
 R_API r_utils::r_nullable<std::chrono::system_clock::time_point> query_get_last_ts(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id);
@@ -120,6 +170,23 @@ R_API std::vector<segment> query_get_blocks(const std::string& top_dir, r_disco:
 R_API void query_remove_blocks(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 
 R_API std::vector<r_storage::r_metadata_entry> query_get_analytics(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, const r_utils::r_nullable<std::string>& stream_tag = r_utils::r_nullable<std::string>());
+
+// The camera's thumbnail strip between two times (r_storage/r_thumb_storage_file.h), oldest first: at most one picture
+// per every_ms (0 for all) and at most r_storage::THUMB_READ_MAX. Never a picture from before the recording's oldest
+// frame. `strip_from_ms` is where the strip's pictures begin (the later of the strip's oldest picture and the
+// recording's oldest frame), or 0 for a camera with no strip: a recording has video from before its strip was kept,
+// and an empty answer for a time before this means "no strip then", not "nothing recorded".
+// `more`: the span holds more pictures than one answer's THUMB_READ_MAX; these are its oldest, and the rest are asked
+// for from after the last of these (or with a wider every_ms).
+// With `event_pictures` the camera's event pictures are read in place of its strip, by the same rules: the frames its
+// motion and object detection decoded, each with why it was kept.
+struct thumbnails
+{
+    std::vector<r_storage::r_thumbnail> pictures;
+    int64_t strip_from_ms {0};
+    bool more {false};
+};
+R_API thumbnails query_get_thumbnails(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, int64_t every_ms, bool event_pictures = false);
 
 // Streams the (already-interrogated) camera's RTSP for a few seconds to measure
 // its bitrate and grab a snapshot. The camera must already have rtsp_url and

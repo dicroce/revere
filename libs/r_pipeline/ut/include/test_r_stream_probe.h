@@ -12,6 +12,7 @@ public:
       TEST(test_r_stream_probe::test_pts_going_backwards);
       TEST(test_r_stream_probe::test_keyframe_interval_and_fps);
       TEST(test_r_stream_probe::test_sps_aspect_and_reorder);
+      TEST(test_r_stream_probe::test_sps_size_is_the_picture);
       TEST(test_r_stream_probe::test_check_substream);
       TEST(test_r_stream_probe::test_anamorphic);
       TEST(test_r_stream_probe::test_probe_stream);
@@ -30,6 +31,7 @@ public:
     void test_pts_going_backwards();
     void test_keyframe_interval_and_fps();
     void test_sps_aspect_and_reorder();
+    void test_sps_size_is_the_picture();
     void test_check_substream();
     void test_anamorphic();
     void test_probe_stream();

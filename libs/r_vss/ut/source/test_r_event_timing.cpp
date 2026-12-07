@@ -5,6 +5,8 @@
 #include "r_vss/r_query.h"
 #include "r_disco/r_devices.h"
 #include "r_storage/r_storage_file.h"
+#include "r_storage/r_thumb_storage_file.h"
+#include "r_vss/r_event_pictures.h"
 #include "r_av/r_demuxer.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_time_utils.h"
@@ -36,6 +38,8 @@ void test_r_event_timing::teardown()
 {
     std::filesystem::remove_all(SNAP_TOP);
     std::filesystem::remove(SNAP_NTS);
+    r_storage::thumb_remove_files(r_storage::event_pictures_file_path(SNAP_NTS));
+    r_storage::thumb_remove_files(r_storage::thumb_file_path(SNAP_NTS));
     for(const char* f : {"./event_timing.db", "./event_timing.db-shm", "./event_timing.db-wal"})
         std::filesystem::remove(f);
     std::filesystem::remove("bad_guy.mp4");
@@ -275,6 +279,76 @@ void test_r_event_timing::test_snapshot_reports_key_frame_ts()
     catch(const r_not_found_exception&) { webp_not_found = true; }
     RTF_ASSERT(jpg_not_found);
     RTF_ASSERT(webp_not_found);
+
+    // With an event picture kept of the key frame at base + 4000 (r_storage/r_thumb_storage_file.h), a time within
+    // two seconds of it is that frame at every size: the kept picture for a box it can answer, and for a larger box
+    // its key frame decoded, not the one at or before the time asked for (base + 2000). One who shows the small
+    // picture and then asks for the large one at the same time sees the same frame.
+    {
+        vector<uint8_t> rgb((size_t)640 * 360 * 3, 90);
+        for(size_t i = 0; i < rgb.size(); i += 7)
+            rgb[i] = (uint8_t)(i / 640);
+        const auto path = r_storage::event_pictures_file_path(SNAP_NTS);
+        r_storage::r_thumb_storage_file::allocate(path, 4);
+        r_storage::r_thumb_storage_file f(path);
+        r_storage::r_thumbnail p;
+        p.kind = r_storage::thumb_event;
+        p.source_width = 2560;
+        p.source_height = 1440;
+        p.ts_ms = base + 4000;
+        p.image = rgb_to_webp(rgb.data(), 640, 360);
+        RTF_ASSERT(!p.image.empty());
+        RTF_ASSERT(f.write(p));
+    }
+    frame_ts = 0;
+    auto little = query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 2900), 640, 360, &frame_ts);
+    RTF_ASSERT(!little.empty());
+    RTF_ASSERT(frame_ts == base + 4000);
+    frame_ts = 0;
+    auto large = query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 2900), 1920, 1080, &frame_ts);
+    RTF_ASSERT(!large.empty() && large != little);
+    RTF_ASSERT(frame_ts == base + 4000);
+    frame_ts = 0;
+    RTF_ASSERT(!query_get_jpg(SNAP_TOP, devices, "cam-snap", at(base + 2900), 1920, 1080, &frame_ts).empty());
+    RTF_ASSERT(frame_ts == base + 4000);
+    // Asked for at the kept picture's own time, the same.
+    frame_ts = 0;
+    RTF_ASSERT(!query_get_jpg(SNAP_TOP, devices, "cam-snap", at(base + 4000), 1920, 1080, &frame_ts).empty());
+    RTF_ASSERT(frame_ts == base + 4000);
+    // Further than two seconds from it: the key frame at or before the time asked for, as before.
+    frame_ts = 0;
+    RTF_ASSERT(!query_get_jpg(SNAP_TOP, devices, "cam-snap", at(base + 1900), 1920, 1080, &frame_ts).empty());
+    RTF_ASSERT(frame_ts == base);
+
+    // A strip picture's time is its key frame's own. Asked for at it, that frame is the answer at every size, though
+    // an event picture of another frame is kept within two seconds: one who shows the strip picture of base + 2000
+    // and asks for the large one at its time gets that frame, not the one at base + 4000.
+    frame_ts = 0;
+    RTF_ASSERT(!query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 2000), 640, 360, &frame_ts).empty());
+    RTF_ASSERT(frame_ts == base + 4000);
+    {
+        const auto path = r_storage::thumb_file_path(SNAP_NTS);
+        r_storage::r_thumb_storage_file::allocate(path, 4);
+        r_storage::r_thumb_storage_file f(path);
+        const vector<uint8_t> strip_picture(200, 0x52);
+        RTF_ASSERT(f.write(base + 2000, strip_picture.data(), strip_picture.size()));
+    }
+    for(const auto& box : vector<pair<uint16_t, uint16_t>>{{320, 180}, {640, 360}, {1920, 1080}})
+    {
+        frame_ts = 0;
+        RTF_ASSERT(!query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 2000), box.first, box.second, &frame_ts).empty());
+        RTF_ASSERT(frame_ts == base + 2000);
+        frame_ts = 0;
+        RTF_ASSERT(!query_get_jpg(SNAP_TOP, devices, "cam-snap", at(base + 2000), box.first, box.second, &frame_ts).empty());
+        RTF_ASSERT(frame_ts == base + 2000);
+    }
+    // A time between the two is still the kept picture's frame, and the kept picture's own time still its own.
+    frame_ts = 0;
+    RTF_ASSERT(!query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 2900), 640, 360, &frame_ts).empty());
+    RTF_ASSERT(frame_ts == base + 4000);
+    frame_ts = 0;
+    RTF_ASSERT(!query_get_webp(SNAP_TOP, devices, "cam-snap", at(base + 4000), 640, 360, &frame_ts).empty());
+    RTF_ASSERT(frame_ts == base + 4000);
 
     devices.stop();
 }

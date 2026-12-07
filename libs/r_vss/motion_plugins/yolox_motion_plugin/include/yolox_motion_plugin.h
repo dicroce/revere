@@ -6,6 +6,8 @@
 #include "r_utils/r_blocking_q.h"
 #include "r_vss/r_early_alerts.h"
 #include "r_vss/r_event_timing.h"
+#include "r_vss/r_event_split.h"
+#include <set>
 #include <memory>
 #include <vector>
 #include <thread>
@@ -71,6 +73,12 @@ private:
     // The camera's chain of events (see motion_event_continue): when its first started, and this event's place in it.
     std::map<std::string, int64_t> _camera_chain_start;
     std::map<std::string, int> _camera_chain_index;
+    // The chain the records are written in. A piece of motion is written as one record for each appearance in it
+    // (r_vss::split_event), and only an appearance that runs on into the next piece carries a chain on
+    // (r_vss::chain_parts): the camera's chain is the record chain of its current piece, and a camera is in
+    // _camera_record_chain_open while its last record ran to a cut.
+    std::map<std::string, r_vss::r_event_chain> _camera_record_chain;
+    std::set<std::string> _camera_record_chain_open;
     // Static anchors are learnt once a chain: from the frame that started its first event and the frame that ended
     // its last. An end is held here until the camera's next event says whether it was the chain's last (a plain
     // start: learn from it then, before that event looks for anything) or a cut (a continue: drop it). Learning from a

@@ -25,6 +25,9 @@ constexpr const char* REVERE_CLOUD_TERMS_VERSION = "2026-11-07";
 // The plugin's name, as get_loaded_plugins() names it.
 constexpr const char* REVERE_CLOUD_PLUGIN_NAME = "revere_cloud_system_plugin";
 
+// Its id in the plugin catalog (scripts/release/plugin_catalog_entries.json), which r_plugin_store goes by.
+constexpr const char* REVERE_CLOUD_CATALOG_ID = "revere_cloud";
+
 // A release build's version: plain "x.y.z". A release build installs the plugin
 // from its own release. A dev build with a base version (release_base_version())
 // installs it, for testing, from the newest release at or below that base, with a
@@ -71,6 +74,10 @@ struct r_cloud_install_status
     r_cloud_update_check update_check {r_cloud_update_check::not_checked};
     std::string update_version;    // the release it would come from ("0.0.44"), when available
     std::string update_detail;     // why there's none, when unavailable
+    // The plugin needs updating and r_plugin_store::auto_update() may still do it by itself (it is checking, or
+    // installing now): the UIs don't ask the person yet. r_cloud_install doesn't know the store, so status() leaves
+    // this false and r_stream_keeper::get_cloud_install_status() fills it in.
+    bool auto_updating {false};
 };
 
 class r_cloud_install
