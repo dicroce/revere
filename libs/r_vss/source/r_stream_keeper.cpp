@@ -2868,9 +2868,11 @@ void r_stream_keeper::_tend_substreams()
             mi.tier_1 = motion_tier(id) == motion_tier_1;
             mi.sub_w = cam.sub_width.is_null() ? 0 : cam.sub_width.value();
             mi.sub_h = cam.sub_height.is_null() ? 0 : cam.sub_height.value();
-            if(!cam.video_codec.is_null() && !cam.video_codec_parameters.is_null())
+            // Only for a camera set to it: the size is read out of an SPS.
+            if(mi.sub_analysis)
             {
-                auto main_size = r_disco::main_picture_size(cam.video_codec.value(), cam.video_codec_parameters.value());
+                const auto running = c.context->latest_key_codec();
+                auto main_size = motion_main_size(cam, running.first, running.second);
                 mi.main_w = main_size.first;
                 mi.main_h = main_size.second;
             }

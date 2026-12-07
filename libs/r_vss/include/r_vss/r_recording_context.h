@@ -336,6 +336,10 @@ public:
     // The newest key frame received (null before the first).
     R_API r_utils::r_nullable<r_live_key_frame> latest_key_frame() const;
 
+    // The codec name and parameters the newest key frame was stored with (both "" before the first). Unlike the
+    // camera's stored description, these carry the running stream's SPS.
+    R_API std::pair<std::string, std::string> latest_key_codec() const;
+
 private:
     void _camera_motion_tick(int64_t ts);
     void _close_camera_motion_ring();
