@@ -34,9 +34,9 @@ inline void read_in_time_order(nanots_reader& reader,
     });
     for(const auto& seg : segments)
     {
-        const int64_t from = std::max(start_ts, seg.start_timestamp);
+        const int64_t from = (std::max)(start_ts, seg.start_timestamp);
         // A segment still being written has no end yet (0).
-        const int64_t to = seg.end_timestamp == 0 ? end_ts : std::min(end_ts, seg.end_timestamp);
+        const int64_t to = seg.end_timestamp == 0 ? end_ts : (std::min)(end_ts, seg.end_timestamp);
         if(to < from)
             continue;
         reader.read(stream_tag, from, NANOTS_SEC_KEY_UNSET, to, INT64_MAX,
