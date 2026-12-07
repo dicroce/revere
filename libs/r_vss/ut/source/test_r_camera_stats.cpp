@@ -7,6 +7,7 @@
 #include <ctime>
 #include <atomic>
 #include <future>
+#include <mutex>
 #include <thread>
 #include <string>
 #include <vector>
@@ -101,6 +102,159 @@ void test_r_camera_stats::test_covered_time()
     auto covered = covered_time(segs, t0, t0 + minutes(60));
     RTF_ASSERT_EQUAL(covered.count(), (long long)((20 + 10 + 5) * 60));
     RTF_ASSERT_EQUAL(covered_time({}, t0, t0 + minutes(60)).count(), 0LL);
+}
+
+void test_r_camera_stats::test_health_event_log()
+{
+    auto t0 = system_clock::time_point(hours(24 * 20000));
+    health_event_log log(t0);
+    RTF_ASSERT(log.started_at() == t0);
+    RTF_ASSERT_EQUAL(log.count_since("a", health_event::stall, t0), (size_t)0);
+
+    log.record("a", health_event::stall, t0 + hours(1));
+    log.record("a", health_event::stall, t0 + hours(2));
+    log.record("a", health_event::lag_reconnect, t0 + hours(2));
+    log.record("b", health_event::stall, t0 + hours(2));
+    // Each kind and each camera is counted by itself.
+    RTF_ASSERT_EQUAL(log.count_since("a", health_event::stall, t0), (size_t)2);
+    RTF_ASSERT_EQUAL(log.count_since("a", health_event::lag_reconnect, t0), (size_t)1);
+    RTF_ASSERT_EQUAL(log.count_since("a", health_event::stream_failure, t0), (size_t)0);
+    RTF_ASSERT_EQUAL(log.count_since("b", health_event::stall, t0), (size_t)1);
+    RTF_ASSERT_EQUAL(log.count_since("a", health_event::stall, t0 + hours(1) + minutes(1)), (size_t)1);
+
+    // Older than a day is dropped when the next one of that kind comes in.
+    log.record("a", health_event::stall, t0 + hours(27));
+    RTF_ASSERT_EQUAL(log.count_since("a", health_event::stall, t0), (size_t)1);
+}
+
+void test_r_camera_stats::test_coverage_of()
+{
+    auto now = system_clock::time_point(hours(24 * 20000));
+    auto start = now - hours(24);
+
+    // Nothing recorded yet: nothing to say.
+    auto none = coverage_of({}, r_utils::r_nullable<system_clock::time_point>(), start, now);
+    RTF_ASSERT_EQUAL(none.window.count(), 0LL);
+    RTF_ASSERT(none.gaps.empty());
+
+    r_utils::r_nullable<system_clock::time_point> first;
+    first.set_value(start - hours(100));
+    vector<r_vss::segment> segs {
+        {start - hours(2), start + hours(1)},                          // clipped to the window start
+        {start + hours(1) + seconds(10), start + hours(10)},            // 10 s after the last: not a gap
+        {start + hours(9), start + hours(11)},                          // overlaps the last
+        {start + hours(12), start + minutes(12 * 60 + 5)},              // after a one hour gap
+        {start + hours(20) + minutes(5), now - seconds(5)},             // eight hours on, then up to 5 s short of now
+    };
+    auto c = coverage_of(segs, first, start, now);
+    RTF_ASSERT_EQUAL(c.window.count(), 24LL * 3600);
+    // 11 h to the end of the third (less the 10 s between the first two), 5 min, and 3 h 55 min less 5 s at the end.
+    RTF_ASSERT_EQUAL(c.recorded.count(), (long long)(15 * 3600 - 15));
+    RTF_ASSERT_EQUAL(c.gaps.size(), (size_t)2);
+    RTF_ASSERT(c.gaps[0].start == start + hours(11) && c.gaps[0].end == start + hours(12));
+    RTF_ASSERT(c.gaps[1].start == start + minutes(12 * 60 + 5) && c.gaps[1].end == start + hours(20) + minutes(5));
+
+    // Recording that began two hours ago: the window is two hours, and the time before it is not a gap.
+    first.set_value(now - hours(2));
+    vector<r_vss::segment> recent { {now - hours(2), now - minutes(30)}, {now - minutes(20), now} };
+    auto r = coverage_of(recent, first, start, now);
+    RTF_ASSERT_EQUAL(r.window.count(), 7200LL);
+    RTF_ASSERT_EQUAL(r.recorded.count(), (long long)(90 * 60 + 20 * 60));
+    RTF_ASSERT_EQUAL(r.gaps.size(), (size_t)1);
+    RTF_ASSERT(r.gaps[0].start == now - minutes(30) && r.gaps[0].end == now - minutes(20));
+
+    // Not recording now: the time since the last segment is a gap, too; a recording that started late in the window is one from the start.
+    vector<r_vss::segment> stopped { {now - hours(3), now - hours(1)} };
+    first.set_value(now - hours(5));
+    auto s = coverage_of(stopped, first, start, now);
+    RTF_ASSERT_EQUAL(s.gaps.size(), (size_t)2);
+    RTF_ASSERT(s.gaps[0].start == now - hours(5) && s.gaps[0].end == now - hours(3));
+    RTF_ASSERT(s.gaps[1].start == now - hours(1) && s.gaps[1].end == now);
+}
+
+void test_r_camera_stats::test_coverage_keeps_the_longest_gaps()
+{
+    auto now = system_clock::time_point(hours(24 * 20000));
+    auto start = now - hours(24);
+    r_utils::r_nullable<system_clock::time_point> first;
+    first.set_value(start);
+
+    // 30 segments of a minute each, with a gap before each that grows from 21 s to 50 s.
+    vector<r_vss::segment> segs;
+    auto at = start;
+    for(int n = 0; n < 30; ++n)
+    {
+        at += seconds(21 + n);
+        segs.push_back({at, at + minutes(1)});
+        at += minutes(1);
+    }
+    segs.push_back({at, now});
+    auto c = coverage_of(segs, first, start, now);
+    RTF_ASSERT_EQUAL(c.gaps.size(), COVERAGE_MAX_GAPS);
+    // The 20 longest (the last 20 of them), oldest first.
+    RTF_ASSERT_EQUAL((long long)duration_cast<seconds>(c.gaps.front().end - c.gaps.front().start).count(), 31LL);
+    RTF_ASSERT_EQUAL((long long)duration_cast<seconds>(c.gaps.back().end - c.gaps.back().start).count(), 50LL);
+    for(size_t n = 1; n < c.gaps.size(); ++n)
+        RTF_ASSERT(c.gaps[n - 1].start < c.gaps[n].start);
+}
+
+void test_r_camera_stats::test_coverage_cache()
+{
+    std::atomic<int> reads {0};
+    std::mutex m;
+    vector<string> read_ids;
+    coverage_cache cache([&](const r_disco::r_camera& c) {
+        ++reads;
+        { lock_guard<mutex> g(m); read_ids.push_back(c.id); }
+        coverage_24h out;
+        out.recorded = seconds(100 + (c.id == "b" ? 1 : 0));
+        return out;
+    }, seconds(300));
+
+    r_disco::r_camera a, b, off;
+    a.id = "a"; a.state = "assigned";
+    b.id = "b"; b.state = "assigned";
+    off.id = "off"; off.state = "discovered";
+    vector<r_disco::r_camera> cams { off, a, b };
+
+    auto t = steady_clock::now();
+    RTF_ASSERT(cache.get("a") == nullptr);
+
+    // One read at a time, for assigned cameras only, each in turn.
+    auto wait_for_result = [&](const string& id) {
+        for(int n = 0; n < 500 && !cache.get(id); ++n)
+        {
+            std::this_thread::sleep_for(milliseconds(10));
+            cache.poll(cams, t);
+        }
+    };
+    cache.poll(cams, t);
+    cache.poll(cams, t);
+    wait_for_result("a");
+    RTF_ASSERT(cache.get("a") != nullptr);
+    RTF_ASSERT_EQUAL(cache.get("a")->recorded.count(), 100LL);
+    wait_for_result("b");
+    RTF_ASSERT(cache.get("b") != nullptr);
+    RTF_ASSERT_EQUAL(cache.get("b")->recorded.count(), 101LL);
+    RTF_ASSERT(cache.get("off") == nullptr);
+
+    // Read again only once the interval has passed, the one read longest ago first.
+    const int before = reads;
+    for(int n = 0; n < 20; ++n)
+    {
+        std::this_thread::sleep_for(milliseconds(10));
+        cache.poll(cams, t + seconds(100));
+    }
+    RTF_ASSERT_EQUAL((int)reads, before);
+    t += seconds(400);
+    for(int n = 0; n < 200 && reads == before; ++n)
+    {
+        std::this_thread::sleep_for(milliseconds(10));
+        cache.poll(cams, t);
+    }
+    RTF_ASSERT_EQUAL((int)reads, before + 1);
+    lock_guard<mutex> g(m);
+    RTF_ASSERT_EQUAL(read_ids[2], string("a"));
 }
 
 void test_r_camera_stats::test_camera_storage_files()

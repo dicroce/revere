@@ -73,6 +73,84 @@ private:
     std::chrono::system_clock::time_point _started_at;
 };
 
+// What a camera's stream went through, counted per camera over a rolling day. In memory only: a restart starts the
+// counts again, and started_at says since when they are counted. Thread-safe.
+enum class health_event
+{
+    lag_reconnect,   // dropped and restarted to throw away a backlog (r_lag_reconnects)
+    stream_failure,  // the stream died, or the recording failed to start
+    stall            // frames arrived behind live for a while (a lagging episode: r_lag_watchdog)
+};
+
+class health_event_log
+{
+public:
+    R_API health_event_log(std::chrono::system_clock::time_point started_at = std::chrono::system_clock::now());
+
+    R_API void record(const std::string& camera_id, health_event what, std::chrono::system_clock::time_point at = std::chrono::system_clock::now());
+    R_API size_t count_since(const std::string& camera_id, health_event what, std::chrono::system_clock::time_point since) const;
+    std::chrono::system_clock::time_point started_at() const { return _started_at; }
+
+private:
+    mutable std::mutex _mtx;
+    std::map<std::pair<std::string, int>, std::deque<std::chrono::system_clock::time_point>> _times;
+    std::chrono::system_clock::time_point _started_at;
+};
+
+// A stretch with no recording, found from the recording's own segments.
+struct coverage_gap
+{
+    std::chrono::system_clock::time_point start;
+    std::chrono::system_clock::time_point end;
+};
+
+// How much of the last day a camera recorded. window is the last 24 hours, or less when recording began later;
+// gaps are the longest few, oldest first, none shorter than COVERAGE_MIN_GAP_S (a segment boundary or a clean
+// restart leaves a few seconds).
+struct coverage_24h
+{
+    std::chrono::seconds recorded {0};
+    std::chrono::seconds window {0};
+    std::vector<coverage_gap> gaps;
+};
+
+constexpr int COVERAGE_MIN_GAP_S = 20;
+constexpr size_t COVERAGE_MAX_GAPS = 20;
+
+// The coverage of [window_start, now) from a camera's segments and the time its recording began (null: none yet,
+// so an empty result). Pure, so it can be tested without storage files.
+R_API coverage_24h coverage_of(const std::vector<segment>& segments, const r_utils::r_nullable<std::chrono::system_clock::time_point>& first_ts,
+                               std::chrono::system_clock::time_point window_start, std::chrono::system_clock::time_point now);
+
+// Reads it from one camera's storage. Never throws; an unreadable recording gives an empty result.
+R_API coverage_24h gather_coverage(const std::string& top_dir, r_disco::r_devices& devices, const r_disco::r_camera& camera,
+                                   std::chrono::system_clock::time_point now);
+
+// Each camera's coverage for a caller that must not wait on storage (the /cameras answer): poll() starts one read at
+// a time, for the camera read longest ago, and only when its last read is older than the interval; get() returns the
+// last result (null before the first). Thread-safe.
+class coverage_cache
+{
+public:
+    using gather_fn = std::function<coverage_24h(const r_disco::r_camera&)>;
+
+    R_API coverage_cache(gather_fn gather, std::chrono::steady_clock::duration interval = std::chrono::minutes(5));
+    // Waits for a read in progress, so destroy this before what gather uses.
+    R_API ~coverage_cache() noexcept;
+
+    R_API void poll(const std::vector<r_disco::r_camera>& cameras, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    R_API std::shared_ptr<const coverage_24h> get(const std::string& camera_id) const;
+
+private:
+    gather_fn _gather;
+    std::chrono::steady_clock::duration _interval;
+    mutable std::mutex _mtx;
+    std::map<std::string, std::shared_ptr<const coverage_24h>> _results;
+    std::map<std::string, std::chrono::steady_clock::time_point> _started;
+    std::string _pending_id;
+    std::future<coverage_24h> _pending;
+};
+
 // The selected camera's stats for a frame loop: poll() starts a read on a
 // background thread when the last one is older than the interval and none is
 // running, and never blocks; get() returns the last result for a camera (null

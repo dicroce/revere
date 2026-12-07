@@ -1619,6 +1619,7 @@ void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_re
         if(it->second->dead())
         {
             R_LOG_WARNING("Dead stream detected, removing: %s", it->first.c_str());
+            _health_events.record(it->first, health_event::stream_failure);
             // Only an attempt over the transport the fallback
             // chose counts: a camera set to UDP never uses it,
             // and one bounced after a settings change starts over.
@@ -1832,6 +1833,14 @@ void r_stream_keeper::post_frame_to_motion_engine(r_pipeline::r_gst_buffer buffe
 bool r_stream_keeper::_lag_reconnect(const string& camera_id, r_recording_context& rc)
 {
     auto lag = rc.ingest_lag();
+    // A lagging episode is a stall; a new stream starts its count again from 0.
+    {
+        auto& seen = _stall_episodes_seen[camera_id];
+        const int fresh = lag.episodes >= seen ? lag.episodes - seen : lag.episodes;
+        for(int n = 0; n < fresh; ++n)
+            _health_events.record(camera_id, health_event::stall);
+        seen = lag.episodes;
+    }
     if(!lag.wants_reconnect)
         return false;
 
@@ -1849,6 +1858,7 @@ bool r_stream_keeper::_lag_reconnect(const string& camera_id, r_recording_contex
     if(action != lag_reconnect)
         return false;
 
+    _health_events.record(camera_id, health_event::lag_reconnect);
     R_LOG_WARNING("ingest lag[%s]: %lld ms behind live for %lld ms (camera time at %.2fx real time); reconnecting to drop the backlog "
                   "(lag reconnect %d in the last hour; the next is held off %llds)%s%s",
                   name.c_str(), (long long)lag.lag_ms, (long long)lag.behind_for_ms, lag.rate,
@@ -2742,6 +2752,9 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         {
             auto& fc = _failed_cameras[camera.id];
             fc.attempt_count++;
+            // The first failure of a run, not each retry.
+            if(fc.attempt_count == 1)
+                _health_events.record(camera.id, health_event::stream_failure);
             fc.friendly_name = name;
             fc.last_error = e.what();
             // Exponential backoff: 1, 2, 4, 8, ..., capped at 300s (5 min).
