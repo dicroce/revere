@@ -637,8 +637,9 @@ private:
     std::atomic<bool> _stopping {false};
     reconnect_log _reconnects;
     health_event_log _health_events;
-    // The lagging episodes each camera's watchdog had counted when last looked at, to find the new ones (keeper thread only).
-    std::map<std::string, int> _stall_episodes_seen;
+    // New lagging episodes in each camera's watchdog count, and runs of stream failures (both keeper thread only).
+    stall_counter _stall_episodes;
+    failure_runs _failure_runs;
     // Reconnects asked for by a camera's lag watchdog, with their backoff.
     r_lag_reconnects _lag_reconnects;
     // Logs a teardown stuck past TEARDOWN_STUCK_MS, once per 30 s of it.

@@ -1619,7 +1619,9 @@ void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_re
         if(it->second->dead())
         {
             R_LOG_WARNING("Dead stream detected, removing: %s", it->first.c_str());
-            _health_events.record(it->first, health_event::stream_failure);
+            // One failure for a run of them: a camera that can't be reached dies again at each retry.
+            if(_failure_runs.failed(it->first))
+                _health_events.record(it->first, health_event::stream_failure);
             // Only an attempt over the transport the fallback
             // chose counts: a camera set to UDP never uses it,
             // and one bounced after a settings change starts over.
@@ -1834,13 +1836,11 @@ bool r_stream_keeper::_lag_reconnect(const string& camera_id, r_recording_contex
 {
     auto lag = rc.ingest_lag();
     // A lagging episode is a stall; a new stream starts its count again from 0.
-    {
-        auto& seen = _stall_episodes_seen[camera_id];
-        const int fresh = lag.episodes >= seen ? lag.episodes - seen : lag.episodes;
-        for(int n = 0; n < fresh; ++n)
-            _health_events.record(camera_id, health_event::stall);
-        seen = lag.episodes;
-    }
+    for(int n = _stall_episodes.fresh(camera_id, lag.episodes); n > 0; --n)
+        _health_events.record(camera_id, health_event::stall);
+    // Sending video again ends a run of failures.
+    if(rc.receiving_video())
+        _failure_runs.streaming(camera_id);
     if(!lag.wants_reconnect)
         return false;
 
@@ -2752,8 +2752,7 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         {
             auto& fc = _failed_cameras[camera.id];
             fc.attempt_count++;
-            // The first failure of a run, not each retry.
-            if(fc.attempt_count == 1)
+            if(_failure_runs.failed(camera.id))
                 _health_events.record(camera.id, health_event::stream_failure);
             fc.friendly_name = name;
             fc.last_error = e.what();

@@ -163,6 +163,13 @@ void test_r_camera_stats::test_coverage_of()
     RTF_ASSERT_EQUAL(r.gaps.size(), (size_t)1);
     RTF_ASSERT(r.gaps[0].start == now - minutes(30) && r.gaps[0].end == now - minutes(20));
 
+    // A gap of exactly 20 s is one, and one of 19 s is not.
+    first.set_value(start);
+    vector<r_vss::segment> edge { {start, now - hours(2) - seconds(20)}, {now - hours(2), now - hours(1) - seconds(19)}, {now - hours(1), now} };
+    auto e = coverage_of(edge, first, start, now);
+    RTF_ASSERT_EQUAL(e.gaps.size(), (size_t)1);
+    RTF_ASSERT(e.gaps[0].start == now - hours(2) - seconds(20) && e.gaps[0].end == now - hours(2));
+
     // Not recording now: the time since the last segment is a gap, too; a recording that started late in the window is one from the start.
     vector<r_vss::segment> stopped { {now - hours(3), now - hours(1)} };
     first.set_value(now - hours(5));
@@ -219,21 +226,26 @@ void test_r_camera_stats::test_coverage_cache()
 
     auto t = steady_clock::now();
     RTF_ASSERT(cache.get("a") == nullptr);
+    auto t_b = t + seconds(1);
 
     // One read at a time, for assigned cameras only, each in turn.
-    auto wait_for_result = [&](const string& id) {
-        for(int n = 0; n < 500 && !cache.get(id); ++n)
-        {
-            std::this_thread::sleep_for(milliseconds(10));
-            cache.poll(cams, t);
-        }
-    };
-    cache.poll(cams, t);
-    cache.poll(cams, t);
-    wait_for_result("a");
+    // Only a is listed until it has been read, so b is read (and timed) after it.
+    vector<r_disco::r_camera> only_a { off, a };
+    cache.poll(only_a, t);
+    cache.poll(only_a, t);
+    for(int n = 0; n < 500 && !cache.get("a"); ++n)
+    {
+        std::this_thread::sleep_for(milliseconds(10));
+        cache.poll(only_a, t);
+    }
     RTF_ASSERT(cache.get("a") != nullptr);
     RTF_ASSERT_EQUAL(cache.get("a")->recorded.count(), 100LL);
-    wait_for_result("b");
+    // b a second later, so a is the one read longest ago.
+    for(int n = 0; n < 500 && !cache.get("b"); ++n)
+    {
+        std::this_thread::sleep_for(milliseconds(10));
+        cache.poll(cams, t_b);
+    }
     RTF_ASSERT(cache.get("b") != nullptr);
     RTF_ASSERT_EQUAL(cache.get("b")->recorded.count(), 101LL);
     RTF_ASSERT(cache.get("off") == nullptr);
@@ -246,15 +258,53 @@ void test_r_camera_stats::test_coverage_cache()
         cache.poll(cams, t + seconds(100));
     }
     RTF_ASSERT_EQUAL((int)reads, before);
+    // Both are due now; b is listed first, but a was read first.
+    vector<r_disco::r_camera> b_first { off, b, a };
     t += seconds(400);
     for(int n = 0; n < 200 && reads == before; ++n)
     {
         std::this_thread::sleep_for(milliseconds(10));
-        cache.poll(cams, t);
+        cache.poll(b_first, t);
     }
     RTF_ASSERT_EQUAL((int)reads, before + 1);
     lock_guard<mutex> g(m);
     RTF_ASSERT_EQUAL(read_ids[2], string("a"));
+}
+
+void test_r_camera_stats::test_stall_counter()
+{
+    stall_counter s;
+    RTF_ASSERT_EQUAL(s.fresh("a", 0), 0);
+    RTF_ASSERT_EQUAL(s.fresh("a", 2), 2);
+    RTF_ASSERT_EQUAL(s.fresh("a", 2), 0);   // looked at again: nothing new
+    RTF_ASSERT_EQUAL(s.fresh("a", 3), 1);
+    // A new stream's watchdog starts again from 0: its episodes are new, and counted from there.
+    RTF_ASSERT_EQUAL(s.fresh("a", 0), 0);
+    RTF_ASSERT_EQUAL(s.fresh("a", 1), 1);
+    // More than the last look saw is the difference.
+    RTF_ASSERT_EQUAL(s.fresh("a", 5), 4);
+    RTF_ASSERT_EQUAL(s.fresh("a", 2), 2);
+    // Each camera by itself.
+    RTF_ASSERT_EQUAL(s.fresh("b", 4), 4);
+    RTF_ASSERT_EQUAL(s.fresh("a", 2), 0);
+}
+
+void test_r_camera_stats::test_failure_runs()
+{
+    failure_runs f;
+    // A camera that can't be reached fails at every retry: one failure for the run.
+    RTF_ASSERT(f.failed("a"));
+    RTF_ASSERT(!f.failed("a"));
+    RTF_ASSERT(!f.failed("a"));
+    // Another camera is its own run.
+    RTF_ASSERT(f.failed("b"));
+    // Sending video ends the run, so the next failure counts again.
+    f.streaming("a");
+    RTF_ASSERT(f.failed("a"));
+    RTF_ASSERT(!f.failed("b"));
+    // Sending video with no failure open is harmless.
+    f.streaming("c");
+    RTF_ASSERT(f.failed("c"));
 }
 
 void test_r_camera_stats::test_camera_storage_files()

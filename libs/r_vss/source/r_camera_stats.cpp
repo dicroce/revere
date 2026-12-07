@@ -77,6 +77,24 @@ size_t r_vss::health_event_log::count_since(const string& camera_id, health_even
     return (size_t)count_if(it->second.begin(), it->second.end(), [&](auto t) { return t >= since; });
 }
 
+int r_vss::stall_counter::fresh(const string& camera_id, int episodes)
+{
+    auto& seen = _seen[camera_id];
+    const int added = episodes >= seen ? episodes - seen : episodes;
+    seen = episodes;
+    return added;
+}
+
+bool r_vss::failure_runs::failed(const string& camera_id)
+{
+    return _failing.insert(camera_id).second;
+}
+
+void r_vss::failure_runs::streaming(const string& camera_id)
+{
+    _failing.erase(camera_id);
+}
+
 coverage_24h r_vss::coverage_of(const vector<segment>& segments, const r_nullable<system_clock::time_point>& first_ts,
                                 system_clock::time_point window_start, system_clock::time_point now)
 {

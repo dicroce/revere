@@ -16,6 +16,7 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -95,6 +96,30 @@ private:
     mutable std::mutex _mtx;
     std::map<std::pair<std::string, int>, std::deque<std::chrono::system_clock::time_point>> _times;
     std::chrono::system_clock::time_point _started_at;
+};
+
+// New lagging episodes (stalls) in a stream's watchdog count. The watchdog counts episodes since its stream began, so a
+// new stream starts again from 0: fresh() says how many were added since the last look. Keeper thread only.
+class stall_counter
+{
+public:
+    R_API int fresh(const std::string& camera_id, int episodes);
+
+private:
+    std::map<std::string, int> _seen;
+};
+
+// Stream failures counted once per run: a camera that cannot be reached fails again at every retry, which is one
+// failure, not hundreds. failed() says whether a failure starts a new run (so is to be counted); streaming() ends
+// the run when the camera sends video again. Keeper thread only.
+class failure_runs
+{
+public:
+    R_API bool failed(const std::string& camera_id);
+    R_API void streaming(const std::string& camera_id);
+
+private:
+    std::set<std::string> _failing;
 };
 
 // A stretch with no recording, found from the recording's own segments.

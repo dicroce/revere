@@ -13,6 +13,8 @@ public:
       TEST(test_r_camera_stats::test_coverage_of);
       TEST(test_r_camera_stats::test_coverage_keeps_the_longest_gaps);
       TEST(test_r_camera_stats::test_coverage_cache);
+      TEST(test_r_camera_stats::test_stall_counter);
+      TEST(test_r_camera_stats::test_failure_runs);
       TEST(test_r_camera_stats::test_local_day_start);
       TEST(test_r_camera_stats::test_formats);
       TEST(test_r_camera_stats::test_stats_cache);
@@ -33,6 +35,8 @@ public:
     void test_coverage_of();
     void test_coverage_keeps_the_longest_gaps();
     void test_coverage_cache();
+    void test_stall_counter();
+    void test_failure_runs();
     void test_local_day_start();
     void test_formats();
     void test_stats_cache();
