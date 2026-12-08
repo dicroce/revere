@@ -64,7 +64,7 @@ r_storage_file_reader::~r_storage_file_reader() noexcept
 {
 }
 
-vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end, int64_t max_key_backup_bytes, int64_t extend_to_ts)
+vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end, int64_t max_key_backup_bytes, int64_t extend_to_ts, const function<bool(int64_t)>& claim)
 {
     vector<frame_data> video_frames;
     vector<frame_data> audio_frames;
@@ -135,6 +135,8 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
 
                 // Get frame data
                 auto data_size = video_iterator->size;
+                if (claim && !claim((int64_t)data_size))
+                    throw r_storage_busy_exception("Too much video is being read at once.");
                 frame.data.resize(data_size);
                 memcpy(frame.data.data(), video_iterator->data, data_size);
 
@@ -176,6 +178,8 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
                 
                 // Get frame data
                 auto data_size = audio_iterator->size;
+                if (claim && !claim((int64_t)data_size))
+                    throw r_storage_busy_exception("Too much video is being read at once.");
                 frame.data.resize(data_size);
                 memcpy(frame.data.data(), audio_iterator->data, data_size);
                 

@@ -2484,4 +2484,13 @@ void test_r_storage::test_r_storage_file_query_key_backup_limit()
 
     // No limit, as it always was.
     RTF_ASSERT(read(100, 110, 0).front() == 60);
+
+    // claim sees every frame before it is loaded, the walked-back ones included, and refusing one stops the query.
+    int64_t claimed = 0;
+    sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 100000, base + 110000, false, 0, 0, [&](int64_t n) { claimed += n; return true; });
+    RTF_ASSERT(claimed == 64 * 50);
+    bool busy = false;
+    try { sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 100000, base + 110000, false, 0, 0, [](int64_t) { return false; }); }
+    catch(const r_storage_busy_exception&) { busy = true; }
+    RTF_ASSERT(busy);
 }

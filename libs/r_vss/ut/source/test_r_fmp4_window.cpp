@@ -151,3 +151,18 @@ void test_r_fmp4_window::test_through_end_after_clamping()
     RTF_ASSERT(!fmp4_through_end(true, cut, 2));     // more to come after this window
     RTF_ASSERT(fmp4_through_end(true, cut, 1));      // the segment's long tail
 }
+
+void test_r_fmp4_window::test_requests_share_one_memory_budget()
+{
+    r_fmp4_budget budget(100);
+    r_fmp4_budget::lease first(budget);
+    RTF_ASSERT(first.take(60));
+    {
+        r_fmp4_budget::lease second(budget);
+        RTF_ASSERT(second.take(40));
+        RTF_ASSERT(!second.take(1));          // full: refused, and nothing of the refusal is kept
+        RTF_ASSERT_EQUAL(budget.used(), (int64_t)100);
+    }
+    RTF_ASSERT_EQUAL(budget.used(), (int64_t)60);   // given back when its request is done
+    RTF_ASSERT(first.take(40));
+}

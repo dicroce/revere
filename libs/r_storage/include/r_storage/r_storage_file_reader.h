@@ -28,6 +28,13 @@ public:
     explicit r_storage_too_large_exception(const std::string& msg) : std::runtime_error(msg) {}
 };
 
+// query(): claim() refused the next frame.
+class r_storage_busy_exception : public std::runtime_error
+{
+public:
+    explicit r_storage_busy_exception(const std::string& msg) : std::runtime_error(msg) {}
+};
+
 class r_storage_file_reader final
 {
 public:
@@ -58,8 +65,12 @@ public:
     //
     // extend_to_ts: when the window [key frame, end_ts) holds no second key frame, read on past end_ts, up to
     // extend_to_ts, until it has one (a whole GOP). Bounded by max_key_backup_bytes too. 0 is no extension.
+    //
+    // claim: asked before each frame is loaded, with its size; false stops the query with r_storage_busy_exception
+    // (a caller's limit on what all its queries hold at once).
     R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false,
-                                     int64_t max_key_backup_bytes = 0, int64_t extend_to_ts = 0);
+                                     int64_t max_key_backup_bytes = 0, int64_t extend_to_ts = 0,
+                                     const std::function<bool(int64_t)>& claim = {});
 
     // How far before start_ts the newest frame may be for newest_gop_past_end to answer.
     static constexpr int64_t NEWEST_GOP_REACH_MS = 60000;

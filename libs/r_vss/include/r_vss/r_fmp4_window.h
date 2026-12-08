@@ -15,6 +15,7 @@
 
 #include "r_utils/interfaces/r_socket_base.h"
 #include "r_utils/r_exception.h"
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -25,9 +26,49 @@ namespace r_vss
 
 constexpr int64_t FMP4_MAX_WINDOW_MS = 30000;
 constexpr int64_t FMP4_LIVE_SLACK_MS = 5000;
-// How much video the walk back to a window's key frame may cover, and a read past the window's end for the next one
-// (r_storage_file_reader::query). 64 MB is 60 s of an 8 Mbit/s stream.
-constexpr int64_t FMP4_MAX_GOP_BYTES = 64 * 1024 * 1024;
+// Per request: how much video the walk back to a window's key frame may cover, and a read past the window's end for the
+// next one (r_storage_file_reader::query). 128 MB is 64 s of a 16 Mbit/s stream.
+constexpr int64_t FMP4_MAX_GOP_BYTES = 128 * 1024 * 1024;
+// All /transcode_fmp4 requests together: how much recorded video they may have loaded at once. A request holds several
+// copies of what it loads while it builds the reply, so this, not the per-request cap times the concurrency cap, is
+// what bounds the process: long GOPs are served a few at a time, and the rest are told to come back (503).
+constexpr int64_t FMP4_SHARED_BYTES = 512 * 1024 * 1024;
+
+// The shared budget. A request takes what it loads through a lease, which gives it all back when the request is done.
+class r_fmp4_budget
+{
+public:
+    explicit r_fmp4_budget(int64_t max_bytes = FMP4_SHARED_BYTES) : _max(max_bytes) {}
+
+    class lease
+    {
+    public:
+        explicit lease(r_fmp4_budget& budget) : _budget(budget) {}
+        lease(const lease&) = delete;
+        lease& operator=(const lease&) = delete;
+        ~lease() { _budget._used.fetch_sub(_held); }
+
+        bool take(int64_t bytes)
+        {
+            if(_budget._used.fetch_add(bytes) + bytes > _budget._max)
+            {
+                _budget._used.fetch_sub(bytes);
+                return false;
+            }
+            _held += bytes;
+            return true;
+        }
+    private:
+        r_fmp4_budget& _budget;
+        int64_t _held = 0;
+    };
+
+    int64_t used() const { return _used.load(); }
+
+private:
+    const int64_t _max;
+    std::atomic<int64_t> _used{0};
+};
 
 struct r_fmp4_window
 {
