@@ -234,8 +234,10 @@ r_server_response r_web_password::post_set_password(r_socket_base& conn, const r
             auth = r_appliance::set_password_auth::local_token;
         else if(!token.is_null() && _auth.valid(token.value()))
             auth = r_appliance::set_password_auth::session_token;
-        else if(!password_set_now && !_appliance && req.contains("setup_code") && req["setup_code"].is_string())
+        else if(!password_set_now && !_appliance && r_local_api_token::is_loopback_host(address) &&
+                req.contains("setup_code") && req["setup_code"].is_string())
         {
+            // From this machine only: another one is refused below whatever it sends, and learns nothing from a guess.
             // Counts toward the same per-address lockout as /login, so it can't be guessed around it.
             if(_auth.locked_out(address))
                 R_STHROW(r_http_401_exception, ("Too many failed attempts; try again later."));

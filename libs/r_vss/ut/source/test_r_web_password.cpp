@@ -214,6 +214,10 @@ void test_r_web_password::test_normal_bootstrap_from_loopback_only()
     RTF_ASSERT(_set_password(b, LAN, "first") == 403);
     RTF_ASSERT(_set_password(b, LAN, "first", string(), string(), code) == 403);
     RTF_ASSERT(!b.password->password_set());
+    // A wrong code from there gets the same answer, nothing says where the file is, and it isn't counted.
+    for(int i = 0; i < r_ws_auth::MAX_FAILED_LOGINS + 1; ++i)
+        RTF_ASSERT(_set_password(b, LAN, "first", string(), string(), "AAAA-AAAA-AAAA") == 403);
+    RTF_ASSERT(!b.auth.locked_out(LAN));
 
     // From this machine, not without the code: a program or a web page there can't read it.
     RTF_ASSERT(_set_password(b, LOOPBACK, "first") == 403);
