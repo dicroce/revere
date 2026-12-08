@@ -125,9 +125,11 @@ The fake cameras default to 1280x720 at 15 frames a second and 1500 kbps when th
 
 Every fake camera encodes its own video, so many cameras cost the host CPU as well as the recorder. Measured on one desktop machine, a camera at 640x360 and 10 frames a second used about 4% of one core; 1920x1080 has nine times the pixels and costs roughly in proportion, so 64 cameras at 1080p need a machine with many free cores. When the host cannot keep up, the cameras themselves fall behind and the run reports lagging cameras that are not the recorder's doing. The resource table in the report shows what one camera and the recorder used.
 
+The liveview suite (about 4 minutes) records four fake cameras for two minutes, then asks the recorder for what the web live view asks for: `/transcode_fmp4` with `passthrough=1`. Checks: a few seconds at the live edge answer 200 with fMP4 data; twelve requests at once, three rounds, are all answered 200 and the recorder's memory stays bounded; a window of ten minutes comes back no larger than a clamped (30 second) window. It stops itself if the host has under 4 GB of memory available.
+
 ### Full check
 
-`tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
+`tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording, liveview) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
 
 ## Findings
 
@@ -179,6 +181,7 @@ Each fake camera is its own process in its own network namespace. It joins a bri
 - `suites/discovery.py`: Discovery suite definition.
 - `growth.py`: Growth check.
 - `suites/recording.py`: Recording suite definition.
+- `suites/liveview.py`: Live view suite definition.
 - `suites/stress.py`: Stress suite definition.
 - `web.py` and `web_page.html`: The control page.
 - `redact.py`: Masks credentials in everything written to the terminal, the event log and the reports.

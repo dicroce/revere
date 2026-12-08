@@ -146,6 +146,8 @@ add_executable(
     source/test_r_system_plugin_action.cpp
     include/test_r_call_gate.h
     source/test_r_call_gate.cpp
+    include/test_r_fmp4_window.h
+    source/test_r_fmp4_window.cpp
     include/test_r_plugin_notifier.h
     source/test_r_plugin_notifier.cpp
     include/test_r_system_plugin_motion.h

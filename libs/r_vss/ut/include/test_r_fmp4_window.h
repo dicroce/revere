@@ -1,0 +1,30 @@
+#include "framework.h"
+
+class test_r_fmp4_window : public test_fixture
+{
+public:
+    RTF_FIXTURE(test_r_fmp4_window);
+      TEST(test_r_fmp4_window::test_a_short_window_is_left_alone);
+      TEST(test_r_fmp4_window::test_a_ten_minute_live_window_moves_its_start_forward);
+      TEST(test_r_fmp4_window::test_a_ten_minute_playback_window_ends_sooner);
+      TEST(test_r_fmp4_window::test_the_edge_of_the_cap_is_not_clamped);
+      TEST(test_r_fmp4_window::test_a_window_ending_just_short_of_now_is_live);
+      TEST(test_r_fmp4_window::test_a_gone_client_stops_the_reply);
+      TEST(test_r_fmp4_window::test_a_stopping_server_stops_the_reply);
+      TEST(test_r_fmp4_window::test_passthrough_is_asked_for_by_one_or_true);
+    RTF_FIXTURE_END();
+
+    virtual ~test_r_fmp4_window() throw() {}
+
+    virtual void setup() {}
+    virtual void teardown() {}
+
+    void test_a_short_window_is_left_alone();
+    void test_a_ten_minute_live_window_moves_its_start_forward();
+    void test_a_ten_minute_playback_window_ends_sooner();
+    void test_the_edge_of_the_cap_is_not_clamped();
+    void test_a_window_ending_just_short_of_now_is_live();
+    void test_a_gone_client_stops_the_reply();
+    void test_a_stopping_server_stops_the_reply();
+    void test_passthrough_is_asked_for_by_one_or_true();
+};

@@ -64,7 +64,7 @@ r_storage_file_reader::~r_storage_file_reader() noexcept
 {
 }
 
-vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end)
+vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end, int64_t max_key_backup_ms)
 {
     vector<frame_data> video_frames;
     vector<frame_data> audio_frames;
@@ -96,6 +96,8 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
             while (video_iterator.valid() && video_iterator->flags == 0) {
                 --video_iterator;
                 if (!video_iterator.valid()) break;
+                if (max_key_backup_ms > 0 && video_iterator->timestamp < start_ts - max_key_backup_ms)
+                    return;  // no key frame within reach: nothing, rather than the recording back to one
             }
 
             if (video_iterator.valid())

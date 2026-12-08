@@ -32,6 +32,12 @@ SUITES: list[dict] = [
         "params": [],
     },
     {
+        "name": "liveview",
+        "title": "Live view",
+        "description": "Asks the recorder for the web live view's passthrough fMP4: 200 at the live edge, twelve at once with memory bounded, and a ten minute window clamped. About 4 minutes.",
+        "params": [],
+    },
+    {
         "name": "recording",
         "title": "Recording",
         "description": "Records from four fake cameras; checks that recordings grow and stay continuous, that each deliberate drop shows as a gap, and that scripted motion is detected. About 6 minutes.",
@@ -149,6 +155,8 @@ FULL_PARTS: list[dict] = [
      "help": "The recorder finds every fake camera."},
     {"name": "recording", "suite": "recording", "params": {}, "title": "Recording", "minutes": 6, "default": True,
      "help": "Recordings grow and stay continuous, each drop shows as a gap, motion is detected."},
+    {"name": "liveview", "suite": "liveview", "params": {}, "title": "Live view", "minutes": 4, "default": True,
+     "help": "The web live view's requests answer, stay bounded in memory and are clamped."},
     {"name": "many_cameras", "suite": "stress", "params": {"scenario": "many_cameras"}, "title": "Load: many cameras", "minutes": 6, "default": True,
      "help": "Eight cameras at once for a few minutes."},
     {"name": "reconnect_storm", "suite": "stress", "params": {"scenario": "reconnect_storm"}, "title": "Load: reconnect storm", "minutes": 7, "default": True,

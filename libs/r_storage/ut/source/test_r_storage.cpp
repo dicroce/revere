@@ -2434,3 +2434,39 @@ void test_r_storage::test_r_storage_file_gap_segment_starts_at_a_key_frame()
             if(r_fs::file_exists(string(name) + ext))
                 r_fs::remove_file(string(name) + ext);
 }
+
+
+// A recording with no key frames in reach: a limited query answers nothing instead of everything back to the start.
+void test_r_storage::test_r_storage_file_query_key_backup_limit()
+{
+    r_storage_file::allocate("key_backup_test.nts", 65536, 20);
+    r_storage_file sf("key_backup_test.nts");
+
+    r_nullable<string> vp;
+    vp.set_value(string("vparams"));
+    auto wc = sf.create_write_context("h264", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
+
+    // One key frame, then 200 delta frames 1 s apart (a camera whose next key frame never comes, or isn't flagged).
+    int64_t base = _wall_now_ms() - 300000;
+    for(int i = 0; i < 200; ++i)
+    {
+        vector<uint8_t> frame(64, (uint8_t)i);
+        sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i == 0, base + i * 1000, i * 1000);
+    }
+    const int64_t start = base + 150 * 1000;
+    const int64_t end = base + 160 * 1000;
+
+    r_storage_file_reader sfr("key_backup_test.nts");
+
+    // As it always was: back to the key frame at the start, 150 s before, and every frame from there.
+    auto all = _answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, start, end));
+    RTF_ASSERT(all.size() == 160 && all.front() == 0);
+    RTF_ASSERT(_answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, start, end, false, 0)).size() == 160);
+
+    // Limited to 30 s: the key frame is out of reach, so nothing.
+    RTF_ASSERT(_answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, start, end, false, 30000)).empty());
+
+    // A key frame inside the limit still answers from it (to the edge: 30 s back exactly).
+    RTF_ASSERT(_answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 30000, base + 40000, false, 30000)).size() == 40);
+    RTF_ASSERT(_answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 30001, base + 40000, false, 30000)).empty());
+}

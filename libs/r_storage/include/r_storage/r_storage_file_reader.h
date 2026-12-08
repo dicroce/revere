@@ -41,7 +41,14 @@ public:
     // most NEWEST_GOP_REACH_MS before start_ts: a camera that stopped recording earlier still answers with no frames.
     // Off, a start past the newest frame is empty, which callers that wait for new video (a live view's later chunks,
     // an export's end) rely on.
-    R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false);
+    //
+    // max_key_backup_ms: how far before start_ts the key frame the answer starts from may be. 0 is no limit, as it
+    // always was: an export of a recording whose GOPs are long needs the key frame wherever it is. Over the limit
+    // (a camera that records no key frames, or a start that sits in a very long GOP) the video answer is empty,
+    // instead of every frame back to the key frame: for a live view that was the recording since the start of
+    // the file, loaded into memory at once.
+    R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false,
+                                     int64_t max_key_backup_ms = 0);
 
     // How far before start_ts the newest frame may be for newest_gop_past_end to answer.
     static constexpr int64_t NEWEST_GOP_REACH_MS = 60000;

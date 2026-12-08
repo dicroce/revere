@@ -166,6 +166,7 @@ const FALLBACK_CODECS = 'avc1.4d4029'
 const PT_WINDOW_MIN_MS   = 4000
 const PT_WINDOW_MAX_MS   = 60000
 const PT_LIVE_MARGIN_MS  = 5000
+const LIVE_MAX_BEHIND_MS   = 20000   // a live passthrough window start further behind the head than this skips ahead
 // Stream mode per camera, remembered for the page session so later seeks don't
 // re-probe: 'passthrough' | 'transcode'. Unset = probe on the next start.
 const streamModeByCamera = new Map()
@@ -702,6 +703,10 @@ async function fetchNextWindow() {
       }
     }
 
+    // Live passthrough that fell far behind the head (a stalled tab): skip ahead rather than ask for it all, which the
+    // server caps at one window per request anyway.
+    if (liveMode && passthrough && liveHeadMs() - windowStartMs > LIVE_MAX_BEHIND_MS)
+      windowStartMs = Math.max(seg.startMs, liveHeadMs() - PT_LIVE_MARGIN_MS)
     const winStart = Math.max(windowStartMs, seg.startMs)  // snap into the segment
     // Passthrough windows must hold at least one whole GOP (ptWindowMs grows on
     // an empty reply); live passthrough simply asks for everything up to the head.

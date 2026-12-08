@@ -8,6 +8,7 @@
 #include "r_vss/r_appliance.h"
 #include "r_vss/r_storage_summary.h"
 #include "r_vss/r_ws_client_errors.h"
+#include "r_vss/r_fmp4_window.h"
 #include "r_vss/r_export_output.h"
 #include "r_vss/r_export_audio.h"
 #include "r_vss/r_recap.h"
@@ -2731,9 +2732,11 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
 {
     // passthrough=1 selects the remux-only mode (separate budget, no codecs).
     {
-        const auto& pre_args = request.get_uri().get_get_args();
-        auto pit = pre_args.find("passthrough");
-        if(pit != pre_args.end() && (pit->second == "1" || pit->second == "true"))
+        // A copy: get_uri() returns the URI by value, so a reference to its arguments dangled once this line
+        // ended, and the passthrough handler read freed memory (garbled or missing arguments, and whatever sizes
+        // the stale strings held).
+        auto pre_args = request.get_uri().get_get_args();
+        if(fmp4_wants_passthrough(pre_args))
             return _get_passthrough_fmp4(conn, pre_args);
     }
 
@@ -2762,6 +2765,18 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         auto start_tp  = request_time(args["start_time"], "start_time");
         auto end_tp    = request_time(args["end_time"], "end_time");
         int64_t start_ms = chrono::duration_cast<chrono::milliseconds>(start_tp.time_since_epoch()).count();
+        {
+            // Capped (r_fmp4_window.h): a long window loaded everything in it into memory at once.
+            auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
+            auto end_ms = chrono::duration_cast<chrono::milliseconds>(end_tp.time_since_epoch()).count();
+            auto w = clamp_fmp4_window(start_ms, end_ms, now_ms);
+            if(w.clamped)
+            {
+                start_ms = w.start_ms;
+                start_tp = chrono::system_clock::time_point(chrono::milliseconds(w.start_ms));
+                end_tp = chrono::system_clock::time_point(chrono::milliseconds(w.end_ms));
+            }
+        }
 
         uint16_t output_width  = request_number(args["width"], "width", r_string_utils::s_to_uint16);
         uint16_t output_height = request_number(args["height"], "height", r_string_utils::s_to_uint16);
@@ -2778,7 +2793,11 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         // Each window is emitted 0-based (PTS starts at 0). The client positions it
         // on the MSE timeline with SourceBuffer.timestampOffset, so we don't depend
         // on how the muxer writes baseMediaDecodeTime for an independent fragment.
-        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp);
+        if(fmp4_should_stop(conn, _stopping()))
+            R_THROW(("fMP4 transcode abandoned before the storage read: client gone or server stopping."));
+        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp, false, false, FMP4_MAX_KEY_BACKUP_MS);
+        if(fmp4_should_stop(conn, _stopping()))
+            R_THROW(("fMP4 transcode abandoned after the storage read: client gone or server stopping."));
 
         uint32_t version = 0;
         auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
@@ -3013,7 +3032,27 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
                              && (args["audio"] == "0" || args["audio"] == "false"));
         bool through_end = flag("through_end");
 
-        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp);
+        // Capped (r_fmp4_window.h). A window cut short mid-recording has no "end of the segment": the final partial
+        // GOP is only for a window that really reaches it.
+        {
+            auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
+            auto end_ms = r_time_utils::tp_to_epoch_millis(end_tp);
+            auto w = clamp_fmp4_window(start_ms, end_ms, now_ms);
+            if(w.clamped)
+            {
+                start_ms = w.start_ms;
+                start_tp = chrono::system_clock::time_point(chrono::milliseconds(w.start_ms));
+                end_tp = chrono::system_clock::time_point(chrono::milliseconds(w.end_ms));
+                if(!w.live)
+                    through_end = false;
+            }
+        }
+
+        if(fmp4_should_stop(conn, _stopping()))
+            R_THROW(("fMP4 passthrough abandoned before the storage read: client gone or server stopping."));
+        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp, false, false, FMP4_MAX_KEY_BACKUP_MS);
+        if(fmp4_should_stop(conn, _stopping()))
+            R_THROW(("fMP4 passthrough abandoned after the storage read: client gone or server stopping."));
 
         uint32_t version = 0;
         auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
