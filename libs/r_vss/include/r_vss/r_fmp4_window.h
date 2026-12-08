@@ -10,21 +10,24 @@
 //  - any other request (a seek or playback) keeps its start and ends sooner. The reply says where the next window
 //    starts (X-Revere-Next-Start), so the player carries on from there.
 //
-// Long enough to hold a whole GOP of any camera we see (they are 1-10 s; the web player's own windows go up to 60 s).
+// A GOP longer than the cap is still served: the storage query backs up to the key frame before the window (bounded in
+// bytes), and a passthrough playback window, which needs a whole GOP, reads on to the next key frame.
 
 #include "r_utils/interfaces/r_socket_base.h"
+#include "r_utils/r_exception.h"
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace r_vss
 {
 
 constexpr int64_t FMP4_MAX_WINDOW_MS = 30000;
 constexpr int64_t FMP4_LIVE_SLACK_MS = 5000;
-// How far back the key frame a window starts from may be (the storage query's max_key_backup_ms). Past it the window
-// is empty: a camera with no key frames made the query read everything back to the start of the recording.
-constexpr int64_t FMP4_MAX_KEY_BACKUP_MS = 30000;
+// How much video the walk back to a window's key frame may cover, and a read past the window's end for the next one
+// (r_storage_file_reader::query). 64 MB is 60 s of an 8 Mbit/s stream.
+constexpr int64_t FMP4_MAX_GOP_BYTES = 64 * 1024 * 1024;
 
 struct r_fmp4_window
 {
@@ -62,6 +65,39 @@ inline bool fmp4_wants_passthrough(const std::map<std::string, std::string>& arg
 inline bool fmp4_should_stop(const r_utils::r_socket_base& conn, bool server_stopping)
 {
     return server_stopping || conn.peer_closed();
+}
+
+// What the storage read of one request is asked for.
+struct r_fmp4_read
+{
+    int64_t start_ms;
+    int64_t end_ms;
+    int64_t max_gop_bytes;
+    int64_t extend_to_ms;    // 0: no reading past end_ms
+};
+
+// The storage read of one request, as both /transcode_fmp4 modes do it: the window is clamped (start_ms and w say how),
+// nothing is read for a client that has gone, and nothing is built for one that went while reading. A passthrough
+// playback window cut short may read on to its next key frame, never past what was asked for.
+template<typename stopping_t, typename read_t>
+std::vector<uint8_t> read_fmp4_window(const r_utils::r_socket_base& conn, const stopping_t& stopping, int64_t start_ms, int64_t end_ms,
+                                      int64_t now_ms, bool passthrough, r_fmp4_window& w, const read_t& read)
+{
+    w = clamp_fmp4_window(start_ms, end_ms, now_ms);
+    if(fmp4_should_stop(conn, stopping()))
+        R_THROW(("fMP4 request abandoned before the storage read: client gone or server stopping."));
+    auto buffer = read(r_fmp4_read{w.start_ms, w.end_ms, FMP4_MAX_GOP_BYTES, (passthrough && w.clamped && !w.live) ? end_ms : 0});
+    if(fmp4_should_stop(conn, stopping()))
+        R_THROW(("fMP4 request abandoned after the storage read: client gone or server stopping."));
+    return buffer;
+}
+
+// through_end (emit the final partial GOP) after clamping. A window cut short mid-recording is not at the end of the
+// segment, so it stops before its last key frame as usual; but with no second key frame in everything asked for, this
+// is the segment's tail, and holding it back would lose it.
+inline bool fmp4_through_end(bool requested, const r_fmp4_window& w, size_t video_key_frames)
+{
+    return requested && (!w.clamped || w.live || video_key_frames < 2);
 }
 
 }

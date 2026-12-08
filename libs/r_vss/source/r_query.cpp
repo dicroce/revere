@@ -911,7 +911,7 @@ vector<uint8_t> r_vss::query_get_rgb24_frame(const std::string& top_dir, r_devic
     R_THROW(("Unable to decode frame."));
 }
 
-vector<uint8_t> r_vss::query_get_video(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, bool substream, bool newest_gop_past_end, int64_t max_key_backup_ms)
+vector<uint8_t> r_vss::query_get_video(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, bool substream, bool newest_gop_past_end, int64_t max_key_backup_bytes, int64_t extend_to_ms)
 {
     auto maybe_camera = devices.get_camera_by_id(camera_id);
 
@@ -936,7 +936,8 @@ vector<uint8_t> r_vss::query_get_video(const std::string& top_dir, r_devices& de
         chrono::duration_cast<std::chrono::milliseconds>(start.time_since_epoch()).count(),
         chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count(),
         newest_gop_past_end,
-        max_key_backup_ms
+        max_key_backup_bytes,
+        extend_to_ms
     );
 }
 

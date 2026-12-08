@@ -64,7 +64,7 @@ r_storage_file_reader::~r_storage_file_reader() noexcept
 {
 }
 
-vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end, int64_t max_key_backup_ms)
+vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end, int64_t max_key_backup_bytes, int64_t extend_to_ts)
 {
     vector<frame_data> video_frames;
     vector<frame_data> audio_frames;
@@ -79,6 +79,8 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
     
     // Track where the video keyframe backup landed so audio can be aligned to it.
     int64_t video_actual_start_ts = start_ts;
+    int64_t audio_end_ts = end_ts;
+    bool too_large = false;
 
     // Each stream is read in its own try: a nanots error in one costs that stream only, and is logged. With a shared
     // try, an error while reading the video skipped the audio, and the reply said has_audio false with no trace.
@@ -93,17 +95,39 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
                 return;  // the newest frame is old: a camera that stopped, not one that trails the clock
 
             // Back up to find previous key frame
+            int64_t backed_up = 0;
             while (video_iterator.valid() && video_iterator->flags == 0) {
                 --video_iterator;
                 if (!video_iterator.valid()) break;
-                if (max_key_backup_ms > 0 && video_iterator->timestamp < start_ts - max_key_backup_ms)
-                    return;  // no key frame within reach: nothing, rather than the recording back to one
+                backed_up += (int64_t)video_iterator->size;
+                if (max_key_backup_bytes > 0 && backed_up > max_key_backup_bytes) {
+                    // Too far back to load: start at the first key frame inside the window instead.
+                    video_iterator.find(start_ts);
+                    while (video_iterator.valid() && video_iterator->timestamp < end_ts && video_iterator->flags == 0)
+                        ++video_iterator;
+                    if (!video_iterator.valid() || video_iterator->timestamp >= end_ts) {
+                        too_large = true;
+                        return;
+                    }
+                    break;
+                }
             }
 
             if (video_iterator.valid())
                 video_actual_start_ts = video_iterator->timestamp;
 
-            while (video_iterator.valid() && video_iterator->timestamp < end_ts) {
+            bool second_key = false;
+            int64_t read_bytes = 0;
+            while (video_iterator.valid()) {
+                // Past the end only while still short of a whole GOP (see extend_to_ts).
+                if (video_iterator->timestamp >= end_ts &&
+                    (second_key || video_frames.empty() || video_iterator->timestamp >= extend_to_ts ||
+                     (max_key_backup_bytes > 0 && read_bytes > max_key_backup_bytes)))
+                    break;
+                read_bytes += (int64_t)video_iterator->size;
+                if (video_iterator->flags != 0 && !video_frames.empty())
+                    second_key = true;
+
                 frame_data frame;
                 frame.ts = video_iterator->timestamp;
                 frame.stream_id = R_STORAGE_MEDIA_TYPE_VIDEO;
@@ -128,8 +152,12 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
 
                 ++video_iterator;
             }
+            if (!video_frames.empty() && video_frames.back().ts >= audio_end_ts)
+                audio_end_ts = video_frames.back().ts + 1;
         });
     }
+    if (too_large)
+        throw r_storage_too_large_exception("The key frame before the requested time is too far back to serve.");
 
     // Query audio frames if needed.
     // Start audio at the same timestamp as the video keyframe so both streams
@@ -140,7 +168,7 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
             nanots_iterator audio_iterator(nanots_file_name, "audio");
             audio_iterator.find(video_actual_start_ts);
             
-            while (audio_iterator.valid() && audio_iterator->timestamp < end_ts) {
+            while (audio_iterator.valid() && audio_iterator->timestamp < audio_end_ts) {
                 frame_data frame;
                 frame.ts = audio_iterator->timestamp;
                 frame.stream_id = R_STORAGE_MEDIA_TYPE_AUDIO;

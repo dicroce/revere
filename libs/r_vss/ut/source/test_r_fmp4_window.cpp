@@ -96,3 +96,58 @@ void test_r_fmp4_window::test_passthrough_is_asked_for_by_one_or_true()
     RTF_ASSERT(!fmp4_wants_passthrough({{"passthrough", ""}}));
     RTF_ASSERT(!fmp4_wants_passthrough({{"camera_id", "c"}}));
 }
+
+void test_r_fmp4_window::test_the_read_is_asked_for_the_clamped_window()
+{
+    fake_conn conn;
+    r_fmp4_window w;
+    r_fmp4_read asked{};
+    auto read = [&](const r_fmp4_read& r) { asked = r; return vector<uint8_t>{1}; };
+    auto running = [](){ return false; };
+
+    // Ten minutes at the live edge: the last window, no reading past it.
+    auto out = read_fmp4_window(conn, running, NOW - 600000, NOW, NOW, true, w, read);
+    RTF_ASSERT_EQUAL(out.size(), (size_t)1);
+    RTF_ASSERT_EQUAL(asked.start_ms, NOW - FMP4_MAX_WINDOW_MS);
+    RTF_ASSERT_EQUAL(asked.end_ms, NOW);
+    RTF_ASSERT_EQUAL(asked.max_gop_bytes, FMP4_MAX_GOP_BYTES);
+    RTF_ASSERT_EQUAL(asked.extend_to_ms, (int64_t)0);
+
+    // A 60 s playback window: cut to the cap, and passthrough may read on to the end it asked for.
+    const int64_t start = NOW - 3600000;
+    read_fmp4_window(conn, running, start, start + 60000, NOW, true, w, read);
+    RTF_ASSERT_EQUAL(asked.end_ms, start + FMP4_MAX_WINDOW_MS);
+    RTF_ASSERT_EQUAL(asked.extend_to_ms, start + 60000);
+    // The transcoder needs no second key frame.
+    read_fmp4_window(conn, running, start, start + 60000, NOW, false, w, read);
+    RTF_ASSERT_EQUAL(asked.extend_to_ms, (int64_t)0);
+}
+
+void test_r_fmp4_window::test_nothing_is_read_or_built_for_a_gone_client()
+{
+    fake_conn conn;
+    r_fmp4_window w;
+    int reads = 0;
+    auto running = [](){ return false; };
+
+    conn.closed = true;
+    RTF_ASSERT_THROWS(read_fmp4_window(conn, running, NOW - 5000, NOW, NOW, true, w,
+                                       [&](const r_fmp4_read&) { ++reads; return vector<uint8_t>(); }), r_utils::r_exception);
+    RTF_ASSERT_EQUAL(reads, 0);
+
+    // Gone while the storage was being read.
+    conn.closed = false;
+    RTF_ASSERT_THROWS(read_fmp4_window(conn, running, NOW - 5000, NOW, NOW, true, w,
+                                       [&](const r_fmp4_read&) { ++reads; conn.closed = true; return vector<uint8_t>(); }), r_utils::r_exception);
+    RTF_ASSERT_EQUAL(reads, 1);
+}
+
+void test_r_fmp4_window::test_through_end_after_clamping()
+{
+    r_fmp4_window whole{0, 8000, false, false};
+    r_fmp4_window cut{0, 30000, true, false};
+    RTF_ASSERT(fmp4_through_end(true, whole, 3));
+    RTF_ASSERT(!fmp4_through_end(false, whole, 3));
+    RTF_ASSERT(!fmp4_through_end(true, cut, 2));     // more to come after this window
+    RTF_ASSERT(fmp4_through_end(true, cut, 1));      // the segment's long tail
+}

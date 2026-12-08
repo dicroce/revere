@@ -12,6 +12,9 @@ public:
       TEST(test_r_fmp4_window::test_a_gone_client_stops_the_reply);
       TEST(test_r_fmp4_window::test_a_stopping_server_stops_the_reply);
       TEST(test_r_fmp4_window::test_passthrough_is_asked_for_by_one_or_true);
+      TEST(test_r_fmp4_window::test_the_read_is_asked_for_the_clamped_window);
+      TEST(test_r_fmp4_window::test_nothing_is_read_or_built_for_a_gone_client);
+      TEST(test_r_fmp4_window::test_through_end_after_clamping);
     RTF_FIXTURE_END();
 
     virtual ~test_r_fmp4_window() throw() {}
@@ -27,4 +30,7 @@ public:
     void test_a_gone_client_stops_the_reply();
     void test_a_stopping_server_stops_the_reply();
     void test_passthrough_is_asked_for_by_one_or_true();
+    void test_the_read_is_asked_for_the_clamped_window();
+    void test_nothing_is_read_or_built_for_a_gone_client();
+    void test_through_end_after_clamping();
 };

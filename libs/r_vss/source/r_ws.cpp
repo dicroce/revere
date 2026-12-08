@@ -2765,18 +2765,6 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         auto start_tp  = request_time(args["start_time"], "start_time");
         auto end_tp    = request_time(args["end_time"], "end_time");
         int64_t start_ms = chrono::duration_cast<chrono::milliseconds>(start_tp.time_since_epoch()).count();
-        {
-            // Capped (r_fmp4_window.h): a long window loaded everything in it into memory at once.
-            auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
-            auto end_ms = chrono::duration_cast<chrono::milliseconds>(end_tp.time_since_epoch()).count();
-            auto w = clamp_fmp4_window(start_ms, end_ms, now_ms);
-            if(w.clamped)
-            {
-                start_ms = w.start_ms;
-                start_tp = chrono::system_clock::time_point(chrono::milliseconds(w.start_ms));
-                end_tp = chrono::system_clock::time_point(chrono::milliseconds(w.end_ms));
-            }
-        }
 
         uint16_t output_width  = request_number(args["width"], "width", r_string_utils::s_to_uint16);
         uint16_t output_height = request_number(args["height"], "height", r_string_utils::s_to_uint16);
@@ -2793,17 +2781,27 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         // Each window is emitted 0-based (PTS starts at 0). The client positions it
         // on the MSE timeline with SourceBuffer.timestampOffset, so we don't depend
         // on how the muxer writes baseMediaDecodeTime for an independent fragment.
-        if(fmp4_should_stop(conn, _stopping()))
-            R_THROW(("fMP4 transcode abandoned before the storage read: client gone or server stopping."));
-        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp, false, false, FMP4_MAX_KEY_BACKUP_MS);
-        if(fmp4_should_stop(conn, _stopping()))
-            R_THROW(("fMP4 transcode abandoned after the storage read: client gone or server stopping."));
+        r_fmp4_window window;
+        auto qr_buffer = read_fmp4_window(conn, [this](){ return _stopping(); }, start_ms,
+            chrono::duration_cast<chrono::milliseconds>(end_tp.time_since_epoch()).count(),
+            chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(),
+            false, window, [&](const r_fmp4_read& r) {
+                return query_get_video(_top_dir, _devices, camera_id, chrono::system_clock::time_point(chrono::milliseconds(r.start_ms)),
+                                       chrono::system_clock::time_point(chrono::milliseconds(r.end_ms)), false, false, r.max_gop_bytes, r.extend_to_ms);
+            });
+        start_ms = window.start_ms;
+        end_tp = chrono::system_clock::time_point(chrono::milliseconds(window.end_ms));
 
         uint32_t version = 0;
         auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
 
-        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters"))
-            R_THROW(("Blob tree missing video codec info."));
+        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters") || bt["video_codec_name"].get_string().empty())
+        {
+            // Nothing recorded in the window.
+            r_server_response empty;
+            empty.set_content_type("video/mp4");
+            return empty;
+        }
 
         auto in_codec_name   = bt["video_codec_name"].get_string();
         auto in_codec_params = bt["video_codec_parameters"].get_string();
@@ -2936,6 +2934,10 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         response.set_body(muxer.buffer_size(), muxer.buffer());
         return response;
     }
+    catch(const r_storage::r_storage_too_large_exception& ex)
+    {
+        R_STHROW(r_http_400_exception, ("%s", ex.what()));
+    }
     R_WS_PASS_CLIENT_ERRORS
     catch(const std::exception& ex)
     {
@@ -3032,33 +3034,26 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
                              && (args["audio"] == "0" || args["audio"] == "false"));
         bool through_end = flag("through_end");
 
-        // Capped (r_fmp4_window.h). A window cut short mid-recording has no "end of the segment": the final partial
-        // GOP is only for a window that really reaches it.
-        {
-            auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
-            auto end_ms = r_time_utils::tp_to_epoch_millis(end_tp);
-            auto w = clamp_fmp4_window(start_ms, end_ms, now_ms);
-            if(w.clamped)
-            {
-                start_ms = w.start_ms;
-                start_tp = chrono::system_clock::time_point(chrono::milliseconds(w.start_ms));
-                end_tp = chrono::system_clock::time_point(chrono::milliseconds(w.end_ms));
-                if(!w.live)
-                    through_end = false;
-            }
-        }
-
-        if(fmp4_should_stop(conn, _stopping()))
-            R_THROW(("fMP4 passthrough abandoned before the storage read: client gone or server stopping."));
-        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp, false, false, FMP4_MAX_KEY_BACKUP_MS);
-        if(fmp4_should_stop(conn, _stopping()))
-            R_THROW(("fMP4 passthrough abandoned after the storage read: client gone or server stopping."));
+        r_fmp4_window window;
+        auto qr_buffer = read_fmp4_window(conn, [this](){ return _stopping(); }, start_ms, r_time_utils::tp_to_epoch_millis(end_tp),
+            chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(),
+            true, window, [&](const r_fmp4_read& r) {
+                return query_get_video(_top_dir, _devices, camera_id, chrono::system_clock::time_point(chrono::milliseconds(r.start_ms)),
+                                       chrono::system_clock::time_point(chrono::milliseconds(r.end_ms)), false, false, r.max_gop_bytes, r.extend_to_ms);
+            });
+        start_ms = window.start_ms;
 
         uint32_t version = 0;
         auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
 
-        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters"))
-            R_THROW(("Blob tree missing video codec info."));
+        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters") || bt["video_codec_name"].get_string().empty())
+        {
+            // Nothing recorded in the window: an empty reply, as for a window with no whole GOP.
+            r_server_response empty;
+            empty.set_content_type("video/mp4");
+            empty.add_additional_header("X-Revere-Next-Start", r_string_utils::int64_to_s(start_ms));
+            return empty;
+        }
 
         auto codec_name   = bt["video_codec_name"].get_string();
         auto codec_params = bt["video_codec_parameters"].get_string();
@@ -3093,6 +3088,8 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
             if(vframes[i].key && (first_i == vframes.size() || vframes[i].ts <= start_ms))
                 first_i = i;
         size_t cut_i = vframes.size();
+        through_end = fmp4_through_end(through_end, window,
+                                       (size_t)count_if(vframes.begin(), vframes.end(), [](const vf& f){ return f.key; }));
         if(!through_end)
             for(size_t i = vframes.size(); i > first_i + 1 && cut_i == vframes.size(); --i)
                 if(vframes[i-1].key) cut_i = i - 1;
@@ -3291,6 +3288,10 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
         response.add_additional_header("X-Revere-Frame-Duration-Ms", r_string_utils::format("%.3f", frame_ms));
         response.set_body(muxer.buffer_size(), muxer.buffer());
         return response;
+    }
+    catch(const r_storage::r_storage_too_large_exception& ex)
+    {
+        R_STHROW(r_http_400_exception, ("%s", ex.what()));
     }
     R_WS_PASS_CLIENT_ERRORS
     catch(const std::exception& ex)

@@ -166,7 +166,7 @@ const FALLBACK_CODECS = 'avc1.4d4029'
 const PT_WINDOW_MIN_MS   = 4000
 const PT_WINDOW_MAX_MS   = 60000
 const PT_LIVE_MARGIN_MS  = 5000
-const LIVE_MAX_BEHIND_MS   = 20000   // a live passthrough window start further behind the head than this skips ahead
+const LIVE_MAX_BEHIND_MS   = 90000   // a live passthrough window start further behind the head than this skips ahead (over any GOP: waiting for a 60 s one is not falling behind)
 // Stream mode per camera, remembered for the page session so later seeks don't
 // re-probe: 'passthrough' | 'transcode'. Unset = probe on the next start.
 const streamModeByCamera = new Map()

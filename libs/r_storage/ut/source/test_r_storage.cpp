@@ -2436,7 +2436,7 @@ void test_r_storage::test_r_storage_file_gap_segment_starts_at_a_key_frame()
 }
 
 
-// A recording with no key frames in reach: a limited query answers nothing instead of everything back to the start.
+// A 60 s GOP (key frames at 0, 60 and 120 s, one frame a second, 64 bytes each), and the byte limit on the walk back.
 void test_r_storage::test_r_storage_file_query_key_backup_limit()
 {
     r_storage_file::allocate("key_backup_test.nts", 65536, 20);
@@ -2446,27 +2446,42 @@ void test_r_storage::test_r_storage_file_query_key_backup_limit()
     vp.set_value(string("vparams"));
     auto wc = sf.create_write_context("h264", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
 
-    // One key frame, then 200 delta frames 1 s apart (a camera whose next key frame never comes, or isn't flagged).
     int64_t base = _wall_now_ms() - 300000;
-    for(int i = 0; i < 200; ++i)
+    for(int i = 0; i < 180; ++i)
     {
         vector<uint8_t> frame(64, (uint8_t)i);
-        sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i == 0, base + i * 1000, i * 1000);
+        sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % 60 == 0, base + i * 1000, i * 1000);
     }
-    const int64_t start = base + 150 * 1000;
-    const int64_t end = base + 160 * 1000;
 
     r_storage_file_reader sfr("key_backup_test.nts");
+    auto read = [&](int from_s, int to_s, int64_t max_bytes, int extend_s = 0) {
+        return _answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + from_s * 1000, base + to_s * 1000, false, max_bytes,
+                                         extend_s ? base + extend_s * 1000 : 0));
+    };
 
-    // As it always was: back to the key frame at the start, 150 s before, and every frame from there.
-    auto all = _answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, start, end));
-    RTF_ASSERT(all.size() == 160 && all.front() == 0);
-    RTF_ASSERT(_answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, start, end, false, 0)).size() == 160);
+    // A start in the middle of a long GOP answers from its key frame, however long ago that was.
+    auto mid = read(110, 118, 64 * 100);
+    RTF_ASSERT(mid.front() == 60 && mid.size() == 58);
 
-    // Limited to 30 s: the key frame is out of reach, so nothing.
-    RTF_ASSERT(_answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, start, end, false, 30000)).empty());
+    // A window holding one key frame reads on to the next one (a whole GOP), and stops there.
+    auto gop = read(61, 91, 64 * 100, 121);
+    RTF_ASSERT(gop.front() == 60 && gop.back() == 120 && gop.size() == 61);
+    // ...but never past extend_to, and not at all without it.
+    RTF_ASSERT(read(61, 91, 64 * 100, 110).back() == 109);
+    RTF_ASSERT(read(61, 91, 64 * 100).back() == 90);
+    // A window that already holds a second key frame ends where it was asked to.
+    RTF_ASSERT(read(55, 80, 64 * 100, 170).back() == 79);
 
-    // A key frame inside the limit still answers from it (to the edge: 30 s back exactly).
-    RTF_ASSERT(_answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 30000, base + 40000, false, 30000)).size() == 40);
-    RTF_ASSERT(_answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 30001, base + 40000, false, 30000)).empty());
+    // Over the byte limit with a key frame inside the window: from that one.
+    auto forward = read(50, 70, 64 * 10);
+    RTF_ASSERT(forward.front() == 60 && forward.back() == 69);
+
+    // Over it with none: too large, rather than loading back to the key frame.
+    bool too_large = false;
+    try { read(100, 110, 64 * 10); }
+    catch(const r_storage_too_large_exception&) { too_large = true; }
+    RTF_ASSERT(too_large);
+
+    // No limit, as it always was.
+    RTF_ASSERT(read(100, 110, 0).front() == 60);
 }
