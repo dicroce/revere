@@ -2515,4 +2515,19 @@ void test_r_storage::test_r_storage_file_query_key_backup_limit()
             bt["frames"][i]["ts"].get_value<int64_t>();
     RTF_ASSERT(last_video == base + 120000);
     RTF_ASSERT(last_audio == base + 119001);   // everything before the key frame the video read on to
+
+    // claim covers the audio too: every frame loaded, video and audio, 64 bytes each.
+    int64_t av_claimed = 0;
+    auto av = afr.query(R_STORAGE_MEDIA_TYPE_ALL, base + 61000, base + 71000, false, 0, 0, [&](int64_t n) { av_claimed += n; return true; });
+    auto av_bt = r_blob_tree::deserialize(av.data(), av.size(), version);
+    RTF_ASSERT(av_claimed == 64 * (int64_t)av_bt["frames"].size());
+    // A limit the video fits in and the audio does not.
+    int64_t video_only = 0;
+    afr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 61000, base + 71000, false, 0, 0, [&](int64_t n) { video_only += n; return true; });
+    RTF_ASSERT(av_claimed > video_only);
+    int64_t taken = 0;
+    bool audio_busy = false;
+    try { afr.query(R_STORAGE_MEDIA_TYPE_ALL, base + 61000, base + 71000, false, 0, 0, [&](int64_t n) { taken += n; return taken <= video_only; }); }
+    catch(const r_storage_busy_exception&) { audio_busy = true; }
+    RTF_ASSERT(audio_busy);
 }
