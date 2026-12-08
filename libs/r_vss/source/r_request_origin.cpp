@@ -80,15 +80,58 @@ string r_request_origin::host_of(const string& authority)
     return host;
 }
 
-string r_request_origin::origin_host(const string& origin)
+string r_request_origin::authority_of(const string& authority, int default_port)
+{
+    auto host = host_of(authority);
+    if(host.empty())
+        return string();
+    // host_of has checked the shape: the port, if any, is the digits after the last ':' outside brackets.
+    auto a = r_string_utils::strip(authority);
+    auto after = a.front() == '[' ? a.find(']') + 1 : 0;
+    auto colon = a.find(':', after);
+    int port = default_port;
+    if(colon != string::npos)
+    {
+        auto digits = a.substr(colon + 1);
+        if(digits.size() > 5)
+            return string();
+        port = stoi(digits);
+    }
+    if(port < 1 || port > 65535)
+        return string();
+    return (host.find(':') != string::npos ? "[" + host + "]" : host) + ":" + to_string(port);
+}
+
+string r_request_origin::origin_authority(const string& origin)
 {
     auto o = r_string_utils::strip(origin);
     auto sep = o.find("://");
-    if(sep == string::npos || sep == 0)
+    if(sep == string::npos)
         return string();
-    auto authority = o.substr(sep + 3);
+    auto scheme = r_string_utils::to_lower(o.substr(0, sep));
+    int port = scheme == "http" ? 80 : scheme == "https" ? 443 : 0;
+    if(port == 0)
+        return string();
     // An origin has no path, query or user part: host_of refuses them.
-    return host_of(authority);
+    return authority_of(o.substr(sep + 3), port);
+}
+
+vector<string> r_request_origin::allowed_origins(const string& setting)
+{
+    vector<string> out;
+    string token;
+    for(char c : setting + ",")
+    {
+        if(c == ',' || c == ' ' || c == '\t' || c == ';')
+        {
+            auto a = origin_authority(token);
+            if(!a.empty() && find(out.begin(), out.end(), a) == out.end())
+                out.push_back(a);
+            token.clear();
+        }
+        else token.push_back(c);
+    }
+    return out;
 }
 
 bool r_request_origin::is_ip_address(const string& host)
@@ -140,7 +183,8 @@ r_request_origin::verdict r_request_origin::check(int method,
                                                   bool tls,
                                                   const r_nullable<string>& host_header,
                                                   const r_nullable<string>& origin_header,
-                                                  const vector<string>& own_names)
+                                                  const vector<string>& own_names,
+                                                  const vector<string>& allowed_origins)
 {
     string host;
     if(!host_header.is_null())
@@ -158,9 +202,13 @@ r_request_origin::verdict r_request_origin::check(int method,
     bool changes = method != r_http::METHOD_GET && method != r_http::METHOD_HEAD && method != r_http::METHOD_OPTIONS;
     if(changes && !origin_header.is_null())
     {
-        auto from = origin_host(origin_header.value());
-        // An unreadable Origin (empty) never matches a host; with no Host there is nothing to match.
-        if(host.empty() || from != host)
+        // Host and port: a page from another web server on this machine is another site's page.
+        // An unreadable Origin (empty) matches nothing: not a listed origin, and not a Host, which is never empty here.
+        auto from = origin_authority(origin_header.value());
+        if(find(allowed_origins.begin(), allowed_origins.end(), from) != allowed_origins.end())
+            return verdict::allow;
+        auto to = host_header.is_null() ? string() : authority_of(host_header.value(), tls ? 443 : 80);
+        if(to.empty() || from != to)
             return verdict::other_origin;
     }
 

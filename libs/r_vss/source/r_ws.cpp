@@ -324,6 +324,8 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     {
         const char* allowed = getenv("REVERE_ALLOWED_HOSTS");
         _own_names = r_request_origin::own_names(r_request_origin::machine_name(), allowed ? string(allowed) : string());
+        const char* origins = getenv("REVERE_ALLOWED_ORIGINS");
+        _allowed_origins = r_request_origin::allowed_origins(origins ? string(origins) : string());
     }
     _http.set_request_check([this](r_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
     _https.set_request_check([this](r_ssl_server_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
@@ -5712,7 +5714,7 @@ void r_ws::clear_system_password()
 
 void r_ws::_check_request_origin(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
-    switch(r_request_origin::check(request.get_method(), _is_tls(conn), request.get_header("host"), request.get_header("origin"), _own_names))
+    switch(r_request_origin::check(request.get_method(), _is_tls(conn), request.get_header("host"), request.get_header("origin"), _own_names, _allowed_origins))
     {
         case r_request_origin::verdict::allow:
             return;

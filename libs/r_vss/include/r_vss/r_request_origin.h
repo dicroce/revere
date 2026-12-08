@@ -17,8 +17,12 @@ namespace r_vss
 //     host name on). A request with no Host is not from a browser and is let through. The HTTPS listener is
 //     reached under whatever name its owner gave it, so it takes any Host.
 //   - On both listeners, a request that changes something (anything but GET, HEAD and OPTIONS) and carries an
-//     Origin must come from the same host it is addressed to: the recorder's own pages. Requests with no Origin
-//     (the desktop app, plugins, command-line tools) are let through; the token rules apply to them as before.
+//     Origin must come from the host and port it is addressed to: the recorder's own pages, not another web server
+//     on the same machine. A proxy in front that rewrites Host lists its own origin in REVERE_ALLOWED_ORIGINS.
+//     Requests with no Origin (the desktop app, plugins, command-line tools) are let through; the token rules
+//     apply to them as before.
+//
+// The machine's name is read once, at start-up: after renaming the machine, restart Revere.
 namespace r_request_origin
 {
 
@@ -26,9 +30,16 @@ namespace r_request_origin
 // without brackets, port or trailing dot. Empty when it is not a host[:port].
 R_API std::string host_of(const std::string& authority);
 
-// The host of an Origin header ("https://name:8443" -> "name"). Empty for "null" and anything else that is not
-// scheme://host[:port].
-R_API std::string origin_host(const std::string& origin);
+// host_of's host with its port, or default_port when it has none: "Name" -> "name:80", "[::1]:8443" ->
+// "[::1]:8443". Empty when it is not a host[:port] or the port is not 1-65535.
+R_API std::string authority_of(const std::string& authority, int default_port);
+
+// An Origin header's host and port, the port from its scheme when it has none ("https://name" -> "name:443").
+// Empty for "null", for schemes other than http and https, and for anything else that is not scheme://host[:port].
+R_API std::string origin_authority(const std::string& origin);
+
+// The origins in REVERE_ALLOWED_ORIGINS (separated by commas or spaces), as origin_authority gives them.
+R_API std::vector<std::string> allowed_origins(const std::string& setting);
 
 // Whether a host (as host_of returns it) is an IPv4 or IPv6 address rather than a name.
 R_API bool is_ip_address(const std::string& host);
@@ -52,7 +63,8 @@ R_API verdict check(int method,
                     bool tls,
                     const r_utils::r_nullable<std::string>& host_header,
                     const r_utils::r_nullable<std::string>& origin_header,
-                    const std::vector<std::string>& own_names);
+                    const std::vector<std::string>& own_names,
+                    const std::vector<std::string>& allowed_origins = {});
 
 }
 

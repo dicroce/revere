@@ -418,6 +418,8 @@ private:
     r_web_password _password;
     // The names this machine answers to, for _check_request_origin. Set once, before the servers start.
     std::vector<std::string> _own_names;
+    // REVERE_ALLOWED_ORIGINS: a proxy's own origins, for _check_request_origin.
+    std::vector<std::string> _allowed_origins;
 };
 
 }

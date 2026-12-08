@@ -59,19 +59,36 @@ void test_r_request_origin::test_host_of()
 
 void test_r_request_origin::test_origin_host()
 {
-    RTF_ASSERT(r_request_origin::origin_host("http://localhost:8088") == "localhost");
-    RTF_ASSERT(r_request_origin::origin_host("https://192.168.1.5:8443") == "192.168.1.5");
-    RTF_ASSERT(r_request_origin::origin_host("https://NVR.example.com") == "nvr.example.com");
-    RTF_ASSERT(r_request_origin::origin_host("https://[::1]:8443") == "::1");
+    RTF_ASSERT(r_request_origin::origin_authority("http://localhost:8088") == "localhost:8088");
+    RTF_ASSERT(r_request_origin::origin_authority("http://localhost") == "localhost:80");
+    RTF_ASSERT(r_request_origin::origin_authority("https://192.168.1.5:8443") == "192.168.1.5:8443");
+    RTF_ASSERT(r_request_origin::origin_authority("HTTPS://NVR.example.com") == "nvr.example.com:443");
+    RTF_ASSERT(r_request_origin::origin_authority("https://[::1]:8443") == "[::1]:8443");
+    RTF_ASSERT(r_request_origin::origin_authority("https://[::1]") == "[::1]:443");
 
-    RTF_ASSERT(r_request_origin::origin_host("null").empty());
-    RTF_ASSERT(r_request_origin::origin_host("").empty());
-    RTF_ASSERT(r_request_origin::origin_host("localhost:8088").empty());
-    RTF_ASSERT(r_request_origin::origin_host("://localhost").empty());
-    RTF_ASSERT(r_request_origin::origin_host("http://localhost:8088/").empty());
-    RTF_ASSERT(r_request_origin::origin_host("http://localhost@other.example").empty());
-    RTF_ASSERT(r_request_origin::origin_host("http://other.example?localhost").empty());
-    RTF_ASSERT(r_request_origin::origin_host("http://other.example#localhost").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("null").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("localhost:8088").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("://localhost").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("ftp://localhost").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("chrome-extension://abcdef").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("http://localhost:8088/").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("http://localhost@other.example").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("http://other.example?localhost").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("http://other.example#localhost").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("http://localhost:0").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("http://localhost:65536").empty());
+    RTF_ASSERT(r_request_origin::origin_authority("http://localhost:0008088").empty());
+
+    RTF_ASSERT(r_request_origin::authority_of("LocalHost", 80) == "localhost:80");
+    RTF_ASSERT(r_request_origin::authority_of("localhost:8088", 80) == "localhost:8088");
+    RTF_ASSERT(r_request_origin::authority_of("[::1]", 443) == "[::1]:443");
+    RTF_ASSERT(r_request_origin::authority_of("[::1]:65535", 443) == "[::1]:65535");
+    RTF_ASSERT(r_request_origin::authority_of("bad host", 80).empty());
+
+    RTF_ASSERT((r_request_origin::allowed_origins("https://nvr.example.com, http://proxy:8080;bad https://nvr.example.com:443")
+                == vector<string>{"nvr.example.com:443", "proxy:8080"}));
+    RTF_ASSERT(r_request_origin::allowed_origins("").empty());
 }
 
 void test_r_request_origin::test_is_ip_address()
@@ -152,9 +169,30 @@ void test_r_request_origin::test_changing_requests_come_from_the_same_host()
     RTF_ASSERT(_check(METHOD_POST, true, "[::1]:8443", "https://[::1]:8443") == verdict::allow);
     RTF_ASSERT(_check(METHOD_POST, false, "LocalHost:8088", "http://localhost:8088") == verdict::allow);
     // The same host on another port or scheme: a development server, or a proxy in front.
+    // A development server's pass-through proxy keeps its own Host, so the two match.
     RTF_ASSERT(_check(METHOD_POST, false, "localhost:5173", "http://localhost:5173") == verdict::allow);
-    RTF_ASSERT(_check(METHOD_POST, false, "localhost:8088", "http://localhost:5173") == verdict::allow);
-    RTF_ASSERT(_check(METHOD_POST, false, "nvr.example.com", "https://nvr.example.com", {"nvr.example.com"}) == verdict::allow);
+    // Default ports either way round.
+    RTF_ASSERT(_check(METHOD_POST, false, "localhost", "http://localhost:80") == verdict::allow);
+    RTF_ASSERT(_check(METHOD_POST, true, "nvr.lan:443", "https://nvr.lan") == verdict::allow);
+    RTF_ASSERT(_check(METHOD_POST, true, "nvr.lan", "https://nvr.lan") == verdict::allow);
+    RTF_ASSERT(_check(METHOD_POST, true, "nvr.lan", "http://nvr.lan") == verdict::other_origin);
+    // The same host on another port: another web server on this machine, another site's page.
+    RTF_ASSERT(_check(METHOD_POST, false, "localhost:8088", "http://localhost:5173") == verdict::other_origin);
+    RTF_ASSERT(_check(METHOD_POST, false, "localhost:8088", "http://localhost:3000") == verdict::other_origin);
+    RTF_ASSERT(_check(METHOD_POST, false, "localhost:8088", "http://localhost") == verdict::other_origin);
+    RTF_ASSERT(_check(METHOD_POST, true, "192.168.1.5:8443", "https://192.168.1.5") == verdict::other_origin);
+    RTF_ASSERT(_check(METHOD_POST, false, "localhost", "https://localhost") == verdict::other_origin);
+    // Unless the setting names that origin: a proxy that rewrites Host.
+    const vector<string> proxy = r_request_origin::allowed_origins("https://nvr.example.com");
+    RTF_ASSERT(r_request_origin::check(METHOD_POST, false, _h("127.0.0.1:8088"), _h("https://nvr.example.com"), {}, proxy) == verdict::allow);
+    RTF_ASSERT(r_request_origin::check(METHOD_POST, false, _h("127.0.0.1:8088"), _h("https://nvr.example.com:8443"), {}, proxy) == verdict::other_origin);
+    RTF_ASSERT(r_request_origin::check(METHOD_POST, false, _h("127.0.0.1:8088"), _h("https://other.example"), {}, proxy) == verdict::other_origin);
+    // It doesn't open the Host rule.
+    RTF_ASSERT(r_request_origin::check(METHOD_POST, false, _h("nvr.example.com"), _h("https://nvr.example.com"), {}, proxy) == verdict::unknown_host);
+    // A proxy that ends HTTPS and passes its Host on: port 443 against this listener's 80, so it lists its origin.
+    RTF_ASSERT(_check(METHOD_POST, false, "nvr.example.com", "https://nvr.example.com", {"nvr.example.com"}) == verdict::other_origin);
+    RTF_ASSERT(r_request_origin::check(METHOD_POST, false, _h("nvr.example.com"), _h("https://nvr.example.com"), {"nvr.example.com"},
+                                       r_request_origin::allowed_origins("https://nvr.example.com")) == verdict::allow);
 
     // Another site's page.
     RTF_ASSERT(_check(METHOD_POST, false, "localhost:8088", "https://other.example") == verdict::other_origin);
