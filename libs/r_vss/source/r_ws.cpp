@@ -9,6 +9,7 @@
 #include "r_vss/r_storage_summary.h"
 #include "r_vss/r_ws_client_errors.h"
 #include "r_vss/r_fmp4_window.h"
+#include "r_vss/r_fmp4_reply.h"
 #include "r_vss/r_export_output.h"
 #include "r_vss/r_export_audio.h"
 #include "r_vss/r_recap.h"
@@ -2783,14 +2784,17 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         // on how the muxer writes baseMediaDecodeTime for an independent fragment.
         r_fmp4_window window;
         r_fmp4_budget::lease memory(_fmp4_budget);
-        auto qr_buffer = read_fmp4_window(conn, [this](){ return _stopping(); }, start_ms,
+        vector<uint8_t> qr_buffer;
+        r_server_response refusal;
+        if(!read_fmp4_or_refuse(conn, [this](){ return _stopping(); }, start_ms,
             chrono::duration_cast<chrono::milliseconds>(end_tp.time_since_epoch()).count(),
             chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(),
-            false, window, [&](const r_fmp4_read& r) {
+            false, window, qr_buffer, refusal, [&](const r_fmp4_read& r) {
                 return query_get_video(_top_dir, _devices, camera_id, chrono::system_clock::time_point(chrono::milliseconds(r.start_ms)),
                                        chrono::system_clock::time_point(chrono::milliseconds(r.end_ms)), false, false, r.max_gop_bytes, r.extend_to_ms,
                                        [&](int64_t bytes) { return memory.take(bytes); });
-            });
+            }))
+            return refusal;
         start_ms = window.start_ms;
         end_tp = chrono::system_clock::time_point(chrono::milliseconds(window.end_ms));
 
@@ -2936,17 +2940,6 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         response.set_body(muxer.buffer_size(), muxer.buffer());
         return response;
     }
-    catch(const r_storage::r_storage_busy_exception& ex)
-    {
-        r_server_response busy(r_http::response_service_unavailable, "text/plain");
-        busy.add_additional_header("Retry-After", "1");
-        busy.set_body(string(ex.what()));
-        return busy;
-    }
-    catch(const r_storage::r_storage_too_large_exception& ex)
-    {
-        R_STHROW(r_http_400_exception, ("%s", ex.what()));
-    }
     R_WS_PASS_CLIENT_ERRORS
     catch(const std::exception& ex)
     {
@@ -3045,13 +3038,16 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
 
         r_fmp4_window window;
         r_fmp4_budget::lease memory(_fmp4_budget);
-        auto qr_buffer = read_fmp4_window(conn, [this](){ return _stopping(); }, start_ms, r_time_utils::tp_to_epoch_millis(end_tp),
+        vector<uint8_t> qr_buffer;
+        r_server_response refusal;
+        if(!read_fmp4_or_refuse(conn, [this](){ return _stopping(); }, start_ms, r_time_utils::tp_to_epoch_millis(end_tp),
             chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(),
-            true, window, [&](const r_fmp4_read& r) {
+            true, window, qr_buffer, refusal, [&](const r_fmp4_read& r) {
                 return query_get_video(_top_dir, _devices, camera_id, chrono::system_clock::time_point(chrono::milliseconds(r.start_ms)),
                                        chrono::system_clock::time_point(chrono::milliseconds(r.end_ms)), false, false, r.max_gop_bytes, r.extend_to_ms,
                                        [&](int64_t bytes) { return memory.take(bytes); });
-            });
+            }))
+            return refusal;
         start_ms = window.start_ms;
 
         uint32_t version = 0;
@@ -3299,17 +3295,6 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
         response.add_additional_header("X-Revere-Frame-Duration-Ms", r_string_utils::format("%.3f", frame_ms));
         response.set_body(muxer.buffer_size(), muxer.buffer());
         return response;
-    }
-    catch(const r_storage::r_storage_busy_exception& ex)
-    {
-        r_server_response busy(r_http::response_service_unavailable, "text/plain");
-        busy.add_additional_header("Retry-After", "1");
-        busy.set_body(string(ex.what()));
-        return busy;
-    }
-    catch(const r_storage::r_storage_too_large_exception& ex)
-    {
-        R_STHROW(r_http_400_exception, ("%s", ex.what()));
     }
     R_WS_PASS_CLIENT_ERRORS
     catch(const std::exception& ex)

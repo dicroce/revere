@@ -16,6 +16,8 @@ public:
       TEST(test_r_fmp4_window::test_nothing_is_read_or_built_for_a_gone_client);
       TEST(test_r_fmp4_window::test_through_end_after_clamping);
       TEST(test_r_fmp4_window::test_requests_share_one_memory_budget);
+      TEST(test_r_fmp4_window::test_a_request_over_the_shared_budget_gets_503_until_it_frees);
+      TEST(test_r_fmp4_window::test_too_far_back_is_a_wait_live_and_an_error_in_the_past);
     RTF_FIXTURE_END();
 
     virtual ~test_r_fmp4_window() throw() {}
@@ -35,4 +37,6 @@ public:
     void test_nothing_is_read_or_built_for_a_gone_client();
     void test_through_end_after_clamping();
     void test_requests_share_one_memory_budget();
+    void test_a_request_over_the_shared_budget_gets_503_until_it_frees();
+    void test_too_far_back_is_a_wait_live_and_an_error_in_the_past();
 };

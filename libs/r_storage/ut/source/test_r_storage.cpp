@@ -2493,4 +2493,26 @@ void test_r_storage::test_r_storage_file_query_key_backup_limit()
     try { sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 100000, base + 110000, false, 0, 0, [](int64_t) { return false; }); }
     catch(const r_storage_busy_exception&) { busy = true; }
     RTF_ASSERT(busy);
+
+    // Audio follows the video past the end it was asked for.
+    r_storage_file::allocate("key_audio_test.nts", 65536, 20);
+    r_storage_file af("key_audio_test.nts");
+    auto avc = af.create_write_context("h264", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
+    auto aac = af.create_write_context("pcma", vp, R_STORAGE_MEDIA_TYPE_AUDIO);
+    for(int i = 0; i < 180; ++i)
+    {
+        vector<uint8_t> frame(64, (uint8_t)i);
+        af.write_frame(avc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % 60 == 0, base + i * 1000, i * 1000);
+        af.write_frame(aac, R_STORAGE_MEDIA_TYPE_AUDIO, frame.data(), frame.size(), true, base + i * 1000 + 1, i * 1000 + 1);
+    }
+    r_storage_file_reader afr("key_audio_test.nts");
+    auto buf = afr.query(R_STORAGE_MEDIA_TYPE_ALL, base + 61000, base + 91000, false, 64 * 100, base + 121000);
+    uint32_t version = 0;
+    auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+    int64_t last_video = 0, last_audio = 0;
+    for(size_t i = 0; i < bt["frames"].size(); ++i)
+        (bt["frames"][i]["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO ? last_video : last_audio) =
+            bt["frames"][i]["ts"].get_value<int64_t>();
+    RTF_ASSERT(last_video == base + 120000);
+    RTF_ASSERT(last_audio == base + 119001);   // everything before the key frame the video read on to
 }

@@ -298,6 +298,7 @@ let waitingForData = false      // live: caught up to the head, polling for more
 const status = ref(null)
 let session        = 0          // startPlayback generation; stale awaits bail out
 let lastAppendMs   = 0          // wall-clock of the last window queued for append
+let keyWaitMs      = 0          // wall-clock of the last 'waiting for a key frame' reply (X-Revere-Wait)
 let liveRestarts   = 0          // consecutive live restarts without fresh data
 let liveRestartAt  = 0          // wall-clock of the last live restart
 let liveRestartTimer = null
@@ -346,6 +347,8 @@ let stallChecking = false
 async function checkLiveStall(minIdleMs) {
   if (!liveMode || !mediaSource || stallChecking) return
   if (Date.now() - lastAppendMs < minIdleMs) return
+  // The server said to wait for the next key frame: not a stall, however long the camera's GOP is.
+  if (Date.now() - keyWaitMs < minIdleMs) return
   stallChecking = true
   const mySession = session
   try { await loadSegments(windowStartMs) } finally { stallChecking = false }
@@ -744,6 +747,7 @@ async function fetchNextWindow() {
     const frameDur = Number(res.headers.get('X-Revere-Frame-Duration-Ms'))
     if (frameDur > 0) ptFrameMs = frameDur
     const buf = await res.arrayBuffer()
+    if (res.headers.get('X-Revere-Wait')) { keyWaitMs = Date.now(); if (status.value === 'reconnecting') status.value = null }
 
     if (buf && buf.byteLength) {
       if (!ensureSourceBuffer()) return                // codec rejected: fallback / 'codec'

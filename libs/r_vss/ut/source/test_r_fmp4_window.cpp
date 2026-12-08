@@ -1,5 +1,8 @@
 #include "test_r_fmp4_window.h"
 #include "r_vss/r_fmp4_window.h"
+#include "r_vss/r_fmp4_reply.h"
+#include "r_storage/r_storage_file.h"
+#include <chrono>
 
 using namespace r_vss;
 using namespace std;
@@ -165,4 +168,78 @@ void test_r_fmp4_window::test_requests_share_one_memory_budget()
     }
     RTF_ASSERT_EQUAL(budget.used(), (int64_t)60);   // given back when its request is done
     RTF_ASSERT(first.take(40));
+}
+
+namespace
+{
+// 100 frames of 1000 bytes, one a second, a key frame every 60, ending now.
+int64_t write_recording(const string& name)
+{
+    r_storage::r_storage_file::allocate(name, 262144, 10);
+    r_storage::r_storage_file sf(name);
+    r_utils::r_nullable<string> params;
+    params.set_value(string("params"));
+    auto wc = sf.create_write_context("h264", params, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO);
+    int64_t base = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count() - 100000;
+    for(int i = 0; i < 100; ++i)
+    {
+        vector<uint8_t> frame(1000, (uint8_t)i);
+        sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % 60 == 0, base + i * 1000, i * 1000);
+    }
+    return base;
+}
+}
+
+void test_r_fmp4_window::test_a_request_over_the_shared_budget_gets_503_until_it_frees()
+{
+    const int64_t base = write_recording("fmp4_budget_test.nts");
+    r_storage::r_storage_file_reader reader("fmp4_budget_test.nts");
+    fake_conn conn;
+    auto running = [](){ return false; };
+    r_fmp4_budget budget(25000);     // one 20 s window (20 frames) fits, two do not
+
+    auto request = [&](r_fmp4_budget::lease& memory, vector<uint8_t>& buffer, r_http::r_server_response& refusal) {
+        r_fmp4_window w;
+        return read_fmp4_or_refuse(conn, running, base, base + 20000, base + 100000, true, w, buffer, refusal, [&](const r_fmp4_read& r) {
+            return reader.query(r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, r.start_ms, r.end_ms, false, r.max_gop_bytes, r.extend_to_ms,
+                                [&](int64_t n) { return memory.take(n); });
+        });
+    };
+
+    vector<uint8_t> buffer;
+    r_http::r_server_response refusal;
+    {
+        r_fmp4_budget::lease first(budget);
+        RTF_ASSERT(request(first, buffer, refusal));
+        {
+            r_fmp4_budget::lease second(budget);
+            RTF_ASSERT(!request(second, buffer, refusal));
+            RTF_ASSERT(refusal.get_status_code() == r_http::response_service_unavailable);
+            RTF_ASSERT_EQUAL(refusal.get_additional_header("Retry-After"), string("1"));
+        }
+        RTF_ASSERT_EQUAL(budget.used(), (int64_t)20000);   // the refused request kept nothing
+    }
+    RTF_ASSERT_EQUAL(budget.used(), (int64_t)0);
+    r_fmp4_budget::lease again(budget);
+    RTF_ASSERT(request(again, buffer, refusal));
+}
+
+void test_r_fmp4_window::test_too_far_back_is_a_wait_live_and_an_error_in_the_past()
+{
+    fake_conn conn;
+    auto running = [](){ return false; };
+    auto too_large = [](const r_fmp4_read&) -> vector<uint8_t> { throw r_storage::r_storage_too_large_exception("too far back"); };
+    r_fmp4_window w;
+    vector<uint8_t> buffer;
+    r_http::r_server_response refusal;
+
+    // Live, ending a little short of now as the player's windows do: wait, not an error.
+    RTF_ASSERT(!read_fmp4_or_refuse(conn, running, NOW - 20000, NOW - 12000, NOW, true, w, buffer, refusal, too_large));
+    RTF_ASSERT(refusal.get_status_code() == r_http::response_ok);
+    RTF_ASSERT_EQUAL(refusal.get_body_size(), (size_t)0);
+    RTF_ASSERT_EQUAL(refusal.get_additional_header("X-Revere-Wait"), string("key-frame"));
+    RTF_ASSERT_EQUAL(refusal.get_additional_header("X-Revere-Next-Start"), r_utils::r_string_utils::int64_to_s(NOW - 20000));
+
+    RTF_ASSERT_THROWS(read_fmp4_or_refuse(conn, running, NOW - 600000, NOW - 590000, NOW, true, w, buffer, refusal, too_large),
+                      r_http::r_http_400_exception);
 }
