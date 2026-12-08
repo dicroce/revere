@@ -313,6 +313,9 @@ private:
     bool _system_password_set() const;
     r_utils::r_nullable<std::string> _load_system_password();
     void _store_system_password(const std::string& password);
+    // Before any route (r_request_origin.h): throws 403 for a request addressed to another host name, or a
+    // changing one from another site's page.
+    void _check_request_origin(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     bool _token_valid(const r_http::r_server_request& request);
     void _require_auth(const r_http::r_server_request& request);   // throws 401 if not authorized
 
@@ -413,6 +416,8 @@ private:
     r_ws_auth _auth;
     // The local web password and its routes (/auth_status, /set_password).
     r_web_password _password;
+    // The names this machine answers to, for _check_request_origin. Set once, before the servers start.
+    std::vector<std::string> _own_names;
 };
 
 }
