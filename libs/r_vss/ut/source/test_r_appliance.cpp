@@ -118,16 +118,18 @@ void test_r_appliance::test_set_password_bootstrap()
 {
     // No password yet: from loopback only, appliance or not.
     for(bool appliance : {false, true})
-        for(auto a : {auth::none, auth::current_password, auth::session_token, auth::local_token})
+        for(auto a : {auth::none, auth::current_password, auth::session_token, auth::local_token, auth::setup_code})
             RTF_ASSERT(r_appliance::check_set_password(appliance, false, false, a) == verdict::loopback_only);
 
-    // A normal install needs no credentials on loopback (unchanged).
-    for(auto a : {auth::none, auth::current_password, auth::session_token, auth::local_token})
-        RTF_ASSERT(r_appliance::check_set_password(false, false, true, a) == verdict::allow);
-
-    // An appliance needs the local token too: only its agent sets the first one.
-    RTF_ASSERT(r_appliance::check_set_password(true, false, true, auth::local_token) == verdict::allow);
+    // A normal install wants the setup code or the local token on loopback: not just any program or page there.
+    RTF_ASSERT(r_appliance::check_set_password(false, false, true, auth::setup_code) == verdict::allow);
+    RTF_ASSERT(r_appliance::check_set_password(false, false, true, auth::local_token) == verdict::allow);
     for(auto a : {auth::none, auth::current_password, auth::session_token})
+        RTF_ASSERT(r_appliance::check_set_password(false, false, true, a) == verdict::setup_code);
+
+    // An appliance needs the local token: only its agent sets the first one. A setup code is no use there.
+    RTF_ASSERT(r_appliance::check_set_password(true, false, true, auth::local_token) == verdict::allow);
+    for(auto a : {auth::none, auth::current_password, auth::session_token, auth::setup_code})
         RTF_ASSERT(r_appliance::check_set_password(true, false, true, a) == verdict::cloud_managed);
 }
 
@@ -140,6 +142,8 @@ void test_r_appliance::test_set_password_normal_install()
         RTF_ASSERT(r_appliance::check_set_password(false, true, loopback, auth::current_password) == verdict::allow);
         RTF_ASSERT(r_appliance::check_set_password(false, true, loopback, auth::session_token) == verdict::allow);
         RTF_ASSERT(r_appliance::check_set_password(false, true, loopback, auth::local_token) == verdict::allow);
+        // The setup code is for the first password only.
+        RTF_ASSERT(r_appliance::check_set_password(false, true, loopback, auth::setup_code) == verdict::unauthorized);
     }
 }
 
@@ -152,6 +156,7 @@ void test_r_appliance::test_set_password_appliance()
         RTF_ASSERT(r_appliance::check_set_password(true, true, loopback, auth::current_password) == verdict::cloud_managed);
         RTF_ASSERT(r_appliance::check_set_password(true, true, loopback, auth::session_token) == verdict::cloud_managed);
         RTF_ASSERT(r_appliance::check_set_password(true, true, loopback, auth::none) == verdict::cloud_managed);
+        RTF_ASSERT(r_appliance::check_set_password(true, true, loopback, auth::setup_code) == verdict::cloud_managed);
     }
 }
 

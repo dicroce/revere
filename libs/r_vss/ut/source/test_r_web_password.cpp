@@ -6,6 +6,7 @@
 #include "r_utils/r_file.h"
 #include "r_utils/3rdparty/json/json.h"
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -98,12 +99,15 @@ json _auth_status(box& b, const string& peer)
 }
 
 // The HTTP status /set_password answers: 200, or the status of what it throws.
-int _set_password(box& b, const string& peer, const string& new_password, const string& token = string(), const string& current = string())
+int _set_password(box& b, const string& peer, const string& new_password, const string& token = string(), const string& current = string(),
+                  const string& setup_code = string())
 {
     json body;
     body["new_password"] = new_password;
     if(!current.empty())
         body["current_password"] = current;
+    if(!setup_code.empty())
+        body["setup_code"] = setup_code;
     auto text = body.dump();
 
     string raw = "POST /set_password HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n";
@@ -123,6 +127,15 @@ int _set_password(box& b, const string& peer, const string& new_password, const 
     {
         return ex.get_status();
     }
+}
+
+string _code_on_disk(box& b)
+{
+    auto bytes = r_fs::read_file(b.password->setup_code_path());
+    auto s = string(bytes.begin(), bytes.end());
+    while(!s.empty() && (s.back() == '\n' || s.back() == '\r'))
+        s.pop_back();
+    return s;
 }
 
 bool _is(box& b, const string& password)
@@ -154,14 +167,21 @@ void test_r_web_password::test_auth_status_normal_install()
     RTF_ASSERT(j["password_set"] == false);
     RTF_ASSERT(j["appliance"] == false);
     RTF_ASSERT(j["local"] == true);
+    // The first-run screen asks for the setup code, and a caller on this machine is told where it is.
+    RTF_ASSERT(j["setup_code"] == true);
+    RTF_ASSERT(j["setup_code_file"] == b.password->setup_code_path());
 
     j = _auth_status(b, LAN);
     RTF_ASSERT(j["local"] == false);
+    RTF_ASSERT(j["setup_code"] == true);
+    RTF_ASSERT(!j.contains("setup_code_file"));
     j = _auth_status(b, "::1");
     RTF_ASSERT(j["local"] == true);
 
     b.password->store("pw");
     RTF_ASSERT(_auth_status(b, LAN)["password_set"] == true);
+    RTF_ASSERT(!_auth_status(b, LOOPBACK).contains("setup_code"));
+    RTF_ASSERT(!_auth_status(b, LOOPBACK).contains("setup_code_file"));
 }
 
 void test_r_web_password::test_auth_status_appliance()
@@ -177,17 +197,131 @@ void test_r_web_password::test_auth_status_appliance()
     RTF_ASSERT(_auth_status(b, LOOPBACK)["local"] == true);
     // The claim secret stays out of it.
     RTF_ASSERT(j.dump().find("ABCDEFGHIJ") == string::npos);
+    // An appliance is set up from the app: no setup code.
+    RTF_ASSERT(!_auth_status(b, LOOPBACK).contains("setup_code"));
+    RTF_ASSERT(!b.password->prepare_setup_code());
+    RTF_ASSERT(!r_fs::file_exists(b.password->setup_code_path()));
 }
 
 void test_r_web_password::test_normal_bootstrap_from_loopback_only()
 {
     box b;
+    RTF_ASSERT(b.password->prepare_setup_code());
+    auto code = _code_on_disk(b);
+    RTF_ASSERT(r_appliance::normalize_password(code).size() == 12);
+
+    // Not from another machine, even with the code.
     RTF_ASSERT(_set_password(b, LAN, "first") == 403);
+    RTF_ASSERT(_set_password(b, LAN, "first", string(), string(), code) == 403);
     RTF_ASSERT(!b.password->password_set());
 
-    // From this machine, no credentials needed (unchanged).
-    RTF_ASSERT(_set_password(b, LOOPBACK, "first") == 200);
+    // From this machine, not without the code: a program or a web page there can't read it.
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first") == 403);
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", b.auth.issue_session()) == 403);
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), "anything") == 403);
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), string(), "WRON-GCOD-E000") == 401);
+    RTF_ASSERT(!b.password->password_set());
+    // The code stays the same across failures.
+    RTF_ASSERT(_code_on_disk(b) == code);
+
+    // With it, typed any way: lower case, no hyphens.
+    string typed;
+    for(char c : code)
+        if(c != '-')
+            typed.push_back((char)tolower((unsigned char)c));
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), string(), typed) == 200);
     RTF_ASSERT(_is(b, "first"));
+    // Its job done, it's gone, and it is no use for a change.
+    RTF_ASSERT(!r_fs::file_exists(b.password->setup_code_path()));
+    RTF_ASSERT(_set_password(b, LOOPBACK, "second", string(), string(), code) == 401);
+    RTF_ASSERT(_is(b, "first"));
+    // A stale code sent along with the current password changes nothing about a change.
+    RTF_ASSERT(_set_password(b, LOOPBACK, "second", string(), "first", code) == 200);
+    RTF_ASSERT(_is(b, "second"));
+}
+
+void test_r_web_password::test_first_password_with_the_local_token()
+{
+    box b;
+    b.password->prepare_setup_code();
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", LOCAL_TOKEN) == 200);
+    RTF_ASSERT(_is(b, "first"));
+    RTF_ASSERT(!r_fs::file_exists(b.password->setup_code_path()));
+}
+
+void test_r_web_password::test_setup_code_guesses_lock_out()
+{
+    box b;
+    b.password->prepare_setup_code();
+    auto code = _code_on_disk(b);
+    for(int i = 0; i < r_ws_auth::MAX_FAILED_LOGINS; ++i)
+        RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), string(), "AAAA-AAAA-AAAA") == 401);
+    // Locked out: even the right code waits.
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), string(), code) == 401);
+    RTF_ASSERT(!b.password->password_set());
+}
+
+void test_r_web_password::test_setup_code_file()
+{
+    box b;
+    RTF_ASSERT(b.password->prepare_setup_code());
+    auto path = b.password->setup_code_path();
+    auto code = _code_on_disk(b);
+    // Kept across restarts.
+    RTF_ASSERT(b.password->prepare_setup_code());
+    RTF_ASSERT(_code_on_disk(b) == code);
+#ifndef IS_WINDOWS
+    // The owner's only.
+    auto perms = fs::status(path).permissions();
+    RTF_ASSERT((perms & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none);
+#endif
+    // A damaged file is replaced.
+    string junk = "short\n";
+    r_fs::write_file((const uint8_t*)junk.data(), junk.size(), path);
+    RTF_ASSERT(b.password->prepare_setup_code());
+    RTF_ASSERT(_code_on_disk(b) != "short");
+    RTF_ASSERT(r_appliance::normalize_password(_code_on_disk(b)).size() == 12);
+
+    // A stored password removes it; clearing the password writes a new one.
+    auto before = _code_on_disk(b);
+    b.password->store("pw");
+    RTF_ASSERT(!r_fs::file_exists(path));
+    RTF_ASSERT(!b.password->prepare_setup_code());
+    b.password->clear();
+    RTF_ASSERT(r_fs::file_exists(path));
+    RTF_ASSERT(_code_on_disk(b) != before);
+}
+
+void test_r_web_password::test_setup_code_shape()
+{
+    for(int i = 0; i < 200; ++i)
+    {
+        auto code = r_web_password::generate_setup_code();
+        RTF_ASSERT(code.size() == 14);
+        RTF_ASSERT(code[4] == '-' && code[9] == '-');
+        for(size_t j = 0; j < code.size(); ++j)
+        {
+            if(j == 4 || j == 9)
+                continue;
+            char c = code[j];
+            RTF_ASSERT((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '9'));
+            RTF_ASSERT(c != 'O' && c != 'I');
+        }
+    }
+    RTF_ASSERT(r_web_password::generate_setup_code() != r_web_password::generate_setup_code());
+    // All 32 symbols turn up: the letters to Z and the digits.
+    string seen;
+    for(int i = 0; i < 400; ++i)
+        seen += r_web_password::generate_setup_code();
+    for(char c : string("ABCDEFGHJKLMNPQRSTUVWXYZ23456789"))
+        RTF_ASSERT(seen.find(c) != string::npos);
+
+    RTF_ASSERT(r_web_password::setup_code_matches("k7qm x2pr 9dtf", "K7QM-X2PR-9DTF"));
+    RTF_ASSERT(r_web_password::setup_code_matches("K7QMX2PR9DTF", "K7QM-X2PR-9DTF\n"));
+    RTF_ASSERT(!r_web_password::setup_code_matches("K7QM-X2PR-9DTE", "K7QM-X2PR-9DTF"));
+    RTF_ASSERT(!r_web_password::setup_code_matches("", "K7QM-X2PR-9DTF"));
+    RTF_ASSERT(!r_web_password::setup_code_matches("", ""));
+    RTF_ASSERT(!r_web_password::setup_code_matches("--", " - "));
 }
 
 void test_r_web_password::test_normal_change()
@@ -222,6 +356,8 @@ void test_r_web_password::test_appliance_bootstrap_needs_local_token()
     RTF_ASSERT(_set_password(b, LOOPBACK, "first") == 403);
     RTF_ASSERT(_set_password(b, LOOPBACK, "first", b.auth.issue_session()) == 403);
     RTF_ASSERT(_set_password(b, LOOPBACK, "first", "not-a-token") == 403);
+    // Nor a setup code: an appliance has none.
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), string(), "AAAA-AAAA-AAAA") == 403);
     // Nor is the local token from another machine.
     RTF_ASSERT(_set_password(b, LAN, "first", LOCAL_TOKEN) == 403);
     RTF_ASSERT(!b.password->password_set());

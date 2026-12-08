@@ -37,11 +37,28 @@ public:
     R_API bool password_set() const;
     // Null if none is set or it can't be decrypted with the master key.
     R_API r_utils::r_nullable<std::string> load();
-    // Throws if there's no master key.
+    // Throws if there's no master key. Removes the setup code.
     R_API void store(const std::string& password);
+    // And writes a new setup code.
     R_API void clear();
 
-    // GET /auth_status: {password_set, appliance, local}.
+    // The first-run setup code: on a normal install with no password yet, the
+    // first one is set with this code (r_appliance::check_set_password), which
+    // is kept in <top_dir>/setup_code, readable by the owner only. A program or
+    // a web page on the same machine can't read it; the person installing can.
+    // prepare_setup_code writes one when it's needed and there's none (and
+    // removes it when it isn't), and returns whether one is there. Never throws.
+    R_API bool prepare_setup_code();
+    R_API std::string setup_code_path() const;
+    // A new code: 12 letters and digits in groups of four ("K7QM-X2PR-9DTF"),
+    // with none of 0, O, 1 or I. About 60 bits.
+    R_API static std::string generate_setup_code();
+    // Whether a typed code is the stored one, ignoring case, hyphens and spaces.
+    R_API static bool setup_code_matches(const std::string& typed, const std::string& stored);
+
+    // GET /auth_status: {password_set, appliance, local}, and on a normal
+    // install with no password, setup_code: true (the first-run screen asks for
+    // it) and, to a caller on this machine, setup_code_file.
     R_API r_http::r_server_response get_auth_status(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     // POST /set_password {new_password, current_password?}: the rule is
     // r_appliance::check_set_password. On success every session is revoked.
@@ -56,6 +73,8 @@ public:
 
 private:
     std::string _path() const;
+    void _remove_setup_code();
+    r_utils::r_nullable<std::string> _read_setup_code() const;
 
     std::string _top_dir;
     r_ws_auth& _auth;

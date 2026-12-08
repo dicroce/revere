@@ -13,6 +13,23 @@
       <!-- first run: no local web password yet (stored as the system password) -->
       <template v-else-if="mode === 'create'">
         <p class="sub">Welcome. Create a local web password. Anyone opening Revere's web interface on this computer will need it.</p>
+        <template v-if="setup.ask">
+          <input
+            type="text"
+            v-model="setupCode"
+            placeholder="Setup code"
+            autocomplete="off"
+            autocapitalize="characters"
+            spellcheck="false"
+            :disabled="busy"
+          />
+          <p class="hint-plain">
+            The setup code is in
+            <code v-if="setup.file">{{ setup.file }}</code>
+            <template v-else>the file <code>setup_code</code> in Revere's data folder</template>
+            on this computer.
+          </p>
+        </template>
         <input
           type="password"
           v-model="password"
@@ -31,7 +48,7 @@
         <button class="primary" :disabled="busy || !canCreate" @click="doCreate">
           {{ busy ? 'Creating…' : 'Create & sign in' }}
         </button>
-        <p v-if="!canCreate && confirm" class="hint">Passwords don’t match.</p>
+        <p v-if="confirm && password !== confirm" class="hint">Passwords don’t match.</p>
       </template>
 
       <!-- normal: sign in -->
@@ -60,13 +77,16 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { login, setSystemPassword } from '../api.js'
-import { authMode, CLAIM_URL } from '../utils/authMode.js'
+import { authMode, setupCodeAsk, CLAIM_URL } from '../utils/authMode.js'
 
 const props = defineProps({
   // null = unknown/checking, true = password exists, false = first run
   passwordSet: { type: Boolean, default: true },
   // An appliance (GET /auth_status): its password is managed in the Revere app.
   appliance: { type: Boolean, default: false },
+  // First run (GET /auth_status): whether Revere asks for its setup code, and the file it is in.
+  setupCodeAsked: { type: Boolean, default: false },
+  setupCodeFile: { type: String, default: '' },
 })
 
 const mode = computed(() => authMode({ password_set: props.passwordSet, appliance: props.appliance }))
@@ -77,7 +97,16 @@ const confirm = ref('')
 const busy = ref(false)
 const error = ref('')
 
-const canCreate = computed(() => password.value.length > 0 && password.value === confirm.value)
+const setupCode = ref('')
+const setup = computed(() => setupCodeAsk({
+  password_set: props.passwordSet,
+  appliance: props.appliance,
+  setup_code: props.setupCodeAsked,
+  setup_code_file: props.setupCodeFile,
+}))
+
+const canCreate = computed(() =>
+  password.value.length > 0 && password.value === confirm.value && (!setup.value.ask || setupCode.value.trim().length > 0))
 
 async function doLogin() {
   if (!password.value || busy.value) return
@@ -99,7 +128,7 @@ async function doCreate() {
   busy.value = true
   error.value = ''
   try {
-    await setSystemPassword(password.value)
+    await setSystemPassword(password.value, undefined, setup.value.ask ? setupCode.value.trim() : undefined)
     // First-run convenience: sign straight in with the password just set.
     await login(password.value)
     emit('authenticated')
@@ -161,5 +190,7 @@ async function doCreate() {
 }
 .primary:disabled { background: #333; color: #777; cursor: default; }
 .hint { color: #c8a13a; font-size: 0.8rem; }
+.hint-plain { color: #999; font-size: 0.8rem; margin: -0.25rem 0 0; overflow-wrap: anywhere; }
+.hint-plain code { color: #ccc; }
 .err { color: #e05555; font-size: 0.85rem; }
 </style>
