@@ -12,6 +12,8 @@ public:
       TEST(test_r_system_plugin_frames::test_an_action_through_plugin_action_says_it_came_from_remote);
       TEST(test_r_system_plugin_frames::test_set_plugin_state_does_not_ask_the_plugin_whether_it_is_enabled);
       TEST(test_r_system_plugin_frames::test_a_disabled_or_stopped_plugin_has_no_state);
+      TEST(test_r_system_plugin_frames::test_a_plugin_reads_revere_pressure);
+      TEST(test_r_system_plugin_frames::test_pressure_without_a_frame_source);
       TEST(test_r_system_plugin_frames::test_a_plugin_reads_a_cameras_frames);
       TEST(test_r_system_plugin_frames::test_an_older_r_frame_is_not_overrun);
       TEST(test_r_system_plugin_frames::test_unknown_cameras_streams_and_media);
@@ -40,6 +42,8 @@ public:
     void test_an_action_through_plugin_action_says_it_came_from_remote();
     void test_set_plugin_state_does_not_ask_the_plugin_whether_it_is_enabled();
     void test_a_disabled_or_stopped_plugin_has_no_state();
+    void test_a_plugin_reads_revere_pressure();
+    void test_pressure_without_a_frame_source();
     void test_a_plugin_reads_a_cameras_frames();
     void test_an_older_r_frame_is_not_overrun();
     void test_unknown_cameras_streams_and_media();

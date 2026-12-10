@@ -27,7 +27,7 @@ namespace r_vss
 //
 // Results are logged and kept in memory (newest MAX_RESULTS); the caller
 // decides what reaches storage and the detection bus (by the camera's tier):
-// on_found as soon as a session first finds something new (alerts stay
+// on_found as soon as a look finds something new in a class group the session hasn't sent yet (alerts stay
 // quick), on_session when a session finishes.
 class r_detection_pass
 {

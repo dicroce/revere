@@ -211,6 +211,35 @@ uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAM
     return h;
 }
 
+// "Measure Revere's load" (Settings): revere's own pressure (r_vss/r_pressure.h), which plugins that can wait read so
+// they give way to recording and detection. Off by default; while off nothing samples the CPU. Appended to the
+// Settings menu main_menu() draws: ImGui adds to a menu submitted again in the same frame.
+namespace pressure_text
+{
+inline constexpr const char* menu_item = "Measure Revere's load";
+inline constexpr const char* menu_tooltip = "Revere checks how busy this computer is every few seconds, so plugins that can wait hold off while recording and detection need the room.";
+}
+
+template<typename GET_CB, typename SET_CB>
+inline void settings_pressure_menu(GET_CB get_cb, SET_CB set_cb)
+{
+    push_menu_bar_style();
+    if (ImGui::BeginMainMenuBar())
+    {
+        if (ImGui::BeginMenu("Settings"))
+        {
+            bool on = get_cb();
+            if (ImGui::MenuItem(pressure_text::menu_item, nullptr, &on))
+                set_cb(on);
+            if (ImGui::IsItemHovered())
+                keep_awake_text::wrapped_tooltip(pressure_text::menu_tooltip);
+            ImGui::EndMenu();
+        }
+        ImGui::EndMainMenuBar();
+    }
+    pop_menu_bar_style();
+}
+
 template<typename MAIN_CB>
 void main_layout(
     uint16_t client_top,

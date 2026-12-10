@@ -186,7 +186,8 @@ R_API void system_plugin_action(r_system_plugin_handle plugin, const char* actio
 // of the fields: a plugin reads a field only after checking that struct_size covers it.
 // 5 adds talking to cameras (talk_capable, talk_open, talk_push, talk_close), at the table's end.
 // 6 adds what plugins say about themselves (set_plugin_state, get_plugin_states, plugin_action), after those.
-#define R_SYSTEM_PLUGIN_HOST_API_VERSION 6
+// 7 adds revere's own pressure (get_pressure), after those.
+#define R_SYSTEM_PLUGIN_HOST_API_VERSION 7
 
 typedef struct r_frame_subscription* r_frame_subscription_handle;
 
@@ -314,6 +315,21 @@ typedef struct r_system_plugin_host_api
     // in its panel sends no "from"): a setting that is only for the recorder's own screen is the plugin's to refuse. Returns the result's full length, or negative when it can't say. Only the cloud plugin
     // (com.revere.cloud) may call it; any other gets {"ok": false, "error": "not allowed"}.
     int (*plugin_action)(void* host, const char* plugin_guid, const char* action_json, char* result, size_t capacity);
+
+    // Version 7. Revere's own pressure: whether its features are slipping, so a plugin that can wait (a conversion, say)
+    // gives way before revere's recording and detection do. Writes JSON, NUL-terminated, into buf (capacity bytes) and
+    // returns its length, as snprintf does: a return of capacity or more means the text was cut, and the plugin calls
+    // again with a bigger buffer. A negative return means revere has no pressure to report, as while its pressure is
+    // turned off, the default (a plugin then carries on as if the level were ok). buf may be null with capacity 0, to ask the length. Cheap to call; the level changes at most
+    // every 2 s, so a plugin reads it about that often.
+    //   {"level": "ok|elevated|high",
+    //    "reasons": [{"signal": "motion_drop", "text": "motion detection is dropping frames"}],
+    //    "signals": [{"id": "motion_drop", "state": "unknown|ok|elevated|high"}, ...],
+    //    "cpu": 0.62, "cpu_p95_24h": 0.71, "cores": 8, "hw_sessions": {"used": 1, "limit": 3}}
+    // cpu and cpu_p95_24h are null until known; hw_sessions is null when revere has no count of them (a signal that is
+    // unknown never raises the level and never has a reason). A plugin checks that api->struct_size covers
+    // this field (offsetof + sizeof) before calling it: a newer host's table only ever grows.
+    int (*get_pressure)(void* host, char* buf, size_t capacity);
 } r_system_plugin_host_api;
 
 // Optional: the host calls this once after load_system_plugin, before start, with the

@@ -1768,3 +1768,208 @@ void test_r_http::test_server_response_empty_body()
     full.set_body(text.size(), text.data());
     RTF_ASSERT(full.get_body_as_string() == "abc");
 }
+
+namespace
+{
+
+// A server that accepts one connection and writes parts to it, waiting pause_ms before each, until they're all out,
+// the client goes away or stop is set. It never reads.
+struct scripted_server
+{
+    r_socket listener;
+    std::thread th;
+    std::atomic<bool> stop{false};
+
+    scripted_server(int port, std::vector<std::string> parts, int pause_ms)
+    {
+        listener.bind(port, "127.0.0.1");
+        listener.listen();
+        th = std::thread([this, parts, pause_ms]() {
+            try
+            {
+                uint64_t wait = 5000;
+                if(!listener.wait_till_recv_wont_block(wait))
+                    return;
+                auto conn = listener.accept();
+                for(auto& part : parts)
+                {
+                    for(int waited = 0; waited < pause_ms && !stop; waited += 10)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    if(stop)
+                        break;
+                    conn.send(part.c_str(), part.size());
+                }
+                // Holds the connection open, as a sender that has more to say would.
+                for(int waited = 0; waited < 3000 && !stop; waited += 10)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                conn.close();
+            }
+            catch(...) {}
+        });
+    }
+    ~scripted_server()
+    {
+        stop = true;
+        th.join();
+        listener.close();
+    }
+};
+
+// Reads the scripted reply with these limits. Says whether read_response threw, and how long it took.
+struct limited_read
+{
+    bool threw {false};
+    int64_t ms {0};
+    std::string body;
+};
+
+limited_read read_limited(int port, size_t max_body, uint64_t total_ms, uint64_t timeout_ms = 2000)
+{
+    limited_read out;
+    r_socket socket;
+    socket.connect("127.0.0.1", port);
+    r_client_response response;
+    response.set_limits(max_body, total_ms);
+    auto started = std::chrono::steady_clock::now();
+    try
+    {
+        response.read_response(socket, timeout_ms);
+        auto b = response.get_body_as_string();
+        if(!b.is_null())
+            out.body = b.value();
+    }
+    catch(const std::exception&)
+    {
+        out.threw = true;
+    }
+    out.ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    socket.close();
+    return out;
+}
+
+std::string chunk_of(const std::string& data)
+{
+    char size[16];
+    snprintf(size, sizeof(size), "%zx", data.size());
+    return std::string(size) + "\r\n" + data + "\r\n";
+}
+
+const std::string CHUNKED_HEADERS = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+}
+
+// A reply that says it is larger than the limit is refused when its headers are read: nothing is allocated for it and
+// nothing is waited for. Chunks are counted together.
+void test_r_http::test_client_response_body_limit()
+{
+    {
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, {"HTTP/1.1 200 OK\r\nContent-Length: 2147483647\r\n\r\nx"}, 0);
+        auto r = read_limited(port, 1000, 0);
+        RTF_ASSERT(r.threw);
+        RTF_ASSERT(r.ms < 1500);
+    }
+    {
+        // 1001 bytes against 1000.
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, {"HTTP/1.1 200 OK\r\nContent-Length: 1001\r\n\r\n" + std::string(1001, 'x')}, 0);
+        RTF_ASSERT(read_limited(port, 1000, 0).threw);
+    }
+    {
+        // Exactly the limit is fine.
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, {"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + std::string(1000, 'x')}, 0);
+        auto r = read_limited(port, 1000, 0);
+        RTF_ASSERT(!r.threw);
+        RTF_ASSERT(r.body.size() == 1000);
+    }
+    {
+        // Three chunks of 400: none is over 1000, together they are.
+        int port = RTF_NEXT_PORT();
+        std::string c = chunk_of(std::string(400, 'x'));
+        scripted_server server(port, {CHUNKED_HEADERS + c + c + c + "0\r\n\r\n"}, 0);
+        RTF_ASSERT(read_limited(port, 1000, 0).threw);
+    }
+    {
+        // Two of them fit.
+        int port = RTF_NEXT_PORT();
+        std::string c = chunk_of(std::string(400, 'x'));
+        scripted_server server(port, {CHUNKED_HEADERS + c + c + "0\r\n\r\n"}, 0);
+        auto r = read_limited(port, 1000, 0);
+        RTF_ASSERT(!r.threw);
+        RTF_ASSERT(r.body.size() == 800);
+    }
+    {
+        // No limit set: as before.
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, {"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n" + std::string(5000, 'x')}, 0);
+        auto r = read_limited(port, 0, 0);
+        RTF_ASSERT(!r.threw);
+        RTF_ASSERT(r.body.size() == 5000);
+    }
+}
+
+// A sender that writes a little every 200 ms never trips the per-read timeout (2 s here). The total does: the read
+// ends about a second in, not when the sender is done three seconds later.
+void test_r_http::test_client_response_total_time_limit()
+{
+    std::vector<std::string> parts{CHUNKED_HEADERS};
+    for(int i = 0; i < 15; ++i)
+        parts.push_back(chunk_of("drip"));
+    parts.push_back("0\r\n\r\n");
+    {
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, parts, 200);
+        auto r = read_limited(port, 0, 1000);
+        RTF_ASSERT(r.threw);
+        RTF_ASSERT(r.ms >= 900 && r.ms < 2000);
+    }
+    {
+        // A sender that goes quiet part way: the wait ends with the total, not with the longer per-read timeout.
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, {CHUNKED_HEADERS + chunk_of("drip")}, 0);
+        auto r = read_limited(port, 0, 500);
+        RTF_ASSERT(r.threw);
+        RTF_ASSERT(r.ms >= 450 && r.ms < 1500);
+    }
+    {
+        // With time enough, the same reply is read whole.
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, parts, 20);
+        auto r = read_limited(port, 0, 5000);
+        RTF_ASSERT(!r.threw);
+        RTF_ASSERT(r.body.size() == 60);
+    }
+}
+
+// "100 Continue" may come before the real reply, but not without end.
+void test_r_http::test_client_response_continue_limit()
+{
+    const std::string cont = "HTTP/1.1 100 Continue\r\n\r\n";
+    const std::string ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    {
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, {cont + cont + cont + ok}, 0);
+        auto r = read_limited(port, 0, 0);
+        RTF_ASSERT(!r.threw);
+        RTF_ASSERT(r.body == "ok");
+    }
+    {
+        int port = RTF_NEXT_PORT();
+        std::string many;
+        for(int i = 0; i < 9; ++i)
+            many += cont;
+        scripted_server server(port, {many + ok}, 0);
+        RTF_ASSERT(read_limited(port, 0, 0).threw);
+    }
+    {
+        int port = RTF_NEXT_PORT();
+        std::string many;
+        for(int i = 0; i < 8; ++i)
+            many += cont;
+        scripted_server server(port, {many + ok}, 0);
+        auto r = read_limited(port, 0, 0);
+        RTF_ASSERT(!r.threw);
+        RTF_ASSERT(r.body == "ok");
+    }
+}

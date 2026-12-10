@@ -100,6 +100,7 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "streams_state.h"
 #include "configure_state.h"
 #include "scope_end.h"
+#include "service_unit.h"
 #include "rtsp_source_camera_config.h"
 
 #include "R_32x32.h"
@@ -2481,17 +2482,41 @@ static void _uninstall_keep_awake_rule()
     }
 }
 
+static std::string _env(const char* name)
+{
+    const char* v = getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
 static int _install_systemd_service(const std::string& data_dir_arg, const std::string& secret_dir_arg)
 {
+    // Before the root check: there's no point in running it again with sudo.
+    auto refusal = revere::service_install_refusal(r_fs::current_exe_path(), _env("APPDIR"), _env("SNAP"));
+    if(!refusal.empty())
+    {
+        fprintf(stderr, "%s\n", refusal.c_str());
+        return 1;
+    }
+
     if(geteuid() != 0)
     {
         fprintf(stderr, "revere --install-service must be run as root (try: sudo revere --install-service)\n");
         return 1;
     }
 
-    std::string data_dir   = data_dir_arg.empty()   ? std::string("/var/lib/revere") : data_dir_arg;
-    std::string secret_dir = secret_dir_arg.empty() ? (data_dir + "/secret")         : secret_dir_arg;
+    // The unit runs from / and not from here, so relative paths are made absolute against where this was run.
+    const auto cwd = r_fs::working_directory();
+    std::string data_dir   = revere::absolute_service_path(data_dir_arg.empty() ? std::string("/var/lib/revere") : data_dir_arg, cwd);
+    std::string secret_dir = secret_dir_arg.empty() ? (data_dir + "/secret") : revere::absolute_service_path(secret_dir_arg, cwd);
     std::string exe_path   = r_fs::current_exe_path();
+
+    std::string unit = revere::service_unit_text(exe_path, data_dir, secret_dir, REVERE_SERVICE_USER);
+    if(unit.empty())
+    {
+        fprintf(stderr, "systemd can't run a path with a line break or another control character in it: %s, %s or %s\n",
+                exe_path.c_str(), data_dir.c_str(), secret_dir.c_str());
+        return 1;
+    }
 
     // 1. Create the dedicated system user if it doesn't exist.
     if(getpwnam(REVERE_SERVICE_USER) == nullptr)
@@ -2529,23 +2554,6 @@ static int _install_systemd_service(const std::string& data_dir_arg, const std::
     chmod(data_dir.c_str(), 0700);
 
     // 3. Write the unit with the running binary's absolute path baked in.
-    std::string unit =
-        "[Unit]\n"
-        "Description=Revere Video Surveillance System\n"
-        "After=network-online.target\n"
-        "Wants=network-online.target\n"
-        "\n"
-        "[Service]\n"
-        "Type=simple\n"
-        "ExecStart=" + exe_path + " --headless --data-dir " + data_dir + " --secret-dir " + secret_dir + "\n"
-        "User=" + REVERE_SERVICE_USER + "\n"
-        "Group=" + REVERE_SERVICE_USER + "\n"
-        "Restart=always\n"
-        "RestartSec=3\n"
-        "\n"
-        "[Install]\n"
-        "WantedBy=multi-user.target\n";
-
     try
     {
         r_fs::write_file(reinterpret_cast<const uint8_t*>(unit.data()), unit.size(), REVERE_SERVICE_UNIT);
@@ -2573,7 +2581,8 @@ static int _install_systemd_service(const std::string& data_dir_arg, const std::
     printf("  Data dir:  %s\n", data_dir.c_str());
     printf("  Status:    systemctl status revere\n");
     printf("  Logs:      journalctl -u revere -f\n");
-    printf("  Web UI:    http://localhost:8088/\n");
+    printf("  Web UI:    http://localhost:8088/ (on this machine only; from another computer, open\n");
+    printf("             a tunnel first: ssh -L 8088:localhost:8088 <this machine>)\n");
     return 0;
 }
 
@@ -2589,8 +2598,22 @@ static int _uninstall_systemd_service()
     // and the 'revere' user intact so recordings/credentials aren't destroyed.
     system("systemctl disable --now revere.service");
 
+    // Where the unit kept its data, to say so once the unit is gone.
+    std::string data_dir, secret_dir;
     if(r_fs::file_exists(REVERE_SERVICE_UNIT))
     {
+        try
+        {
+            auto bytes = r_fs::read_file(REVERE_SERVICE_UNIT);
+            std::string text(bytes.begin(), bytes.end());
+            data_dir = revere::service_unit_option(text, "--data-dir");
+            secret_dir = revere::service_unit_option(text, "--secret-dir");
+        }
+        catch(const std::exception& e)
+        {
+            fprintf(stderr, "Could not read %s: %s\n", REVERE_SERVICE_UNIT, e.what());
+        }
+
         try
         {
             r_fs::remove_file(REVERE_SERVICE_UNIT);
@@ -2606,7 +2629,10 @@ static int _uninstall_systemd_service()
     _uninstall_keep_awake_rule();
 
     printf("\nRevere service removed. The '%s' user and its data dir were left intact.\n", REVERE_SERVICE_USER);
-    printf("  Remove recordings + credentials:  sudo rm -rf /var/lib/revere\n");
+    if(!data_dir.empty())
+        printf("  Remove recordings + credentials:  sudo rm -rf %s\n", revere::shell_quote(data_dir).c_str());
+    if(!secret_dir.empty() && (data_dir.empty() || secret_dir.rfind(data_dir + "/", 0) != 0))
+        printf("  Remove the encryption key:        sudo rm -rf %s\n", revere::shell_quote(secret_dir).c_str());
     printf("  Remove the service user:          sudo userdel %s\n", REVERE_SERVICE_USER);
     return 0;
 }
@@ -2682,6 +2708,20 @@ static void _emit_console_text(const std::string& text)
     fputs(text.c_str(), stdout);
 }
 #endif
+
+// Lines for someone who started Revere from a terminal. On Linux the log goes to the system log, not to the screen,
+// and on Windows to a file; macOS's log is on stdout already. Under a service manager stderr isn't a terminal.
+static void _say_in_terminal(const std::string& text)
+{
+#if defined(IS_WINDOWS)
+    _emit_console_text(text + "\n");
+#elif defined(IS_LINUX)
+    if(isatty(STDERR_FILENO))
+        fprintf(stderr, "%s\n", text.c_str());
+#else
+    (void)text;
+#endif
+}
 
 // The renderer: Metal on macOS (software if it won't start); software first on Windows and Linux, as before (Direct3D
 // and OpenGL have misbehaved on some drivers, and OpenGL is a packaging problem for AppImage and Snap). REVERE_RENDERER=
@@ -2841,6 +2881,24 @@ int main(int argc, char** argv)
         return _install_keep_awake_rule();
 #endif
 
+    // A data directory that can't be made or written to: say which and why, and stop before anything is started in
+    // it. (Revere used to end in an uncaught exception and a core dump here.)
+    {
+        auto problem = revere::data_dir_problem();
+        if(!problem.empty())
+        {
+#ifdef IS_WINDOWS
+            if(r_args::check_argument(args, "--headless"))
+                _emit_console_text(problem + "\n");
+            else
+                MessageBoxW(NULL, r_string_utils::convert_multi_byte_string_to_wide_string(problem).c_str(), L"Revere", MB_OK | MB_ICONERROR);
+#else
+            fprintf(stderr, "%s\n", problem.c_str());
+#endif
+            return 1;
+        }
+    }
+
     // Tray companion for a Revere running elsewhere (usually the headless
     // service). Before the single-instance lock, which that Revere holds.
     if(r_args::check_argument(args, "--tray"))
@@ -2955,6 +3013,24 @@ int main(int argc, char** argv)
 
     r_raw_socket::socket_startup();
 
+    // Headless, the web UI and the local API are how Revere is used: started without them it would record with
+    // nothing able to reach it, and it used to say "Web UI: http://localhost:8088/" all the same. Stop instead, and a
+    // service manager tries again later. Before the stream keeper, whose web server takes the port. (The desktop app
+    // goes on without them.)
+    if(r_args::check_argument(args, "--headless"))
+    {
+        auto problem = revere::web_port_problem(revere::WEB_PORT);
+        if(!problem.empty())
+        {
+            R_LOG_ERROR("%s", problem.c_str());
+            _say_in_terminal(problem);
+            r_raw_socket::socket_cleanup();
+            r_logger::clear_log_callback();
+            r_logger::uninstall_logger();
+            return 1;
+        }
+    }
+
     _set_working_dir();
 
     r_pipeline::gstreamer_init();
@@ -3032,6 +3108,8 @@ int main(int argc, char** argv)
     }
 
     agent.set_stream_change_cb(bind(&r_disco::r_devices::insert_or_update_devices, &devices, placeholders::_1));
+    // A found camera dropped to make room is one discovery must report again if it still answers.
+    devices.set_discovered_dropped_cb(bind(&r_disco::r_agent::discovered_camera_dropped, &agent, placeholders::_1));
     agent.set_credential_cb(bind(&r_disco::r_devices::get_credentials, &devices, placeholders::_1));
     agent.set_is_recording_cb(bind(&r_vss::r_stream_keeper::is_recording, &streamKeeper, placeholders::_1));
     agent.set_receiving_video_cb(bind(&r_vss::r_stream_keeper::receiving_video_now, &streamKeeper, placeholders::_1));
@@ -3098,6 +3176,14 @@ int main(int argc, char** argv)
         agent.start();
 
         R_LOG_INFO("Revere running headless. Web UI: http://localhost:8088/");
+#ifdef IS_LINUX
+        // Run by hand, nothing else would show: the log goes to the system log (to a file in a Snap or a Flatpak).
+        _say_in_terminal(std::string("Revere is running headless. Its web UI is on this machine: http://localhost:8088/\n") +
+                         ((getenv("SNAP") || getenv("FLATPAK_ID"))
+                              ? "Its log is in " + revere::sub_dir("logs") + "\n"
+                              : std::string("Its log goes to the system log (with systemd: journalctl -t revere -f)\n")) +
+                         "Ctrl+C stops it.");
+#endif
 
         // A plugin's action asked for from the web is run by one thread of our own, as the window's loop does
         // with a window: system_plugin_action is never called from the web's threads.
@@ -4479,6 +4565,8 @@ int main(int argc, char** argv)
             streamKeeper.plugin_store().not_running().size()
         );
         revere::main_window_view_menu(main_window_state);
+        revere::settings_pressure_menu([&]() { return streamKeeper.pressure_enabled(); },
+                                       [&](bool on) { streamKeeper.set_pressure_enabled(on); });
 
         r_utils::r_nullable<std::string> main_status;
 

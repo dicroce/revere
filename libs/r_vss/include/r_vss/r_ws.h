@@ -149,8 +149,8 @@ public:
     R_API bool remote_access_active() const;
     R_API void set_remote_access(bool enabled);
 
-    // Appliance mode (r_vss/r_appliance.h): read from <top_dir>/appliance.json
-    // once, at startup.
+    // Appliance mode (r_vss/r_appliance.h: <top_dir>/appliance.json, or the
+    // image's marker): read once, at startup.
     R_API bool appliance() const;
 private:
     // Route table, registered on both the HTTP and HTTPS servers.
@@ -190,6 +190,8 @@ private:
     r_http::r_server_response _get_contents(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_version(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _get_system_load(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_system_load_enabled(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_cameras(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 

@@ -319,38 +319,7 @@ void r_agent::_process_new_or_changed_streams_configs()
     // stop()'s _th.join() can stall for the full multi-interface listen window.
     auto devices = _onvif_provider->poll([this]{ return _running.load(); });
 
-    if(!devices.empty())
-    {
-        // populate new_or_changed with all devices that are new or changed
-        vector<r_stream_config> new_or_changed;
-        copy_if(
-            begin(devices), end(devices),
-            back_inserter(new_or_changed),
-            [this](const r_stream_config& sc){
-                auto new_hash = hash_stream_config(sc);
-                auto found = this->_device_config_hashes.find(sc.id);
-                if(found == this->_device_config_hashes.end() || new_hash != found->second)
-                {
-                    this->_device_config_hashes[sc.id] = new_hash;
-                    return true;
-                }
-                return false;
-            }
-        );
-
-        vector<pair<r_stream_config, string>> output;
-        transform(
-            begin(new_or_changed), end(new_or_changed),
-            back_inserter(output),
-            [](const r_stream_config& sc){
-                return make_pair(sc, hash_stream_config(sc));
-            }
-        );
-
-        // Written, except an assigned camera's address change, which is held
-        // until it can be followed (see apply_discovered_changes).
-        apply_discovered_changes(output);
-    }
+    _process_discovered_locked(devices);
 
     recheck_held_moves();
     // A camera discovery never reports as new or changed (assigned after it was first seen, or added by its RTSP URL)
@@ -362,6 +331,81 @@ void r_agent::_process_new_or_changed_streams_configs()
             seen_at[sc.id] = sc.ipv4.value();
     note_missing_macs(seen_at);
     check_stored_addresses();
+}
+
+void r_agent::process_discovered(const vector<r_stream_config>& devices)
+{
+    lock_guard<mutex> lock(_device_config_hashes_mutex);
+    _process_discovered_locked(devices);
+}
+
+void r_agent::discovered_camera_dropped(const string& id)
+{
+    lock_guard<mutex> g(_dropped_mutex);
+    _dropped.push_back(id);
+}
+
+size_t r_agent::remembered_configs()
+{
+    lock_guard<mutex> lock(_device_config_hashes_mutex);
+    return _device_config_hashes.size();
+}
+
+void r_agent::_process_discovered_locked(const vector<r_stream_config>& devices)
+{
+    // Rows dropped since the last pass: no longer passed on, as far as the list of found cameras goes.
+    {
+        vector<string> dropped;
+        {
+            lock_guard<mutex> g(_dropped_mutex);
+            dropped.swap(_dropped);
+        }
+        for(const auto& id : dropped)
+            _device_config_hashes.erase(id);
+    }
+
+    if(devices.empty())
+        return;
+
+    // populate new_or_changed with all devices that are new or changed
+    vector<r_stream_config> new_or_changed;
+    copy_if(
+        begin(devices), end(devices),
+        back_inserter(new_or_changed),
+        [this](const r_stream_config& sc){
+            auto new_hash = hash_stream_config(sc);
+            auto found = this->_device_config_hashes.find(sc.id);
+            if(found == this->_device_config_hashes.end() || new_hash != found->second)
+            {
+                this->_device_config_hashes[sc.id] = new_hash;
+                return true;
+            }
+            return false;
+        }
+    );
+
+    // See MAX_REMEMBERED_CONFIGS: past it, only what this pass heard stays.
+    if(_device_config_hashes.size() > MAX_REMEMBERED_CONFIGS)
+    {
+        set<string> heard;
+        for(const auto& sc : devices)
+            heard.insert(sc.id);
+        for(auto it = _device_config_hashes.begin(); it != _device_config_hashes.end();)
+            it = heard.count(it->first) ? next(it) : _device_config_hashes.erase(it);
+    }
+
+    vector<pair<r_stream_config, string>> output;
+    transform(
+        begin(new_or_changed), end(new_or_changed),
+        back_inserter(output),
+        [](const r_stream_config& sc){
+            return make_pair(sc, hash_stream_config(sc));
+        }
+    );
+
+    // Written, except an assigned camera's address change, which is held
+    // until it can be followed (see apply_discovered_changes).
+    apply_discovered_changes(output);
 }
 
 namespace

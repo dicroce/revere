@@ -13,6 +13,7 @@
 //   state:<json>                    set_plugin_state with the rest of the line; its result
 //   states:<capacity>               get_plugin_states into a buffer of that many bytes (0: no buffer); its result and text
 //   act:<guid>:<json>               plugin_action on that plugin, into a 200 byte buffer; its result and text
+//   pressure:<capacity>             get_pressure into a buffer of that many bytes (0: no buffer); its result and text
 //   churn:<camera>:<rounds>         each round a thread reads frames, touching every byte, until
 //                                   this one unsubscribes it mid-stream; frames read and rounds ended
 //   talkcap:<camera>                talk_capable's answer
@@ -390,6 +391,23 @@ R_API void system_plugin_action(r_system_plugin_handle h, const char* action)
         p->api->talk_close(p->api->host, p->talk);
         p->talk = nullptr;
         note(p, "talkclose");
+    }
+    else if(cmd == "pressure")
+    {
+        if(p->api->version < 7 || p->api->struct_size < sizeof(r_system_plugin_host_api) || !p->api->get_pressure)
+        {
+            note(p, "pressure unsupported");
+            return;
+        }
+        // A buffer past the capacity filled with a marker: nothing past the capacity may be written.
+        size_t capacity = (size_t)strtoull(field(a, 1).c_str(), nullptr, 10);
+        std::vector<char> buf(capacity + 8, '#');
+        int n = p->api->get_pressure(p->api->host, capacity ? buf.data() : nullptr, capacity);
+        bool guard_ok = true;
+        for(size_t i = capacity; i < buf.size(); ++i)
+            guard_ok = guard_ok && buf[i] == '#';
+        note(p, "pressure n=" + std::to_string(n) + " guard=" + (guard_ok ? "ok" : "overwritten") + " text=" +
+                (capacity && n >= 0 ? std::string(buf.data()) : std::string()));
     }
     else if(cmd == "unsub")
     {
