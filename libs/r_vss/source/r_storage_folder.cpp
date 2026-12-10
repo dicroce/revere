@@ -8,10 +8,24 @@
 using namespace std;
 namespace fs = std::filesystem;
 
+// Whether path is top or in it, by whole path components: /tmpfiles isn't in /tmp.
+static bool _in(const fs::path& path, const fs::path& top)
+{
+    auto p = path.begin();
+    for(auto t = top.begin(); t != top.end(); ++t, ++p)
+        if(p == path.end() || *p != *t)
+            return false;
+    return true;
+}
+
 string r_vss::storage_folder_problem(const string& dir)
 {
     if(dir.empty() || !fs::path(dir).is_absolute())
         return "Enter the full path of a folder on the machine Revere runs on.";
+
+    auto normal = fs::path(dir).lexically_normal();
+    if(_in(normal, "/tmp") || _in(normal, "/var/tmp"))
+        return "Revere can't keep recordings in " + dir + ": what's in /tmp and /var/tmp gets deleted. Choose a folder elsewhere, such as one under /srv or /mnt.";
 
     // A name nothing else uses, so the check never touches a file that was there.
     random_device rd;

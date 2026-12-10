@@ -18,7 +18,8 @@ static fs::path _root;
 
 void test_r_storage_folder::setup()
 {
-    _root = fs::temp_directory_path() / ("r_storage_folder_ut_" + to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    // Not in the temp folder, which the check refuses (test_a_temp_folder_is_refused).
+    _root = fs::current_path() / ("r_storage_folder_ut_" + to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::remove_all(_root);
     fs::create_directories(_root);
 }
@@ -43,6 +44,19 @@ static string _answer_without(const fs::path& dir)
     if(at != string::npos)
         answer.erase(at, dir.string().size());
     return answer;
+}
+
+void test_r_storage_folder::test_a_temp_folder_is_refused()
+{
+    // By its path, before anything is made there: the same answer whether it exists or not.
+    const string deleted = "gets deleted";
+    for(auto p : {"/tmp", "/tmp/", "/tmp/recordings", "/var/tmp/recordings", "/srv/../tmp/recordings"})
+        RTF_ASSERT(storage_folder_problem(p).find(deleted) != string::npos);
+
+    // Only those two: a name that starts the same, or a tmp folder elsewhere, gets the usual check.
+    for(auto p : {"/tmpfiles/recordings", "/srv/tmp/recordings", "/var/tmpx/recordings"})
+        RTF_ASSERT(storage_folder_problem(p).find(deleted) == string::npos);
+    RTF_ASSERT(storage_folder_problem(_root.string()).empty());
 }
 
 void test_r_storage_folder::test_a_folder_revere_can_write_in_is_taken()
