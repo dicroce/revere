@@ -54,6 +54,185 @@ size_t r_vss::reconnect_log::count_since(const string& camera_id, system_clock::
     return (size_t)count_if(it->second.begin(), it->second.end(), [&](auto t) { return t >= since; });
 }
 
+r_vss::health_event_log::health_event_log(system_clock::time_point started_at) :
+    _started_at(started_at)
+{
+}
+
+void r_vss::health_event_log::record(const string& camera_id, health_event what, system_clock::time_point at)
+{
+    lock_guard<mutex> g(_mtx);
+    auto& times = _times[{camera_id, (int)what}];
+    times.push_back(at);
+    while(!times.empty() && times.front() < at - hours(24))
+        times.pop_front();
+}
+
+size_t r_vss::health_event_log::count_since(const string& camera_id, health_event what, system_clock::time_point since) const
+{
+    lock_guard<mutex> g(_mtx);
+    auto it = _times.find({camera_id, (int)what});
+    if(it == _times.end())
+        return 0;
+    return (size_t)count_if(it->second.begin(), it->second.end(), [&](auto t) { return t >= since; });
+}
+
+int r_vss::stall_counter::fresh(const string& camera_id, int episodes)
+{
+    auto& seen = _seen[camera_id];
+    const int added = episodes >= seen ? episodes - seen : episodes;
+    seen = episodes;
+    return added;
+}
+
+bool r_vss::failure_runs::failed(const string& camera_id)
+{
+    return _failing.insert(camera_id).second;
+}
+
+void r_vss::failure_runs::streaming(const string& camera_id)
+{
+    _failing.erase(camera_id);
+}
+
+coverage_24h r_vss::coverage_of(const vector<segment>& segments, const r_nullable<system_clock::time_point>& first_ts,
+                                system_clock::time_point window_start, system_clock::time_point now)
+{
+    coverage_24h out;
+    if(first_ts.is_null())
+        return out;
+
+    const auto from = max(window_start, first_ts.value());
+    if(now <= from)
+        return out;
+    out.window = duration_cast<seconds>(now - from);
+
+    // Segments can overlap, so merge them before adding up or looking between them.
+    vector<pair<system_clock::time_point, system_clock::time_point>> spans;
+    for(const auto& s : segments)
+    {
+        auto a = max(s.start, from);
+        auto b = min(s.end, now);
+        if(b > a)
+            spans.push_back({a, b});
+    }
+    sort(spans.begin(), spans.end());
+
+    system_clock::duration total {0};
+    vector<coverage_gap> gaps;
+    auto reach = from;
+    auto note_gap = [&](system_clock::time_point a, system_clock::time_point b) {
+        if(b - a >= seconds(COVERAGE_MIN_GAP_S))
+            gaps.push_back({a, b});
+    };
+    for(const auto& s : spans)
+    {
+        if(s.first > reach)
+            note_gap(reach, s.first);
+        auto a = max(s.first, reach);
+        if(s.second > a)
+        {
+            total += s.second - a;
+            reach = s.second;
+        }
+    }
+    if(now > reach)
+        note_gap(reach, now);
+    out.recorded = duration_cast<seconds>(total);
+
+    // The longest few (the earlier one when two are as long), then oldest first.
+    stable_sort(gaps.begin(), gaps.end(), [](const coverage_gap& a, const coverage_gap& b) { return (a.end - a.start) > (b.end - b.start); });
+    if(gaps.size() > COVERAGE_MAX_GAPS)
+        gaps.resize(COVERAGE_MAX_GAPS);
+    sort(gaps.begin(), gaps.end(), [](const coverage_gap& a, const coverage_gap& b) { return a.start < b.start; });
+    out.gaps = std::move(gaps);
+    return out;
+}
+
+coverage_24h r_vss::gather_coverage(const string& top_dir, r_disco::r_devices& devices, const r_disco::r_camera& camera, system_clock::time_point now)
+{
+    try
+    {
+        if(camera.record_file_path.is_null())
+            return coverage_24h();
+        const auto window_start = now - hours(24);
+        auto c = query_get_contents(top_dir, devices, camera.id, window_start, now);
+        return coverage_of(c.segments, c.first_ts, window_start, now);
+    }
+    catch(const exception&) {}
+    return coverage_24h();
+}
+
+r_vss::coverage_cache::coverage_cache(gather_fn gather, steady_clock::duration interval) :
+    _gather(std::move(gather)),
+    _interval(interval)
+{
+}
+
+r_vss::coverage_cache::~coverage_cache() noexcept
+{
+    try
+    {
+        if(_pending.valid())
+            _pending.wait();
+    }
+    catch(...) {}
+}
+
+void r_vss::coverage_cache::poll(const vector<r_disco::r_camera>& cameras, steady_clock::time_point now)
+{
+    lock_guard<mutex> g(_mtx);
+    if(_pending.valid() && _pending.wait_for(seconds(0)) == future_status::ready)
+    {
+        try
+        {
+            _results[_pending_id] = make_shared<const coverage_24h>(_pending.get());
+        }
+        catch(const exception&)
+        {
+            // Keep the last result; a later poll tries again.
+        }
+        _pending = future<coverage_24h>();
+    }
+    if(_pending.valid())
+        return;
+
+    // The camera read longest ago (never: first), if its read is due.
+    const r_disco::r_camera* pick = nullptr;
+    steady_clock::time_point pick_started {};
+    for(const auto& c : cameras)
+    {
+        if(c.state != "assigned")
+            continue;
+        auto it = _started.find(c.id);
+        if(it == _started.end())
+        {
+            pick = &c;
+            break;
+        }
+        if(now - it->second >= _interval && (!pick || it->second < pick_started))
+        {
+            pick = &c;
+            pick_started = it->second;
+        }
+    }
+    if(!pick)
+        return;
+
+    _started[pick->id] = now;
+    _pending_id = pick->id;
+    auto gather = _gather;
+    auto camera = *pick;
+    _pending = std::async(std::launch::async, [gather, camera]() { return gather(camera); });
+}
+
+shared_ptr<const coverage_24h> r_vss::coverage_cache::get(const string& camera_id) const
+{
+    lock_guard<mutex> g(_mtx);
+    auto it = _results.find(camera_id);
+    return it == _results.end() ? nullptr : it->second;
+}
+
 r_vss::camera_stats_cache::camera_stats_cache(gather_fn gather, steady_clock::duration interval) :
     _gather(std::move(gather)),
     _interval(interval)

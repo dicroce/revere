@@ -426,6 +426,9 @@ public:
     // Streams lost and restarted (dead contexts replaced), in memory since
     // revere started; see reconnect_log.
     R_API const reconnect_log& reconnects() const { return _reconnects; }
+    // What each camera's stream went through over the last day (lag reconnects, stream failures, stalls), in memory
+    // since revere started; see health_event_log.
+    R_API const health_event_log& health_events() const { return _health_events; }
 
     R_API void suspend(const std::string& camera_id);
     R_API void resume(const std::string& camera_id);
@@ -633,6 +636,10 @@ private:
     // Set as stop() begins: the cameras are stopped first, and none is reaped or started again after.
     std::atomic<bool> _stopping {false};
     reconnect_log _reconnects;
+    health_event_log _health_events;
+    // New lagging episodes in each camera's watchdog count, and runs of stream failures (both keeper thread only).
+    stall_counter _stall_episodes;
+    failure_runs _failure_runs;
     // Reconnects asked for by a camera's lag watchdog, with their backoff.
     r_lag_reconnects _lag_reconnects;
     // Logs a teardown stuck past TEARDOWN_STUCK_MS, once per 30 s of it.

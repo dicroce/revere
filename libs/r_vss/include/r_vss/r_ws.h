@@ -13,6 +13,7 @@
 #include "r_disco/r_devices.h"
 #include "r_disco/r_agent.h"
 #include "r_vss/r_substream_setup.h"
+#include "r_vss/r_camera_stats.h"
 #include "r_storage/r_storage_file.h"
 #include "r_vss/r_query.h"
 #include "r_vss/r_storage_ops.h"
@@ -332,6 +333,8 @@ private:
     r_stream_keeper& _stream_keeper;
     // The smaller-stream setups asked for from elsewhere (POST /camera_substream), which run behind their requests.
     r_substream_setups _substream_setups;
+    // Each camera's coverage of the last day, read from its recording in the background (/cameras reports it).
+    coverage_cache _coverage;
     // Plain HTTP on loopback only: the desktop web UI (http://localhost is a
     // secure context, so no certificate warning), the in-process cloud plugin,
     // vision and local MCP clients. HTTPS carries the same routes for remote

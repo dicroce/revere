@@ -303,6 +303,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     _agent(agent),
     _stream_keeper(stream_keeper),
     _substream_setups(_substream_setup_hooks(devices, agent, stream_keeper)),
+    _coverage([this](const r_disco::r_camera& camera) { return gather_coverage(_top_dir, _devices, camera, std::chrono::system_clock::now()); }),
     // Plain HTTP is always loopback only: this machine's web UI, vision, the
     // MCP bridge and plugins. HTTPS is loopback only too unless the user has
     // turned on remote access, in which case it listens on every interface so
@@ -925,6 +926,19 @@ r_http::r_server_response r_ws::_get_version(r_utils::r_socket_base&, const r_ht
     R_STHROW(r_http_500_exception, ("Failed to get version."));
 }
 
+static json _coverage_json(const coverage_cache& cache, const string& camera_id)
+{
+    auto cov = cache.get(camera_id);
+    if(!cov)
+        return nullptr;
+    json gaps = json::array();
+    for(const auto& g : cov->gaps)
+        gaps.push_back({
+            {"start_ms", std::chrono::duration_cast<std::chrono::milliseconds>(g.start.time_since_epoch()).count()},
+            {"end_ms", std::chrono::duration_cast<std::chrono::milliseconds>(g.end.time_since_epoch()).count()}});
+    return {{"recorded_s", cov->recorded.count()}, {"window_s", cov->window.count()}, {"gaps", gaps}};
+}
+
 r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     try
@@ -939,6 +953,12 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
 
         json j;
         j["cameras"] = json::array();
+
+        // Starts a read of one camera's recording when one is due; this answer uses what the last reads found.
+        _coverage.poll(cameras);
+        const auto now_wall = std::chrono::system_clock::now();
+        const auto day_ago = now_wall - std::chrono::hours(24);
+        const auto& health = _stream_keeper.health_events();
 
         for(auto stored : cameras)
         {
@@ -1148,7 +1168,17 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     // Its clock against ours, which the recording is corrected for (r_ts_discipline): drift_ms
                     // (negative: the camera's clock is fast), since_ms (when it started building up: the stream's
                     // start or the clock's last jump) and jumps; null while not recording.
-                    {"recording_clock", recording_clock}
+                    {"recording_clock", recording_clock},
+                    // What its stream went through in the last 24 hours, counted since revere started
+                    // (counted_since_ms: when; a shorter time than a day means the counts are partial).
+                    {"lag_reconnects_24h", health.count_since(c.id, health_event::lag_reconnect, day_ago)},
+                    {"stream_failures_24h", health.count_since(c.id, health_event::stream_failure, day_ago)},
+                    {"stalls_24h", health.count_since(c.id, health_event::stall, day_ago)},
+                    {"counted_since_ms", std::chrono::duration_cast<std::chrono::milliseconds>(health.started_at().time_since_epoch()).count()},
+                    // How much of the last day the recording covers, from its own segments: recorded_s, window_s
+                    // (24 hours, or less when recording began later) and the longest gaps (start_ms, end_ms),
+                    // oldest first; null until it has been read.
+                    {"coverage_24h", _coverage_json(_coverage, c.id)}
                 }
             );
         }
