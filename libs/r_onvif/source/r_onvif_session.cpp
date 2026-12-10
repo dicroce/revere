@@ -44,6 +44,12 @@ using namespace std;
 
 static const int MAX_REDIRECTS = 5;
 
+// What a camera may send back. An ONVIF reply is a few KB (a long profile list, some tens), and it is XML that
+// nests a handful of levels deep.
+static const size_t MAX_REPLY_BYTES = 4 * 1024 * 1024;
+static const int MAX_XML_DEPTH = 64;
+static const size_t MAX_REFERENCE_PARAMETERS = 32;
+
 // A redirect to another host is refused, not followed: the request body (an
 // ONVIF call's UsernameToken among it) would go to that host.
 struct redirect_refused : std::runtime_error
@@ -140,7 +146,10 @@ retry_redirect:
 
             request.write_request(*sock, timeout_ms);
 
+            // The whole reply within timeout_ms, and no larger than a reply can be: a camera that trickles its bytes
+            // or announces gigabytes fails here.
             r_http::r_client_response response;
+            response.set_limits(MAX_REPLY_BYTES, (uint64_t)timeout_ms);
             response.read_response(*sock, timeout_ms);
 
             if(response.get_status() == 302 || response.get_status() == 301 || response.get_status() == 307)
@@ -465,16 +474,22 @@ static const chrono::milliseconds PROBE_SEND_TIMEOUT(1000);
 static const char* WS_DISCOVERY_GROUP = "239.255.255.250";
 static const int WS_DISCOVERY_PORT = 3702;
 
-// Reads replies into discovered until the socket's receive timeout has run out
-// max_timeouts times, a receive fails, or the caller asks to stop.
-static void _read_probe_replies(r_udp_socket& sock, int max_timeouts, const std::function<bool()>& should_continue, vector<r_onvif::discovery_reply>& discovered)
+void r_onvif::read_probe_replies(r_udp_socket& sock, int max_timeouts, const std::function<bool()>& should_continue, vector<r_onvif::discovery_reply>& discovered,
+                                 size_t max_replies, chrono::milliseconds max_time)
 {
     uint8_t buf[8192];
     int timeouts = 0;
+    const auto give_up = chrono::steady_clock::now() + max_time;
     while (timeouts < max_timeouts)
     {
         if (should_continue && !should_continue())
             break;
+        // Something that never stops answering would keep the socket from ever timing out.
+        if (discovered.size() >= max_replies || chrono::steady_clock::now() >= give_up)
+        {
+            R_LOG_WARNING("ONVIF discovery: stopped reading after %d replies; something on the network keeps answering", (int)discovered.size());
+            break;
+        }
         r_socket_address from(0);
         int len = sock.recvfrom(buf, sizeof(buf), from);
         if (len < 0)
@@ -522,7 +537,7 @@ static vector<r_onvif::discovery_reply> _discover_on_interface(const string& int
         }
 
         if (any_sent)
-            _read_probe_replies(sock, 1, should_continue, discovered);
+            read_probe_replies(sock, 1, should_continue, discovered);
     }
     catch (const std::exception& e)
     {
@@ -756,7 +771,7 @@ static vector<r_onvif::discovery_reply> _probe_unicast(const vector<string>& tar
             sock.sendto((const uint8_t*)broadcast_message.c_str(), broadcast_message.length(), dst, true);
         }
 
-        _read_probe_replies(sock, 2, should_continue, discovered);
+        read_probe_replies(sock, 2, should_continue, discovered);
     }
     catch (const std::exception& e)
     {
@@ -1795,17 +1810,20 @@ static string _serialize_standalone(pugi::xml_node element)
         if (!ns.empty())
             decls[prefix] = ns;
     };
-    function<void(pugi::xml_node)> visit = [&](pugi::xml_node n) {
+    // Recursive, so the depth is capped: the element is a camera's.
+    function<void(pugi::xml_node, int)> visit = [&](pugi::xml_node n, int depth) {
         if (n.type() != pugi::node_element)
             return;
+        if (depth >= MAX_XML_DEPTH)
+            throw runtime_error("XML nested too deeply");
         note(n, n.name());
         for (auto a : n.attributes())
             if (string(a.name()).find(':') != string::npos)
                 note(n, a.name());
         for (auto c : n.children())
-            visit(c);
+            visit(c, depth + 1);
     };
-    visit(element);
+    visit(element, 0);
 
     pugi::xml_document doc;
     auto copy = doc.append_copy(element);
@@ -2925,7 +2943,12 @@ r_onvif::onvif_pull_point r_onvif::parse_create_pull_point_response(const string
     if (refs)
         for (auto child : refs.node().children())
             if (child.type() == pugi::node_element)
+            {
+                // Echoed in every later request, so only as many as a camera has use for.
+                if (pp.reference_parameters.size() >= MAX_REFERENCE_PARAMETERS)
+                    throw runtime_error("CreatePullPointSubscription: too many ReferenceParameters");
                 pp.reference_parameters.push_back(_serialize_standalone(child));
+            }
 
     xp = "//" + _xpath_local("TerminationTime");
     auto term = doc.select_node(xp.c_str());

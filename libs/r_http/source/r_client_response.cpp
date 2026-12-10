@@ -17,6 +17,7 @@ static const uint64_t DEFAULT_RECV_TIMEOUT = 10000; // 10 seconds
 
 static const unsigned int MAX_HEADER_LINE = 2048;
 static const size_t MAX_TOTAL_HEADERS_SIZE = 1024 * 1024; // 1MB limit for all headers
+static const int MAX_CONTINUES = 8; // "100 Continue" replies before the real one
 
 r_client_response::r_client_response() :
     _initialLine(),
@@ -42,7 +43,10 @@ r_client_response::r_client_response(const r_client_response& rhs)
       _partCallback(rhs._partCallback),
       _chunk(rhs._chunk),
       _streaming(rhs._streaming),
-      _headerOverRead(rhs._headerOverRead)
+      _headerOverRead(rhs._headerOverRead),
+      _maxBodyBytes(rhs._maxBodyBytes),
+      _totalMillis(rhs._totalMillis),
+      _deadline(rhs._deadline)
 {
 }
 
@@ -64,13 +68,41 @@ r_client_response& r_client_response::operator = (const r_client_response& rhs)
         _chunk = rhs._chunk;
         _streaming = rhs._streaming;
         _headerOverRead = rhs._headerOverRead;
+        _maxBodyBytes = rhs._maxBodyBytes;
+        _totalMillis = rhs._totalMillis;
+        _deadline = rhs._deadline;
     }
     return *this;
+}
+
+void r_client_response::set_limits(size_t max_body_bytes, uint64_t total_millis)
+{
+    _maxBodyBytes = max_body_bytes;
+    _totalMillis = total_millis;
+}
+
+// How long the next wait may take: timeout_millis, or what's left of the whole reply's time if that's less.
+uint64_t r_client_response::_left(uint64_t timeout_millis) const
+{
+    if(_totalMillis == 0)
+        return timeout_millis;
+    auto left = chrono::duration_cast<chrono::milliseconds>(_deadline - chrono::steady_clock::now()).count();
+    if(left <= 0)
+        R_STHROW(r_http_exception_generic, ("The HTTP response took too long."));
+    return (std::min)(timeout_millis, (uint64_t)left);
+}
+
+void r_client_response::_check_body_size(uint64_t bytes) const
+{
+    if(_maxBodyBytes != 0 && bytes > _maxBodyBytes)
+        R_STHROW(r_http_exception_generic, ("The HTTP response body is too large."));
 }
 
 void r_client_response::read_response(r_utils::r_socket_base& socket, uint64_t timeout_millis)
 {
     _headerOverRead.clear();
+    _deadline = chrono::steady_clock::now() + chrono::milliseconds(_totalMillis);
+    int continues = 0;
 
     string headerBlock = _read_headers(socket, timeout_millis);
 
@@ -139,6 +171,8 @@ PARSE_STATUS_LINE:
         // real response that were read along with the 100 Continue response.
         if(r_string_utils::contains(r_string_utils::to_lower(msg), "continue"))
         {
+            if(++continues > MAX_CONTINUES)
+                R_STHROW(r_http_exception_generic, ("Too many 100 Continue responses."));
             // Read next response headers, preserving any data already in _headerOverRead
             string headerBlock = _read_headers(socket, timeout_millis);
             lines = r_string_utils::split(headerBlock, "\n");
@@ -225,6 +259,7 @@ string r_client_response::_read_headers(r_socket_base& socket, uint64_t timeout_
 
     while(buffer.size() < MAX_TOTAL_HEADERS_SIZE && remaining_millis > 0)
     {
+        remaining_millis = _left(remaining_millis);
         if(!socket.wait_till_recv_wont_block(remaining_millis))
             R_STHROW(r_http_exception_generic, ("Timeout while reading headers."));
 
@@ -293,7 +328,7 @@ bool r_client_response::_read_header_line(r_socket_base& socket, char* writer, b
         {
             // Use r_recv which properly handles timeout - catch its exception and return false
             try {
-                int received = r_networking::r_recv(socket, writer, 1, timeout_millis);
+                int received = r_networking::r_recv(socket, writer, 1, _left(timeout_millis));
                 if(received <= 0)
                     return false;
             } catch(const r_utils::r_socket_exception&) {
@@ -361,6 +396,7 @@ void r_client_response::_process_body(r_socket_base& socket, uint64_t timeout_mi
 
         if(contentLength > 0)
         {
+            _check_body_size(contentLength);
             _bodyContents.resize( contentLength );
 
             size_t totalReceived = 0;
@@ -378,7 +414,7 @@ void r_client_response::_process_body(r_socket_base& socket, uint64_t timeout_mi
             if(totalReceived < contentLength)
             {
                 size_t remaining = contentLength - totalReceived;
-                int received = r_networking::r_recv(socket, &_bodyContents[totalReceived], remaining, timeout_millis);
+                int received = r_networking::r_recv(socket, &_bodyContents[totalReceived], remaining, _left(timeout_millis));
                 if(received > 0)
                     totalReceived += received;
             }
@@ -510,7 +546,7 @@ void r_client_response::_read_chunked_body(r_socket_base& socket, uint64_t timeo
         // Read from socket
         while(socket.valid())
         {
-            int received = r_networking::r_recv(socket, &ch, 1, timeout_millis);
+            int received = r_networking::r_recv(socket, &ch, 1, _left(timeout_millis));
             if(received <= 0)
                 R_STHROW(r_http_io_exception, ("Failed to read chunk size line."));
 
@@ -541,7 +577,8 @@ parse_chunk_size:
             return;
         }
 
-        // Read chunk data
+        // Read chunk data. A stream's chunks aren't kept, so each is checked alone.
+        _check_body_size((uint64_t)chunkLen + (_streaming ? 0 : _bodyContents.size()));
         _chunk.resize(chunkLen);
         size_t totalReceived = 0;
 
@@ -555,7 +592,7 @@ parse_chunk_size:
         // Read remaining from socket - loop until we get all bytes
         while(totalReceived < chunkLen)
         {
-            int received = r_networking::r_recv(socket, &_chunk[totalReceived], chunkLen - totalReceived, timeout_millis);
+            int received = r_networking::r_recv(socket, &_chunk[totalReceived], chunkLen - totalReceived, _left(timeout_millis));
             if(received <= 0)
                 break;
             totalReceived += received;
@@ -593,7 +630,7 @@ parse_chunk_size:
         // Then from socket if needed
         while(!gotCRLF && socket.valid())
         {
-            int received = r_networking::r_recv(socket, &ch, 1, timeout_millis);
+            int received = r_networking::r_recv(socket, &ch, 1, _left(timeout_millis));
             if(received <= 0)
                 R_STHROW(r_http_io_exception, ("Failed to read chunk trailing CRLF."));
             if(ch == '\n')
@@ -641,6 +678,9 @@ void r_client_response::_read_multi_part(r_socket_base& socket, uint64_t timeout
         if( i != partHeaders.end() )
         {
             const int partContentLength = r_string_utils::s_to_int((*i).second);
+            if(partContentLength < 0)
+                R_STHROW(r_http_exception_generic, ("Mime multipart with a negative Content-Length."));
+            _check_body_size((uint64_t)partContentLength);
 
             _chunk.resize(partContentLength);
 
@@ -658,7 +698,8 @@ void r_client_response::_read_multi_part(r_socket_base& socket, uint64_t timeout
             while(totalReceived < (size_t)partContentLength && socket.valid())
             {
                 // Use direct socket operations to avoid r_recv throwing exceptions
-                if(!socket.wait_till_recv_wont_block(timeout_millis))
+                uint64_t wait = _left(timeout_millis);
+                if(!socket.wait_till_recv_wont_block(wait))
                     break; // Timeout - stop reading
 
                 int received = socket.recv(&_chunk[totalReceived], partContentLength - totalReceived);
@@ -792,7 +833,7 @@ void r_client_response::_consume_footer(r_socket_base& socket, uint64_t timeout_
         {
             while(socket.valid())
             {
-                int received = r_networking::r_recv(socket, &ch, 1, timeout_millis);
+                int received = r_networking::r_recv(socket, &ch, 1, _left(timeout_millis));
                 if(received <= 0)
                     return; // Socket closed or timeout - acceptable for footer
 

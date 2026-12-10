@@ -55,6 +55,11 @@ struct r_devices_cmd_result
     std::map<std::string, r_camera_talk> talk;
 };
 
+// How many cameras can be found and waiting to be added at once. A device chooses the id it's found under, so
+// without a limit one that keeps changing its id would fill the table. At the limit, a new one replaces the one
+// heard from longest ago.
+constexpr int MAX_DISCOVERED_CAMERAS = 256;
+
 class r_devices
 {
 public:

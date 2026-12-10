@@ -50,6 +50,8 @@ public:
       TEST(test_r_disco::test_db_upgrade_adds_press_source);
       TEST(test_r_disco::test_db_upgrade_from_13_adds_record_from);
       TEST(test_r_disco::test_db_upgrade_existing_camera_has_no_substream);
+      TEST(test_r_disco::test_discovery_does_not_rename_an_added_camera);
+      TEST(test_r_disco::test_discovered_cameras_are_limited);
     RTF_FIXTURE_END();
 
     virtual ~test_r_disco() throw() {}
@@ -102,4 +104,6 @@ public:
     void test_db_upgrade_adds_press_source();
     void test_db_upgrade_from_13_adds_record_from();
     void test_db_upgrade_existing_camera_has_no_substream();
+    void test_discovery_does_not_rename_an_added_camera();
+    void test_discovered_cameras_are_limited();
 };

@@ -1931,3 +1931,87 @@ void test_r_disco::test_a_hold_is_kept_across_a_restart()
     }
     std::filesystem::remove_all(dir);
 }
+
+// Discovery hears a name from whatever answers under a camera's id. A camera that hasn't been added takes it; one that
+// has keeps its own, and still takes the rest (the address it's at).
+void test_r_disco::test_discovery_does_not_rename_an_added_camera()
+{
+    r_devices devices("top_dir");
+    devices.start();
+
+    auto sc = discovered("cam-1", "Front");
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    sc.camera_name = "Front Door";
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    RTF_ASSERT(devices.get_camera_by_id("cam-1").value().camera_name.value() == "Front Door");
+
+    auto camera = devices.get_camera_by_id("cam-1").value();
+    camera.state = "assigned";
+    devices.save_camera(camera);
+
+    sc.camera_name = "Someone else";
+    sc.ipv4 = "10.0.0.77";
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    auto after = devices.get_camera_by_id("cam-1").value();
+    RTF_ASSERT(after.camera_name.value() == "Front Door");
+    RTF_ASSERT(after.ipv4.value() == "10.0.0.77");
+    RTF_ASSERT(after.state == "assigned");
+
+    devices.stop();
+}
+
+// A device chooses the id it's found under. One that changes it every time doesn't fill the table: past the limit a
+// new id takes the place of the one heard from longest ago, and added cameras aren't counted or replaced.
+void test_r_disco::test_discovered_cameras_are_limited()
+{
+    r_devices devices("top_dir");
+    devices.start();
+
+    auto mine = discovered("added", "Mine");
+    devices.insert_or_update_devices({{mine, hash_stream_config(mine)}});
+    auto camera = devices.get_camera_by_id("added").value();
+    camera.state = "assigned";
+    devices.save_camera(camera);
+
+    auto count_discovered = [&]() {
+        int n = 0;
+        for(auto& c : devices.get_all_cameras())
+            if(c.state == "discovered")
+                ++n;
+        return n;
+    };
+
+    vector<pair<r_stream_config, string>> batch;
+    for(int i = 0; i < MAX_DISCOVERED_CAMERAS; ++i)
+    {
+        auto sc = discovered("found-" + to_string(i), "Found");
+        batch.push_back({sc, hash_stream_config(sc)});
+    }
+    devices.insert_or_update_devices(batch);
+    RTF_ASSERT(count_discovered() == MAX_DISCOVERED_CAMERAS);
+
+    // Three more: still at the limit, the three oldest gone, the newest in.
+    batch.clear();
+    for(int i = 0; i < 3; ++i)
+    {
+        auto sc = discovered("late-" + to_string(i), "Late");
+        batch.push_back({sc, hash_stream_config(sc)});
+    }
+    devices.insert_or_update_devices(batch);
+    RTF_ASSERT(count_discovered() == MAX_DISCOVERED_CAMERAS);
+    RTF_ASSERT(devices.get_camera_by_id("found-0").is_null());
+    RTF_ASSERT(devices.get_camera_by_id("found-2").is_null());
+    RTF_ASSERT(!devices.get_camera_by_id("found-3").is_null());
+    RTF_ASSERT(!devices.get_camera_by_id("late-2").is_null());
+
+    // One that is already there is updated in place, and takes nobody's.
+    auto again = discovered("found-3", "Renamed");
+    devices.insert_or_update_devices({{again, hash_stream_config(again)}});
+    RTF_ASSERT(count_discovered() == MAX_DISCOVERED_CAMERAS);
+    RTF_ASSERT(!devices.get_camera_by_id("found-4").is_null());
+
+    auto kept = devices.get_camera_by_id("added");
+    RTF_ASSERT(!kept.is_null() && kept.value().state == "assigned");
+
+    devices.stop();
+}

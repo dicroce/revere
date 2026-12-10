@@ -889,8 +889,22 @@ void r_devices::_insert_or_update_device(const r_db::r_sqlite_conn& conn, const 
     // to make sure we only update the columns we have values for.
     auto existing = _select_camera(conn, stream_config.id);
 
+    // A camera that was added keeps the name it was added under: what discovery hears later is whatever the device
+    // at that id says, and doesn't rename it.
+    bool assigned = !existing.empty() && !existing.front().at("state").is_null() && existing.front().at("state").value() == "assigned";
+
+    if(existing.empty())
+    {
+        // Each new id is a row, and ids are the device's to choose. Past this many found-but-not-added cameras, the
+        // one heard from longest ago makes room: a real camera is heard again at every discovery, a made-up id isn't.
+        auto found = conn.exec("SELECT COUNT(*) AS n FROM cameras WHERE state='discovered';");
+        if(!found.empty() && !found.front().at("n").is_null() && r_string_utils::s_to_int(found.front().at("n").value()) >= MAX_DISCOVERED_CAMERAS)
+            conn.exec("DELETE FROM cameras WHERE id=(SELECT id FROM cameras WHERE state='discovered' ORDER BY last_update_time ASC, rowid ASC LIMIT 1);");
+    }
+
     r_bound_columns cols;
-    cols.add("camera_name", stream_config.camera_name);
+    if(!assigned)
+        cols.add("camera_name", stream_config.camera_name);
     cols.add("ipv4", stream_config.ipv4);
     cols.add("xaddrs", stream_config.xaddrs);
     cols.add("manufacturer", stream_config.manufacturer);
