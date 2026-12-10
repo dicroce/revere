@@ -23,6 +23,7 @@ public:
       TEST(test_r_pressure::test_monitor_json);
       TEST(test_r_pressure::test_write_delay_recorder);
       TEST(test_r_pressure::test_real_cpu_reading);
+      TEST(test_r_pressure::test_pressure_is_off_unless_turned_on);
     RTF_FIXTURE_END();
 
     virtual ~test_r_pressure() throw() {}
@@ -49,4 +50,5 @@ public:
     void test_monitor_json();
     void test_write_delay_recorder();
     void test_real_cpu_reading();
+    void test_pressure_is_off_unless_turned_on();
 };

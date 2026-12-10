@@ -238,6 +238,8 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         };
         _pressure = std::make_unique<r_pressure_monitor>(std::move(sources));
         _motionEngine.set_pressure(_pressure.get());
+        // Off unless it was turned on (r_pressure.h): nothing samples until then.
+        _pressure_enabled = load_pressure_enabled(top_dir);
     }
     _motionEngine.start();
     _system_plugin_host.connect_detection_bus(_meph);
@@ -361,9 +363,27 @@ r_nullable<r_disco::r_camera> r_stream_keeper::_stream_camera(const string& came
 
 string r_stream_keeper::pressure_json() const
 {
-    if(!_pressure)
-        return "{}";
+    // Off: no pressure (get_pressure returns -1 for an empty answer).
+    if(!_pressure || !_pressure_enabled)
+        return string();
     return _pressure->json(chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void r_stream_keeper::set_pressure_enabled(bool enabled)
+{
+    std::lock_guard<std::mutex> g(_pressure_switch_lock);
+    if(enabled == _pressure_enabled)
+        return;
+    _pressure_enabled = enabled;
+    save_pressure_enabled(_top_dir, enabled);
+    if(_pressure && _pressure_may_run)
+    {
+        if(enabled)
+            _pressure->start();
+        else
+            _pressure->stop();
+    }
+    R_LOG_INFO("Pressure: %s", enabled ? "on: revere measures its own load for plugins and /system_load" : "off: nothing samples the CPU");
 }
 
 void r_stream_keeper::start()
@@ -374,8 +394,12 @@ void r_stream_keeper::start()
     _running = true;
     _stopping = false;
 
-    if(_pressure)
-        _pressure->start();
+    {
+        std::lock_guard<std::mutex> g(_pressure_switch_lock);
+        _pressure_may_run = true;
+        if(_pressure && _pressure_enabled)
+            _pressure->start();
+    }
 
     g_signal_connect(
         _server,

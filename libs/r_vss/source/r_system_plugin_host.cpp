@@ -377,6 +377,9 @@ struct r_system_plugin_host::frame_api
             R_LOG_ERROR("System plugin %s: get_pressure failed: %s", api->guid.c_str(), e.what());
             return -1;
         }
+        // An empty answer: revere's pressure is off (r_stream_keeper::pressure_enabled), so there is none to give.
+        if(json.empty())
+            return -1;
         return copy_out(json, buf, capacity);
     }
 

@@ -279,7 +279,15 @@ public:
     R_API void start();
 
     // Revere's own pressure as JSON (r_pressure_monitor::json): what plugins get from get_pressure() and /system_load serves.
+    // Empty while pressure is off (pressure_enabled): plugins then get none.
     R_API std::string pressure_json() const;
+
+    // Whether revere measures its pressure: off by default, kept in config/pressure.json (r_pressure.h). Turning it on
+    // starts the CPU sampling (once start() has run); off stops it. Saved on each change. Safe from any thread. Set
+    // from the local API (POST /system_load_enabled) and the desktop's Settings menu; a cloud or app toggle later
+    // would go through that same local API, as the audio policy does.
+    R_API bool pressure_enabled() const { return _pressure_enabled; }
+    R_API void set_pressure_enabled(bool enabled);
     // False when a camera's teardown was still stuck at the bound and was left
     // running (r_teardown_queue::finish): the caller should exit without
     // freeing anything more.
@@ -697,6 +705,10 @@ private:
     // Revere's own pressure (r_pressure.h), made in the constructor with its sources. Stopped before the engine and the
     // plugin host go (a plugin reads it).
     std::unique_ptr<r_pressure_monitor> _pressure;
+    std::atomic<bool> _pressure_enabled {false};
+    // Turning pressure on or off, and start(): one at a time, so the monitor's thread is started or stopped once.
+    std::mutex _pressure_switch_lock;
+    bool _pressure_may_run {false};   // start() has run; under _pressure_switch_lock
     r_system_plugin_host _system_plugin_host;
     r_cloud_install _cloud_install;   // after _system_plugin_host, which it loads into: destroyed first
     r_plugin_store _plugin_store;     // the same: it loads into _system_plugin_host

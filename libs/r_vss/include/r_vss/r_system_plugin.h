@@ -319,8 +319,8 @@ typedef struct r_system_plugin_host_api
     // Version 7. Revere's own pressure: whether its features are slipping, so a plugin that can wait (a conversion, say)
     // gives way before revere's recording and detection do. Writes JSON, NUL-terminated, into buf (capacity bytes) and
     // returns its length, as snprintf does: a return of capacity or more means the text was cut, and the plugin calls
-    // again with a bigger buffer. A negative return means revere has no pressure to report (a plugin then carries on as
-    // if the level were ok). buf may be null with capacity 0, to ask the length. Cheap to call; the level changes at most
+    // again with a bigger buffer. A negative return means revere has no pressure to report, as while its pressure is
+    // turned off, the default (a plugin then carries on as if the level were ok). buf may be null with capacity 0, to ask the length. Cheap to call; the level changes at most
     // every 2 s, so a plugin reads it about that often.
     //   {"level": "ok|elevated|high",
     //    "reasons": [{"signal": "motion_drop", "text": "motion detection is dropping frames"}],

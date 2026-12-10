@@ -3,6 +3,9 @@
 #include "r_vss/r_cpu_sampler.h"
 #include "r_storage/r_write_delay.h"
 #include "r_utils/3rdparty/json/json.h"
+#include "r_utils/r_file.h"
+#include <filesystem>
+#include <random>
 #include <string>
 
 using namespace r_vss;
@@ -497,4 +500,27 @@ void test_r_pressure::test_real_cpu_reading()
     RTF_ASSERT(read_cpu_ticks(b));
     RTF_ASSERT(b.total >= a.total);
     RTF_ASSERT(cpu_core_count() >= 1);
+}
+
+// The switch (config/pressure.json): off when nothing was saved or it can't be read; kept across restarts.
+void test_r_pressure::test_pressure_is_off_unless_turned_on()
+{
+    RTF_ASSERT(!parse_pressure_enabled(""));
+    RTF_ASSERT(!parse_pressure_enabled("not json"));
+    RTF_ASSERT(!parse_pressure_enabled("{}"));
+    RTF_ASSERT(!parse_pressure_enabled("{\"enabled\": \"yes\"}"));
+    RTF_ASSERT(!parse_pressure_enabled("{\"enabled\": false}"));
+    RTF_ASSERT(parse_pressure_enabled("{\"enabled\": true}"));
+    RTF_ASSERT(parse_pressure_enabled(pressure_enabled_json(true)));
+    RTF_ASSERT(!parse_pressure_enabled(pressure_enabled_json(false)));
+
+    const auto top = (std::filesystem::temp_directory_path() / ("r_vss_pressure_" + to_string(random_device()()))).string();
+    r_utils::r_fs::mkdir_p(top);
+    RTF_ASSERT(!load_pressure_enabled(top));
+    RTF_ASSERT(save_pressure_enabled(top, true));
+    RTF_ASSERT(load_pressure_enabled(top));
+    RTF_ASSERT(save_pressure_enabled(top, false));
+    RTF_ASSERT(!load_pressure_enabled(top));
+    std::error_code ec;
+    std::filesystem::remove_all(top, ec);
 }

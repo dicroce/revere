@@ -1,11 +1,65 @@
 #include "r_vss/r_pressure.h"
 #include "r_utils/3rdparty/json/json.h"
+// winsock2.h before anything that reaches <windows.h> (see r_storage/r_storage_file.h).
+#include "r_utils/r_socket.h"
+#include "r_utils/r_file.h"
+#include "r_utils/r_logger.h"
 #include <algorithm>
 #include <chrono>
 
 using namespace r_vss;
 using namespace std;
 using njson = nlohmann::json;
+
+bool r_vss::parse_pressure_enabled(const string& json_text)
+{
+    auto j = njson::parse(json_text, nullptr, false);
+    return j.is_object() && j.contains("enabled") && j["enabled"].is_boolean() && j["enabled"].get<bool>();
+}
+
+string r_vss::pressure_enabled_json(bool enabled)
+{
+    return njson{{"enabled", enabled}}.dump();
+}
+
+static string _pressure_config_path(const string& top_dir)
+{
+    return top_dir + PATH_SLASH + "config" + PATH_SLASH + "pressure.json";
+}
+
+bool r_vss::load_pressure_enabled(const string& top_dir)
+{
+    auto path = _pressure_config_path(top_dir);
+    try
+    {
+        if(!r_utils::r_fs::file_exists(path))
+            return false;
+        auto buf = r_utils::r_fs::read_file(path);
+        return parse_pressure_enabled(string((char*)buf.data(), buf.size()));
+    }
+    catch(const exception& ex)
+    {
+        R_LOG_WARNING("Pressure: couldn't read %s, so it stays off: %s", path.c_str(), ex.what());
+        return false;
+    }
+}
+
+bool r_vss::save_pressure_enabled(const string& top_dir, bool enabled)
+{
+    auto path = _pressure_config_path(top_dir);
+    auto txt = pressure_enabled_json(enabled);
+    try
+    {
+        r_utils::r_fs::mkdir_p(top_dir + PATH_SLASH + "config");
+        r_utils::r_fs::atomic_write_file((const uint8_t*)txt.c_str(), txt.size(), path);
+        return true;
+    }
+    catch(const exception& ex)
+    {
+        R_LOG_ERROR("Pressure: couldn't save %s: %s", path.c_str(), ex.what());
+        return false;
+    }
+}
 
 const char* r_vss::pressure_level_name(pressure_level level)
 {

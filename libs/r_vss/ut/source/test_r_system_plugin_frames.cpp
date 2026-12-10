@@ -306,9 +306,12 @@ void test_r_system_plugin_frames::test_a_plugin_reads_revere_pressure()
     // A source that throws is no pressure.
     host.set_pressure_source([]() -> string { throw runtime_error("no"); });
     RTF_ASSERT(host.run_plugin_action(_name(), "pressure:100"));
+    // Nor is an empty answer: revere's pressure is turned off.
+    host.set_pressure_source([]() { return string(); });
+    RTF_ASSERT(host.run_plugin_action(_name(), "pressure:100"));
 
     auto l = _lines(_top + "/frames.txt");
-    RTF_ASSERT_EQUAL(l.size(), (size_t)8);
+    RTF_ASSERT_EQUAL(l.size(), (size_t)9);
     RTF_ASSERT(l[1] == "pressure n=-1 guard=ok text=");
     RTF_ASSERT(l[2] == "pressure n=" + to_string(json.size()) + " guard=ok text=" + json);
     RTF_ASSERT(l[3] == "pressure n=" + to_string(json.size()) + " guard=ok text=");
@@ -316,6 +319,7 @@ void test_r_system_plugin_frames::test_a_plugin_reads_revere_pressure()
     RTF_ASSERT(l[5] == "pressure n=" + to_string(json.size()) + " guard=ok text=" + json.substr(0, json.size() - 1));
     RTF_ASSERT(l[6] == "pressure n=" + to_string(json.size()) + " guard=ok text=" + json);
     RTF_ASSERT(l[7] == "pressure n=-1 guard=ok text=");
+    RTF_ASSERT(l[8] == "pressure n=-1 guard=ok text=");
 }
 
 // Pressure with no frame source at all: the plugin still has its table, and its frame functions find nothing.

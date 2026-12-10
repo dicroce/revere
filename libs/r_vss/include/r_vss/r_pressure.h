@@ -88,6 +88,14 @@ struct r_pressure_result
 // The level and each signal's state from the inputs: no clock, no state.
 R_API r_pressure_result evaluate_pressure(const r_pressure_inputs& in);
 
+// Whether revere measures its pressure at all: off by default. Kept in config/pressure.json as {"enabled": bool}
+// under the top dir; a missing or unreadable file is off. While it's off nothing samples the CPU, plugins get no
+// pressure (get_pressure returns -1) and /system_load says {"enabled": false}.
+R_API bool parse_pressure_enabled(const std::string& json_text);
+R_API std::string pressure_enabled_json(bool enabled);
+R_API bool load_pressure_enabled(const std::string& top_dir);
+R_API bool save_pressure_enabled(const std::string& top_dir, bool enabled);
+
 // The sources a monitor pulls from each tick. Unset means unknown (no source).
 struct r_pressure_sources
 {
