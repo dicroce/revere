@@ -11,6 +11,7 @@ public:
       TEST(test_r_onvif::test_discovery_uses_only_the_senders_services);
       TEST(test_r_onvif::test_redirects_stay_on_host);
       TEST(test_r_onvif::test_probe_replies_stop_at_a_limit);
+      TEST(test_r_onvif::test_an_oversized_reply_is_refused_at_once);
     RTF_FIXTURE_END();
 
     virtual ~test_r_onvif() throw() {}
@@ -24,4 +25,5 @@ public:
     void test_discovery_uses_only_the_senders_services();
     void test_redirects_stay_on_host();
     void test_probe_replies_stop_at_a_limit();
+    void test_an_oversized_reply_is_refused_at_once();
 };

@@ -5,6 +5,8 @@
 #include "r_cameras/r_camera_events.h"
 #include "r_utils/r_socket.h"
 #include <thread>
+#include <chrono>
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -312,4 +314,47 @@ void test_r_reolink::test_probe_asks_only_a_reolink()
     RTF_ASSERT(connected);
     RTF_ASSERT(request.find("GET /cgi-bin/api.cgi?") == 0 && request.find("cmd=GetMdState") != string::npos);
     RTF_ASSERT(!found);
+}
+
+// A camera that says megabytes are coming and then sends none: the poll fails when the headers are in, not when the
+// read times out.
+void test_r_reolink::test_an_oversized_reply_is_refused_at_once()
+{
+    const int port = RTF_NEXT_PORT();
+    r_utils::r_socket listener;
+    listener.bind(port, "127.0.0.1");
+    listener.listen();
+
+    atomic<bool> done{false};
+    bool threw = false;
+    int64_t ms = 0;
+    thread poll([&]() {
+        auto started = chrono::steady_clock::now();
+        try
+        {
+            r_reolink_client client("127.0.0.1", r_utils::r_nullable<string>(), r_utils::r_nullable<string>(), port);
+            client.poll();
+        }
+        catch(const exception&) { threw = true; }
+        ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - started).count();
+        done = true;
+    });
+
+    vector<r_utils::r_socket> held;
+    while(!done)
+    {
+        uint64_t wait = 20;
+        if(!listener.wait_till_recv_wont_block(wait))
+            continue;
+        held.push_back(listener.accept());
+        const string reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 104857600\r\n\r\n[";
+        held.back().send(reply.c_str(), reply.size());
+    }
+    poll.join();
+    for(auto& c : held)
+        c.close();
+    listener.close();
+
+    RTF_ASSERT(threw);
+    RTF_ASSERT(ms < 2000);
 }

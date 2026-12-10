@@ -284,3 +284,49 @@ void test_r_onvif::test_probe_replies_stop_at_a_limit()
     RTF_ASSERT(quiet.empty());
     RTF_ASSERT(ms_since(started) < 1000);
 }
+
+// A camera that says gigabytes are coming and then sends none. Each call fails when the headers are in. Without the
+// limit each would wait out its 30 second read, and the first contact makes several.
+void test_r_onvif::test_an_oversized_reply_is_refused_at_once()
+{
+    int port = RTF_NEXT_PORT();
+    r_socket listener;
+    listener.bind(port, "127.0.0.1");
+    listener.listen();
+
+    std::atomic<bool> done{false};
+    int64_t ms = 0;
+    bool time_known = true;
+    std::thread client([&]() {
+        auto started = std::chrono::steady_clock::now();
+        try
+        {
+            r_onvif_cam cam("127.0.0.1", port, "http", "/onvif/device_service", r_nullable<string>(), r_nullable<string>());
+            time_known = !cam.clock_offset_seconds().is_null();
+        }
+        catch (...) {}
+        ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        done = true;
+    });
+
+    int requests = 0;
+    std::vector<r_socket> held;
+    while (!done)
+    {
+        uint64_t wait = 20;
+        if (!listener.wait_till_recv_wont_block(wait))
+            continue;
+        held.push_back(listener.accept());
+        ++requests;
+        const string reply = "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length: 2147483647\r\n\r\n<";
+        held.back().send(reply.c_str(), reply.size());
+    }
+    client.join();
+    for (auto& c : held)
+        c.close();
+    listener.close();
+
+    RTF_ASSERT(requests >= 2);
+    RTF_ASSERT(!time_known);
+    RTF_ASSERT(ms < 15000);
+}
