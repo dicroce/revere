@@ -2182,3 +2182,29 @@ void test_r_disco::test_db_upgrade_moves_logins_out_of_urls()
     RTF_ASSERT(row.at("rtsp_url").value() == "rtsp://10.0.0.5/stream1");
     RTF_ASSERT(row.at("rtsp_username").value() != "admin");
 }
+
+void test_r_disco::test_db_upgrade_leaves_credentials_it_cant_read()
+{
+    // An ONVIF camera whose stored credentials won't decrypt (here, not encrypted at all): it keeps its own, so the
+    // pass takes the login out of its URL and leaves the columns exactly as they were, not encrypted a second time.
+    r_fs::mkdir_p(TEST_KEY_DIR);
+    r_secure_store::set_key_dir(TEST_KEY_DIR);
+    if(r_fs::file_exists(cameras_db_path()))
+        r_fs::remove_file(cameras_db_path());
+    make_cameras_db(14, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "sub_mode TEXT",
+                         "sub_status TEXT", "sub_rtsp_url TEXT", "sub_analysis INTEGER", "record_from TEXT"});
+    {
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET xaddrs='http://10.0.0.5/onvif/device_service', rtsp_username='owner', rtsp_password='mine', "
+                  "rtsp_url='rtsp://viewer:other@10.0.0.5/stream1';");
+    }
+
+    r_devices devices("top_dir");
+    devices.start();
+    devices.stop();
+
+    auto row = stored_row("cam-1");
+    RTF_ASSERT(row.at("rtsp_url").value() == "rtsp://10.0.0.5/stream1");
+    RTF_ASSERT(row.at("rtsp_username").value() == "owner");
+    RTF_ASSERT(row.at("rtsp_password").value() == "mine");
+}

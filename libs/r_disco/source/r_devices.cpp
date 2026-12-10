@@ -768,7 +768,8 @@ void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
 
 // Cameras saved with a login in a URL, by a build before logins were kept apart (or after going back to one): each
 // login moves to the camera's credentials as a save would move it. At every start, since it finds nothing once
-// done. The credentials are read as every read does (r_devices::_create_camera), so this changes nothing else.
+// done. The credentials are read as every read does (r_devices::_create_camera), and written only when the URL's login
+// replaces them: one that couldn't be decrypted (read back as its stored text) is never encrypted again.
 void r_devices::_move_url_logins(const r_sqlite_conn& conn) const
 {
     r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
@@ -779,10 +780,17 @@ void r_devices::_move_url_logins(const r_sqlite_conn& conn) const
             try
             {
                 auto c = _create_camera(row);
+                auto before = c;
                 if(!move_url_login(c))
                     continue;
+                auto same = [](const r_nullable<string>& a, const r_nullable<string>& b){
+                    return a.is_null() == b.is_null() && (a.is_null() || a.value() == b.value());
+                };
+                bool replaced = !same(c.rtsp_username, before.rtsp_username) || !same(c.rtsp_password, before.rtsp_password);
 
-                auto stmt = conn.prepare("UPDATE cameras SET rtsp_url = ?, sub_rtsp_url = ?, rtsp_username = ?, rtsp_password = ? WHERE id = ?;");
+                auto stmt = conn.prepare(replaced ?
+                    "UPDATE cameras SET rtsp_url = ?, sub_rtsp_url = ?, rtsp_username = ?, rtsp_password = ? WHERE id = ?;" :
+                    "UPDATE cameras SET rtsp_url = ?, sub_rtsp_url = ? WHERE id = ?;");
                 int i = 1;
                 auto text = [&](const r_nullable<string>& v){
                     if(v.is_null()) stmt.bind_null(i++);
@@ -790,8 +798,11 @@ void r_devices::_move_url_logins(const r_sqlite_conn& conn) const
                 };
                 text(c.rtsp_url);
                 text(c.sub_rtsp_url);
-                text(c.rtsp_username.is_null() ? c.rtsp_username : r_nullable<string>(_encrypt_credential(c.rtsp_username.value())));
-                text(c.rtsp_password.is_null() ? c.rtsp_password : r_nullable<string>(_encrypt_credential(c.rtsp_password.value())));
+                if(replaced)
+                {
+                    text(c.rtsp_username.is_null() ? c.rtsp_username : r_nullable<string>(_encrypt_credential(c.rtsp_username.value())));
+                    text(c.rtsp_password.is_null() ? c.rtsp_password : r_nullable<string>(_encrypt_credential(c.rtsp_password.value())));
+                }
                 stmt.bind(i++, c.id);
                 stmt.exec_no_result();
                 R_LOG_INFO("Camera %s: the login in its URL is now kept with its credentials.", id.c_str());
