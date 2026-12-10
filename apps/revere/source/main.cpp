@@ -2491,7 +2491,7 @@ static std::string _env(const char* name)
 static int _install_systemd_service(const std::string& data_dir_arg, const std::string& secret_dir_arg)
 {
     // Before the root check: there's no point in running it again with sudo.
-    auto refusal = revere::service_install_refusal(_env("APPIMAGE"), _env("SNAP"));
+    auto refusal = revere::service_install_refusal(r_fs::current_exe_path(), _env("APPDIR"), _env("SNAP"));
     if(!refusal.empty())
     {
         fprintf(stderr, "%s\n", refusal.c_str());

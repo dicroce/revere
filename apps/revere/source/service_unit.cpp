@@ -69,7 +69,7 @@ vector<string> _exec_words(const string& line)
 
 }
 
-string revere::systemd_quote(const string& arg)
+static string _systemd_quote(const string& arg, bool double_dollar)
 {
     if(_has_control(arg))
         return string();
@@ -80,11 +80,21 @@ string revere::systemd_quote(const string& arg)
     {
         if(c == '\\' || c == '"')
             out += '\\';
-        else if(c == '%' || c == '$')
+        else if(c == '%' || (c == '$' && double_dollar))
             out += c;   // %% and $$: a literal % (not a specifier) and $ (not a variable)
         out += c;
     }
     return out + "\"";
+}
+
+string revere::systemd_quote(const string& arg)
+{
+    return _systemd_quote(arg, true);
+}
+
+string revere::systemd_quote_program(const string& path)
+{
+    return _systemd_quote(path, false);
 }
 
 string revere::absolute_service_path(const string& path, const string& working_dir)
@@ -102,7 +112,7 @@ string revere::absolute_service_path(const string& path, const string& working_d
 
 string revere::service_unit_text(const string& exe_path, const string& data_dir, const string& secret_dir, const string& user)
 {
-    auto exe = systemd_quote(exe_path), data = systemd_quote(data_dir), secret = systemd_quote(secret_dir);
+    auto exe = systemd_quote_program(exe_path), data = systemd_quote(data_dir), secret = systemd_quote(secret_dir);
     if(exe.empty() || data.empty() || secret.empty())
         return string();
     return
@@ -143,15 +153,23 @@ string revere::service_unit_option(const string& unit_text, const string& option
     return string();
 }
 
-string revere::service_install_refusal(const string& appimage, const string& snap)
+// Whether path is inside dir (not dir itself, and not a sibling whose name starts the same).
+static bool _inside(const string& path, string dir)
+{
+    while(dir.size() > 1 && dir.back() == '/')
+        dir.pop_back();
+    return !dir.empty() && dir != "/" && path.size() > dir.size() + 1 && path.compare(0, dir.size() + 1, dir + "/") == 0;
+}
+
+string revere::service_install_refusal(const string& exe_path, const string& appdir, const string& snap)
 {
     const string instead =
         " Build Revere and install it to /usr/local/revere (see \"Build from source\" in the README), then run:\n"
         "  sudo /usr/local/revere/revere --install-service";
-    if(!appimage.empty())
+    if(_inside(exe_path, appdir))
         return "Revere can't install its service from the AppImage: the service would run Revere from where the "
                "AppImage is mounted, and that is gone once the AppImage stops." + instead;
-    if(!snap.empty())
+    if(_inside(exe_path, snap))
         return "Revere can't install its service from the Snap: a Snap can't add a system service of its own." + instead;
     return string();
 }

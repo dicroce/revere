@@ -91,17 +91,43 @@ void test_service_unit::test_a_relative_path_is_made_absolute()
     RTF_ASSERT(absolute_service_path("", "/home/someone").empty());
 }
 
+void test_service_unit::test_the_program_keeps_its_dollar()
+{
+    // No variables in the program's path, so a $ there stays single; a % is still a specifier and is doubled.
+    RTF_ASSERT_EQUAL(systemd_quote_program("/usr/local/revere/revere"), string("/usr/local/revere/revere"));
+    RTF_ASSERT_EQUAL(systemd_quote_program("/opt/a$b/revere"), string("\"/opt/a$b/revere\""));
+    RTF_ASSERT_EQUAL(systemd_quote_program("/opt/my apps/100%/revere"), string("\"/opt/my apps/100%%/revere\""));
+    RTF_ASSERT_EQUAL(systemd_quote_program("/opt/a\"b\\c/revere"), string("\"/opt/a\\\"b\\\\c/revere\""));
+    RTF_ASSERT(systemd_quote_program("/opt/a\nb/revere").empty());
+
+    auto unit = service_unit_text("/opt/a$b/revere", "/mnt/$x", "/mnt/$x/secret", "revere");
+    RTF_ASSERT(unit.find("ExecStart=\"/opt/a$b/revere\" --headless --data-dir \"/mnt/$$x\" --secret-dir \"/mnt/$$x/secret\"\n") != string::npos);
+}
+
 void test_service_unit::test_the_appimage_and_the_snap_are_refused()
 {
-    RTF_ASSERT(service_install_refusal("", "").empty());
+    RTF_ASSERT(service_install_refusal("/usr/local/revere/revere", "", "").empty());
 
-    auto appimage = service_install_refusal("/home/someone/Revere-1.2.3.AppImage", "");
+    auto appimage = service_install_refusal("/tmp/.mount_ReverexY12ab/usr/bin/revere", "/tmp/.mount_ReverexY12ab", "");
     RTF_ASSERT(appimage.find("from the AppImage") != string::npos);
     RTF_ASSERT(appimage.find("sudo /usr/local/revere/revere --install-service") != string::npos);
+    RTF_ASSERT(!service_install_refusal("/tmp/.mount_ReverexY12ab/usr/bin/revere", "/tmp/.mount_ReverexY12ab/", "").empty());
 
-    auto snap = service_install_refusal("", "/snap/revere/42");
+    auto snap = service_install_refusal("/snap/revere/42/bin/revere", "", "/snap/revere/42");
     RTF_ASSERT(snap.find("from the Snap") != string::npos);
     RTF_ASSERT(snap.find("sudo /usr/local/revere/revere --install-service") != string::npos);
+}
+
+void test_service_unit::test_a_program_started_from_an_appimage_or_snap_terminal_isnt_refused()
+{
+    // APPDIR and SNAP are inherited: a build of Revere started from a terminal the AppImage or the Snap opened has them.
+    RTF_ASSERT(service_install_refusal("/usr/local/revere/revere", "/tmp/.mount_ReverexY12ab", "").empty());
+    RTF_ASSERT(service_install_refusal("/usr/local/revere/revere", "", "/snap/revere/42").empty());
+    // A sibling whose name starts the same is not inside.
+    RTF_ASSERT(service_install_refusal("/tmp/.mount_ReverexY12abc/usr/bin/revere", "/tmp/.mount_ReverexY12ab", "").empty());
+    RTF_ASSERT(service_install_refusal("/snap/revere/420/bin/revere", "", "/snap/revere/42").empty());
+    // Nor is everything inside a variable that's only "/".
+    RTF_ASSERT(service_install_refusal("/usr/local/revere/revere", "/", "/").empty());
 }
 
 void test_service_unit::test_a_path_is_one_word_for_a_shell()

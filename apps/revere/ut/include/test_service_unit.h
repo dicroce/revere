@@ -11,7 +11,9 @@ public:
       TEST(test_service_unit::test_an_older_unit_with_bare_paths_is_read);
       TEST(test_service_unit::test_a_unit_without_the_option_gives_nothing);
       TEST(test_service_unit::test_a_relative_path_is_made_absolute);
+      TEST(test_service_unit::test_the_program_keeps_its_dollar);
       TEST(test_service_unit::test_the_appimage_and_the_snap_are_refused);
+      TEST(test_service_unit::test_a_program_started_from_an_appimage_or_snap_terminal_isnt_refused);
       TEST(test_service_unit::test_a_path_is_one_word_for_a_shell);
     RTF_FIXTURE_END();
 
@@ -27,6 +29,8 @@ public:
     void test_an_older_unit_with_bare_paths_is_read();
     void test_a_unit_without_the_option_gives_nothing();
     void test_a_relative_path_is_made_absolute();
+    void test_the_program_keeps_its_dollar();
     void test_the_appimage_and_the_snap_are_refused();
+    void test_a_program_started_from_an_appimage_or_snap_terminal_isnt_refused();
     void test_a_path_is_one_word_for_a_shell();
 };
