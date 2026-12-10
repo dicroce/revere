@@ -26,6 +26,7 @@
 #include "r_vss/r_camera_source_info.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_vss/r_build_info.h"
+#include "r_vss/r_storage_folder.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_string_utils.h"
@@ -5048,12 +5049,12 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn,
         bool start_fresh = req.value("start_fresh", false);
         bool delete_confirmed = req.value("delete_confirmed", false);
 
-        // A folder on the machine Revere runs on, which the web UI can't browse.
+        // A folder on the machine Revere runs on, which the web UI can't browse, and that Revere can write in (one
+        // answer for every folder it can't use, so the answer doesn't say which exist).
+        auto folder_problem = storage_folder_problem(new_dir);
+        if(!folder_problem.empty())
+            return _json_error(response_bad_request, folder_problem);
         std::error_code ec;
-        if(new_dir.empty() || !std::filesystem::path(new_dir).is_absolute())
-            return _json_error(response_bad_request, "Enter the full path of a folder on the machine Revere runs on.");
-        if(!std::filesystem::is_directory(new_dir, ec))
-            return _json_error(response_bad_request, "There's no folder at " + new_dir + " on the machine Revere runs on.");
         if(start_fresh && !delete_confirmed)
             return _json_error(response_bad_request, "Starting fresh deletes this camera's recordings; confirm that first.");
 
