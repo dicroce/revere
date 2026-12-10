@@ -5,6 +5,8 @@
 #include <regex>
 #include <algorithm>
 #include <ctime>
+#include <cerrno>
+#include <cstring>
 #ifdef IS_WINDOWS
 #include <Windows.h>
 #include <Io.h>
@@ -450,15 +452,21 @@ void r_utils::r_fs::get_fs_usage(const string& path, uint64_t& size, uint64_t& f
 #endif
 }
 
-void r_utils::r_fs::mkdir(const std::string& path)
+// The directory made the way mkdir() and mkdir_p() make one: 0 or the errno of the failure.
+static int _make_dir(const std::string& path)
 {
 #ifdef IS_WINDOWS
-    if(_mkdir(path.c_str()) < 0)
-        R_STHROW(r_internal_exception, ("Unable to make directory: %s",path.c_str()));
+    return _mkdir(path.c_str()) < 0 ? errno : 0;
 #else
-    if(::mkdir(path.c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH) < 0)
-        R_STHROW(r_internal_exception, ("Unable to make directory: %s",path.c_str()));
+    return ::mkdir(path.c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH) < 0 ? errno : 0;
 #endif
+}
+
+void r_utils::r_fs::mkdir(const std::string& path)
+{
+    // With the reason: "Permission denied" and "Read-only file system" call for different fixes.
+    if(int e = _make_dir(path))
+        R_STHROW(r_internal_exception, ("Unable to make directory: %s (%s)", path.c_str(), strerror(e)));
 }
 
 void r_utils::r_fs::mkdir_p(const std::string& path)
@@ -481,13 +489,9 @@ void r_utils::r_fs::mkdir_p(const std::string& path)
     // Now create this directory. Another process or thread may make it between
     // the check above and here; that's fine, as long as what's there is a
     // directory and not a file.
-#ifdef IS_WINDOWS
-    if(_mkdir(path.c_str()) < 0 && (errno != EEXIST || !is_dir(path)))
-        R_STHROW(r_internal_exception, ("Unable to make directory: %s",path.c_str()));
-#else
-    if(::mkdir(path.c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH) < 0 && (errno != EEXIST || !is_dir(path)))
-        R_STHROW(r_internal_exception, ("Unable to make directory: %s",path.c_str()));
-#endif
+    int e = _make_dir(path);
+    if(e != 0 && (e != EEXIST || !is_dir(path)))
+        R_STHROW(r_internal_exception, ("Unable to make directory: %s (%s)", path.c_str(), strerror(e)));
 }
 
 void r_utils::r_fs::rmdir(const std::string& path)
