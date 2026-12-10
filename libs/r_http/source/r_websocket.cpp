@@ -107,6 +107,11 @@ r_websocket_frame r_websocket::recv_frame(r_utils::r_socket_base& sock)
         }
     }
 
+    // The length is only what the other end says: refused before any memory is set aside for it.
+    if (payload_len > WS_MAX_RECEIVED_PAYLOAD)
+        R_THROW(("WebSocket frame payload too large: %llu bytes (max %llu)",
+               static_cast<unsigned long long>(payload_len), static_cast<unsigned long long>(WS_MAX_RECEIVED_PAYLOAD)));
+
     // Read masking key if present
     uint8_t masking_key[4] = {0};
     if (masked) {
