@@ -121,6 +121,8 @@ add_executable(
     source/test_r_audio_policy.cpp
     include/test_r_ws_auth.h
     source/test_r_ws_auth.cpp
+    include/test_ut_keys.h
+    source/test_ut_keys.cpp
     include/test_r_appliance.h
     source/test_r_appliance.cpp
     include/test_r_request_origin.h
