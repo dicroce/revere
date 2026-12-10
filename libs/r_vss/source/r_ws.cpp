@@ -6,6 +6,7 @@
 #include "r_vss/r_plugin_setup_request.h"
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
+#include "r_vss/r_erase_check.h"
 #include "r_vss/r_request_origin.h"
 #include <cstdlib>
 #include "r_vss/r_storage_summary.h"
@@ -4426,9 +4427,25 @@ r_http::r_server_response r_ws::_post_configure_camera(r_utils::r_socket_base&, 
     R_STHROW(r_http_500_exception, ("Failed to configure camera."));
 }
 
-r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
+static r_server_response _json_error(status_code code, const string& message);
+
+// The web password typed again with a request that deletes recordings: its "password", if it has one.
+static r_nullable<string> _typed_password(const json& req)
+{
+    r_nullable<string> typed;
+    if(req.contains("password") && req["password"].is_string())
+        typed.set_value(req["password"].get<string>());
+    return typed;
+}
+
+r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    // The local token is a system plugin's: a plugin must not be able to stop a camera recording, move its files or
+    // turn another plugin off, so these routes take a signed-in person's token only (r_erase_check.h). A POST never
+    // reads the session cookie (r_web_password::request_token), so a page on another site can't post here either.
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person removes a camera.");
 
     try
     {
@@ -4439,6 +4456,12 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base&, con
 
         auto camera_id    = req["camera_id"].get<string>();
         bool delete_files = req.value("delete_files", false);
+        if(delete_files)
+        {
+            auto refused = _refuse_erase(conn, request, _typed_password(req));
+            if(!refused.is_null())
+                return refused.value();
+        }
 
         query_remove_camera(_top_dir, _devices, camera_id, delete_files);
 
@@ -4839,6 +4862,21 @@ static int64_t _camera_byte_rate(r_stream_keeper& stream_keeper, const string& c
     return 0;
 }
 
+// Deleting recordings asks for the web password again, in the request's "password" (r_erase_check.h). Null when the
+// request may go ahead, else the refusal to send.
+r_nullable<r_server_response> r_ws::_refuse_erase(r_utils::r_socket_base& conn, const r_http::r_server_request& request, const r_nullable<string>& typed)
+{
+    auto address = _peer_ip(conn);
+    auto verdict = check_erase(_auth, _request_token(request), address, typed, _load_system_password(), appliance());
+    r_nullable<r_server_response> refusal;
+    if(verdict == erase_check::allowed)
+        return refusal;
+    if(verdict == erase_check::password_wrong)
+        R_LOG_WARNING("r_ws: wrong password with a request to delete recordings, from %s", address.empty() ? "?" : address.c_str());
+    refusal.set_value(_json_error((status_code)erase_check_status(verdict), erase_check_message(verdict)));
+    return refusal;
+}
+
 bool r_ws::_start_storage_op(const string& kind, const r_camera& camera, function<void(r_storage_op&)> work)
 {
     lock_guard<mutex> g(_storage_mutex);
@@ -4968,9 +5006,11 @@ r_http::r_server_response r_ws::_get_storage_summary(r_utils::r_socket_base&, co
     R_STHROW(r_http_500_exception, ("Failed to get the storage summary."));
 }
 
-r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base&, const r_http::r_server_request& request)
+r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person moves a camera's recordings.");
 
     try
     {
@@ -4999,6 +5039,13 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base&, cons
         auto current_dir = std::filesystem::path(storage_path(_top_dir, camera.record_file_path.value())).parent_path();
         if(!start_fresh && std::filesystem::equivalent(current_dir, new_dir, ec))
             return _json_error(response_bad_request, "The recording files are already in that folder.");
+        // Last, so the password is asked for (and a wrong one counted) only for a request that would go ahead.
+        if(start_fresh)
+        {
+            auto refused = _refuse_erase(conn, request, _typed_password(req));
+            if(!refused.is_null())
+                return refused.value();
+        }
 
         auto top_dir = _top_dir;
         auto& stream_keeper = _stream_keeper;
@@ -5022,9 +5069,11 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base&, cons
     R_STHROW(r_http_500_exception, ("Failed to start moving storage."));
 }
 
-r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket_base&, const r_http::r_server_request& request)
+r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person resizes a camera's recordings.");
 
     try
     {
@@ -5048,6 +5097,10 @@ r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket
             return _json_error(response_bad_request, "This camera isn't receiving video, so there's no bitrate to size the file from.");
 
         auto sz = required_file_size_for_retention_hours((int64_t)(days * 24.0), bps);
+
+        auto refused = _refuse_erase(conn, request, _typed_password(req));
+        if(!refused.is_null())
+            return refused.value();
 
         auto top_dir = _top_dir;
         auto& stream_keeper = _stream_keeper;
@@ -5228,6 +5281,8 @@ r_http::r_server_response r_ws::_get_system_plugins(r_utils::r_socket_base&, con
 r_http::r_server_response r_ws::_post_system_plugin_enabled(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person turns a plugin on or off.");
 
     try
     {
@@ -5369,13 +5424,6 @@ static json _plugin_store_json(r_stream_keeper& keeper)
     };
 }
 
-// The local token is a system plugin's: a plugin must not be able to install or remove plugins, so the routes that change
-// what runs refuse it, and a POST never reads the session cookie (r_web_password::request_token), so a page on another
-// site can't post here either. Only a signed-in person's Bearer token gets through.
-static bool _from_a_person(r_ws_auth& auth, const r_nullable<string>& token)
-{
-    return !token.is_null() && !auth.is_local_token(token.value());
-}
 
 r_http::r_server_response r_ws::_get_plugin_store(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
@@ -5408,7 +5456,7 @@ static bool _store_request(const r_http::r_server_request& request, string& id, 
 r_http::r_server_response r_ws::_post_plugin_store_install(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!_from_a_person(_auth, _request_token(request)))
+    if(!from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person installs plugins.");
     string id, why;
     uint32_t terms = 0;
@@ -5428,7 +5476,7 @@ r_http::r_server_response r_ws::_post_plugin_store_install(r_utils::r_socket_bas
 r_http::r_server_response r_ws::_post_plugin_store_remove(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!_from_a_person(_auth, _request_token(request)))
+    if(!from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person removes plugins.");
     string id, why;
     uint32_t terms = 0;
@@ -5448,7 +5496,7 @@ r_http::r_server_response r_ws::_post_plugin_store_remove(r_utils::r_socket_base
 r_http::r_server_response r_ws::_post_plugin_store_undo(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!_from_a_person(_auth, _request_token(request)))
+    if(!from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person changes plugins.");
     string id, why;
     uint32_t terms = 0;
@@ -5470,7 +5518,7 @@ r_http::r_server_response r_ws::_post_plugin_store_undo(r_utils::r_socket_base&,
 r_http::r_server_response r_ws::_post_plugin_store_restart(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!_from_a_person(_auth, _request_token(request)))
+    if(!from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person restarts Revere.");
     if(!_stream_keeper.can_restart())
         return _json_error(response_bad_request, "This Revere can't restart itself: restart it from its service.");
@@ -5514,6 +5562,8 @@ r_http::r_server_response r_ws::_get_revere_cloud_install(r_utils::r_socket_base
 r_http::r_server_response r_ws::_post_revere_cloud_install(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person installs Revere Cloud.");
 
     auto body = request.get_body_as_string();
     auto req = body.empty() ? json::object() : json::parse(body, nullptr, false);

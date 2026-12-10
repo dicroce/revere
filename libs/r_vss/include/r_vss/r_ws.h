@@ -301,6 +301,10 @@ private:
     // Starts kind ("move", "reset" or "retention") on its own thread, or
     // returns false when one is already running.
     bool _start_storage_op(const std::string& kind, const r_disco::r_camera& camera, std::function<void(r_storage_op&)> work);
+    // Null when the request may delete recordings (r_erase_check.h), else the refusal to send. typed: the web
+    // password that came with it.
+    r_utils::r_nullable<r_http::r_server_response> _refuse_erase(r_utils::r_socket_base& conn, const r_http::r_server_request& request,
+                                                                const r_utils::r_nullable<std::string>& typed);
 
     void _measure_entry_point();
     void _measure(const std::string& job_id);
