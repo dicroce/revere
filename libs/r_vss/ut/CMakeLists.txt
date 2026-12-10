@@ -138,6 +138,8 @@ add_executable(
     include/rtsp_test_client.h
     include/test_r_storage_ops.h
     source/test_r_storage_ops.cpp
+    include/test_r_storage_folder.h
+    source/test_r_storage_folder.cpp
     include/test_r_teardown_queue.h
     source/test_r_teardown_queue.cpp
     include/test_r_restream_opus.h
