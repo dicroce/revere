@@ -190,7 +190,7 @@ class Api:
 
     def thumbnails(self, camera_id: str, start: datetime.datetime, end: datetime.datetime,
                    every_s: int | None = None) -> list[tuple[datetime.datetime, bytes]]:
-        """GET /thumbnails: the camera's thumbnail strip for a span, as (time, JPEG) pairs, oldest first."""
+        """GET /thumbnails: the camera's thumbnail strip for a span, as (time, WebP) pairs, oldest first."""
         query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
         if every_s is not None:
             query["every_s"] = every_s
@@ -198,6 +198,19 @@ class Api:
         if status != 200:
             raise ApiError(status, body.decode("utf-8", errors="replace"))
         return unpack_thumbnails(body)
+
+    def thumbnails_raw(self, camera_id: str, start: datetime.datetime, end: datetime.datetime,
+                       every_s: int | None = None) -> tuple[int, bytes]:
+        """GET /thumbnails as it came: (status, body), for callers that compare answers byte for byte."""
+        query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
+        if every_s is not None:
+            query["every_s"] = every_s
+        return self.request("GET", "/thumbnails", query=query)
+
+    def picture_at(self, camera_id: str, at: datetime.datetime, width: int = 640) -> tuple[int, bytes]:
+        """GET /jpg for one recorded moment and size: (status, body)."""
+        return self.request("GET", "/jpg", query={"camera_id": camera_id, "start_time": iso(at),
+                                                  "width": width, "height": width * 9 // 16}, timeout=30.0)
 
     def strip_from(self, camera_id: str) -> datetime | None:
         """Where the camera's thumbnail strip begins (the X-Strip-From header of /thumbnails), or None for no strip."""
@@ -265,14 +278,20 @@ def gaps(segments: list[tuple[datetime.datetime, datetime.datetime]]) -> list[tu
 
 
 def unpack_thumbnails(body: bytes) -> list[tuple[datetime.datetime, bytes]]:
-    """A /thumbnails body: for each picture its time (8 bytes, ms since the epoch, big-endian), its length (4 bytes,
-    big-endian) and its JPEG. Stops at a record that is cut short."""
+    """A /thumbnails body: for each picture its time (8 bytes, ms since the epoch, big-endian), what is known of it
+    (2 bytes of length, big-endian, then that much JSON), its length (4 bytes, big-endian) and its image (a WebP).
+    Stops at a record that is cut short."""
     out = []
     at = 0
-    while at + 12 <= len(body):
+    while at + 10 <= len(body):
         ts_ms = int.from_bytes(body[at:at + 8], "big")
-        size = int.from_bytes(body[at + 8:at + 12], "big")
-        at += 12
+        about = int.from_bytes(body[at + 8:at + 10], "big")
+        at += 10
+        if about > len(body) - at or len(body) - at - about < 4:
+            break
+        at += about
+        size = int.from_bytes(body[at:at + 4], "big")
+        at += 4
         if size > len(body) - at:
             break
         out.append((datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc), body[at:at + size]))

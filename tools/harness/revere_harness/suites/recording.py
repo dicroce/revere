@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
-from revere_harness.api import Api, gaps, parse_iso, utcnow
+from revere_harness.api import Api, gaps, parse_iso, unpack_thumbnails, utcnow
 from revere_harness.camera import CameraSpec, FakeCamera
 from revere_harness.recorder import Recorder
 from revere_harness.steps import Run
-from revere_harness import clips as real_clips, net, sandbox
+from revere_harness import clips as real_clips, net, sandbox, strip_checks
 
 GAP_START_TOLERANCE = 3.0
 SETTLE = 12.0
@@ -17,6 +18,10 @@ LONG_DROP = 40.0
 SHORT_DROP = 8.0
 DEAD_AFTER = 20.0
 RECOVERY_TIMEOUT = 90.0
+
+
+def is_webp(image: bytes) -> bool:
+    return image[:4] == b"RIFF" and image[8:12] == b"WEBP"
 
 
 class _CamState:
@@ -46,6 +51,7 @@ def _need_recording(run: Run, name: str, cameras_state: dict[str, _CamState]) ->
 
 def run(run: Run, ctx: object) -> None:
     cameras_state: dict[str, _CamState] = {}
+    strip_sizes: dict[str, int] = {}
     recorder: Recorder | None = None
 
     params = getattr(ctx, "params", {}) or {}
@@ -224,7 +230,7 @@ def run(run: Run, ctx: object) -> None:
                     run.skip(f"{spec.name}: no content")
                 pictures = api.thumbnails(cam_id, now - timedelta(minutes=30), now)
                 run.check(len(pictures) >= 1, "no picture in the strip yet")
-                run.check(all(jpeg[:2] == b"\xff\xd8" for _, jpeg in pictures), "a picture is not a JPEG")
+                run.check(all(is_webp(image) for _, image in pictures), "a picture is not a WebP")
                 times = [at for at, _ in pictures]
                 run.check(times == sorted(times), "the pictures are not in time order")
                 first, last = contents[0][0], contents[-1][1]
@@ -238,13 +244,61 @@ def run(run: Run, ctx: object) -> None:
                 fpath = Path(api.camera(spec.name).get("record_file_path"))
                 strip_file = fpath.with_suffix(".thumbs")
                 run.check(strip_file.exists(), "no .thumbs file beside the recording")
-                # Made whole: a day of pictures at least (43 MiB), not a file that grows.
-                run.check(strip_file.stat().st_size >= 43 * 1024 * 1024, f"the strip is only {strip_file.stat().st_size} bytes")
+                # Made whole, not a file that grows: a size from the first look that the growth step below finds unchanged.
+                strip_sizes[spec.name] = strip_file.stat().st_size
+                run.check(strip_sizes[spec.name] >= 1024 * 1024, f"the strip is only {strip_sizes[spec.name]} bytes")
                 # The recorder says where the strip begins: at its first picture, inside the recording.
                 begins = api.strip_from(cam_id)
                 run.check(begins is not None and abs((begins - times[0]).total_seconds()) < 1.0,
                           f"the strip is said to begin at {begins}, and its first picture is from {times[0]}")
-                ctx.reporter.note(f"{spec.name}: {len(pictures)} pictures, {sum(len(j) for _, j in pictures) // max(1, len(pictures))} bytes each on average")
+                ctx.reporter.note(f"{spec.name}: {len(pictures)} pictures, {sum(len(i) for _, i in pictures) // max(1, len(pictures))} bytes each on average")
+
+        # The strip goes on with the recording, and its answers are shared between callers.
+
+        for spec in specs:
+            _need_recording(run, spec.name, cameras_state)
+            cam_id = cameras_state[spec.name].camera_id
+
+            with run.step(f"{spec.name}: new frames add pictures to its strip and keep the old ones"):
+                now = utcnow()
+                before = [at for at, _ in api.thumbnails(cam_id, now - timedelta(minutes=30), now)]
+                # A picture comes every strip interval; give it two, and a little over.
+                deadline = time.monotonic() + 2 * strip_checks.THUMB_INTERVAL_S + 20
+                after = before
+                while time.monotonic() < deadline:
+                    time.sleep(5.0)
+                    after = [at for at, _ in api.thumbnails(cam_id, now - timedelta(minutes=30), utcnow())]
+                    if after and before and after[-1] > before[-1]:
+                        break
+                problem = strip_checks.strip_problem_after_growth(before, after)
+                run.check(problem is None, problem or "")
+                strip_file = Path(api.camera(spec.name).get("record_file_path")).with_suffix(".thumbs")
+                run.check(strip_file.stat().st_size == strip_sizes.get(spec.name, strip_file.stat().st_size),
+                          f"the strip file grew from {strip_sizes.get(spec.name)} to {strip_file.stat().st_size} bytes")
+
+            with run.step(f"{spec.name}: callers asking together for the same strip or picture get the same answer"):
+                end = utcnow() - timedelta(seconds=5)
+                start = end - timedelta(minutes=10)
+                at = end - timedelta(seconds=10)
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    strips = list(pool.map(lambda _: api.thumbnails_raw(cam_id, start, end), range(8)))
+                    snaps = list(pool.map(lambda _: api.picture_at(cam_id, at, 640), range(8)))
+                    small = api.picture_at(cam_id, at, 320)
+                run.check(strip_checks.bodies_problem("the strip", strips) is None, strip_checks.bodies_problem("the strip", strips) or "")
+                problem = strip_checks.bodies_problem("the picture", snaps)
+                run.check(problem is None, problem or "")
+                run.check(snaps[0][1][:2] == b"\xff\xd8", "the picture is not a JPEG")
+                # A different size is its own picture, not the cached one of the first size.
+                run.check(small[0] == 200 and small[1][:2] == b"\xff\xd8" and small[1] != snaps[0][1],
+                          "a smaller picture of the same moment came back as the larger one, or not at all")
+
+            with run.step(f"{spec.name}: a span longer than one answer holds is capped and in order"):
+                now = utcnow()
+                status, body = api.thumbnails_raw(cam_id, now - timedelta(days=3), now)
+                run.check(status == 200, f"a three day span answered {status}")
+                times = [at for at, _ in unpack_thumbnails(body)]
+                problem = strip_checks.span_problem(times)
+                run.check(problem is None, problem or "")
 
         # 9. Drop tests on cam1
         _need_recording(run, "cam1", cameras_state)
@@ -326,6 +380,19 @@ def run(run: Run, ctx: object) -> None:
 
         with run.step("stalled stream is restarted and shows as a gap"):
             drop_and_check("Stall", lambda: cam1_obj.stall(True), lambda: cam1_obj.stall(False), min_gap=DEAD_AFTER - 3, max_gap=long_drop + 2 * DEAD_AFTER + 15)
+
+        with run.step("cam1: its strip has no pictures from inside the gaps and goes on after them"):
+            _need_recording(run, "cam1", cameras_state)
+            now = utcnow()
+            segments = api.contents(cam1_id, now - timedelta(minutes=30), now)
+            times = [at for at, _ in api.thumbnails(cam1_id, now - timedelta(minutes=30), now)]
+            inside = []
+            for gap_start, length in gaps(segments):
+                inside += strip_checks.pictures_in_gap(times, gap_start, gap_start + timedelta(seconds=length))
+            run.check(not inside, f"{len(inside)} pictures from inside a gap in the recording, the first from {inside[:1]}")
+            if segments:
+                run.check(bool(times) and times[-1] > segments[-1][0],
+                          "no picture of the recording after the last gap")
 
         # 10. Other cameras kept recording
         for name in ["cam3", "cam4", "cam5"]:
