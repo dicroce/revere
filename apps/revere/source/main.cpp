@@ -2510,7 +2510,9 @@ static int _install_systemd_service(const std::string& data_dir_arg, const std::
     std::string secret_dir = secret_dir_arg.empty() ? (data_dir + "/secret") : revere::absolute_service_path(secret_dir_arg, cwd);
     std::string exe_path   = r_fs::current_exe_path();
 
-    std::string unit = revere::service_unit_text(exe_path, data_dir, secret_dir, REVERE_SERVICE_USER);
+    // Where they are decides two of the unit's sandbox options (service_unit.h).
+    const auto places = revere::service_places_of({exe_path, data_dir, secret_dir});
+    std::string unit = revere::service_unit_text(exe_path, data_dir, secret_dir, REVERE_SERVICE_USER, places);
     if(unit.empty())
     {
         fprintf(stderr, "systemd can't run a path with a line break or another control character in it: %s, %s or %s\n",
@@ -2564,6 +2566,7 @@ static int _install_systemd_service(const std::string& data_dir_arg, const std::
         return 1;
     }
     printf("Wrote %s\n", REVERE_SERVICE_UNIT);
+    printf("%s", revere::service_sandbox_notes(places).c_str());
 
     // 4. Let it keep the computer awake while it records.
     _install_keep_awake_rule();
