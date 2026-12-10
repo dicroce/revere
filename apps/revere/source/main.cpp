@@ -1121,6 +1121,33 @@ static r_nullable<shared_ptr<vector<uint8_t>>> _decode_frame(const r_pipeline::s
     return output;
 }
 
+// After a stop or a start from this window that worked: the list now, and the camera's card as it now is. The
+// devices cache catches up just after set_camera_stopped answers, so the card is set here too: it never offers Stop
+// again for a camera already stopped (a second Stop would write a new stop time).
+static void _show_stop_now(revere_ui_state& ui_state, r_disco::r_devices& devices, r_vss::r_stream_keeper& stream_keeper,
+                           const std::string& camera_id, bool stopped)
+{
+    _update_list_ui(ui_state, devices, stream_keeper);
+    for(auto& item : ui_state.recording_items)
+    {
+        if(item.camera_id != camera_id || item.stopped == stopped)
+            continue;
+        item.stopped = stopped;
+        if(stopped)
+        {
+            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            item.health = revere::stream_health::stopped;
+            item.stopped_notice = revere::stopped_notice("desktop", now_ms, _local_time_text);
+        }
+        else
+        {
+            item.health = revere::stream_health::unknown;
+            item.starting = true;
+            item.stopped_notice.clear();
+        }
+    }
+}
+
 void configure_camera_setup_wizard(
     revere::assignment_state& as,
     revere::rtsp_source_camera_config& rscc,
@@ -2141,7 +2168,7 @@ void configure_camera_setup_wizard(
 
     camera_setup_wizard.add_step(
         "stop_camera_modal",
-        [&ui_state, &camera_setup_wizard, &devices](){
+        [&ui_state, &camera_setup_wizard, &devices, &stream_keeper](){
             ImGui::OpenPopup("Stop recording");
             revere::stop_camera_modal(
                 GImGui,
@@ -2150,9 +2177,13 @@ void configure_camera_setup_wizard(
                 [&](){
                     // Stopped here, by the person at this computer: the stream keeper ends its recording, and its
                     // video is kept (r_camera::stopped).
-                    if(!ui_state.camera_to_stop_id.empty() && devices.set_camera_stopped(ui_state.camera_to_stop_id, true, "desktop"))
-                        R_LOG_INFO("Camera %s stopped from the desktop app", ui_state.camera_to_stop_id.c_str());
+                    const auto id = ui_state.camera_to_stop_id;
                     ui_state.camera_to_stop_id.clear();
+                    if(!id.empty() && devices.set_camera_stopped(id, true, "desktop"))
+                    {
+                        R_LOG_INFO("Camera %s stopped from the desktop app", id.c_str());
+                        _show_stop_now(ui_state, devices, stream_keeper, id, true);
+                    }
                     camera_setup_wizard.cancel();
                 },
                 [&](){
@@ -3773,8 +3804,10 @@ int main(int argc, char** argv)
     main_window_actions.start = [&](int i){
         const auto camera_id = ui_state.recording_items[i].camera_id;
         if(devices.set_camera_stopped(camera_id, false, "desktop"))
+        {
             R_LOG_INFO("Camera %s started from the desktop app", camera_id.c_str());
-        force_ui_update = true;
+            _show_stop_now(ui_state, devices, streamKeeper, camera_id, false);
+        }
     };
     main_window_actions.remove = [&](int i){
         // Set up the UI state for the remove dialog
