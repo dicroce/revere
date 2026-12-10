@@ -54,6 +54,9 @@ public:
       TEST(test_r_disco::test_discovered_cameras_are_limited);
       TEST(test_r_disco::test_a_dropped_camera_is_found_again);
       TEST(test_r_disco::test_remembered_configs_are_limited);
+      TEST(test_r_disco::test_a_saved_camera_keeps_no_login_in_its_url);
+      TEST(test_r_disco::test_discovery_keeps_no_login_in_the_url);
+      TEST(test_r_disco::test_db_upgrade_moves_logins_out_of_urls);
     RTF_FIXTURE_END();
 
     virtual ~test_r_disco() throw() {}
@@ -110,4 +113,7 @@ public:
     void test_discovered_cameras_are_limited();
     void test_a_dropped_camera_is_found_again();
     void test_remembered_configs_are_limited();
+    void test_a_saved_camera_keeps_no_login_in_its_url();
+    void test_discovery_keeps_no_login_in_the_url();
+    void test_db_upgrade_moves_logins_out_of_urls();
 };

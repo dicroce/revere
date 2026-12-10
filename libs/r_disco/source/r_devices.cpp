@@ -1,5 +1,6 @@
 
 #include "r_disco/r_devices.h"
+#include "r_disco/r_url_login.h"
 #include "r_disco/r_record_file.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_string_utils.h"
@@ -761,6 +762,46 @@ void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
         if(current_version < CAMERA_DB_VERSION)
             _set_db_version(conn, CAMERA_DB_VERSION);
     });
+
+    _move_url_logins(conn);
+}
+
+// Cameras saved with a login in a URL, by a build before logins were kept apart (or after going back to one): each
+// login moves to the camera's credentials as a save would move it. At every start, since it finds nothing once
+// done. The credentials are read as every read does (r_devices::_create_camera), so this changes nothing else.
+void r_devices::_move_url_logins(const r_sqlite_conn& conn) const
+{
+    r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
+        auto rows = conn.exec("SELECT * FROM cameras WHERE rtsp_url LIKE '%@%' OR sub_rtsp_url LIKE '%@%';");
+        for(auto& row : rows)
+        {
+            string id = row.at("id").value();
+            try
+            {
+                auto c = _create_camera(row);
+                if(!move_url_login(c))
+                    continue;
+
+                auto stmt = conn.prepare("UPDATE cameras SET rtsp_url = ?, sub_rtsp_url = ?, rtsp_username = ?, rtsp_password = ? WHERE id = ?;");
+                int i = 1;
+                auto text = [&](const r_nullable<string>& v){
+                    if(v.is_null()) stmt.bind_null(i++);
+                    else stmt.bind(i++, v.value());
+                };
+                text(c.rtsp_url);
+                text(c.sub_rtsp_url);
+                text(c.rtsp_username.is_null() ? c.rtsp_username : r_nullable<string>(_encrypt_credential(c.rtsp_username.value())));
+                text(c.rtsp_password.is_null() ? c.rtsp_password : r_nullable<string>(_encrypt_credential(c.rtsp_password.value())));
+                stmt.bind(i++, c.id);
+                stmt.exec_no_result();
+                R_LOG_INFO("Camera %s: the login in its URL is now kept with its credentials.", id.c_str());
+            }
+            catch(const exception& ex)
+            {
+                R_LOG_WARNING("Camera %s: couldn't move the login out of its URL: %s", id.c_str(), ex.what());
+            }
+        }
+    });
 }
 
 set<string> r_devices::_camera_columns(const r_db::r_sqlite_conn& conn) const
@@ -926,7 +967,20 @@ void r_devices::_insert_or_update_device(const r_db::r_sqlite_conn& conn, const 
     cols.add("onvif_port", stream_config.port);
     cols.add("onvif_protocol", stream_config.protocol);
     cols.add("address", stream_config.address);
-    cols.add("rtsp_url", stream_config.rtsp_url);
+    // A login in the URL the camera gave goes with the camera's credentials, unless it has its own already.
+    r_nullable<string> rtsp_url = stream_config.rtsp_url;
+    if(!rtsp_url.is_null())
+    {
+        auto split = split_url_login(rtsp_url.value());
+        rtsp_url.set_value(split.url);
+        bool has_own = !existing.empty() && !existing.front().at("rtsp_username").is_null() && !existing.front().at("rtsp_username").value().empty();
+        if(split.had_login && !split.username.empty() && !has_own)
+        {
+            cols.add("rtsp_username", r_nullable<string>(_encrypt_credential(split.username)));
+            cols.add("rtsp_password", r_nullable<string>(_encrypt_credential(split.password)));
+        }
+    }
+    cols.add("rtsp_url", rtsp_url);
     cols.add("video_codec", stream_config.video_codec);
     cols.add("video_codec_parameters", stream_config.video_codec_parameters);
     cols.add("video_timebase", stream_config.video_timebase);
@@ -1116,8 +1170,12 @@ r_devices_cmd_result r_devices::_get_assigned_cameras(const r_sqlite_conn& conn)
     return result;
 }
 
-r_devices_cmd_result r_devices::_save_camera(const r_sqlite_conn& conn, const r_camera& camera) const
+r_devices_cmd_result r_devices::_save_camera(const r_sqlite_conn& conn, const r_camera& to_save) const
 {
+    // A login in a URL is kept with the camera's credentials, encrypted, not in the URL.
+    r_camera camera = to_save;
+    move_url_login(camera);
+
     r_stream_config sc;
     sc.id = camera.id;
     sc.camera_name = camera.camera_name;
