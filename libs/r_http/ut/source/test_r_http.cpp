@@ -1925,6 +1925,14 @@ void test_r_http::test_client_response_total_time_limit()
         RTF_ASSERT(r.ms >= 900 && r.ms < 2000);
     }
     {
+        // A sender that goes quiet part way: the wait ends with the total, not with the longer per-read timeout.
+        int port = RTF_NEXT_PORT();
+        scripted_server server(port, {CHUNKED_HEADERS + chunk_of("drip")}, 0);
+        auto r = read_limited(port, 0, 500);
+        RTF_ASSERT(r.threw);
+        RTF_ASSERT(r.ms >= 450 && r.ms < 1500);
+    }
+    {
         // With time enough, the same reply is read whole.
         int port = RTF_NEXT_PORT();
         scripted_server server(port, parts, 20);
