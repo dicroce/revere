@@ -1345,6 +1345,24 @@ static void _log_export_audio(const string& job_id, const string& codec_name, co
         R_LOG_WARNING("[EXPORT] Job %s: exported without audio: %s.", job_id.c_str(), audio.why_dropped().c_str());
 }
 
+// A new export's place among those in progress, with the file it will leave: /export_download finds the file here, for
+// a plain export and a transcoded one alike. Throws when too many are running.
+void r_ws::_admit_export(const export_job& job)
+{
+    lock_guard<mutex> lock(_export_progress_mutex);
+
+    size_t inflight = 0;
+    for(const auto& kv : _export_progress)
+        if(kv.second.percent_complete < 100) ++inflight;
+    if(inflight >= MAX_INFLIGHT_EXPORTS)
+        R_THROW(("Too many exports in progress; try again later."));
+
+    auto& p = _export_progress[job.id];
+    p.percent_complete = 0;
+    p.completed_at = {};
+    p.file_path = job.exports_path + PATH_SLASH + job.file_name;
+}
+
 // While the export runs. 100 is left to _export_entry_point(), once the file is written and renamed (or the job
 // failed): the last piece is read well before that, and a client that downloads at 100% must find the file there.
 void r_ws::_set_export_percent(const string& job_id, int percent)
@@ -1432,20 +1450,7 @@ r_http::r_server_response r_ws::_get_export(r_utils::r_socket_base&, const r_htt
         job.file_name = args["file_name"];
         job.exports_path = exports_path;
 
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-
-            size_t inflight = 0;
-            for(const auto& kv : _export_progress)
-                if(kv.second.percent_complete < 100) ++inflight;
-            if(inflight >= MAX_INFLIGHT_EXPORTS)
-                R_THROW(("Too many exports in progress; try again later."));
-
-            auto& p = _export_progress[job.id];
-            p.percent_complete = 0;
-            p.completed_at = {};
-            p.file_path = exports_path + PATH_SLASH + job.file_name;
-        }
+        _admit_export(job);
 
         _export_q.post(job);
 
@@ -3449,17 +3454,7 @@ r_http::r_server_response r_ws::_get_transcode_export(r_utils::r_socket_base&, c
         job.framerate_den = request_number(args["framerate_den"], "framerate_den", r_string_utils::s_to_uint32);
         job.codec = (args.find("codec") != args.end()) ? r_string_utils::to_lower(args["codec"]) : "h264";
 
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-
-            size_t inflight = 0;
-            for(const auto& kv : _export_progress)
-                if(kv.second.percent_complete < 100) ++inflight;
-            if(inflight >= MAX_INFLIGHT_EXPORTS)
-                R_THROW(("Too many exports in progress; try again later."));
-
-            _export_progress[job.id] = {0, {}};
-        }
+        _admit_export(job);
 
         _export_q.post(job);
 
