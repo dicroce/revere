@@ -468,6 +468,9 @@ public:
     R_API bool system_password_set() const;
     R_API void clear_system_password();
 
+    // False when the web API's loopback port could not be had (see r_ws.h).
+    R_API bool local_api_listening() const;
+
     // Remote access to the web API over HTTPS (see r_ws.h).
     R_API bool remote_access_configured() const;
     R_API bool remote_access_active() const;

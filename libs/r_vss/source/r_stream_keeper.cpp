@@ -2026,6 +2026,11 @@ void r_stream_keeper::clear_system_password()
     _ws.clear_system_password();
 }
 
+bool r_stream_keeper::local_api_listening() const
+{
+    return _ws.local_api_listening();
+}
+
 bool r_stream_keeper::remote_access_configured() const
 {
     return _ws.remote_access_configured();

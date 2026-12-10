@@ -124,11 +124,22 @@ public:
         }
     }
 
+    // Takes the port now, on the caller's thread, and throws if it can't be
+    // had (another process holds it, say). Optional: start() takes the port
+    // itself when this wasn't called, but can then only log a failure. Call it
+    // once, before start().
+    R_API void bind()
+    {
+        _configure_server_socket();
+        _bound = true;
+    }
+
     R_API void start()
     {
         try
         {
-            _configure_server_socket();
+            if( !_bound )
+                _configure_server_socket();
         }
         catch( std::exception& ex )
         {
@@ -283,6 +294,7 @@ private:
     std::atomic<bool> _running;
     std::atomic<bool> _stopRequested {false};
     std::atomic<bool> _listening {false};
+    std::atomic<bool> _bound {false};
 };
 
 }

@@ -357,15 +357,32 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
         _tls.reset();
     }
 
-    // Before the servers start (and before system plugins, which the stream
-    // keeper starts after constructing us): local clients find it at once.
+    // Take the loopback port here, not on the server's thread, so we know
+    // whether we have it before touching the local token. Without it, another
+    // process (nearly always another Revere) is the one local clients reach:
+    // publishing our token then would have every one of them refused by it.
     try
     {
-        _publish_local_token();
+        _http.bind();
+        _http_bound = true;
     }
     catch(const exception& ex)
     {
-        R_LOG_ERROR("r_ws: could not publish the local API token; local clients (vision, MCP, plugins) will be refused: %s", ex.what());
+        R_LOG_ERROR("r_ws: could not listen on 127.0.0.1:%d; is another Revere running? The local API is off and no local token was published: %s", WEB_SERVER_PORT, ex.what());
+    }
+
+    // Before the servers start (and before system plugins, which the stream
+    // keeper starts after constructing us): local clients find it at once.
+    if(_http_bound)
+    {
+        try
+        {
+            _publish_local_token();
+        }
+        catch(const exception& ex)
+        {
+            R_LOG_ERROR("r_ws: could not publish the local API token; local clients (vision, MCP, plugins) will be refused: %s", ex.what());
+        }
     }
 
     // Load the web UI bundle if present alongside the binary (CWD is set to
@@ -388,7 +405,8 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
         }
     }
 
-    _http.start();
+    if(_http_bound)
+        _http.start();
     if(_tls)
     {
         _https.start();

@@ -42,11 +42,17 @@ r_app_instance::r_app_instance(const string& name, const string& lock_path)
 {
 #ifdef IS_WINDOWS
     HANDLE m = CreateMutexA(NULL, TRUE, _mutex_name(name).c_str());
-    if(m && GetLastError() == ERROR_ALREADY_EXISTS)
+    const DWORD err = GetLastError();
+    if(m && err == ERROR_ALREADY_EXISTS)
     {
         CloseHandle(m);
         return;
     }
+    // A copy running elevated made the mutex with an ACL that refuses an
+    // unelevated process the full access CreateMutex asks for: no handle and
+    // access denied. That is still another copy, not a lock nobody holds.
+    if(!m && err == ERROR_ACCESS_DENIED)
+        return;
     _mutex = m;
     _held = true;
     _quit_event = CreateEventA(NULL, FALSE, FALSE, _quit_event_name(name).c_str());

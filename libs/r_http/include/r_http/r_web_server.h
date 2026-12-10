@@ -182,6 +182,14 @@ public:
 
     r_web_server<SOK_T>& operator = (const r_web_server<SOK_T>&) = delete;
 
+    // Takes the port now and throws if it can't be had, so the caller learns
+    // of it; without this start() takes the port on the server's thread, where
+    // a failure is only logged. Optional. Call it once, before start().
+    void bind()
+    {
+        _server.bind();
+    }
+
     void start()
     {
         _serverThread = std::thread(&r_utils::r_server_threaded<SOK_T>::start, &_server);
