@@ -27,14 +27,30 @@ void revere::set_data_dir(const string& dir)
     g_data_dir_override = dir;
 }
 
+// Makes the data folder when it isn't there. A new one is its user's alone (0700): the recordings, the settings and
+// the keys are inside, and a new directory is otherwise open to every account on the computer to look through. One
+// that is already there keeps the permissions it has, as do the folders above it. mkdir_p: another process may make
+// it at the same moment.
+static void _make_data_dir(const string& path)
+{
+    if(r_fs::file_exists(path))
+        return;
+    r_fs::mkdir_p(path);
+#ifndef IS_WINDOWS
+    error_code ec;
+    filesystem::permissions(filesystem::u8path(path), filesystem::perms::owner_all, filesystem::perm_options::replace, ec);
+    if(ec)
+        R_LOG_WARNING("Could not make %s private to its user: %s", path.c_str(), ec.message().c_str());
+#endif
+}
+
 string revere::top_dir()
 {
     // Explicit override (--data-dir) wins and bypasses the home/passwd lookup
     // below — important for daemon/service users that may have no usable home.
     if(!g_data_dir_override.empty())
     {
-        if(!r_fs::file_exists(g_data_dir_override))
-            r_fs::mkdir_p(g_data_dir_override);
+        _make_data_dir(g_data_dir_override);
         return g_data_dir_override;
     }
 
@@ -42,7 +58,7 @@ string revere::top_dir()
     auto path = r_local_api_token::default_top_dir();
     if(path.empty())
         R_THROW(("Could not get the path to this user's data folder."));
-    r_fs::mkdir_p(path);  // mkdir_p: another process may make it at the same moment
+    _make_data_dir(path);
     return path;
 }
 
