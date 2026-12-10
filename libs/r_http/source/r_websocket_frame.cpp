@@ -111,8 +111,13 @@ r_websocket_frame r_http::parse_websocket_frame(const std::vector<uint8_t>& data
         offset += 4;
     }
 
-    // Payload data
-    if (data.size() < offset + payload_length)
+    if (payload_length > WS_MAX_RECEIVED_PAYLOAD)
+        R_THROW(("WebSocket frame payload too large: %llu bytes (max %llu)",
+               static_cast<unsigned long long>(payload_length), static_cast<unsigned long long>(WS_MAX_RECEIVED_PAYLOAD)));
+
+    // Payload data. What is left of the buffer is compared with the length, never offset + length, which a length
+    // near 2^64 wraps round to a small number.
+    if (data.size() - offset < payload_length)
         R_THROW(("WebSocket frame too short for payload (expected %llu bytes)",
                static_cast<unsigned long long>(payload_length)));
 

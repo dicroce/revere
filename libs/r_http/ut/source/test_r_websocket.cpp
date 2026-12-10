@@ -613,6 +613,83 @@ void test_r_websocket::test_handshake_rejects_header_injection() {
     server_thread.join();
 }
 
+// A binary frame's first bytes with its length written the long way (8 bytes), then three bytes of payload.
+static std::vector<uint8_t> _frame_declaring(uint64_t length)
+{
+    std::vector<uint8_t> data = {0x82, 127};
+    for(int i = 7; i >= 0; --i)
+        data.push_back((uint8_t)(length >> (8 * i)));
+    data.insert(data.end(), {1, 2, 3});
+    return data;
+}
+
+// The length is whatever the sender wrote: one that is more than the bytes that came, more than a frame may be, or
+// so large that adding it to the header's size wraps round, is a protocol error and nothing else.
+void test_r_websocket::test_frame_parse_refuses_a_length_it_cannot_hold()
+{
+    auto whole = parse_websocket_frame(_frame_declaring(3));
+    RTF_ASSERT(whole.payload == (std::vector<uint8_t>{1, 2, 3}));
+
+    RTF_ASSERT_THROWS(parse_websocket_frame(_frame_declaring(4)), r_exception);
+    RTF_ASSERT_THROWS(parse_websocket_frame(_frame_declaring(WS_MAX_RECEIVED_PAYLOAD + 1)), r_exception);
+    RTF_ASSERT_THROWS(parse_websocket_frame(_frame_declaring(1ull << 63)), r_exception);
+    RTF_ASSERT_THROWS(parse_websocket_frame(_frame_declaring(0xFFFFFFFFFFFFFFFFull)), r_exception);
+    // Ten bytes of header plus this length comes to 3, the payload bytes that are there.
+    RTF_ASSERT_THROWS(parse_websocket_frame(_frame_declaring(0ull - 10 + 3)), r_exception);
+    RTF_ASSERT_THROWS(parse_websocket_frame(_frame_declaring(0ull - 10)), r_exception);
+}
+
+// From a socket the same lengths are refused as soon as they are read: no memory is set aside for the payload and
+// the read doesn't wait for bytes that will never come.
+void test_r_websocket::test_recv_frame_refuses_a_length_before_reading_it()
+{
+    const std::vector<uint64_t> lengths = {WS_MAX_RECEIVED_PAYLOAD + 1, 1ull << 40, 1ull << 63, 0xFFFFFFFFFFFFFFFFull};
+    int port = RTF_NEXT_PORT();
+    std::atomic<bool> listening {false}, done {false};
+
+    auto server_thread = std::thread([&]() {
+        r_socket listen_sock;
+        listen_sock.bind(port);
+        listen_sock.listen();
+        listening = true;
+        for(auto length : lengths)
+        {
+            auto conn = listen_sock.accept();
+            // The header and its length, three bytes of payload, and then nothing: the connection stays open.
+            auto data = _frame_declaring(length);
+            r_networking::r_send(conn, data.data(), data.size());
+            while(!done)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            done = false;
+        }
+    });
+
+    for(int i = 0; i < 500 && !listening; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    RTF_ASSERT(listening);
+
+    // What happened is kept and checked after the server thread is joined, so a failure here leaves no thread behind.
+    size_t refused = 0, prompt = 0;
+    for(size_t i = 0; i < lengths.size(); ++i)
+    {
+        r_socket client_sock;
+        client_sock.connect("127.0.0.1", port);
+        auto t0 = std::chrono::steady_clock::now();
+        try { r_websocket::recv_frame(client_sock); }
+        catch(const r_exception&) { ++refused; }
+        catch(...) {}
+        if(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3))
+            ++prompt;
+        done = true;
+        while(done && i + 1 < lengths.size())
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    server_thread.join();
+
+    RTF_ASSERT(refused == lengths.size());
+    RTF_ASSERT(prompt == lengths.size());
+}
+
 // A server that refuses the upgrade: its status line is in the error as it was sent, % signs and all.
 void test_r_websocket::test_handshake_refusal_is_reported_as_sent() {
     int port = RTF_NEXT_PORT();

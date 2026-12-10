@@ -7,9 +7,11 @@
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
 #include "r_vss/r_erase_check.h"
+#include "r_vss/r_export_name.h"
 #include "r_vss/r_request_origin.h"
 #include <cstdlib>
 #include "r_vss/r_storage_summary.h"
+#include "r_vss/r_video_range.h"
 #include "r_vss/r_ws_client_errors.h"
 #include "r_vss/r_fmp4_window.h"
 #include "r_vss/r_fmp4_reply.h"
@@ -38,6 +40,7 @@
 #include "r_utils/r_qr_code.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_disco/r_camera.h"
+#include "r_disco/r_url_login.h"
 #include "r_disco/providers/r_onvif_provider.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
@@ -133,24 +136,6 @@ r_server_response mcp_err(const json& id, int code, const string& msg)
     resp.set_content_type("application/json");
     resp.set_body(json({{"jsonrpc","2.0"},{"id",id},{"error",{{"code",code},{"message",msg}}}}).dump());
     return resp;
-}
-
-// Reject export file names that could escape the exports directory or be used to
-// inject into the Content-Disposition header on download. Accept a bare file
-// name only: non-empty, bounded, no path separators, no drive/ADS colon, no
-// NUL/control chars, and not a bare "." / "..".
-bool is_safe_export_filename(const std::string& name)
-{
-    if(name.empty() || name.size() > 255)
-        return false;
-    if(name == "." || name == "..")
-        return false;
-    for(unsigned char c : name)
-    {
-        if(c == '/' || c == '\\' || c == ':' || c < 0x20 || c == 0x7f)
-            return false;
-    }
-    return true;
 }
 
 // Cap on exports that are queued or running at once. Each export streams and
@@ -1035,9 +1020,16 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             json motion_tier = nullptr;
             json ingest_lag = nullptr;
             json recording_clock = nullptr;
+            json rtsp_login = nullptr;
             auto sit = status_by_id.find(c.id);
             if(sit != status_by_id.end())
             {
+                if(sit->second.rtsp_login_known)
+                    rtsp_login = {
+                        {"schemes", sit->second.rtsp_login_schemes},
+                        {"unencrypted", sit->second.rtsp_login_in_the_clear},
+                        {"message", sit->second.rtsp_login_in_the_clear ? string(rtsp_login_message()) : string()}
+                    };
                 receiving_video = sit->second.receiving_video;
                 sub_fresh = sit->second.sub_fresh;
                 sub_away = sit->second.sub_away;
@@ -1133,7 +1125,8 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"manufacturer", (c.manufacturer.is_null())?"":c.manufacturer.value()},
                     {"model", (c.model.is_null())?"":c.model.value()},
                     {"firmware_version", (c.firmware_version.is_null())?"":c.firmware_version.value()},
-                    {"rtsp_url", (c.rtsp_url.is_null())?"":c.rtsp_url.value()},
+                    // Never with a login in it: that's kept with the camera's credentials.
+                    {"rtsp_url", (c.rtsp_url.is_null())?"":r_disco::split_url_login(c.rtsp_url.value()).url},
                     {"video_codec", (c.video_codec.is_null())?"":c.video_codec.value()},
                     {"audio_codec", (c.audio_codec.is_null())?"":c.audio_codec.value()},
                     {"state", c.state},
@@ -1219,6 +1212,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"motion_tier", motion_tier},
                     // How far its frames reach us behind live; null while not recording.
                     {"ingest_lag", ingest_lag},
+                    // The logins its stream's address offered when it was last started (r_rtsp_login.h): schemes (lower
+                    // case), and unencrypted with a message when Basic is the best of them, so the password crosses
+                    // the network readable; null until the camera has answered.
+                    {"rtsp_login", rtsp_login},
                     // Its clock against ours, which the recording is corrected for (r_ts_discipline): drift_ms
                     // (negative: the camera's clock is fast), since_ms (when it started building up: the stream's
                     // start or the clock's last jump) and jumps; null while not recording.
@@ -2095,12 +2092,19 @@ r_http::r_server_response r_ws::_get_video(r_utils::r_socket_base&, const r_http
         // rather than nothing (r_storage_file_reader::query). Anything else is as before.
         auto newest_gop = args.find("newest_gop") != args.end() && args["newest_gop"] == "1";
 
+        auto start = request_time(args["start_time"], "start_time");
+        auto end = request_time(args["end_time"], "end_time");
+
+        // The answer is built whole in memory, so one request covers a short stretch (r_video_range.h).
+        if(video_range_too_long(start, end))
+            R_STHROW(r_http_400_exception, ("One /video request can cover %d seconds at most: ask for a longer range in pieces.", (int)VIDEO_RANGE_MAX.count()));
+
         auto qr_buffer = query_get_video(
             _top_dir,
             _devices,
             args["camera_id"],
-            request_time(args["start_time"], "start_time"),
-            request_time(args["end_time"], "end_time"),
+            start,
+            end,
             substream,
             newest_gop
         );

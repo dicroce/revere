@@ -145,6 +145,7 @@ private:
     // The worker thread's connection to cameras.db, opened if conn_slot is empty.
     const r_db::r_sqlite_conn& _held_db(std::unique_ptr<r_db::r_sqlite_conn>& conn_slot) const;
     void _upgrade_db(const r_db::r_sqlite_conn& conn) const;
+    void _move_url_logins(const r_db::r_sqlite_conn& conn) const;
     std::set<std::string> _camera_columns(const r_db::r_sqlite_conn& conn) const;
     void _log_failed_write(std::exception_ptr e);
 

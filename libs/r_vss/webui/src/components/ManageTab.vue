@@ -84,6 +84,8 @@
               class="cam-move"
               :class="c.camera_move.status === 'held' ? 'held' : 'followed'"
             >{{ c.camera_move.message }}<template v-if="c.camera_move.status === 'held'"> Choose in the Revere app on this computer.</template></p>
+            <!-- Its stream's login crosses the network unencrypted: a warning, the camera still records. -->
+            <p v-if="loginWarning(c)" class="cam-move held">{{ loginWarning(c) }}</p>
           </li>
         </ul>
       </section>
@@ -368,6 +370,7 @@ import RecordWizard from './RecordWizard.vue'
 import StorageDialog from './StorageDialog.vue'
 import PluginsSection from './PluginsSection.vue'
 import { doorbellChoice } from '../utils/cameraKind.js'
+import { loginWarning } from '../utils/loginWarning.js'
 import { pressSourceChoice, pressTestLines, pressTestVerdict, mailStatusLines, mailSetupRows, mailSetupAfterRead, newPasswordAfter, passwordShown, mailSetupError } from '../utils/doorbellSetup.js'
 import { unsaved } from '../utils/unsaved.js'
 import { removeReady } from '../utils/eraseBody.js'
