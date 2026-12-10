@@ -11,6 +11,7 @@
 #include "r_vss/r_display_key_frame.h"
 #include <vector>
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <functional>
 
@@ -171,6 +172,25 @@ R_API std::vector<segment> query_get_blocks(const std::string& top_dir, r_disco:
 R_API void query_remove_blocks(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 
 R_API std::vector<r_storage::r_metadata_entry> query_get_analytics(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, const r_utils::r_nullable<std::string>& stream_tag = r_utils::r_nullable<std::string>());
+
+// How far before a window the events still going at its start are looked for. An event is stored once, under the time
+// of its first detection. Events are ended at 5 minutes (r_motion_engine's DEFAULT_MAX_EVENT_MS) and a camera's own at
+// 15 (r_camera_events_base's MAX_EVENT_MS); an hour also finds one stored before events were cut, up to that length.
+constexpr int64_t ANALYTICS_REACH_BACK_MS = 60 * 60 * 1000;
+
+// When a stored analytics entry's event ended (its analytics.motion_end_time), in ms since the epoch. INT64_MIN for
+// an entry without one, or one that can't be read: a doorbell's ring, say, which is a moment and not a stretch.
+R_API int64_t analytics_entry_end_ms(const std::string& json_data);
+
+// The entries of a metadata file (.mdnts) stored in the hour before start_ms whose event is still going at start_ms:
+// it ends after it. Empty for a file that isn't there. A window's own read (r_md_storage_file_reader's query_all)
+// takes entries by when they were stored, so an event that began before the window was never in its answer, however
+// long it went on: scrolled into the middle of it, a timeline drew nothing.
+R_API std::vector<r_storage::r_metadata_entry> analytics_still_going(const std::string& mdnts_path, int64_t start_ms, const r_utils::r_nullable<std::string>& stream_tag = r_utils::r_nullable<std::string>());
+
+// query_get_analytics, with the events still going at the window's start (analytics_still_going) before the window's
+// own. What /analytics answers with.
+R_API std::vector<r_storage::r_metadata_entry> query_get_analytics_reaching(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, const r_utils::r_nullable<std::string>& stream_tag = r_utils::r_nullable<std::string>());
 
 // The camera's thumbnail strip between two times (r_storage/r_thumb_storage_file.h), oldest first: at most one picture
 // per every_ms (0 for all) and at most r_storage::THUMB_READ_MAX. Never a picture from before the recording's oldest

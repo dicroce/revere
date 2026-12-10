@@ -1604,7 +1604,8 @@ r_http::r_server_response r_ws::_get_analytics(r_utils::r_socket_base&, const r_
             stream_tag.set_value(args["stream_tag"]);
         }
 
-        auto analytics_data = query_get_analytics(_top_dir, _devices, args["camera_id"], start_tp, end_tp, stream_tag);
+        // With the events that began before the window and are still going at its start (r_query.h).
+        auto analytics_data = query_get_analytics_reaching(_top_dir, _devices, args["camera_id"], start_tp, end_tp, stream_tag);
 
         json j;
         j["analytics"] = json::array();
@@ -5965,7 +5966,8 @@ r_server_response r_ws::_post_mcp(r_socket_base&, const r_server_request& reques
 
             tools.push_back({
                 {"name", "get_analytics"},
-                {"description", "Returns AI object detection events (persons, vehicles, etc.) for a camera in a time range. "
+                {"description", "Returns AI object detection events (persons, vehicles, etc.) for a camera in a time range, "
+                                "including one that began up to an hour before the range and is still going at its start. "
                                 "Each event has a timestamp (when the object was first identified by the neural net), "
                                 "motion_start_time (when pixel motion began, may be earlier), motion_end_time, "
                                 "and a detections array with per-frame class, confidence, and timestamp. "
@@ -6075,7 +6077,7 @@ r_server_response r_ws::_post_mcp(r_socket_base&, const r_server_request& reques
                 r_nullable<string> stream_tag;
                 if(args.contains("stream_tag") && !args["stream_tag"].is_null())
                     stream_tag.set_value(args["stream_tag"].get<string>());
-                auto entries = query_get_analytics(_top_dir, _devices, args["camera_id"].get<string>(), start_tp, end_tp, stream_tag);
+                auto entries = query_get_analytics_reaching(_top_dir, _devices, args["camera_id"].get<string>(), start_tp, end_tp, stream_tag);
                 json j;
                 j["analytics"] = json::array();
                 for(const auto& entry : entries)
