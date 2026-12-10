@@ -7,6 +7,9 @@
 #include <random>
 #include <string>
 #include <vector>
+#ifndef IS_WINDOWS
+#include <unistd.h>
+#endif
 
 using namespace r_vss;
 using namespace r_utils;
@@ -38,21 +41,69 @@ void test_r_appliance::teardown()
     fs::remove_all(s_top, ec);
 }
 
+// A stand-in for the image's marker, in the test's own folder.
+static string _marker()
+{
+    return s_top + PATH_SLASH + "image.json";
+}
+
+static void _write_marker()
+{
+    const string text = R"({"version": "2026.12.09", "channel": "stable"})";
+    r_fs::write_file((const uint8_t*)text.data(), text.size(), _marker());
+}
+
 void test_r_appliance::test_read_flag_missing_file()
 {
     RTF_ASSERT(r_appliance::path(s_top) == s_top + PATH_SLASH + "appliance.json");
-    RTF_ASSERT(!r_appliance::read_flag(s_top));
-    RTF_ASSERT(!r_appliance::read_flag(s_top + PATH_SLASH + "no_such_dir"));
+    RTF_ASSERT(!r_appliance::read_flag(s_top, ""));
+    RTF_ASSERT(!r_appliance::read_flag(s_top + PATH_SLASH + "no_such_dir", ""));
+    // No appliance.json and no marker where it's looked for.
+    RTF_ASSERT(!r_appliance::read_flag(s_top, _marker()));
+}
+
+void test_r_appliance::test_read_flag_image_marker()
+{
+    // A box made from the image and claimed with the code on its screen: never
+    // provisioned, so no appliance.json, but the image's marker is there.
+    _write_marker();
+    RTF_ASSERT(r_appliance::read_flag(s_top, _marker()));
+    RTF_ASSERT(r_appliance::read_flag(s_top + PATH_SLASH + "no_such_dir", _marker()));
+    // Without the marker path (not the image) the same folder is not an appliance.
+    RTF_ASSERT(!r_appliance::read_flag(s_top, ""));
+}
+
+void test_r_appliance::test_read_flag_json_decides_over_marker()
+{
+    _write_marker();
+    // An appliance.json that's there decides, marker or not.
+    _write(R"({"appliance": false})");
+    RTF_ASSERT(!r_appliance::read_flag(s_top, _marker()));
+    _write(R"({"appliance": tru)");
+    RTF_ASSERT(!r_appliance::read_flag(s_top, _marker()));
+    _write(R"({"appliance": true, "claim_secret": "ABCDEFGHIJKLMNOPQRSTUVWXYZ"})");
+    RTF_ASSERT(r_appliance::read_flag(s_top, _marker()));
+#ifndef IS_WINDOWS
+    // An appliance.json that can't be read falls back to the marker: appliance
+    // mode on the image, off elsewhere. (Root reads it anyway: skip.)
+    if(geteuid() != 0)
+    {
+        fs::permissions(r_appliance::path(s_top), fs::perms::none);
+        RTF_ASSERT(r_appliance::read_flag(s_top, _marker()));
+        RTF_ASSERT(!r_appliance::read_flag(s_top, ""));
+        fs::permissions(r_appliance::path(s_top), fs::perms::owner_read | fs::perms::owner_write);
+    }
+#endif
 }
 
 void test_r_appliance::test_read_flag_true()
 {
     // The file provisioning writes (spec §1.3): only "appliance" matters.
     _write(R"({"appliance": true, "claim_secret": "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "label": "pilot-001", "provisioned_at": "2026-11-16T00:00:00Z", "allow_exec": false})");
-    RTF_ASSERT(r_appliance::read_flag(s_top));
+    RTF_ASSERT(r_appliance::read_flag(s_top, ""));
 
     _write(R"({"appliance": true})");
-    RTF_ASSERT(r_appliance::read_flag(s_top));
+    RTF_ASSERT(r_appliance::read_flag(s_top, ""));
 }
 
 void test_r_appliance::test_read_flag_false_or_bad()
@@ -70,7 +121,7 @@ void test_r_appliance::test_read_flag_false_or_bad()
     for(const auto& contents : off)
     {
         _write(contents);
-        RTF_ASSERT(!r_appliance::read_flag(s_top));
+        RTF_ASSERT(!r_appliance::read_flag(s_top, ""));
     }
 }
 
@@ -86,11 +137,11 @@ void test_r_appliance::test_read_flag_never_logs_secret()
 
     // Good, wrong-typed and truncated files: none may quote the secret.
     _write(R"({"appliance": true, "claim_secret": ")" + secret + R"("})");
-    RTF_ASSERT(r_appliance::read_flag(s_top));
+    RTF_ASSERT(r_appliance::read_flag(s_top, ""));
     _write(R"({"appliance": "yes", "claim_secret": ")" + secret + R"("})");
-    RTF_ASSERT(!r_appliance::read_flag(s_top));
+    RTF_ASSERT(!r_appliance::read_flag(s_top, ""));
     _write(R"({"claim_secret": ")" + secret + R"(", "appliance": tr)");
-    RTF_ASSERT(!r_appliance::read_flag(s_top));
+    RTF_ASSERT(!r_appliance::read_flag(s_top, ""));
 
     r_logger::clear_log_callback();
     lock_guard<mutex> g(lock);
