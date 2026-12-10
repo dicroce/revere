@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import math
+import pathlib
 import random
+import re
 import shutil
 import subprocess
 import threading
@@ -15,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from datetime import timedelta
 
-from revere_harness import growth, net, sandbox
+from revere_harness import clips as real_clips, growth, net, probe, sandbox
 from revere_harness.api import Api, ApiError, gaps, utcnow
 from revere_harness.camera import CameraSpec, FakeCamera
 from revere_harness.lanes import LanePoller
@@ -52,6 +54,9 @@ class _Rig:
         self.ids: dict[str, str] = {}
         # When the scenario's load began, on the sampler's clock; growth is judged from here, not from the set-up.
         self.load_started: float | None = None
+        # When the part judged for growth ended, if before the run's end: a scenario that then adds a load of its own
+        # on purpose (an export) reports that load's memory itself.
+        self.load_ended: float | None = None
         self.settled_times: list[float] = []  # quiet moments of a scenario whose load rises and falls
         self.growth_min_seconds = 75.0
         self.lanes: LanePoller | None = None
@@ -69,16 +74,19 @@ class _Rig:
         if not self.ids:
             self.run.skip("no camera is recording")
 
-    def start_cameras(self, count: int) -> None:
+    def start_cameras(self, count: int, real_footage: bool = False, first_audio: str = "none") -> None:
         params = self.ctx.params
         width, height = (int(v) for v in params["resolution"].split("x"))
         with self.run.step(f"start {count} cameras"):
             failed = []
-            for index in range(1, count + 1):
-                spec = CameraSpec(name=f"cam{index:03d}", index=index,
-                                  video="h264" if index % 2 else "h265",
-                                  width=width, height=height, fps=params["fps"],
-                                  bitrate_kbps=params["bitrate_kbps"])
+            specs = [CameraSpec(name=f"cam{index:03d}", index=index, video="h264" if index % 2 else "h265",
+                                width=width, height=height, fps=params["fps"], bitrate_kbps=params["bitrate_kbps"])
+                     for index in range(1, count + 1)]
+            specs[0].audio = first_audio
+            if real_footage and not real_clips.assign(specs, [s.name for s in specs], {"real_clips": True}, self.ctx.reporter.note):
+                self.ctx.reporter.note("FINDING: no real clips, so the cameras show the test picture, which compresses far "
+                                       "below the set bitrate: the run's recordings are much smaller than a real camera's")
+            for spec in specs:
                 cam = FakeCamera(spec, self.ctx.out_dir / "cameras")
                 cam.on_fault = self.ctx.reporter.fault
                 try:
@@ -214,7 +222,10 @@ class _Rig:
                 # The load rises and falls by design: judge the quiet moments, not the climb in between.
                 results = growth.analyse_settled(self.ctx.sampler.rows("recorder"), self.settled_times)
             else:
-                results = growth.analyse(self.ctx.sampler.rows("recorder"), min_seconds=self.growth_min_seconds, since=self.load_started)
+                rows = self.ctx.sampler.rows("recorder")
+                if self.load_ended is not None:
+                    rows = [r for r in rows if r.get("time", 0) <= self.load_ended]
+                results = growth.analyse(rows, min_seconds=self.growth_min_seconds, since=self.load_started)
             if not results:
                 if self.settled_times:
                     self.run.skip(f"run too short to judge growth (needs at least 3 add/remove cycles, had {len(self.settled_times)})")
@@ -308,6 +319,14 @@ def run(run: Run, ctx: object) -> None:
             rig.add_all()
             rig.all_receiving()
             _still_sweep(rig, seconds, params)
+        elif scenario == "export_load":
+            # An export's cost is in bytes: the test picture compresses to a small part of the set bitrate, so real
+            # footage is played where there is some. The exported camera has sound, as most real ones do.
+            rig.start_cameras(params["cameras"], real_footage=True, first_audio="aac")
+            rig.start_recorder()
+            rig.add_all()
+            rig.all_receiving()
+            _export_load(rig, seconds, params)
         rig.finish()
     finally:
         rig.stop_everything()
@@ -686,3 +705,239 @@ def _still_sweep(rig: _Rig, record_seconds: float, params: dict) -> None:
 
 def _iso(moment) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+EXPORT_TIMEOUT_S = 900.0   # one export of up to an hour's footage; a 5 minute one has been seen to take 4.5 minutes
+PROBE_TIMEOUT_S = 10.0     # a local client that waits longer than this has given up
+EXPORT_HOLE_S = 2.0        # between two packets of an exported file; a camera's are a fraction of a second apart
+EXPORT_SHORT_S = 5.0       # how much less than the range asked for a file may cover (it starts and ends on whole frames)
+
+
+def _file_problems(times: list[float], asked_seconds: float, what: str) -> list[str]:
+    """What is wrong with one stream of an exported file, from its packet times: nothing readable, time that does not
+    go forwards (footage written twice), a hole (footage left out) or less than was asked for."""
+    if len(times) < 2:
+        return [f"no {what} could be read from the file"]
+    steps = [later - earlier for earlier, later in zip(times, times[1:])]
+    problems = []
+    stuck = sum(1 for step in steps if step <= 0)
+    if stuck:
+        problems.append(f"{stuck} {what} packets are not later than the one before")
+    if max(steps) > EXPORT_HOLE_S:
+        problems.append(f"a hole of {max(steps):.1f} s in the {what}")
+    covered = times[-1] - times[0]
+    if covered < asked_seconds - EXPORT_SHORT_S:
+        problems.append(f"the {what} covers {covered:.0f} s of the {asked_seconds:.0f} s asked for")
+    return problems
+
+
+SLOW_WRITE = re.compile(r"slow nanots write: (\d+) ms")
+
+
+def _log_counts(text: str) -> dict:
+    """What the recorder's log says about its writes in a stretch of it: the storage writes that took long, the
+    writer queues that filled (recording then waits for the disk) and the live restreams that overflowed."""
+    slow = [int(m.group(1)) for m in SLOW_WRITE.finditer(text)]
+    return {"slow_writes": len(slow), "slow_write_max_ms": max(slow, default=0),
+            "queue_full": sum(1 for line in text.splitlines() if "queue full" in line),
+            "restream_overflow": text.count("Live restream overflow")}
+
+
+class _Observer:
+    """While a phase runs: how recording keeps up (every camera's intake, once a second), how long the recorder's
+    API takes to answer what a local client asks every second (the camera list, and one camera's recordings), and
+    what the recorder logs about its writes."""
+
+    def __init__(self, rig: _Rig):
+        self.rig = rig
+        self.log_path = pathlib.Path(rig.ctx.out_dir) / "syslog.log"
+        self.log_offset = 0
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.lag = {"max": 0, "lagging": 0, "not_receiving": 0, "looks": 0}
+        self.probes: dict[str, list[float]] = {"cameras": [], "contents": []}
+        self.no_answer = 0
+        self.threads: list[threading.Thread] = []
+
+    def _watch(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                state = self.rig.health()
+                with self.lock:
+                    self.lag["looks"] += 1
+                    self.lag["max"] = max(self.lag["max"], state["max_lag_ms"])
+                    self.lag["lagging"] += 1 if state["lagging"] else 0
+                    self.lag["not_receiving"] += 1 if state["not_receiving"] else 0
+            except Exception:
+                pass
+            self.stop_event.wait(1.0)
+
+    def _probe(self) -> None:
+        api = self.rig.api
+        camera_id = self.rig.ids[self.rig.names[-1]]
+        while not self.stop_event.is_set():
+            now = utcnow()
+            for kind, path, query in (("cameras", "/cameras", None),
+                                      ("contents", "/contents", {"camera_id": camera_id, "start_time": _iso(now - timedelta(hours=1)),
+                                                                 "end_time": _iso(now)})):
+                began = time.monotonic()
+                try:
+                    status, _ = api.request("GET", path, query=query, timeout=PROBE_TIMEOUT_S)
+                    answered = status == 200
+                except Exception:
+                    answered = False
+                with self.lock:
+                    if answered:
+                        self.probes[kind].append(time.monotonic() - began)
+                    else:
+                        self.no_answer += 1
+            self.stop_event.wait(1.0)
+
+    def start(self) -> None:
+        try:
+            self.log_offset = self.log_path.stat().st_size
+        except OSError:
+            self.log_offset = 0
+        self.started = time.monotonic()
+        self.began = self.rig.ctx.sampler.elapsed()
+        self.threads = [threading.Thread(target=self._watch, daemon=True), threading.Thread(target=self._probe, daemon=True)]
+        for thread in self.threads:
+            thread.start()
+
+    def stop(self, label: str) -> dict:
+        self.stop_event.set()
+        for thread in self.threads:
+            thread.join(PROBE_TIMEOUT_S * 2 + 5)
+        seconds = time.monotonic() - self.started
+        ended = self.rig.ctx.sampler.elapsed()
+        # What was recorded during the phase: a gap there is live video the recorder did not keep.
+        now = utcnow()
+        gap_count = 0
+        for name in self.rig.names:
+            try:
+                segments = self.rig.api.contents(self.rig.ids[name], now - timedelta(seconds=seconds + 5), now)
+            except ApiError:
+                continue
+            gap_count += sum(1 for _, length in gaps(segments) if length > 2.0)
+        rows = [r for r in self.rig.ctx.sampler.rows("recorder") if self.began <= r.get("time", 0) <= ended]
+        cpu = [r.get("cpu_percent") or 0.0 for r in rows]
+        rss = [r.get("rss_mb") or 0.0 for r in rows]
+        try:
+            with self.log_path.open("rb") as f:
+                f.seek(self.log_offset)
+                logged = f.read().decode("utf-8", "replace")
+        except OSError:
+            logged = ""
+        result = {"phase": label, "seconds": round(seconds, 1), "no_answer": self.no_answer,
+                  "ingest_lag_max_ms": self.lag["max"], "lagging_looks": self.lag["lagging"],
+                  "not_receiving_looks": self.lag["not_receiving"], "looks": self.lag["looks"], "gaps": gap_count,
+                  "cpu_mean": round(sum(cpu) / len(cpu), 1) if cpu else 0.0, "cpu_max": round(max(cpu, default=0.0), 1),
+                  "rss_max_mb": round(max(rss, default=0.0)), **_log_counts(logged)}
+        for kind, values in self.probes.items():
+            result[f"{kind}_p50_ms"] = round(_percentile(values, 0.5) * 1000)
+            result[f"{kind}_p95_ms"] = round(_percentile(values, 0.95) * 1000)
+            result[f"{kind}_max_ms"] = round(max(values, default=0) * 1000)
+        return result
+
+
+def _export_table(results: list[dict], export: dict) -> str:
+    head = ("| phase | seconds | /cameras p50/p95/max ms | /contents p50/p95/max ms | no answer in 10 s | ingest lag max ms | "
+            "lagging looks | gaps | slow writes (max ms) | write queue full | restream overflows | recorder CPU mean/max % | "
+            "recorder RSS max MB |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    rows = [f"| {r['phase']} | {r['seconds']} | {r['cameras_p50_ms']}/{r['cameras_p95_ms']}/{r['cameras_max_ms']} | "
+            f"{r['contents_p50_ms']}/{r['contents_p95_ms']}/{r['contents_max_ms']} | {r['no_answer']} | {r['ingest_lag_max_ms']} | "
+            f"{r['lagging_looks']}/{r['looks']} | {r['gaps']} | {r['slow_writes']} ({r['slow_write_max_ms']}) | {r['queue_full']} | "
+            f"{r['restream_overflow']} | {r['cpu_mean']}/{r['cpu_max']} | {r['rss_max_mb']} |" for r in results]
+    line = (f"Export: {export['minutes']:g} minutes of {export['camera']}, {export['seconds']:.0f} s, "
+            f"{export['bytes'] / 2**20:.1f} MB, {'failed' if export['failed'] else 'finished'}")
+    return line + "\n\n" + head + "\n" + "\n".join(rows)
+
+
+def _export_load(rig: _Rig, record_seconds: float, params: dict) -> None:
+    """Records, then exports one camera's footage while every camera keeps recording, and reports what the export
+    costs recording and the API next to a baseline with no export."""
+    run, ctx = rig.run, rig.ctx
+    with run.step(f"record {record_seconds / 60:g} minutes of footage to export"):
+        rig.need_recording()
+        started = time.monotonic()
+        rig.load_started = ctx.sampler.elapsed()
+        # With real footage the recorder is still settling for the first five minutes (its memory, and each camera's
+        # picture store opened at the first event); a shorter run cannot tell that from growth.
+        rig.growth_min_seconds = 300.0
+        while time.monotonic() - started < record_seconds:
+            time.sleep(min(10.0, max(0.0, record_seconds - (time.monotonic() - started))))
+        stale, waited = rig.wait_recording(rig.names, 30)
+        run.check(not stale, f"not advancing after {waited:.0f} s: {stale}")
+    recorded_from = utcnow() - timedelta(seconds=record_seconds)
+    results: list[dict] = []
+    phase = float(params["phase_seconds"])
+    with run.step(f"baseline, no export, for {phase:g} s"):
+        rig.need_recording()
+        observer = _Observer(rig)
+        observer.start()
+        time.sleep(phase)
+        results.append(observer.stop("baseline, no export"))
+        ctx.reporter.note(f"baseline: {results[-1]}")
+    # The export's memory is in the table; growth is judged on the recording before it.
+    rig.load_ended = ctx.sampler.elapsed()
+    name = rig.names[0]
+    export = {"camera": name, "minutes": 0.0, "seconds": 0.0, "bytes": 0, "failed": True, "file_problems": []}
+    with run.step(f"export {name} while every camera records"):
+        rig.need_recording()
+        end = utcnow() - timedelta(seconds=5)
+        start = max(recorded_from + timedelta(seconds=5), end - timedelta(minutes=float(params["export_minutes"])))
+        export["minutes"] = round((end - start).total_seconds() / 60, 2)
+        status, body = rig.api.request("GET", "/export", query={"camera_id": rig.ids[name], "start_time": _iso(start),
+                                                               "end_time": _iso(end), "file_name": "export_load.mp4"})
+        run.check(status == 200, f"/export answered {status}: {body[:200]!r}")
+        job = json.loads(body)["id"]
+        observer = _Observer(rig)
+        observer.start()
+        began, progress = time.monotonic(), {}
+        while time.monotonic() - began < EXPORT_TIMEOUT_S:
+            try:
+                progress = rig.api.get_json("/export_progress", id=job)
+            except ApiError:
+                progress = {}
+            if progress.get("failed") or progress.get("percent_complete", 0) >= 100:
+                break
+            ctx.reporter.progress(f"export {progress.get('percent_complete', 0)}% after {time.monotonic() - began:.0f} s")
+            time.sleep(1.0)
+        export["seconds"] = round(time.monotonic() - began, 1)
+        results.append(observer.stop("export running"))
+        ctx.reporter.note(f"export: {results[-1]}")
+        export["failed"] = bool(progress.get("failed")) or progress.get("percent_complete", 0) < 100
+        if not export["failed"]:
+            status, body = rig.api.request("GET", "/export_download", query={"id": job}, timeout=120.0)
+            export["bytes"] = len(body) if status == 200 else 0
+        run.check(not export["failed"] and export["bytes"] > 0,
+                  f"the export {'failed' if progress.get('failed') else 'did not finish'} after {export['seconds']:.0f} s "
+                  f"({progress.get('percent_complete', 0)}%), {export['bytes']} bytes downloaded")
+        # The file is whole: every stream covers the range asked for, in order, with nothing left out or written twice.
+        saved = pathlib.Path(ctx.out_dir) / "export_load.mp4"
+        saved.write_bytes(body)
+        asked = (end - start).total_seconds()
+        problems = _file_problems(probe.packet_times(saved, "v:0"), asked, "video")
+        if rig.cams[0].spec.audio != "none":
+            problems += _file_problems(probe.packet_times(saved, "a:0"), asked, "sound")
+        saved.unlink()
+        export["file_problems"] = problems
+        run.check(not problems, "the exported file: " + "; ".join(problems))
+        result = results[-1]
+        run.check(result["not_receiving_looks"] == 0,
+                  f"a camera was not receiving in {result['not_receiving_looks']} of {result['looks']} looks during the export")
+        run.check(result["gaps"] == 0, f"{result['gaps']} gaps in the recordings made during the export")
+    with run.step(f"after the export, for {phase:g} s"):
+        # The exported file is still reaching the disk for a while after the export ends.
+        rig.need_recording()
+        observer = _Observer(rig)
+        observer.start()
+        time.sleep(phase)
+        results.append(observer.stop("after the export"))
+        ctx.reporter.note(f"after: {results[-1]}")
+    with run.step("the table"):
+        table = _export_table(results, export)
+        ctx.reporter.note(table)
+        (ctx.out_dir / "export_load.md").write_text(table + "\n")
+        (ctx.out_dir / "export_load.json").write_text(json.dumps({"export": export, "phases": results}, indent=2))
