@@ -396,7 +396,8 @@ enum class stream_health
     unknown,        // no status data available
     healthy,        // receiving video frames
     not_receiving,  // stream up but no video frames (status: warning)
-    failed          // recording context failed to start (status: danger)
+    failed,         // recording context failed to start (status: danger)
+    stopped         // stopped by a person (r_disco r_camera::stopped): not recording, on purpose
 };
 
 struct sidebar_list_ui_item
@@ -423,6 +424,10 @@ struct sidebar_list_ui_item
     bool address_held {false};
     std::string address_notice;
     int64_t address_since_ms {0};
+    // Stopped (POST /stop_camera, or Stop here): who and when, and the way back (camera_stop_text.h). The card offers
+    // Start in place of Stop.
+    bool stopped {false};
+    std::string stopped_notice;
 
     // Shown in the main window's detail pane when known.
     std::string codec;
@@ -636,7 +641,7 @@ void sidebar_list(
     for(size_t i = 0; i < labels.size(); ++i)
     {
         const auto& lbl = labels[i];
-        if(lbl.kbps.empty() && lbl.retention.empty() && !lbl.starting)
+        if(lbl.kbps.empty() && lbl.retention.empty() && !lbl.starting && !lbl.stopped)
             continue;
 
         float item_y = start_y + (float)i * (float)card_pitch;
@@ -656,7 +661,9 @@ void sidebar_list(
             ImGui::TextColored(text, "%s", line.c_str());
         };
 
-        if(lbl.starting)
+        if(lbl.stopped)
+            status_row(r_ui_utils::theme::status_neutral_dot, secondary, "Stopped");
+        else if(lbl.starting)
             status_row(r_ui_utils::theme::status_neutral_dot, secondary, "Starting...");
         else if(failed)
             status_row(r_ui_utils::theme::status_danger_dot, r_ui_utils::theme::status_danger_text, "Failed to start");

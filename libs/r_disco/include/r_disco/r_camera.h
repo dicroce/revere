@@ -91,7 +91,8 @@ struct r_camera
     // restarts. Only r_devices::set_camera_stopped() changes these in the database: save_camera() keeps what is stored
     // while the camera stays added, so a copy read before a stop can't undo it, and clears them when it is removed.
     bool stopped {false};
-    std::string stopped_by;        // who asked (r_vss caller_kind: "person", "agent" or "plugin"); "" when not stopped
+    std::string stopped_by;        // who asked (r_vss caller_kind: "person", "agent" or "plugin"; "desktop": the
+                                   // recorder's own window); "" when not stopped
     int64_t stopped_at_ms {0};     // when, ms since the epoch; 0 when not stopped
 
     // What the device is: "camera" or "doorbell", as the person chose it; null until they do (camera_kind()).

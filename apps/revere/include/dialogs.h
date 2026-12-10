@@ -3,6 +3,7 @@
 #define __revere_dialogs_h
 
 #include "main_window.h"
+#include "camera_stop_text.h"
 #include "rtsp_source_camera_config.h"
 #include "streams_state.h"
 #include "r_storage/r_thumb_storage_file.h"
@@ -681,6 +682,39 @@ void discard_changes_modal(const char* popup_name, KEEP_CB keep_cb, DISCARD_CB d
     {
         d.close();
         discard_cb();
+    }
+}
+
+// ---- Stop camera ----
+
+// The same sentences as the web UI's and the apps' Stop confirmation (camera_stop_text.h).
+template<typename STOP_CB, typename CANCEL_CB>
+void stop_camera_modal(
+    ImGuiContext*,
+    const std::string& name,
+    const std::string& camera_name,
+    STOP_CB stop_cb,
+    CANCEL_CB cancel_cb
+)
+{
+    dialog_frame d(name.c_str(), 420.0f);
+    if(!d)
+        return;
+
+    d.heading(camera_name);
+    for(const char* line : STOP_CONFIRM_LINES)
+        d.body(line);
+
+    int a = d.actions({{"Cancel"}, {"Stop recording", button_kind::primary}});
+    if(a == 0 || d.escape())
+    {
+        d.close();
+        cancel_cb();
+    }
+    else if(a == 1 || d.enter())
+    {
+        d.close();
+        stop_cb();
     }
 }
 

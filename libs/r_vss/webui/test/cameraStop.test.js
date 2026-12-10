@@ -19,6 +19,8 @@ test('a stopped camera says who stopped it and when', () => {
   assert.equal(stoppedLine({ stopped: true, stopped_by: 'plugin', stopped_at_ms: 5 }, at), 'Stopped by a plugin (such as Revere Cloud) on T5.')
   assert.equal(stoppedLine({ stopped: true, stopped_by: 'person', stopped_at_ms: 5 }, at), 'Stopped by someone signed in on T5.')
   assert.equal(stoppedLine({ stopped: true, stopped_by: 'agent', stopped_at_ms: 0 }, at), "Stopped by this appliance's agent.")
+  // Stopped in the recorder's own window.
+  assert.equal(stoppedLine({ stopped: true, stopped_by: 'desktop', stopped_at_ms: 5 }, at), 'Stopped by someone at the recorder on T5.')
   assert.equal(stoppedLine({ stopped: true, stopped_by: 'other', stopped_at_ms: 7 }, at), 'Stopped on T7.')
   assert.equal(stoppedLine({ stopped: true }, at), 'Stopped.')
   assert.equal(stoppedLine({ stopped: false, stopped_by: 'plugin', stopped_at_ms: 5 }, at), '')

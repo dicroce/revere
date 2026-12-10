@@ -166,6 +166,8 @@ struct main_window_actions
     // unsaved changes first and may run it later, or never; unset, it runs at once.
     std::function<void(std::function<void()>)> leave_properties;
     std::function<void(int)> remove;
+    std::function<void(int)> stop;          // asks, then stops the camera recording (its video is kept)
+    std::function<void(int)> start;         // a stopped camera records again
     std::function<void(int)> repair;        // the card's action_label button
     std::function<void(int)> move_use;      // a held move: use the new address
     std::function<void(int)> move_keep;     // a held move: keep the current address
@@ -418,6 +420,7 @@ inline ImVec4 camera_dot(stream_health h)
         case stream_health::healthy: return status_success_dot;
         case stream_health::not_receiving: return status_warning_dot;
         case stream_health::failed: return status_danger_dot;
+        case stream_health::stopped: return status_neutral_dot;
         default: return status_neutral_dot;
     }
 }
@@ -429,6 +432,7 @@ inline const char* camera_state(stream_health h)
         case stream_health::healthy: return "recording";
         case stream_health::not_receiving: return "not receiving video";
         case stream_health::failed: return "failed to start";
+        case stream_health::stopped: return "stopped";
         default: return "starting";
     }
 }
@@ -1955,6 +1959,19 @@ inline void main_window(
                     actions.move_ok(sel_index);
             }
 
+            if(item.stopped)
+            {
+                // Stopped on purpose (r_disco r_camera::stopped): who and when, and the way back.
+                ImGui::PushFont(font(fonts.key_18));
+                wrapped_text(text_secondary, item.stopped_notice);
+                ImGui::PopFont();
+                action_row s;
+                if(flow_button(s.row, "Start recording", button_kind::primary) && actions.start)
+                    actions.start(sel_index);
+                if(ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Record this camera again; the video it has is still there");
+            }
+
             {
                 action_row a;
                 if(flow_button(a.row, "View", button_kind::primary))
@@ -1967,6 +1984,13 @@ inline void main_window(
                     actions.open_url(local_web_ui_camera_url(item.camera_id));
                 if(!item.action_label.empty() && flow_button(a.row, item.action_label.c_str()))
                     actions.repair(sel_index);
+                if(!item.stopped && actions.stop)
+                {
+                    if(flow_button(a.row, "Stop"))
+                        actions.stop(sel_index);
+                    if(ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Stop recording this camera, and keep the video it has, until you start it again");
+                }
                 if(flow_button(a.row, "Remove", button_kind::ghost_destructive, false, true))
                     actions.remove(sel_index);
             }

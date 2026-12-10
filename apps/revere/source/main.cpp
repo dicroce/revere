@@ -3,6 +3,7 @@
 #include "r_utils/r_file.h"
 #include <atomic>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 
 #ifdef IS_WINDOWS
@@ -187,6 +188,28 @@ static string _user_friendly_error(const std::exception& e)
 // capacity is effectively the user's target — and reflects reality if the
 // runtime bitrate diverges. Both numbers are floored; current is clamped at
 // capacity so a transient bitrate dip doesn't render as e.g. "15 of 5 days".
+// A time, ms since the epoch, as this computer's local time: "Dec 10, 2:14 AM".
+static string _local_time_text(int64_t ms)
+{
+    time_t t = (time_t)(ms / 1000);
+    struct tm local {};
+#ifdef IS_WINDOWS
+    localtime_s(&local, &t);
+#else
+    localtime_r(&t, &local);
+#endif
+    char day[16], clock[16];
+    strftime(day, sizeof(day), "%b %d", &local);
+    strftime(clock, sizeof(clock), "%I:%M %p", &local);
+    string d = day, c = clock;
+    // No leading zeros: "Dec 9, 2:14 AM".
+    if(d.size() > 4 && d[4] == '0')
+        d.erase(4, 1);
+    if(!c.empty() && c[0] == '0')
+        c.erase(0, 1);
+    return d + ", " + c;
+}
+
 static string _format_retention_days(const r_disco::r_camera& cam, int64_t bytes_per_second, double current_days)
 {
     int64_t n_blocks = cam.n_record_file_blocks.is_null() ? 0 : cam.n_record_file_blocks.value();
@@ -243,6 +266,9 @@ struct revere_ui_state
     // camera removal dialog
     bool delete_camera_files {false};
     std::string camera_to_remove_name;
+    // camera stop dialog: the camera, and what the dialog calls it
+    std::string camera_to_stop_id;
+    std::string camera_to_stop_name;
 
     // plugin uninstall dialog: the plugin, and what the dialog calls it. Once it's
     // marked, restart_requested has the main loop restart revere, which deletes it.
@@ -520,8 +546,15 @@ void _update_list_ui(revere_ui_state& ui_state, r_disco::r_devices& devices, r_v
                 item.sub_label += " \xC2\xB7 moved?";
         }
 
+        // Stopped on purpose (r_camera::stopped): not running, so no stream status, and not "starting" either.
+        if(c.second.stopped)
+        {
+            item.stopped = true;
+            item.health = revere::stream_health::stopped;
+            item.stopped_notice = revere::stopped_notice(c.second.stopped_by, c.second.stopped_at_ms, _local_time_text);
+        }
         // Populate kbps, retention, and health if stream status is available
-        if(status_by_id.find(c.first) != status_by_id.end())
+        else if(status_by_id.find(c.first) != status_by_id.end())
         {
             auto& status = status_by_id[c.first];
             if(status.failed)
@@ -2101,6 +2134,30 @@ void configure_camera_setup_wizard(
                 },
                 [&](){
                     s_storage_op.cancel_requested = true;
+                }
+            );
+        }
+    );
+
+    camera_setup_wizard.add_step(
+        "stop_camera_modal",
+        [&ui_state, &camera_setup_wizard, &devices](){
+            ImGui::OpenPopup("Stop recording");
+            revere::stop_camera_modal(
+                GImGui,
+                "Stop recording",
+                ui_state.camera_to_stop_name,
+                [&](){
+                    // Stopped here, by the person at this computer: the stream keeper ends its recording, and its
+                    // video is kept (r_camera::stopped).
+                    if(!ui_state.camera_to_stop_id.empty() && devices.set_camera_stopped(ui_state.camera_to_stop_id, true, "desktop"))
+                        R_LOG_INFO("Camera %s stopped from the desktop app", ui_state.camera_to_stop_id.c_str());
+                    ui_state.camera_to_stop_id.clear();
+                    camera_setup_wizard.cancel();
+                },
+                [&](){
+                    ui_state.camera_to_stop_id.clear();
+                    camera_setup_wizard.cancel();
                 }
             );
         }
@@ -3703,6 +3760,21 @@ int main(int argc, char** argv)
             ui_state.reset_selection();
             force_ui_update = true;
         }
+    };
+    main_window_actions.stop = [&](int i){
+        auto maybe_c = devices.get_camera_by_id(ui_state.recording_items[i].camera_id);
+        if(maybe_c.is_null())
+            return;
+        auto c = maybe_c.value();
+        ui_state.camera_to_stop_id = c.id;
+        ui_state.camera_to_stop_name = c.friendly_name.is_null() ? (c.camera_name.is_null() ? c.id : c.camera_name.value()) : c.friendly_name.value();
+        camera_setup_wizard.next("stop_camera_modal");
+    };
+    main_window_actions.start = [&](int i){
+        const auto camera_id = ui_state.recording_items[i].camera_id;
+        if(devices.set_camera_stopped(camera_id, false, "desktop"))
+            R_LOG_INFO("Camera %s started from the desktop app", camera_id.c_str());
+        force_ui_update = true;
     };
     main_window_actions.remove = [&](int i){
         // Set up the UI state for the remove dialog
