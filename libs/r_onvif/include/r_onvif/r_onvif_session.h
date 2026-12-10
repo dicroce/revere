@@ -42,6 +42,13 @@ R_API std::vector<discovery_reply> discover_unicast(const std::string& uuid, con
 // redirect rather than send their credentials to another host.
 R_API bool redirect_stays_on_host(const std::string& original_host, const std::string& location);
 
+// url, sent to host instead when it names another host: the scheme, port, path
+// and query are kept, and a user:password@ part is dropped. A url already on
+// host (case ignored) comes back unchanged. Addresses a camera hands back (its
+// service addresses, stream URIs) go through this, so the stored credentials
+// only ever go to the camera's own address.
+R_API std::string url_on_host(const std::string& url, const std::string& host);
+
 struct discovered_info
 {
     std::string host;
