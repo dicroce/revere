@@ -1218,8 +1218,12 @@ pair<int, string> r_onvif::r_onvif_cam::_soap_request(
     string own_host = host;
     if (r_string_utils::to_lower(host) != r_string_utils::to_lower(_service_host))
     {
-        R_LOG_WARNING("ONVIF: a service address named %s; sending to the camera's own address %s",
-                      host.c_str(), _service_host.c_str());
+        if (!_other_host_warned)
+        {
+            _other_host_warned = true;
+            R_LOG_WARNING("ONVIF: a service address named %s; sending to the camera's own address %s",
+                          host.c_str(), _service_host.c_str());
+        }
         own_host = _service_host;
     }
 

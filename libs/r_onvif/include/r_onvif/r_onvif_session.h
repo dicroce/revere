@@ -628,6 +628,7 @@ private:
     bool _time_known {false};   // _time_offset_seconds is the camera's word, not the 0 assumed when it didn't answer
     mutable soap_version _soap_ver;
     mutable auth_mode _auth_mode;
+    bool _other_host_warned {false};   // the "service address named another host" warning is logged once
     std::shared_ptr<r_onvif_interrupt> _interrupt;
 };
 
