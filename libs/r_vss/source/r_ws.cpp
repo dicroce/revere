@@ -11,6 +11,7 @@
 #include "r_vss/r_request_origin.h"
 #include <cstdlib>
 #include "r_vss/r_storage_summary.h"
+#include "r_vss/r_video_range.h"
 #include "r_vss/r_ws_client_errors.h"
 #include "r_vss/r_fmp4_window.h"
 #include "r_vss/r_fmp4_reply.h"
@@ -39,6 +40,7 @@
 #include "r_utils/r_qr_code.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_disco/r_camera.h"
+#include "r_disco/r_url_login.h"
 #include "r_disco/providers/r_onvif_provider.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
@@ -1113,7 +1115,8 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"manufacturer", (c.manufacturer.is_null())?"":c.manufacturer.value()},
                     {"model", (c.model.is_null())?"":c.model.value()},
                     {"firmware_version", (c.firmware_version.is_null())?"":c.firmware_version.value()},
-                    {"rtsp_url", (c.rtsp_url.is_null())?"":c.rtsp_url.value()},
+                    // Never with a login in it: that's kept with the camera's credentials.
+                    {"rtsp_url", (c.rtsp_url.is_null())?"":r_disco::split_url_login(c.rtsp_url.value()).url},
                     {"video_codec", (c.video_codec.is_null())?"":c.video_codec.value()},
                     {"audio_codec", (c.audio_codec.is_null())?"":c.audio_codec.value()},
                     {"state", c.state},
@@ -2069,12 +2072,19 @@ r_http::r_server_response r_ws::_get_video(r_utils::r_socket_base&, const r_http
         // rather than nothing (r_storage_file_reader::query). Anything else is as before.
         auto newest_gop = args.find("newest_gop") != args.end() && args["newest_gop"] == "1";
 
+        auto start = request_time(args["start_time"], "start_time");
+        auto end = request_time(args["end_time"], "end_time");
+
+        // The answer is built whole in memory, so one request covers a short stretch (r_video_range.h).
+        if(video_range_too_long(start, end))
+            R_STHROW(r_http_400_exception, ("One /video request can cover %d seconds at most: ask for a longer range in pieces.", (int)VIDEO_RANGE_MAX.count()));
+
         auto qr_buffer = query_get_video(
             _top_dir,
             _devices,
             args["camera_id"],
-            request_time(args["start_time"], "start_time"),
-            request_time(args["end_time"], "end_time"),
+            start,
+            end,
             substream,
             newest_gop
         );

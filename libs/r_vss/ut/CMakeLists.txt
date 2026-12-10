@@ -137,6 +137,8 @@ add_executable(
     source/test_r_plugin_action_request.cpp
     include/test_r_export_name.h
     source/test_r_export_name.cpp
+    include/test_r_video_range.h
+    source/test_r_video_range.cpp
     include/test_r_rtsp_address.h
     source/test_r_rtsp_address.cpp
     include/test_r_rtsp_auth.h
