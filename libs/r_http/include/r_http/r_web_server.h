@@ -337,7 +337,7 @@ private:
         }
         catch(r_http_400_exception& ex)
         {
-            // A length that isn't a number.
+            // A length that isn't a number, or a header named after a part of the request line.
             R_LOG_WARNING("%s:%d %s", __FILE__, __LINE__, r_utils::r_string_utils::split(std::string(ex.what()), '\n').front().c_str());
             if(conn.valid())
             {
