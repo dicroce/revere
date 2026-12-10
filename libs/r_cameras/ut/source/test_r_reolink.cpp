@@ -251,6 +251,23 @@ void test_r_reolink::test_probe_asks_only_a_reolink()
     RTF_ASSERT(!reolink_api_worth_trying(cam));
     cam.manufacturer.set_value("Hikvision");
     RTF_ASSERT(!reolink_api_worth_trying(cam));
+    // What our Reolinks report over ONVIF.
+    cam.manufacturer.set_value("REOLINK");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    // By the model alone.
+    cam.manufacturer.set_value("IPC");
+    cam.model.set_value("RLC-510A");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    cam.model.set_value("rln-410");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    cam.model.set_value("Reolink Video Doorbell");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    // Not a model that merely contains the letters.
+    cam.model.set_value("XRLC-510A");
+    RTF_ASSERT(!reolink_api_worth_trying(cam));
+    cam.model.set_value("Tapo C120");
+    RTF_ASSERT(!reolink_api_worth_trying(cam));
+    cam.model.set_value("");
 
     const int port = RTF_NEXT_PORT();
     r_utils::r_socket listener;

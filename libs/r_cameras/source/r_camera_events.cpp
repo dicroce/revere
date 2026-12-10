@@ -14,14 +14,22 @@ bool r_cameras::camera_events_wanted(const r_disco::r_camera& camera)
            !camera.xaddrs.is_null() && !camera.xaddrs.value().empty();
 }
 
+static string _lower(const r_utils::r_nullable<string>& s)
+{
+    string out;
+    if (!s.is_null())
+        for (char c : s.value())
+            out.push_back((char)tolower((unsigned char)c));
+    return out;
+}
+
 bool r_cameras::reolink_api_worth_trying(const r_disco::r_camera& camera)
 {
-    if (camera.manufacturer.is_null())
-        return false;
-    string m;
-    for (char c : camera.manufacturer.value())
-        m.push_back((char)tolower((unsigned char)c));
-    return m.find("reolink") != string::npos;
+    // Ours say "REOLINK" as the maker; the model ("RLC-510A", "Reolink Video Doorbell") is checked too.
+    auto maker = _lower(camera.manufacturer);
+    auto model = _lower(camera.model);
+    return maker.find("reolink") != string::npos || model.find("reolink") != string::npos ||
+           model.rfind("rlc-", 0) == 0 || model.rfind("rln-", 0) == 0;
 }
 
 bool r_cameras::reolink_probe(const r_disco::r_camera& camera, int port)

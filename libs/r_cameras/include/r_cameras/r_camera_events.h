@@ -86,8 +86,9 @@ public:
 // added by RTSP URL) with an address.
 R_API bool camera_events_wanted(const r_disco::r_camera& camera);
 
-// Whether the camera says it is a Reolink (the manufacturer its ONVIF device
-// information gave). Reolink's own API takes the camera's login in the URL, over
+// Whether the camera says it is a Reolink: its ONVIF device information's
+// manufacturer or model names Reolink, or the model is an RLC- or RLN- one
+// (any case). Reolink's own API takes the camera's login in the URL, over
 // plain HTTP: only a camera that says it is a Reolink is ever sent it.
 R_API bool reolink_api_worth_trying(const r_disco::r_camera& camera);
 
