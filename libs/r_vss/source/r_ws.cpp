@@ -6,12 +6,20 @@
 #include "r_vss/r_plugin_setup_request.h"
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
+#include "r_vss/r_erase_check.h"
+#include "r_vss/r_request_origin.h"
+#include <cstdlib>
 #include "r_vss/r_storage_summary.h"
+#include "r_vss/r_video_range.h"
 #include "r_vss/r_ws_client_errors.h"
+#include "r_vss/r_fmp4_window.h"
+#include "r_vss/r_fmp4_reply.h"
 #include "r_vss/r_export_output.h"
+#include "r_vss/r_export_pieces.h"
 #include "r_vss/r_export_audio.h"
 #include "r_vss/r_recap.h"
 #include "r_vss/r_stream_keeper.h"
+#include "r_vss/r_rtsp_address.h"
 #include "r_vss/r_rtsp_auth.h"
 #include "r_vss/r_rtsp_logins_api.h"
 #include "r_vss/r_query.h"
@@ -19,6 +27,7 @@
 #include "r_vss/r_camera_source_info.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_vss/r_build_info.h"
+#include "r_vss/r_storage_folder.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_string_utils.h"
@@ -30,6 +39,7 @@
 #include "r_utils/r_qr_code.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_disco/r_camera.h"
+#include "r_disco/r_url_login.h"
 #include "r_disco/providers/r_onvif_provider.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
@@ -193,6 +203,8 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     auto open_route = [&add](int method, const char* path, handler fn) { add(method, path, fn, false); };
 
     open_route(METHOD_GET, "/version", &r_ws::_get_version);
+    route(METHOD_GET, "/system_load", &r_ws::_get_system_load);
+    route(METHOD_POST, "/system_load_enabled", &r_ws::_post_system_load_enabled);
     route(METHOD_GET, "/cameras", &r_ws::_get_cameras);
     route(METHOD_GET, "/contents", &r_ws::_get_contents);
     route(METHOD_GET, "/motion_events", &r_ws::_get_motion_events);
@@ -299,6 +311,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     _agent(agent),
     _stream_keeper(stream_keeper),
     _substream_setups(_substream_setup_hooks(devices, agent, stream_keeper)),
+    _coverage([this](const r_disco::r_camera& camera) { return gather_coverage(_top_dir, _devices, camera, std::chrono::system_clock::now()); }),
     // Plain HTTP is always loopback only: this machine's web UI, vision, the
     // MCP bridge and plugins. HTTPS is loopback only too unless the user has
     // turned on remote access, in which case it listens on every interface so
@@ -316,6 +329,17 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
         R_LOG_WARNING("r_ws: couldn't keep a recorder id in %s; /version reports none", top_dir.c_str());
     _add_routes(_http);
     _add_routes(_https);
+
+    // Before any route: the request is addressed to this machine, and a changing one from a browser comes from
+    // the recorder's own pages (r_request_origin.h).
+    {
+        const char* allowed = getenv("REVERE_ALLOWED_HOSTS");
+        _own_names = r_request_origin::own_names(r_request_origin::machine_name(), allowed ? string(allowed) : string());
+        const char* origins = getenv("REVERE_ALLOWED_ORIGINS");
+        _allowed_origins = r_request_origin::allowed_origins(origins ? string(origins) : string());
+    }
+    _http.set_request_check([this](r_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
+    _https.set_request_check([this](r_ssl_server_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
 
     // Cache the OS-protected master key once (used to encrypt/decrypt the system
     // password). Best-effort: if secure storage is unavailable the auth helpers
@@ -448,6 +472,18 @@ r_nullable<string> r_ws::_request_token(const r_server_request& request)
 string r_ws::_peer_ip(r_socket_base& conn)
 {
     return r_web_password::peer_ip(conn);
+}
+
+bool r_ws::_from_the_agent(r_socket_base& conn, const r_http::r_server_request& request, const char* route)
+{
+    if(!appliance())
+        return false;
+    auto token = _request_token(request);
+    auto agent = check_agent_token(request.get_header(AGENT_TOKEN_HEADER), read_agent_token_hash(AGENT_TOKEN_HASH_FILE));
+    const bool ok = from_the_appliance_agent(_auth, token, true, _peer_ip(conn), agent);
+    if(!token.is_null() && _auth.is_local_token(token.value()))
+        log_agent_token(agent, route, ok);
+    return ok;
 }
 
 bool r_ws::_is_tls(r_socket_base& conn)
@@ -913,6 +949,46 @@ r_http::r_server_response r_ws::_get_version(r_utils::r_socket_base&, const r_ht
     R_STHROW(r_http_500_exception, ("Failed to get version."));
 }
 
+static json _coverage_json(const coverage_cache& cache, const string& camera_id)
+{
+    auto cov = cache.get(camera_id);
+    if(!cov)
+        return nullptr;
+    json gaps = json::array();
+    for(const auto& g : cov->gaps)
+        gaps.push_back({
+            {"start_ms", std::chrono::duration_cast<std::chrono::milliseconds>(g.start.time_since_epoch()).count()},
+            {"end_ms", std::chrono::duration_cast<std::chrono::milliseconds>(g.end.time_since_epoch()).count()}});
+    return {{"recorded_s", cov->recorded.count()}, {"window_s", cov->window.count()}, {"gaps", gaps}};
+}
+
+// Revere's own pressure (r_pressure.h): the level, why, each signal's state (unknown where nothing reports it), the
+// machine's CPU busy fraction now and its 95th percentile over the last day, and the cores, with "enabled": true.
+// What a plugin gets from get_pressure(); the desktop and the web read it for their own displays. Off (the default,
+// r_pressure.h): only {"enabled": false}, and nothing samples the CPU.
+r_http::r_server_response r_ws::_get_system_load(r_utils::r_socket_base&, const r_http::r_server_request&)
+{
+    try
+    {
+        auto pressure = _stream_keeper.pressure_json();
+        auto body = pressure.empty() ? json::object() : json::parse(pressure, nullptr, false);
+        if(!body.is_object())
+            body = json::object();
+        body["enabled"] = !pressure.empty();
+        r_server_response response;
+        response.set_content_type("text/json");
+        response.set_body(body.dump());
+        return response;
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+
+    R_STHROW(r_http_500_exception, ("Failed to get the system load."));
+}
+
 r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     try
@@ -927,6 +1003,12 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
 
         json j;
         j["cameras"] = json::array();
+
+        // Starts a read of one camera's recording when one is due; this answer uses what the last reads found.
+        _coverage.poll(cameras);
+        const auto now_wall = std::chrono::system_clock::now();
+        const auto day_ago = now_wall - std::chrono::hours(24);
+        const auto& health = _stream_keeper.health_events();
 
         for(auto stored : cameras)
         {
@@ -955,9 +1037,16 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             json motion_tier = nullptr;
             json ingest_lag = nullptr;
             json recording_clock = nullptr;
+            json rtsp_login = nullptr;
             auto sit = status_by_id.find(c.id);
             if(sit != status_by_id.end())
             {
+                if(sit->second.rtsp_login_known)
+                    rtsp_login = {
+                        {"schemes", sit->second.rtsp_login_schemes},
+                        {"unencrypted", sit->second.rtsp_login_in_the_clear},
+                        {"message", sit->second.rtsp_login_in_the_clear ? string(rtsp_login_message()) : string()}
+                    };
                 receiving_video = sit->second.receiving_video;
                 sub_fresh = sit->second.sub_fresh;
                 sub_away = sit->second.sub_away;
@@ -1053,7 +1142,8 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"manufacturer", (c.manufacturer.is_null())?"":c.manufacturer.value()},
                     {"model", (c.model.is_null())?"":c.model.value()},
                     {"firmware_version", (c.firmware_version.is_null())?"":c.firmware_version.value()},
-                    {"rtsp_url", (c.rtsp_url.is_null())?"":c.rtsp_url.value()},
+                    // Never with a login in it: that's kept with the camera's credentials.
+                    {"rtsp_url", (c.rtsp_url.is_null())?"":r_disco::split_url_login(c.rtsp_url.value()).url},
                     {"video_codec", (c.video_codec.is_null())?"":c.video_codec.value()},
                     {"audio_codec", (c.audio_codec.is_null())?"":c.audio_codec.value()},
                     {"state", c.state},
@@ -1133,10 +1223,24 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"motion_tier", motion_tier},
                     // How far its frames reach us behind live; null while not recording.
                     {"ingest_lag", ingest_lag},
+                    // The logins its stream's address offered when it was last started (r_rtsp_login.h): schemes (lower
+                    // case), and unencrypted with a message when Basic is the best of them, so the password crosses
+                    // the network readable; null until the camera has answered.
+                    {"rtsp_login", rtsp_login},
                     // Its clock against ours, which the recording is corrected for (r_ts_discipline): drift_ms
                     // (negative: the camera's clock is fast), since_ms (when it started building up: the stream's
                     // start or the clock's last jump) and jumps; null while not recording.
-                    {"recording_clock", recording_clock}
+                    {"recording_clock", recording_clock},
+                    // What its stream went through in the last 24 hours, counted since revere started
+                    // (counted_since_ms: when; a shorter time than a day means the counts are partial).
+                    {"lag_reconnects_24h", health.count_since(c.id, health_event::lag_reconnect, day_ago)},
+                    {"stream_failures_24h", health.count_since(c.id, health_event::stream_failure, day_ago)},
+                    {"stalls_24h", health.count_since(c.id, health_event::stall, day_ago)},
+                    {"counted_since_ms", std::chrono::duration_cast<std::chrono::milliseconds>(health.started_at().time_since_epoch()).count()},
+                    // How much of the last day the recording covers, from its own segments: recorded_s, window_s
+                    // (24 hours, or less when recording began later) and the longest gaps (start_ms, end_ms),
+                    // oldest first; null until it has been read.
+                    {"coverage_24h", _coverage_json(_coverage, c.id)}
                 }
             );
         }
@@ -1196,7 +1300,7 @@ static float _compute_framerate(const r_blob_tree& bt)
     }
 
     // Need at least one inter-frame delta to average; otherwise the division
-    // below is a divide-by-zero (SIGFPE). Reachable when a chunk has 0 or 1 video
+    // below is a divide-by-zero (SIGFPE). Reachable when a piece has 0 or 1 video
     // frames, or non-increasing timestamps.
     if(deltas.empty())
         R_THROW(("Cannot compute framerate: no usable video frame deltas."));
@@ -1206,7 +1310,7 @@ static float _compute_framerate(const r_blob_tree& bt)
     return (float)1000 / (float)avg_delta;
 }
 
-// Drops frames already written by an earlier export chunk (see _export()). Tracks the
+// Drops frames already written by an earlier export piece (see _export()). Tracks the
 // last accepted timestamp per stream; a frame is accepted only if it is strictly later.
 struct export_ts_filter
 {
@@ -1270,6 +1374,34 @@ static void _log_export_audio(const string& job_id, const string& codec_name, co
         R_LOG_INFO("[EXPORT] Job %s: the camera's %s audio is encoded as AAC for this file type.", job_id.c_str(), codec_name.c_str());
     else if(audio.what() == r_export_audio::mode::drop)
         R_LOG_WARNING("[EXPORT] Job %s: exported without audio: %s.", job_id.c_str(), audio.why_dropped().c_str());
+}
+
+// A new export's place among those in progress, with the file it will leave: /export_download finds the file here, for
+// a plain export and a transcoded one alike. Throws when too many are running.
+void r_ws::_admit_export(const export_job& job)
+{
+    lock_guard<mutex> lock(_export_progress_mutex);
+
+    size_t inflight = 0;
+    for(const auto& kv : _export_progress)
+        if(kv.second.percent_complete < 100) ++inflight;
+    if(inflight >= MAX_INFLIGHT_EXPORTS)
+        R_THROW(("Too many exports in progress; try again later."));
+
+    auto& p = _export_progress[job.id];
+    p.percent_complete = 0;
+    p.completed_at = {};
+    p.file_path = job.exports_path + PATH_SLASH + job.file_name;
+}
+
+// While the export runs. 100 is left to _export_entry_point(), once the file is written and renamed (or the job
+// failed): the last piece is read well before that, and a client that downloads at 100% must find the file there.
+void r_ws::_set_export_percent(const string& job_id, int percent)
+{
+    lock_guard<mutex> lock(_export_progress_mutex);
+    auto it = _export_progress.find(job_id);
+    if(it != _export_progress.end())
+        it->second.percent_complete = min(percent, 99);
 }
 
 void r_ws::_export_entry_point()
@@ -1349,20 +1481,7 @@ r_http::r_server_response r_ws::_get_export(r_utils::r_socket_base&, const r_htt
         job.file_name = args["file_name"];
         job.exports_path = exports_path;
 
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-
-            size_t inflight = 0;
-            for(const auto& kv : _export_progress)
-                if(kv.second.percent_complete < 100) ++inflight;
-            if(inflight >= MAX_INFLIGHT_EXPORTS)
-                R_THROW(("Too many exports in progress; try again later."));
-
-            auto& p = _export_progress[job.id];
-            p.percent_complete = 0;
-            p.completed_at = {};
-            p.file_path = exports_path + PATH_SLASH + job.file_name;
-        }
+        _admit_export(job);
 
         _export_q.post(job);
 
@@ -1390,50 +1509,36 @@ void r_ws::_export(export_job& job)
     r_muxer muxer(output.temp_path());
     muxer.enable_faststart();
 
-    auto qs = job.start_time;
-    auto qe = job.end_time;
-
     int64_t ts_first_frame = 0;
-    bool done = false;
 
-    // query_get_video() backs up to the key frame before each chunk's start, so every
-    // chunk after the first begins with frames the previous chunk already wrote. Writing
-    // them again sends DTS backwards, the muxer throws, and the whole chunk used to be
-    // dropped: exports lost every other 5 minute chunk. Skip anything at or before the
+    // query_get_video() backs up to the key frame before each piece's start, so every
+    // piece after the first begins with frames the previous piece already wrote. Writing
+    // them again sends DTS backwards, the muxer throws, and the whole piece used to be
+    // dropped: exports lost every other piece. Skip anything at or before the
     // last timestamp written for that stream.
     export_ts_filter ts_filter;
 
     unique_ptr<r_export_audio> audio;
 
-    while(!done)
+    // A short piece at a time: see EXPORT_PIECE.
+    r_export_pieces pieces(job.start_time, job.end_time);
+    system_clock::time_point rs, re;
+    while(pieces.next(rs, re))
     {
         if(!_export_running) break;
 
-        auto rs = qs;
-        auto re = rs;
-        if(rs + chrono::minutes(5) >= qe)
-        {
-            re = qe;
-            done = true;
-        }
-        else re = rs + chrono::minutes(5);
-
         auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
-        qs = re;
-
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-            auto total_ms = duration_cast<milliseconds>(job.end_time - job.start_time).count();
-            auto done_ms  = duration_cast<milliseconds>(qs - job.start_time).count();
-            auto pit = _export_progress.find(job.id);
-            if(pit != _export_progress.end())
-                pit->second.percent_complete = (total_ms > 0) ? (int)(done_ms * 100 / total_ms) : 100;
-        }
+        _set_export_percent(job.id, pieces.percent_done());
 
         try
         {
             uint32_t version = 0;
             auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
+            qr_buffer = vector<uint8_t>();
+
+            // No frames: a gap in the recording. Nothing to write, and nothing went wrong.
+            if(!bt.has_key("frames"))
+                continue;
 
             _check_timestamps(bt);
 
@@ -1508,9 +1613,6 @@ void r_ws::_export(export_job& job)
                 output.opened();
             }
 
-            if(!bt.has_key("frames"))
-                R_THROW(("Blob tree missing frames."));
-
             auto n_frames = bt["frames"].size();
             for(size_t fi = 0; fi < n_frames; ++fi)
             {
@@ -1550,7 +1652,7 @@ void r_ws::_export(export_job& job)
         }
         catch(const exception& ex)
         {
-            R_LOG_WARNING("_export(): skipping chunk [%s -> %s]: %s",
+            R_LOG_WARNING("_export(): skipping piece [%s -> %s]: %s",
                 r_time_utils::tp_to_iso_8601(rs, false).c_str(),
                 r_time_utils::tp_to_iso_8601(re, false).c_str(),
                 ex.what()
@@ -1592,7 +1694,8 @@ r_http::r_server_response r_ws::_get_analytics(r_utils::r_socket_base&, const r_
             stream_tag.set_value(args["stream_tag"]);
         }
 
-        auto analytics_data = query_get_analytics(_top_dir, _devices, args["camera_id"], start_tp, end_tp, stream_tag);
+        // With the events that began before the window and are still going at its start (r_query.h).
+        auto analytics_data = query_get_analytics_reaching(_top_dir, _devices, args["camera_id"], start_tp, end_tp, stream_tag);
 
         json j;
         j["analytics"] = json::array();
@@ -2000,12 +2103,19 @@ r_http::r_server_response r_ws::_get_video(r_utils::r_socket_base&, const r_http
         // rather than nothing (r_storage_file_reader::query). Anything else is as before.
         auto newest_gop = args.find("newest_gop") != args.end() && args["newest_gop"] == "1";
 
+        auto start = request_time(args["start_time"], "start_time");
+        auto end = request_time(args["end_time"], "end_time");
+
+        // The answer is built whole in memory, so one request covers a short stretch (r_video_range.h).
+        if(video_range_too_long(start, end))
+            R_STHROW(r_http_400_exception, ("One /video request can cover %d seconds at most: ask for a longer range in pieces.", (int)VIDEO_RANGE_MAX.count()));
+
         auto qr_buffer = query_get_video(
             _top_dir,
             _devices,
             args["camera_id"],
-            request_time(args["start_time"], "start_time"),
-            request_time(args["end_time"], "end_time"),
+            start,
+            end,
             substream,
             newest_gop
         );
@@ -2734,9 +2844,11 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
 {
     // passthrough=1 selects the remux-only mode (separate budget, no codecs).
     {
-        const auto& pre_args = request.get_uri().get_get_args();
-        auto pit = pre_args.find("passthrough");
-        if(pit != pre_args.end() && (pit->second == "1" || pit->second == "true"))
+        // A copy: get_uri() returns the URI by value, so a reference to its arguments dangled once this line
+        // ended, and the passthrough handler read freed memory (garbled or missing arguments, and whatever sizes
+        // the stale strings held).
+        auto pre_args = request.get_uri().get_get_args();
+        if(fmp4_wants_passthrough(pre_args))
             return _get_passthrough_fmp4(conn, pre_args);
     }
 
@@ -2781,13 +2893,32 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         // Each window is emitted 0-based (PTS starts at 0). The client positions it
         // on the MSE timeline with SourceBuffer.timestampOffset, so we don't depend
         // on how the muxer writes baseMediaDecodeTime for an independent fragment.
-        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp);
+        r_fmp4_window window;
+        r_fmp4_budget::lease memory(_fmp4_budget);
+        vector<uint8_t> qr_buffer;
+        r_server_response refusal;
+        if(!read_fmp4_or_refuse(conn, [this](){ return _stopping(); }, start_ms,
+            chrono::duration_cast<chrono::milliseconds>(end_tp.time_since_epoch()).count(),
+            chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(),
+            false, window, qr_buffer, refusal, [&](const r_fmp4_read& r) {
+                return query_get_video(_top_dir, _devices, camera_id, chrono::system_clock::time_point(chrono::milliseconds(r.start_ms)),
+                                       chrono::system_clock::time_point(chrono::milliseconds(r.end_ms)), false, false, r.max_gop_bytes, r.extend_to_ms,
+                                       [&](int64_t bytes) { return memory.take(bytes); });
+            }))
+            return refusal;
+        start_ms = window.start_ms;
+        end_tp = chrono::system_clock::time_point(chrono::milliseconds(window.end_ms));
 
         uint32_t version = 0;
         auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
 
-        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters"))
-            R_THROW(("Blob tree missing video codec info."));
+        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters") || bt["video_codec_name"].get_string().empty())
+        {
+            // Nothing recorded in the window.
+            r_server_response empty;
+            empty.set_content_type("video/mp4");
+            return empty;
+        }
 
         auto in_codec_name   = bt["video_codec_name"].get_string();
         auto in_codec_params = bt["video_codec_parameters"].get_string();
@@ -3016,13 +3147,31 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
                              && (args["audio"] == "0" || args["audio"] == "false"));
         bool through_end = flag("through_end");
 
-        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp);
+        r_fmp4_window window;
+        r_fmp4_budget::lease memory(_fmp4_budget);
+        vector<uint8_t> qr_buffer;
+        r_server_response refusal;
+        if(!read_fmp4_or_refuse(conn, [this](){ return _stopping(); }, start_ms, r_time_utils::tp_to_epoch_millis(end_tp),
+            chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(),
+            true, window, qr_buffer, refusal, [&](const r_fmp4_read& r) {
+                return query_get_video(_top_dir, _devices, camera_id, chrono::system_clock::time_point(chrono::milliseconds(r.start_ms)),
+                                       chrono::system_clock::time_point(chrono::milliseconds(r.end_ms)), false, false, r.max_gop_bytes, r.extend_to_ms,
+                                       [&](int64_t bytes) { return memory.take(bytes); });
+            }))
+            return refusal;
+        start_ms = window.start_ms;
 
         uint32_t version = 0;
         auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
 
-        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters"))
-            R_THROW(("Blob tree missing video codec info."));
+        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters") || bt["video_codec_name"].get_string().empty())
+        {
+            // Nothing recorded in the window: an empty reply, as for a window with no whole GOP.
+            r_server_response empty;
+            empty.set_content_type("video/mp4");
+            empty.add_additional_header("X-Revere-Next-Start", r_string_utils::int64_to_s(start_ms));
+            return empty;
+        }
 
         auto codec_name   = bt["video_codec_name"].get_string();
         auto codec_params = bt["video_codec_parameters"].get_string();
@@ -3057,6 +3206,8 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
             if(vframes[i].key && (first_i == vframes.size() || vframes[i].ts <= start_ms))
                 first_i = i;
         size_t cut_i = vframes.size();
+        through_end = fmp4_through_end(through_end, window,
+                                       (size_t)count_if(vframes.begin(), vframes.end(), [](const vf& f){ return f.key; }));
         if(!through_end)
             for(size_t i = vframes.size(); i > first_i + 1 && cut_i == vframes.size(); --i)
                 if(vframes[i-1].key) cut_i = i - 1;
@@ -3341,17 +3492,7 @@ r_http::r_server_response r_ws::_get_transcode_export(r_utils::r_socket_base&, c
         job.framerate_den = request_number(args["framerate_den"], "framerate_den", r_string_utils::s_to_uint32);
         job.codec = (args.find("codec") != args.end()) ? r_string_utils::to_lower(args["codec"]) : "h264";
 
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-
-            size_t inflight = 0;
-            for(const auto& kv : _export_progress)
-                if(kv.second.percent_complete < 100) ++inflight;
-            if(inflight >= MAX_INFLIGHT_EXPORTS)
-                R_THROW(("Too many exports in progress; try again later."));
-
-            _export_progress[job.id] = {0, {}};
-        }
+        _admit_export(job);
 
         _export_q.post(job);
 
@@ -3388,9 +3529,6 @@ void r_ws::_transcode_export(export_job& job)
     string output_codec = job.codec;
     AVRational framerate{(int)framerate_num, (int)framerate_den};
 
-    auto qs = job.start_time;
-    auto qe = job.end_time;
-
     bool has_audio = false;
     int64_t ts_first_frame = 0;
     int64_t encoder_frame_count = 0;
@@ -3398,43 +3536,32 @@ void r_ws::_transcode_export(export_job& job)
     unique_ptr<r_video_decoder> decoder;
     unique_ptr<r_video_encoder> encoder;
 
-    // Chunks overlap by up to a GOP (see _export()). Without this, the overlapping video
-    // was decoded and re-encoded twice (a repeated stutter at every chunk boundary) and the
-    // overlapping audio went backwards, making the muxer throw and drop the rest of the chunk.
+    // Pieces overlap by up to a GOP (see _export()). Without this, the overlapping video
+    // was decoded and re-encoded twice (a repeated stutter at every piece boundary) and the
+    // overlapping audio went backwards, making the muxer throw and drop the rest of the piece.
     export_ts_filter ts_filter;
 
     unique_ptr<r_export_audio> audio;
 
-    bool done = false;
-    while(!done)
+    // A short piece at a time: see EXPORT_PIECE.
+    r_export_pieces pieces(job.start_time, job.end_time);
+    system_clock::time_point rs, re;
+    while(pieces.next(rs, re))
     {
         if(!_export_running) break;
 
-        auto rs = qs;
-        auto re = rs;
-        if(rs + chrono::minutes(5) >= qe)
-        {
-            re = qe;
-            done = true;
-        }
-        else re = rs + chrono::minutes(5);
-
         auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
-        qs = re;
-
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-            auto total_ms = duration_cast<milliseconds>(job.end_time - job.start_time).count();
-            auto done_ms  = duration_cast<milliseconds>(qs - job.start_time).count();
-            auto pit = _export_progress.find(job.id);
-            if(pit != _export_progress.end())
-                pit->second.percent_complete = (total_ms > 0) ? (int)(done_ms * 100 / total_ms) : 100;
-        }
+        _set_export_percent(job.id, pieces.percent_done());
 
         try
         {
             uint32_t version = 0;
             auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
+            qr_buffer = vector<uint8_t>();
+
+            // No frames: a gap in the recording. Nothing to write, and nothing went wrong.
+            if(!bt.has_key("frames"))
+                continue;
 
             if(!output.is_open())
             {
@@ -3498,9 +3625,6 @@ void r_ws::_transcode_export(export_job& job)
                 output.opened();
             }
 
-            if(!bt.has_key("frames"))
-                R_THROW(("Blob tree missing frames."));
-
             size_t n_frames = bt["frames"].size();
             for(size_t fi = 0; fi < n_frames; ++fi)
             {
@@ -3560,7 +3684,7 @@ void r_ws::_transcode_export(export_job& job)
         }
         catch(const exception& ex)
         {
-            R_LOG_WARNING("_transcode_export(): skipping chunk [%s -> %s]: %s",
+            R_LOG_WARNING("_transcode_export(): skipping piece [%s -> %s]: %s",
                 r_time_utils::tp_to_iso_8601(rs, false).c_str(),
                 r_time_utils::tp_to_iso_8601(re, false).c_str(),
                 ex.what()
@@ -4342,9 +4466,27 @@ r_http::r_server_response r_ws::_post_configure_camera(r_utils::r_socket_base&, 
     R_STHROW(r_http_500_exception, ("Failed to configure camera."));
 }
 
-r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
+static r_server_response _json_error(status_code code, const string& message);
+
+// The web password typed again with a request that deletes recordings: its "password", if it has one.
+static r_nullable<string> _typed_password(const json& req)
+{
+    r_nullable<string> typed;
+    if(req.contains("password") && req["password"].is_string())
+        typed.set_value(req["password"].get<string>());
+    return typed;
+}
+
+r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    // The local token is a system plugin's: a plugin must not be able to stop a camera recording, move its files or
+    // turn another plugin off, so these routes take a signed-in person's token only (r_erase_check.h). A POST never
+    // reads the session cookie (r_web_password::request_token), so a page on another site can't post here either.
+    // An appliance's own agent stands for its owner here (from_the_appliance_agent).
+    const bool agent = _from_the_agent(conn, request, "/remove_camera");
+    if(!agent && !from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person removes a camera.");
 
     try
     {
@@ -4355,6 +4497,12 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base&, con
 
         auto camera_id    = req["camera_id"].get<string>();
         bool delete_files = req.value("delete_files", false);
+        if(delete_files && !agent)
+        {
+            auto refused = _refuse_erase(conn, request, _typed_password(req));
+            if(!refused.is_null())
+                return refused.value();
+        }
 
         query_remove_camera(_top_dir, _devices, camera_id, delete_files);
 
@@ -4533,9 +4681,13 @@ r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, 
     return response;
 }
 
-r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
+r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    // Forgetting drops any camera's row, an assigned one's too, which stops it recording: the same gate as removing
+    // one (a person, or an appliance's own agent).
+    if(!_from_the_agent(conn, request, "/forget_camera") && !from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person forgets a camera.");
 
     try
     {
@@ -4680,6 +4832,8 @@ r_http::r_server_response r_ws::_post_camera_move_dismiss(r_utils::r_socket_base
     return _answer_camera_move(request, false);
 }
 
+static r_server_response _json_error(status_code code, const string& message);
+
 r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
@@ -4688,8 +4842,14 @@ r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, c
     {
         auto req = request_json(request.get_body_as_string());
 
-        if(!req.contains("rtsp_url") || req["rtsp_url"].get<string>().empty())
+        if(!req.contains("rtsp_url") || !req["rtsp_url"].is_string())
             R_STHROW(r_http_400_exception, ("Missing rtsp_url."));
+
+        // The recorder connects to whatever this says, so it has to be a camera's address (r_rtsp_address.h).
+        auto rtsp_url = rtsp_address_as_saved(req["rtsp_url"].get<string>());
+        auto problem = rtsp_address_problem(rtsp_url);
+        if(!problem.empty())
+            return _json_error(response_bad_request, problem);
 
         // Manually-added RTSP camera. Mirrors the desktop "Add RTSP Source
         // Camera" dialog: a bare camera row in the discovered state, identified
@@ -4700,7 +4860,7 @@ r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, c
         c.camera_name.set_value(req.value("camera_name", string()));
         if(req.contains("ipv4") && !req["ipv4"].get<string>().empty())
             c.ipv4.set_value(req["ipv4"].get<string>());
-        c.rtsp_url.set_value(req["rtsp_url"].get<string>());
+        c.rtsp_url.set_value(rtsp_url);
 
         auto username = req.value("rtsp_username", string());
         if(!username.empty())
@@ -4753,6 +4913,21 @@ static int64_t _camera_byte_rate(r_stream_keeper& stream_keeper, const string& c
         if(st.camera.id == camera_id)
             return st.bytes_per_second;
     return 0;
+}
+
+// Deleting recordings asks for the web password again, in the request's "password" (r_erase_check.h). Null when the
+// request may go ahead, else the refusal to send.
+r_nullable<r_server_response> r_ws::_refuse_erase(r_utils::r_socket_base& conn, const r_http::r_server_request& request, const r_nullable<string>& typed)
+{
+    auto address = _peer_ip(conn);
+    auto verdict = check_erase(_auth, _request_token(request), address, typed, _load_system_password(), appliance());
+    r_nullable<r_server_response> refusal;
+    if(verdict == erase_check::allowed)
+        return refusal;
+    if(verdict == erase_check::password_wrong)
+        R_LOG_WARNING("r_ws: wrong password with a request to delete recordings, from %s", address.empty() ? "?" : address.c_str());
+    refusal.set_value(_json_error((status_code)erase_check_status(verdict), erase_check_message(verdict)));
+    return refusal;
 }
 
 bool r_ws::_start_storage_op(const string& kind, const r_camera& camera, function<void(r_storage_op&)> work)
@@ -4884,9 +5059,11 @@ r_http::r_server_response r_ws::_get_storage_summary(r_utils::r_socket_base&, co
     R_STHROW(r_http_500_exception, ("Failed to get the storage summary."));
 }
 
-r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base&, const r_http::r_server_request& request)
+r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person moves a camera's recordings.");
 
     try
     {
@@ -4903,18 +5080,25 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base&, cons
         bool start_fresh = req.value("start_fresh", false);
         bool delete_confirmed = req.value("delete_confirmed", false);
 
-        // A folder on the machine Revere runs on, which the web UI can't browse.
+        // A folder on the machine Revere runs on, which the web UI can't browse, and that Revere can write in (one
+        // answer for every folder it can't use, so the answer doesn't say which exist).
+        auto folder_problem = storage_folder_problem(new_dir);
+        if(!folder_problem.empty())
+            return _json_error(response_bad_request, folder_problem);
         std::error_code ec;
-        if(new_dir.empty() || !std::filesystem::path(new_dir).is_absolute())
-            return _json_error(response_bad_request, "Enter the full path of a folder on the machine Revere runs on.");
-        if(!std::filesystem::is_directory(new_dir, ec))
-            return _json_error(response_bad_request, "There's no folder at " + new_dir + " on the machine Revere runs on.");
         if(start_fresh && !delete_confirmed)
             return _json_error(response_bad_request, "Starting fresh deletes this camera's recordings; confirm that first.");
 
         auto current_dir = std::filesystem::path(storage_path(_top_dir, camera.record_file_path.value())).parent_path();
         if(!start_fresh && std::filesystem::equivalent(current_dir, new_dir, ec))
             return _json_error(response_bad_request, "The recording files are already in that folder.");
+        // Last, so the password is asked for (and a wrong one counted) only for a request that would go ahead.
+        if(start_fresh)
+        {
+            auto refused = _refuse_erase(conn, request, _typed_password(req));
+            if(!refused.is_null())
+                return refused.value();
+        }
 
         auto top_dir = _top_dir;
         auto& stream_keeper = _stream_keeper;
@@ -4938,9 +5122,12 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base&, cons
     R_STHROW(r_http_500_exception, ("Failed to start moving storage."));
 }
 
-r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket_base&, const r_http::r_server_request& request)
+r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    const bool agent = _from_the_agent(conn, request, "/storage_change_retention");
+    if(!agent && !from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person resizes a camera's recordings.");
 
     try
     {
@@ -4964,6 +5151,13 @@ r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket
             return _json_error(response_bad_request, "This camera isn't receiving video, so there's no bitrate to size the file from.");
 
         auto sz = required_file_size_for_retention_hours((int64_t)(days * 24.0), bps);
+
+        if(!agent)
+        {
+            auto refused = _refuse_erase(conn, request, _typed_password(req));
+            if(!refused.is_null())
+                return refused.value();
+        }
 
         auto top_dir = _top_dir;
         auto& stream_keeper = _stream_keeper;
@@ -5144,6 +5338,8 @@ r_http::r_server_response r_ws::_get_system_plugins(r_utils::r_socket_base&, con
 r_http::r_server_response r_ws::_post_system_plugin_enabled(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person turns a plugin on or off.");
 
     try
     {
@@ -5285,13 +5481,6 @@ static json _plugin_store_json(r_stream_keeper& keeper)
     };
 }
 
-// The local token is a system plugin's: a plugin must not be able to install or remove plugins, so the routes that change
-// what runs refuse it, and a POST never reads the session cookie (r_web_password::request_token), so a page on another
-// site can't post here either. Only a signed-in person's Bearer token gets through.
-static bool _from_a_person(r_ws_auth& auth, const r_nullable<string>& token)
-{
-    return !token.is_null() && !auth.is_local_token(token.value());
-}
 
 r_http::r_server_response r_ws::_get_plugin_store(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
@@ -5324,7 +5513,7 @@ static bool _store_request(const r_http::r_server_request& request, string& id, 
 r_http::r_server_response r_ws::_post_plugin_store_install(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!_from_a_person(_auth, _request_token(request)))
+    if(!from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person installs plugins.");
     string id, why;
     uint32_t terms = 0;
@@ -5344,7 +5533,7 @@ r_http::r_server_response r_ws::_post_plugin_store_install(r_utils::r_socket_bas
 r_http::r_server_response r_ws::_post_plugin_store_remove(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!_from_a_person(_auth, _request_token(request)))
+    if(!from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person removes plugins.");
     string id, why;
     uint32_t terms = 0;
@@ -5364,7 +5553,7 @@ r_http::r_server_response r_ws::_post_plugin_store_remove(r_utils::r_socket_base
 r_http::r_server_response r_ws::_post_plugin_store_undo(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!_from_a_person(_auth, _request_token(request)))
+    if(!from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person changes plugins.");
     string id, why;
     uint32_t terms = 0;
@@ -5386,7 +5575,7 @@ r_http::r_server_response r_ws::_post_plugin_store_undo(r_utils::r_socket_base&,
 r_http::r_server_response r_ws::_post_plugin_store_restart(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!_from_a_person(_auth, _request_token(request)))
+    if(!from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person restarts Revere.");
     if(!_stream_keeper.can_restart())
         return _json_error(response_bad_request, "This Revere can't restart itself: restart it from its service.");
@@ -5430,6 +5619,8 @@ r_http::r_server_response r_ws::_get_revere_cloud_install(r_utils::r_socket_base
 r_http::r_server_response r_ws::_post_revere_cloud_install(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person installs Revere Cloud.");
 
     auto body = request.get_body_as_string();
     auto req = body.empty() ? json::object() : json::parse(body, nullptr, false);
@@ -5585,6 +5776,18 @@ r_http::r_server_response r_ws::_get_discovery_status(r_utils::r_socket_base&, c
     return _json_reply(j);
 }
 
+// Turns revere's pressure on or off (r_pressure.h): {"enabled": true|false}, answered with {"enabled": ...}. Kept in
+// config/pressure.json. The desktop's Settings menu sets the same. A toggle in the app later would reach it through
+// the cloud plugin calling this route, as the audio policy is set.
+r_http::r_server_response r_ws::_post_system_load_enabled(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    auto req = json::parse(request.get_body_as_string(), nullptr, false);
+    if(!req.is_object() || !req.contains("enabled") || !req["enabled"].is_boolean())
+        return _json_error(response_bad_request, "Expected {\"enabled\": true|false}.");
+    _stream_keeper.set_pressure_enabled(req["enabled"].get<bool>());
+    return _json_reply(json{{"enabled", _stream_keeper.pressure_enabled()}});
+}
+
 r_http::r_server_response r_ws::_post_camera_move_policy(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
@@ -5700,6 +5903,19 @@ void r_ws::clear_system_password()
     _password.clear();
     // Invalidate any outstanding web sessions.
     _auth.revoke_all_sessions();
+}
+
+void r_ws::_check_request_origin(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
+{
+    switch(r_request_origin::check(request.get_method(), _is_tls(conn), request.get_header("host"), request.get_header("origin"), _own_names, _allowed_origins))
+    {
+        case r_request_origin::verdict::allow:
+            return;
+        case r_request_origin::verdict::unknown_host:
+            R_STHROW(r_http_403_exception, ("This Revere isn't known by that host name. Open it as localhost, or list the name in REVERE_ALLOWED_HOSTS."));
+        case r_request_origin::verdict::other_origin:
+            R_STHROW(r_http_403_exception, ("Requests from another site's page are refused."));
+    }
 }
 
 bool r_ws::_token_valid(const r_http::r_server_request& request)
@@ -5899,7 +6115,8 @@ r_server_response r_ws::_post_mcp(r_socket_base&, const r_server_request& reques
 
             tools.push_back({
                 {"name", "get_analytics"},
-                {"description", "Returns AI object detection events (persons, vehicles, etc.) for a camera in a time range. "
+                {"description", "Returns AI object detection events (persons, vehicles, etc.) for a camera in a time range, "
+                                "including one that began up to an hour before the range and is still going at its start. "
                                 "Each event has a timestamp (when the object was first identified by the neural net), "
                                 "motion_start_time (when pixel motion began, may be earlier), motion_end_time, "
                                 "and a detections array with per-frame class, confidence, and timestamp. "
@@ -6009,7 +6226,7 @@ r_server_response r_ws::_post_mcp(r_socket_base&, const r_server_request& reques
                 r_nullable<string> stream_tag;
                 if(args.contains("stream_tag") && !args["stream_tag"].is_null())
                     stream_tag.set_value(args["stream_tag"].get<string>());
-                auto entries = query_get_analytics(_top_dir, _devices, args["camera_id"].get<string>(), start_tp, end_tp, stream_tag);
+                auto entries = query_get_analytics_reaching(_top_dir, _devices, args["camera_id"].get<string>(), start_tp, end_tp, stream_tag);
                 json j;
                 j["analytics"] = json::array();
                 for(const auto& entry : entries)

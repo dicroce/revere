@@ -296,6 +296,7 @@ struct pass_run
     vector<r_detection> held_notes_dummy;
     vector<string> notes;
     vector<r_detection> kept;               // pass_record of the session
+    r_detection_session session;            // the session itself, to learn from
     bool finished {false};
 };
 
@@ -331,6 +332,7 @@ pass_run run_pass(const r_early_alerts& anchors, int64_t t, const function<vecto
         for (auto& s : p.finished(now))
         {
             out.kept = pass_record(anchors, s);
+            out.session = s;
             out.finished = true;
         }
     }
@@ -502,4 +504,169 @@ void test_r_tier_outputs::test_pass_part_of_parked_vehicle()
     RTF_ASSERT(weak.anchor_count("cats", T) == 1);
     auto small_car = frame({_pd("car", 310, 205, 15, 12, T)});
     RTF_ASSERT_EQUAL(pass_alert_now(weak, "cats", small_car, nullptr, &small_car).size(), (size_t)1);
+}
+
+// From a real camera on tier 3: a truck parked across a road behind a cat feeder. YOLO misses it in the pre-roll and
+// in the first and last frames, and finds it only while the cat stands in front of it, its box cut short by the cat.
+// It was never learnt, and every visit of the cat wrote a truck into the record (six vehicle alerts in an evening).
+void test_r_tier_outputs::test_pass_truck_behind_a_cat()
+{
+    const int64_t H = 60 * 60 * 1000;
+    auto cat = [](int64_t ts) { return _pd("cat", 84, 152, 407, 336, ts); };
+    auto narrow = [](int64_t ts) { return _pd("truck", 63, 318, 88, 90, ts, 0.71f); };    // the cat over its right half
+    auto mid = [](int64_t ts) { return _pd("truck", 65, 319, 112, 91, ts, 0.75f); };
+    auto wide = [](int64_t ts) { return _pd("truck", 65, 314, 192, 98, ts, 0.73f); };     // nothing in front of it
+    auto count = [](const vector<r_detection>& v, const string& cls) { return (size_t)count_if(v.begin(), v.end(), [&](const r_detection& d) { return d.class_name == cls; }); };
+    auto has_note = [](const vector<string>& notes, const string& text) { return any_of(notes.begin(), notes.end(), [&](const string& n) { return n.find(text) != string::npos; }); };
+    // The cat's visit: nothing before the motion or in its first seconds, then the cat with the truck behind it,
+    // gone again before the motion's last frame. The pass looks 2, 6 and 18 s in, then at the end.
+    auto visit = [&](const function<r_detection(int64_t)>& truck, int64_t t) {
+        return [&, t](r_look_kind k, int64_t ts) {
+            if (k == look_pre_roll || ts < t + 3000 || ts > t + 19000)
+                return vector<r_detection>{};
+            return vector<r_detection>{cat(ts), truck(ts)};
+        };
+    };
+
+    r_early_alerts anchors;
+
+    // The first visit: nothing is known of the truck. Its alert is held (the motion is the cat's) and the cat's goes.
+    // The record still has the truck: only a learnt parked vehicle is left out of it.
+    auto first = run_pass(anchors, T0, visit(narrow, T0));
+    RTF_ASSERT(first.finished);
+    RTF_ASSERT_EQUAL(count(first.alerted, "truck"), (size_t)0);
+    RTF_ASSERT(count(first.alerted, "cat") > 0);
+    RTF_ASSERT(has_note(first.notes, "truck [63,318 151,408] 88x90 at 71%: held, behind something larger that moves"));
+    RTF_ASSERT(count(first.kept, "truck") > 0);
+    // Its looks are learnt from: one sighting.
+    vector<string> notes;
+    RTF_ASSERT(pass_learn(anchors, first.session, &notes));
+    RTF_ASSERT(has_note(notes, "truck [63,318 151,408] 88x90: in one place through the event's looks: new anchor: 1 sighting, weak, not active"));
+    RTF_ASSERT_EQUAL(anchors.anchor_count("cats", T0 + H), (size_t)0);
+
+    // The second, with more of the truck showing: the same anchor, active from here.
+    auto second = run_pass(anchors, T0 + H, visit(mid, T0 + H));
+    RTF_ASSERT(count(second.kept, "truck") > 0);
+    notes.clear();
+    RTF_ASSERT(pass_learn(anchors, second.session, &notes));
+    RTF_ASSERT(has_note(notes, "anchor seen again (IoU 0.73): 2 sightings, weak, active"));
+    RTF_ASSERT_EQUAL(anchors.anchor_count("cats", T0 + 2 * H), (size_t)1);
+
+    // From then on a visit is the cat's alone, however much of the truck shows, and the record says why.
+    for (const auto& truck : {function<r_detection(int64_t)>(narrow), function<r_detection(int64_t)>(mid), function<r_detection(int64_t)>(wide)})
+    {
+        const int64_t t = T0 + H + 30 * 60 * 1000;
+        auto later = run_pass(anchors, t, visit(truck, t));
+        RTF_ASSERT(later.finished);
+        RTF_ASSERT_EQUAL(count(later.alerted, "truck"), (size_t)0);
+        RTF_ASSERT_EQUAL(count(later.kept, "truck"), (size_t)0);
+        RTF_ASSERT(count(later.kept, "cat") > 0);
+        vector<string> rec;
+        pass_record(anchors, later.session, &rec);
+        RTF_ASSERT(has_note(rec, "truck: 0 kept, "));
+        RTF_ASSERT(has_note(rec, "), in place all event"));
+    }
+
+    // The truck found in the first frame with nothing in front of it (as at 01:23 on the real camera): on its
+    // anchor though its box is twice as wide as the one learnt. Held, and left out.
+    {
+        const int64_t t = T0 + H + 40 * 60 * 1000;
+        auto there = run_pass(anchors, t, [&](r_look_kind k, int64_t ts) {
+            return k == look_pre_roll ? vector<r_detection>{} : vector<r_detection>{wide(ts)};
+        });
+        RTF_ASSERT_EQUAL(count(there.alerted, "truck"), (size_t)0);
+        RTF_ASSERT_EQUAL(count(there.kept, "truck"), (size_t)0);
+    }
+
+    // A truck that pulls into the spot is seen short of it first: sent at once and kept in the record.
+    {
+        const int64_t t = T0 + H + 50 * 60 * 1000;
+        auto arrives = run_pass(anchors, t, [&](r_look_kind k, int64_t ts) {
+            if (k == look_pre_roll)
+                return vector<r_detection>{};
+            return vector<r_detection>{ts < t + 4000 ? _pd("truck", 0, 319, 100, 91, ts) : mid(ts)};
+        });
+        RTF_ASSERT(count(arrives.alerted, "truck") > 0);
+        RTF_ASSERT(count(arrives.kept, "truck") > 0);
+    }
+
+    // Three hours after it was last seen sitting there, a truck in the spot that the first frame missed is kept:
+    // it may have left and come back.
+    {
+        const int64_t t = T0 + 4 * H + 30 * 60 * 1000;
+        auto much_later = run_pass(anchors, t, visit(mid, t));
+        RTF_ASSERT_EQUAL(count(much_later.alerted, "truck"), (size_t)0);   // still on its anchor: nothing early
+        RTF_ASSERT(count(much_later.kept, "truck") > 0);
+    }
+
+    // Looks are learnt from only for a whole motion: a session that carried on from a cut has the last part alone,
+    // and a van that pulled up in an earlier part would look as if it had always sat there.
+    {
+        r_early_alerts fresh;
+        auto part = first.session;
+        part.continues = true;
+        part.chain_first_frame.clear();
+        RTF_ASSERT(!pass_learn(fresh, part));
+        part.continues = false;
+        RTF_ASSERT(pass_learn(fresh, part));
+    }
+
+    // A camera's own report (no box) in the looks is nothing to learn from.
+    {
+        r_early_alerts fresh;
+        r_detection_session s = _ps(T0, {}, {}, {}, {});
+        s.seen = {camera_report("cats", "vehicle", T0 + 1000), camera_report("cats", "vehicle", T0 + 9000)};
+        RTF_ASSERT(!pass_learn(fresh, s));
+    }
+}
+
+// From a real camera on tier 3: an SUV driving past a car parked across the street, boxed [395,178 481,211] over the
+// parked car's anchor [381,188 490,227]. Its alert was held as "part of a parked vehicle (inside its anchor, IoU
+// 0.41)" until the session's end. It is about the parked car's size, so it is another vehicle.
+void test_r_tier_outputs::test_pass_passing_vehicle_over_a_parked_one()
+{
+    const int64_t T = T0 + 60 * 60 * 1000;
+    auto parked = [](int64_t ts) { return _pd("car", 381, 188, 109, 39, ts); };
+    auto suv = [](int64_t ts) { return _pd("car", 395, 178, 86, 33, ts, 0.85f); };
+    r_early_alerts anchors;
+    RTF_ASSERT(pass_learn(anchors, _ps(T0, {}, {parked(T0)}, {parked(T0 + 80000)}, {})));
+    RTF_ASSERT_EQUAL(anchors.anchor_count("cats", T), (size_t)1);
+
+    // The look that found the SUV missed the parked car behind it.
+    vector<r_detection> frame = {suv(T)};
+    vector<string> notes;
+    auto sent = pass_alert_now(anchors, "cats", frame, &notes, &frame);
+    RTF_ASSERT_EQUAL(sent.size(), (size_t)1);
+    RTF_ASSERT(notes.size() == 1 && notes[0].find("car [395,178 481,211] 86x33 at 85%: sent, nearest car anchor [381,188 490,227] 109x39: IoU 0.") == 0);
+
+    // And the record keeps it, though the parked car was there before the motion.
+    auto s = _ps(T, {parked(T - 3000)}, {parked(T)}, {parked(T + 80000)}, {suv(T + 2000)});
+    s.seen = {parked(T), suv(T + 2000), parked(T + 80000)};
+    RTF_ASSERT_EQUAL(pass_record(anchors, s).size(), (size_t)1);
+
+    // The parked car itself is still held and left out, and so is a small part of it (a third of its size).
+    vector<r_detection> own = {parked(T)};
+    RTF_ASSERT(pass_alert_now(anchors, "cats", own, nullptr, &own).empty());
+    vector<r_detection> part = {_pd("car", 400, 190, 60, 24, T)};
+    notes.clear();
+    RTF_ASSERT(pass_alert_now(anchors, "cats", part, &notes, &part).empty());
+    RTF_ASSERT(notes.size() == 1 && notes[0].find(": held, part of a parked vehicle (inside its anchor, IoU ") != string::npos);
+}
+
+void test_r_tier_outputs::test_a_sessions_finds_are_all_kept_for_its_end()
+{
+    // A bird goes out at once, then a person: both are on the bus, so neither goes out again at the session's end.
+    r_pass_sent sent;
+    const int64_t T = 1000;
+    sent.add("cats", {_pd("bird", 10, 10, 30, 30, T)});
+    sent.add("cats", {_pd("person", 300, 100, 80, 200, T + 40000)});
+    sent.add("door", {_pd("car", 50, 50, 100, 60, T)});
+    auto cats = sent.take("cats");
+    RTF_ASSERT_EQUAL(cats.size(), (size_t)2);
+    RTF_ASSERT(cats[0].class_name == "bird");
+    RTF_ASSERT(cats[1].class_name == "person");
+    // Given once; another camera's are its own.
+    RTF_ASSERT(sent.take("cats").empty());
+    RTF_ASSERT_EQUAL(sent.take("door").size(), (size_t)1);
+    RTF_ASSERT(sent.take("nobody").empty());
 }

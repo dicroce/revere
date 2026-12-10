@@ -2,6 +2,7 @@
 #ifndef r_disco_r_devices_h
 #define r_disco_r_devices_h
 
+#include <functional>
 #include "r_disco/r_camera.h"
 #include "r_disco/r_stream_config.h"
 #include "r_disco/r_address_check.h"
@@ -53,7 +54,16 @@ struct r_devices_cmd_result
     std::vector<r_camera> cameras;
     std::pair<r_utils::r_nullable<std::string>, r_utils::r_nullable<std::string>> credentials;
     std::map<std::string, r_camera_talk> talk;
+    std::vector<std::string> dropped;   // found cameras dropped to make room (MAX_DISCOVERED_CAMERAS)
 };
+
+// Told the id of each found camera dropped to make room for a new one.
+typedef std::function<void(const std::string&)> discovered_dropped_cb;
+
+// How many cameras can be found and waiting to be added at once. A device chooses the id it's found under, so
+// without a limit one that keeps changing its id would fill the table. At the limit, a new one replaces the one
+// heard from longest ago.
+constexpr int MAX_DISCOVERED_CAMERAS = 256;
 
 class r_devices
 {
@@ -65,6 +75,10 @@ public:
     R_API void stop();
 
     R_API void insert_or_update_devices(const std::vector<std::pair<r_stream_config, std::string>>& stream_configs);
+    // Called for each found camera dropped to make room (MAX_DISCOVERED_CAMERAS), so whoever remembers having
+    // reported it can report it again. Runs on the database thread: it must not call back into this object. Set it
+    // before start().
+    R_API void set_discovered_dropped_cb(discovered_dropped_cb cb) {_discovered_dropped_cb = cb;}
     R_API r_utils::r_nullable<r_camera> get_camera_by_id(const std::string& id);
     R_API std::vector<r_camera> get_all_cameras();
     R_API std::vector<r_camera> get_assigned_cameras();
@@ -123,13 +137,14 @@ private:
     // The worker thread's connection to cameras.db, opened if conn_slot is empty.
     const r_db::r_sqlite_conn& _held_db(std::unique_ptr<r_db::r_sqlite_conn>& conn_slot) const;
     void _upgrade_db(const r_db::r_sqlite_conn& conn) const;
+    void _move_url_logins(const r_db::r_sqlite_conn& conn) const;
     std::set<std::string> _camera_columns(const r_db::r_sqlite_conn& conn) const;
     void _log_failed_write(std::exception_ptr e);
 
     int _get_db_version(const r_db::r_sqlite_conn& conn) const;
     void _set_db_version(const r_db::r_sqlite_conn& conn, int version) const;
 
-    void _insert_or_update_device(const r_db::r_sqlite_conn& conn, const r_stream_config& stream_config, const std::string& hash) const;
+    void _insert_or_update_device(const r_db::r_sqlite_conn& conn, const r_stream_config& stream_config, const std::string& hash, std::vector<std::string>& dropped) const;
     r_camera _create_camera(const std::map<std::string, r_utils::r_nullable<std::string>>& row) const;
 
     r_devices_cmd_result _insert_or_update_devices(const r_db::r_sqlite_conn& conn, const std::vector<std::pair<r_stream_config, std::string>>& stream_configs) const;
@@ -155,6 +170,7 @@ private:
     bool _running;
     std::string _top_dir;
     r_utils::r_work_q<r_devices_cmd, r_devices_cmd_result> _db_work_q;
+    discovered_dropped_cb _discovered_dropped_cb;
 
     // Cached master key for encryption/decryption
     mutable std::vector<uint8_t> _master_key;

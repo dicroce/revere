@@ -19,8 +19,9 @@ namespace r_vss
 // r_ws registers these handlers as they are; they live here, apart from r_ws's
 // servers, cameras and plugins, so tests can drive them with real requests.
 //
-// The appliance flag (r_vss/r_appliance.h) is read from <top_dir>/appliance.json
-// once, when this is constructed, and decides the /set_password rule.
+// The appliance flag (r_vss/r_appliance.h: <top_dir>/appliance.json, or the
+// image's marker) is read once, when this is constructed, and decides the
+// /set_password rule.
 class r_web_password final
 {
 public:

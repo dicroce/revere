@@ -485,3 +485,376 @@ void test_r_early_alerts::test_small_parked_car()
     auto two = e.anchored("c", "car", shift(PARKED_CAR, 45, 0), T0 + 2 * HOUR);
     RTF_ASSERT(two.anchor_iou > 0.7f && two.anchor_iou < 0.75f);
 }
+
+// From a real camera: a truck parked across a road, behind a feeder where a cat stands. YOLO finds the truck in
+// about one look in three, mostly while the cat is in front of it, and the cat hides more or less of its right side.
+static const r_box TRUCK_NARROW = {63, 318, 151, 408};   // 23:30, the cat over its right half
+static const r_box TRUCK_MID = {65, 319, 177, 410};      // 01:15
+static const r_box TRUCK_WIDE = {65, 314, 257, 412};     // 01:23, nothing in front
+static const r_box CAT = {84, 152, 491, 488};
+
+static E::r_look _look(int64_t ts, const vector<E::r_seen>& seen) { return {ts, seen}; }
+
+// One event on camera "c" ending at ts, learnt from its looks alone (its first and last frames saw no vehicle).
+static bool _looks_event(E& e, int64_t ts, const vector<E::r_look>& looks, vector<string>* notes = nullptr)
+{
+    e.event_started("c");
+    return e.event_ended("c", ts, {}, {}, notes, &looks);
+}
+
+void test_r_early_alerts::test_partly_hidden_vehicle_is_the_same_place()
+{
+    // The same truck, more and less of it hidden: IoU alone says no, and so does the jitter rule (the widths differ
+    // by more than half).
+    RTF_ASSERT(box_iou(TRUCK_NARROW, TRUCK_WIDE) < 0.45f);
+    RTF_ASSERT(same_place("truck", TRUCK_NARROW, TRUCK_WIDE, 0.5f));
+    RTF_ASSERT(same_place("truck", TRUCK_WIDE, TRUCK_NARROW, 0.5f));
+    RTF_ASSERT(same_place("car", TRUCK_MID, TRUCK_WIDE, 0.85f));
+    // Vehicles only.
+    RTF_ASSERT(!same_place("cat", TRUCK_NARROW, TRUCK_WIDE, 0.5f));
+    RTF_ASSERT(!same_place("person", TRUCK_NARROW, TRUCK_WIDE, 0.5f));
+    // Not the same top (a car in front of the truck sits lower) or not the same bottom (a cab), 14 px off here.
+    RTF_ASSERT(!same_place("truck", {63, 328, 151, 408}, TRUCK_WIDE, 0.5f));
+    RTF_ASSERT(!same_place("truck", {63, 318, 151, 398}, TRUCK_WIDE, 0.5f));
+    RTF_ASSERT(same_place("truck", {63, 321, 151, 405}, TRUCK_WIDE, 0.5f));
+    // On a small box the edges must be closer than that: a tenth of its height.
+    RTF_ASSERT(same_place("car", {300, 200, 330, 240}, {300, 197, 370, 243}, 0.5f));
+    RTF_ASSERT(!same_place("car", {300, 200, 330, 240}, {300, 195, 370, 245}, 0.5f));
+    // Too little of it showing (a quarter): no.
+    RTF_ASSERT(!same_place("truck", {63, 316, 111, 410}, TRUCK_WIDE, 0.5f));
+    // Beside it and overlapping, not inside it: no.
+    RTF_ASSERT(!same_place("truck", {170, 314, 330, 412}, TRUCK_WIDE, 0.5f));
+    // The pickup's cab against the whole pickup, and the SUV passing a parked car (both real): no.
+    RTF_ASSERT(!same_place("car", {29, 207, 127, 313}, {0, 246, 157, 500}, 0.5f));
+    RTF_ASSERT(!same_place("car", {395, 178, 481, 211}, {381, 188, 490, 227}, 0.5f));
+}
+
+void test_r_early_alerts::test_parked_vehicle_learnt_from_looks()
+{
+    const int64_t S = 1000;
+    E e;
+    // The truck in no first or last frame, so the frames alone never learn it.
+    RTF_ASSERT(!_event(e, T0, {}, {}));
+
+    // In the same place in looks 8 s apart: a sighting. One sighting is no anchor yet.
+    vector<string> notes;
+    RTF_ASSERT(_looks_event(e, T0 + MIN, {_look(T0 + 5 * S, {{"cat", CAT}}), _look(T0 + 7 * S, {{"cat", CAT}, {"truck", TRUCK_NARROW}}),
+                                          _look(T0 + 15 * S, {{"cat", CAT}, {"truck", {63, 317, 165, 408}}})}, &notes));
+    RTF_ASSERT_EQUAL(e.anchor_count("c", T0 + MIN), (size_t)0);
+    RTF_ASSERT_EQUAL(notes.size(), (size_t)1);
+    RTF_ASSERT_EQUAL(notes[0], string("truck [63,318 151,408] 88x90: in one place through the event's looks: new anchor: 1 sighting, weak, not active"));
+    e.event_started("c");
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, TRUCK_NARROW, T0 + 2 * MIN).verdict, (int)E::early_sent);
+
+    // A second event, more of the truck showing: the same anchor, active now. A cat is never learnt from looks.
+    notes.clear();
+    RTF_ASSERT(_looks_event(e, T0 + HOUR, {_look(T0 + HOUR - 20 * S, {{"cat", CAT}, {"truck", TRUCK_MID}}),
+                                           _look(T0 + HOUR - 10 * S, {{"cat", CAT}, {"truck", {63, 317, 199, 412}}})}, &notes));
+    RTF_ASSERT_EQUAL(e.anchor_count("c", T0 + HOUR), (size_t)1);
+    RTF_ASSERT(notes.size() == 1 && notes[0].find(": in one place through the event's looks: anchor seen again (IoU 0.7") != string::npos);
+    RTF_ASSERT(notes[0].find("2 sightings, weak, active") != string::npos);
+    RTF_ASSERT(e.nearest_anchor("c", "cat", CAT, T0 + HOUR) == "no cat anchor");
+
+    // So the truck doesn't alert again, however much of it shows.
+    e.event_started("c");
+    for(const auto& b : {TRUCK_NARROW, TRUCK_MID, TRUCK_WIDE})
+        RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, b, T0 + HOUR + MIN).verdict, (int)E::early_anchored);
+    // A truck somewhere else does.
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, shift(TRUCK_WIDE, 250, 0), T0 + HOUR + MIN).verdict, (int)E::early_sent);
+
+    // What is not a sighting.
+    const r_box SPOT = box(300, 300, 160, 90);
+    auto learnt = [&](const vector<E::r_look>& looks) {
+        E f;
+        f.event_started("c");
+        f.event_ended("c", T0, {}, {}, nullptr, &looks);
+        return f.nearest_anchor("c", "car", SPOT, T0) != "no car anchor";
+    };
+    RTF_ASSERT(learnt({_look(T0, {{"car", SPOT}}), _look(T0 + 5 * S, {{"car", SPOT}})}));
+    // YOLO calls it a truck in one look and a car in the next: still the one vehicle sitting there.
+    RTF_ASSERT(learnt({_look(T0, {{"car", SPOT}}), _look(T0 + 5 * S, {{"truck", shift(SPOT, 3, 2)}})}));
+    // Looks under STILL_LOOKS_MS apart, or one look only.
+    RTF_ASSERT(!learnt({_look(T0, {{"car", SPOT}}), _look(T0 + 4 * S, {{"car", SPOT}})}));
+    RTF_ASSERT(!learnt({_look(T0, {{"car", SPOT}})}));
+    RTF_ASSERT(!learnt({}));
+    // A car that pulls up: seen short of the spot first, then in it for 10 s.
+    RTF_ASSERT(!learnt({_look(T0, {{"car", shift(SPOT, -120, 0)}}), _look(T0 + 2 * S, {{"car", SPOT}}), _look(T0 + 12 * S, {{"car", SPOT}})}));
+    // A car that leaves: in the spot for 10 s, then seen moving off it.
+    RTF_ASSERT(!learnt({_look(T0, {{"car", SPOT}}), _look(T0 + 10 * S, {{"car", SPOT}}), _look(T0 + 12 * S, {{"car", shift(SPOT, 100, 20)}})}));
+    // A car driving through, in a new place at every look.
+    RTF_ASSERT(!learnt({_look(T0, {{"car", shift(SPOT, -200, 0)}}), _look(T0 + 3 * S, {{"car", SPOT}}), _look(T0 + 6 * S, {{"car", shift(SPOT, 200, 0)}})}));
+    // Something small inside its box (its cab, boxed too) or something larger over it (a bus passing behind) says
+    // nothing about whether it moved.
+    RTF_ASSERT(learnt({_look(T0, {{"car", SPOT}}), _look(T0 + 3 * S, {{"car", box(400, 305, 50, 40)}}), _look(T0 + 6 * S, {{"car", SPOT}})}));
+    RTF_ASSERT(learnt({_look(T0, {{"car", SPOT}}), _look(T0 + 3 * S, {{"bus", box(200, 150, 400, 260)}}), _look(T0 + 6 * S, {{"car", SPOT}})}));
+    // There when the event began, sitting through three looks, gone when it ended: it drove off after them. Not
+    // learnt, or the next two hours would take a car arriving there for it.
+    {
+        const vector<E::r_look> sat = {_look(T0, {{"car", SPOT}}), _look(T0 + 3 * S, {{"car", SPOT}}), _look(T0 + 6 * S, {{"car", SPOT}})};
+        E f;
+        vector<string> said;
+        f.event_started("c");
+        RTF_ASSERT(!f.event_ended("c", T0 + MIN, {{"car", SPOT}}, {}, &said, &sat));
+        RTF_ASSERT(f.nearest_anchor("c", "car", SPOT, T0 + MIN) == "no car anchor");
+        RTF_ASSERT_EQUAL(said.size(), (size_t)2);
+        RTF_ASSERT(said[0].find("no car in the end frame: not learnt") != string::npos);
+        RTF_ASSERT(said[1].find(": in one place through the event's looks, but in the start frame and not the end frame: not learnt") != string::npos);
+        // The start frame called it a truck: the same vehicle, the same answer.
+        E g;
+        g.event_started("c");
+        RTF_ASSERT(!g.event_ended("c", T0 + MIN, {{"truck", shift(SPOT, 2, 1)}}, {}, nullptr, &sat));
+        // Something else in the start frame, or a vehicle somewhere else, doesn't stop it being learnt.
+        E h;
+        h.event_started("c");
+        RTF_ASSERT(h.event_ended("c", T0 + MIN, {{"person", SPOT}, {"car", shift(SPOT, -250, 0)}}, {}, nullptr, &sat));
+        RTF_ASSERT(h.nearest_anchor("c", "car", SPOT, T0 + MIN) != "no car anchor");
+        // Still there at the end, under the detector's other name (so the two frames alone don't pair it): it never
+        // left, and the looks learn it.
+        E m;
+        m.event_started("c");
+        RTF_ASSERT(m.event_ended("c", T0 + MIN, {{"car", SPOT}}, {{"truck", shift(SPOT, 2, 1)}}, nullptr, &sat));
+        RTF_ASSERT(m.nearest_anchor("c", "car", SPOT, T0 + MIN) != "no car anchor");
+        // In neither frame (the truck behind the cat), or only in the end frame: learnt as before.
+        RTF_ASSERT(learnt(sat));
+        E k;
+        k.event_started("c");
+        RTF_ASSERT(k.event_ended("c", T0 + MIN, {}, {{"car", SPOT}}, nullptr, &sat));
+        RTF_ASSERT(k.nearest_anchor("c", "car", SPOT, T0 + MIN) != "no car anchor");
+    }
+
+    // The detector's two names for one vehicle, look by look: each name gets its own sighting, so the vehicle is
+    // parked whichever name the next event gives it.
+    {
+        E f;
+        vector<E::r_look> flips;
+        for(int n = 1; n <= 3; ++n)
+        {
+            const int64_t t = T0 + n * HOUR;
+            flips = {_look(t - 20 * S, {{"truck", SPOT}}), _look(t - 15 * S, {{"car", SPOT}}), _look(t - 10 * S, {{"truck", SPOT}}),
+                     _look(t - 5 * S, {{"car", SPOT}})};
+            f.event_started("c");
+            RTF_ASSERT(f.event_ended("c", t, {}, {}, nullptr, &flips));
+        }
+        const int64_t t = T0 + 3 * HOUR;
+        RTF_ASSERT_EQUAL(f.anchor_count("c", t), (size_t)2);
+        RTF_ASSERT(f.nearest_anchor("c", "truck", SPOT, t).find("3 sightings") != string::npos);
+        RTF_ASSERT(f.nearest_anchor("c", "car", SPOT, t).find("3 sightings") != string::npos);
+        RTF_ASSERT(f.is_parked_vehicle("c", "truck", SPOT, t, {}, nullptr, nullptr, &flips));
+        RTF_ASSERT(f.is_parked_vehicle("c", "car", SPOT, t, {}, nullptr, nullptr, &flips));
+        f.event_started("c");
+        RTF_ASSERT_EQUAL((int)f.consider("c", "car", 0.8f, SPOT, t + MIN).verdict, (int)E::early_anchored);
+        RTF_ASSERT_EQUAL((int)f.consider("c", "truck", 0.8f, SPOT, t + MIN).verdict, (int)E::early_anchored);
+    }
+
+    // A list of looks at its limit may be missing the later ones, where the vehicle could have moved: nothing is
+    // learnt from it.
+    {
+        vector<E::r_look> many;
+        for(int i = 0; i < E::MAX_LOOKS - 1; ++i)
+            many.push_back(_look(T0 + i * S, {{"car", SPOT}}));
+        RTF_ASSERT(E::whole_event(&many));
+        RTF_ASSERT(learnt(many));
+        many.push_back(_look(T0 + E::MAX_LOOKS * S, {{"car", SPOT}}));
+        RTF_ASSERT(!E::whole_event(&many));
+        RTF_ASSERT(!learnt(many));
+        RTF_ASSERT(!E::whole_event(nullptr));
+    }
+
+    // A person standing still is not learnt from looks (the frames' own rule for persons is unchanged).
+    {
+        E f;
+        f.event_started("c");
+        f.event_ended("c", T0, {}, {}, nullptr, nullptr);
+        vector<E::r_look> looks = {_look(T0, {{"person", LEAVES}}), _look(T0 + 10 * S, {{"person", LEAVES}})};
+        f.event_started("c");
+        RTF_ASSERT(!f.event_ended("c", T0, {}, {}, nullptr, &looks));
+        RTF_ASSERT(f.nearest_anchor("c", "person", LEAVES, T0) == "no person anchor");
+    }
+
+    // Seen by the first and last frames and by the looks: one sighting for the event, not two.
+    {
+        E f;
+        vector<E::r_look> looks = {_look(T0, {{"car", SPOT}}), _look(T0 + 20 * S, {{"car", shift(SPOT, 30, 0)}})};
+        f.event_started("c");
+        RTF_ASSERT(f.event_ended("c", T0 + MIN, {{"car", SPOT}}, {{"car", shift(SPOT, 30, 0)}}, nullptr, &looks));
+        RTF_ASSERT(f.nearest_anchor("c", "car", SPOT, T0 + MIN).find("1 sighting, weak, not active") != string::npos);
+        // Without looks, as before.
+        f.event_started("c");
+        RTF_ASSERT(f.event_ended("c", T0 + 2 * MIN, {{"car", SPOT}}, {{"car", shift(SPOT, 30, 0)}}));
+        RTF_ASSERT(f.nearest_anchor("c", "car", SPOT, T0 + 2 * MIN).find("2 sightings, weak, active") != string::npos);
+    }
+}
+
+void test_r_early_alerts::test_parked_vehicle_missed_in_the_start_frame()
+{
+    const int64_t S = 1000;
+    E e;
+    for(int64_t n = 0; n < 2; ++n)
+        RTF_ASSERT(_looks_event(e, T0 + n * HOUR, {_look(T0 + n * HOUR - 20 * S, {{"truck", TRUCK_MID}}), _look(T0 + n * HOUR - 10 * S, {{"truck", TRUCK_MID}})}));
+    const int64_t LAST = T0 + HOUR;   // when the anchor was last seen sitting there
+    const int64_t T = LAST + 20 * MIN;
+    RTF_ASSERT_EQUAL(e.anchor_count("c", T), (size_t)1);
+
+    // Twenty minutes on the cat is back. The start frame misses the truck; it shows only while the cat is in front.
+    vector<E::r_look> behind_cat = {_look(T, {}), _look(T + 5 * S, {{"cat", CAT}}), _look(T + 7 * S, {{"cat", CAT}, {"truck", TRUCK_NARROW}}),
+                                    _look(T + 9 * S, {{"cat", CAT}})};
+    string why;
+    // Without the looks, as before: not in the start frame, so kept.
+    RTF_ASSERT(!e.is_parked_vehicle("c", "truck", TRUCK_NARROW, T + 7 * S, {}));
+    // With them: in place whenever the event saw it.
+    RTF_ASSERT(e.is_parked_vehicle("c", "truck", TRUCK_NARROW, T + 7 * S, {}, nullptr, &why, &behind_cat));
+    RTF_ASSERT_EQUAL(why, string("on its anchor (IoU 0.73), in place all event"));
+    // In the start frame it is parked as it always was, and says so the old way.
+    RTF_ASSERT(e.is_parked_vehicle("c", "truck", TRUCK_NARROW, T + 7 * S, {{"truck", TRUCK_WIDE}}, nullptr, &why, &behind_cat));
+    RTF_ASSERT_EQUAL(why, string("on its anchor (IoU 0.73)"));
+
+    // Looks that never show a vehicle in the spot say nothing for it: not parked by them.
+    vector<E::r_look> cat_only = {_look(T, {}), _look(T + 5 * S, {{"cat", CAT}})};
+    RTF_ASSERT(!e.is_parked_vehicle("c", "truck", TRUCK_NARROW, T + 7 * S, {}, nullptr, nullptr, &cat_only));
+    vector<E::r_look> no_looks;
+    RTF_ASSERT(!e.is_parked_vehicle("c", "truck", TRUCK_NARROW, T + 7 * S, {}, nullptr, nullptr, &no_looks));
+    RTF_ASSERT(!E::in_place_through("truck", TRUCK_MID, no_looks, 0));
+    RTF_ASSERT(!E::in_place_through("cat", CAT, {_look(T, {{"cat", CAT}}), _look(T + 9 * S, {{"cat", CAT}})}, 0));
+    // A list of looks at its limit may be missing later ones: no vehicle is parked on its word.
+    vector<E::r_look> full = behind_cat;
+    while(full.size() < (size_t)E::MAX_LOOKS)
+        full.push_back(_look(T + 20 * S + (int64_t)full.size(), {{"truck", TRUCK_NARROW}}));
+    RTF_ASSERT(!e.is_parked_vehicle("c", "truck", TRUCK_NARROW, T + 7 * S, {}, nullptr, nullptr, &full));
+    full.pop_back();
+    RTF_ASSERT(e.is_parked_vehicle("c", "truck", TRUCK_NARROW, T + 7 * S, {}, nullptr, nullptr, &full));
+
+    // A truck that pulls into the spot during the event (seen short of it first) is not the parked one.
+    vector<E::r_look> pulls_in = {_look(T, {}), _look(T + 2 * S, {{"truck", shift(TRUCK_MID, -60, 0)}}), _look(T + 4 * S, {{"truck", TRUCK_MID}}),
+                                  _look(T + 9 * S, {{"truck", TRUCK_MID}})};
+    RTF_ASSERT(!e.is_parked_vehicle("c", "truck", TRUCK_MID, T + 9 * S, {}, nullptr, nullptr, &pulls_in));
+    // Nor one that drives off it.
+    vector<E::r_look> drives_off = {_look(T, {}), _look(T + 2 * S, {{"truck", TRUCK_MID}}), _look(T + 4 * S, {{"truck", shift(TRUCK_MID, 90, 10)}})};
+    RTF_ASSERT(!e.is_parked_vehicle("c", "truck", TRUCK_MID, T + 2 * S, {}, nullptr, nullptr, &drives_off));
+    // A truck somewhere else in the frame isn't on the anchor at all.
+    RTF_ASSERT(!e.is_parked_vehicle("c", "truck", shift(TRUCK_MID, 300, 0), T + 7 * S, {}, nullptr, nullptr, &behind_cat));
+    // Another class has no anchor there.
+    RTF_ASSERT(!e.is_parked_vehicle("c", "car", TRUCK_NARROW, T + 7 * S, {}, nullptr, nullptr, &behind_cat));
+
+    // Longer than STILL_THERE_MS since it was last seen sitting there: it may have left and come back, so only the
+    // start frame makes it parked. The anchor itself is still active (it still holds the early alert).
+    auto later = [&](int64_t t) {
+        vector<E::r_look> looks = {_look(t, {}), _look(t + 7 * S, {{"truck", TRUCK_NARROW}})};
+        return e.is_parked_vehicle("c", "truck", TRUCK_NARROW, t + 7 * S, {}, nullptr, nullptr, &looks);
+    };
+    RTF_ASSERT(later(LAST + E::STILL_THERE_MS - 8 * S));
+    RTF_ASSERT(!later(LAST + E::STILL_THERE_MS));
+    RTF_ASSERT_EQUAL(e.anchor_count("c", LAST + E::STILL_THERE_MS + MIN), (size_t)1);
+    RTF_ASSERT(e.is_parked_vehicle("c", "truck", TRUCK_NARROW, LAST + 3 * HOUR, {{"truck", TRUCK_MID}}));
+}
+
+void test_r_early_alerts::test_vehicle_behind_a_mover()
+{
+    const int64_t S = 1000;
+    // The cat covers 76% of the narrow truck box and is 17 times its size.
+    RTF_ASSERT(E::behind_a_mover("truck", TRUCK_NARROW, {{"cat", CAT}, {"truck", TRUCK_NARROW}}));
+    RTF_ASSERT(E::behind_a_mover("car", TRUCK_WIDE, {{"person", CAT}}));
+    // Nothing in front of it, or only itself.
+    RTF_ASSERT(!E::behind_a_mover("truck", TRUCK_NARROW, {}));
+    RTF_ASSERT(!E::behind_a_mover("truck", TRUCK_NARROW, {{"truck", TRUCK_NARROW}}));
+    // A dog its own size, or a person walking in front of it: not much larger than it.
+    RTF_ASSERT(!E::behind_a_mover("truck", TRUCK_NARROW, {{"dog", {70, 330, 150, 430}}}));
+    RTF_ASSERT(!E::behind_a_mover("truck", TRUCK_WIDE, {{"person", {120, 250, 200, 440}}}));
+    // A big cat that covers under half of it.
+    RTF_ASSERT(!E::behind_a_mover("truck", TRUCK_WIDE, {{"cat", {170, 152, 577, 488}}}));
+    RTF_ASSERT(E::behind_a_mover("truck", TRUCK_WIDE, {{"cat", {160, 152, 567, 488}}}));
+    // A bus over it is not something that explains the motion away, and neither is a plant.
+    RTF_ASSERT(!E::behind_a_mover("truck", TRUCK_NARROW, {{"bus", CAT}, {"pottedplant", CAT}}));
+    // Only vehicles are held this way: a dog inside the cat's box is its own alert.
+    RTF_ASSERT(!E::behind_a_mover("dog", TRUCK_NARROW, {{"cat", CAT}}));
+    RTF_ASSERT(!E::behind_a_mover("person", TRUCK_NARROW, {{"cat", CAT}}));
+
+    E e;
+    e.event_started("c");
+    const vector<E::r_seen> with_cat = {{"cat", CAT}, {"truck", TRUCK_NARROW}};
+    RTF_ASSERT_EQUAL((int)e.consider("c", "cat", 0.9f, CAT, T0, &with_cat).verdict, (int)E::early_sent);
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.7f, TRUCK_NARROW, T0, &with_cat).verdict, (int)E::early_behind_mover);
+    RTF_ASSERT(!e.sent_early("c", "truck", T0));
+    // The next looks miss the cat (it is still there): the truck where it was held stays held, more of it showing
+    // or not.
+    const vector<E::r_seen> alone = {{"truck", TRUCK_MID}};
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, TRUCK_MID, T0 + 6 * S, &alone).verdict, (int)E::early_behind_mover);
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, TRUCK_NARROW, T0 + 12 * S).verdict, (int)E::early_behind_mover);
+    // Below the floor is still below the floor.
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.5f, TRUCK_NARROW, T0 + 13 * S, &with_cat).verdict, (int)E::early_below_floor);
+    // Seen somewhere else, it has moved: sent, once.
+    const r_box moved = shift(TRUCK_MID, 150, 20);
+    const vector<E::r_seen> moving = {{"truck", moved}};
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, moved, T0 + 18 * S, &moving).verdict, (int)E::early_sent);
+    RTF_ASSERT(e.sent_early("c", "truck", T0 + 18 * S));
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, TRUCK_NARROW, T0 + 20 * S, &with_cat).verdict, (int)E::early_already_sent);
+
+    // A new event remembers none of it.
+    e.event_ended("c", T0 + MIN, {}, {});
+    e.event_started("c");
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, TRUCK_MID, T0 + 2 * MIN, &alone).verdict, (int)E::early_sent);
+
+    // Without the look's other detections, as before: no judgement, sent.
+    e.event_started("c");
+    RTF_ASSERT_EQUAL((int)e.consider("c", "truck", 0.8f, TRUCK_NARROW, T0 + 3 * MIN).verdict, (int)E::early_sent);
+
+    // The recording is cut and the event goes on: the truck held behind the cat stays held. A new event holds nothing.
+    {
+        E c;
+        c.event_started("c");
+        RTF_ASSERT_EQUAL((int)c.consider("c", "truck", 0.7f, TRUCK_NARROW, T0, &with_cat).verdict, (int)E::early_behind_mover);
+        c.event_started("c", true);
+        RTF_ASSERT_EQUAL((int)c.consider("c", "truck", 0.8f, TRUCK_MID, T0 + 6 * S, &alone).verdict, (int)E::early_behind_mover);
+        RTF_ASSERT(!c.sent_early("c", "truck", T0 + 6 * S));
+        c.event_started("c", true);
+        RTF_ASSERT_EQUAL((int)c.consider("c", "truck", 0.8f, TRUCK_NARROW, T0 + 12 * S).verdict, (int)E::early_behind_mover);
+        c.event_started("c");
+        RTF_ASSERT_EQUAL((int)c.consider("c", "truck", 0.8f, TRUCK_MID, T0 + MIN, &alone).verdict, (int)E::early_sent);
+    }
+
+    // A car driving past behind the cat is held in the look that hides it and sent in the next, where it has moved on.
+    e.event_started("c");
+    const r_box passing = {100, 300, 260, 390};
+    const vector<E::r_seen> first = {{"cat", CAT}, {"car", passing}};
+    RTF_ASSERT_EQUAL((int)e.consider("c", "car", 0.8f, passing, T0 + 4 * MIN, &first).verdict, (int)E::early_behind_mover);
+    const vector<E::r_seen> second = {{"cat", CAT}, {"car", shift(passing, 330, 0)}};
+    RTF_ASSERT_EQUAL((int)e.consider("c", "car", 0.8f, shift(passing, 330, 0), T0 + 4 * MIN + S, &second).verdict, (int)E::early_sent);
+}
+
+void test_r_early_alerts::test_passing_vehicle_over_a_parked_one()
+{
+    // From a real camera: a car parked across the street, its anchor [381,188 490,227], strong. An SUV driving past
+    // in front of it was boxed [395,178 481,211]: IoU about 0.4 with the anchor, within it across and overlapping it
+    // for most of its height, so it was held as "part of a parked vehicle" and its alert waited for the event's end.
+    const r_box PARKED = {381, 188, 490, 227};
+    const r_box SUV = {395, 178, 481, 211};
+    E e;
+    RTF_ASSERT(_event(e, T0, {{"car", PARKED}}, {{"car", PARKED}}));
+    RTF_ASSERT_EQUAL(e.anchor_count("c", T0 + MIN), (size_t)1);
+    RTF_ASSERT(mostly_inside(SUV, PARKED));
+    RTF_ASSERT(box_iou(SUV, PARKED) > 0.35f && box_iou(SUV, PARKED) < 0.45f);
+
+    // The SUV is two thirds of the anchor's size: another vehicle, not a part of the parked one. Sent, with the
+    // frame's other detections (none: the parked car wasn't found in that look) or without them.
+    const vector<E::r_seen> frame = {{"car", SUV}};
+    RTF_ASSERT_EQUAL((int)e.anchored("c", "car", SUV, T0 + MIN, &frame).verdict, (int)E::early_not_alerting);
+    RTF_ASSERT(!e.part_of_parked_vehicle("c", "car", SUV, T0 + MIN, {}));
+    e.event_started("c");
+    RTF_ASSERT_EQUAL((int)e.consider("c", "car", 0.85f, SUV, T0 + MIN, &frame).verdict, (int)E::early_sent);
+    // And kept in the record, the parked car in the start frame or not.
+    RTF_ASSERT(!e.is_parked_vehicle("c", "car", SUV, T0 + MIN, {{"car", PARKED}}, &frame));
+
+    // A box half the anchor's size or less inside it is still a part (a cab, a bonnet): held.
+    const r_box PART = {400, 190, 470, 214};
+    RTF_ASSERT((PART.x2 - PART.x1) * (PART.y2 - PART.y1) <= PART_AREA * (PARKED.x2 - PARKED.x1) * (PARKED.y2 - PARKED.y1));
+    RTF_ASSERT(e.part_of_parked_vehicle("c", "car", PART, T0 + MIN, {}));
+    auto held = e.anchored("c", "car", PART, T0 + MIN, &frame);
+    RTF_ASSERT(held.verdict == E::early_anchored && held.part_of_vehicle);
+    // Just over half: not a part.
+    const r_box OVER_HALF = {400, 190, 480, 218};
+    RTF_ASSERT(mostly_inside(OVER_HALF, PARKED));
+    RTF_ASSERT((OVER_HALF.x2 - OVER_HALF.x1) * (OVER_HALF.y2 - OVER_HALF.y1) > PART_AREA * (PARKED.x2 - PARKED.x1) * (PARKED.y2 - PARKED.y1));
+    RTF_ASSERT(!e.part_of_parked_vehicle("c", "car", OVER_HALF, T0 + MIN, {}));
+    // The parked car itself, found again a few pixels off, is still on its anchor.
+    RTF_ASSERT_EQUAL((int)e.anchored("c", "car", shift(PARKED, 4, 2), T0 + MIN, &frame).verdict, (int)E::early_anchored);
+}
+

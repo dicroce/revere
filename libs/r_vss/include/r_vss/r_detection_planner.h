@@ -136,8 +136,8 @@ public:
     R_API int64_t next_due_ms() const;
 
     // A look's outcome. frame_ts is the time of the frame actually used.
-    // Returns what this look found first in its session (its new detections,
-    // when the session had found nothing new before), else nothing.
+    // Returns the look's new detections whose class group (person, vehicle, animal)
+    // hasn't been returned in this session yet, else nothing.
     R_API std::vector<r_detection> look_done(const r_look& look, bool got_frame, int64_t frame_ts, const std::vector<r_detection>& detections, int64_t now_ms);
 
     // Sessions that finished; each is returned once.
@@ -156,6 +156,7 @@ private:
         int64_t last_end_ms {0};
         bool live_ok {false};           // a live look has produced a frame
         bool found {false};             // something has been detected
+        std::set<std::string> groups_sent;  // class groups already returned by look_done
         int planned {0};                // looks planned so far, against MAX_LOOKS
         int64_t next_live_ms {0};       // 0 = no live look planned
         bool live_in_flight {false};

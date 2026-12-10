@@ -9,9 +9,14 @@ namespace r_vss
 {
 
 // Appliance mode: a dedicated Revere box that is set up from the Revere app
-// (paired by the QR sticker's claim) instead of at a monitor. The box's
-// provisioning step writes <top_dir>/appliance.json; without that file, or
-// with "appliance" anything but true, nothing here changes how Revere behaves.
+// (paired by the QR sticker's claim, or the code on its screen) instead of at
+// a monitor. The box's provisioning step writes <top_dir>/appliance.json. A box
+// made from the appliance image is one too before anyone provisions it: the
+// image writes IMAGE_MARKER, and a box with that file and no appliance.json is
+// an appliance. An appliance.json that's there decides, marker or not. The
+// cloud plugin and the box's agent follow the same rule. Without either file,
+// or with "appliance" anything but true, nothing here changes how Revere
+// behaves.
 //
 // In appliance mode the local web password belongs to the cloud: the box's
 // agent sets it over loopback with the local API token, and the web UI only
@@ -22,10 +27,21 @@ namespace r_appliance
 // <top_dir>/appliance.json
 R_API std::string path(const std::string& top_dir);
 
-// Whether <top_dir>/appliance.json says "appliance": true. Every other field
-// (the claim secret among them) is ignored and never logged. False when the
-// file is missing or unreadable. Never throws.
-R_API bool read_flag(const std::string& top_dir);
+// What the appliance image writes on its root filesystem (its version and
+// channel). Only its presence matters here. Linux only: elsewhere there is no
+// image, and this is empty.
+#ifdef IS_WINDOWS
+inline constexpr const char* IMAGE_MARKER = "";
+#else
+inline constexpr const char* IMAGE_MARKER = "/etc/revere-appliance/image.json";
+#endif
+
+// Whether this is an appliance. When <top_dir>/appliance.json can be read, it
+// decides: true only if it says "appliance": true. Every other field (the claim
+// secret among them) is ignored and never logged. When it is missing or
+// unreadable, true if image_marker exists. Never throws.
+// image_marker: a test seam; empty means there is no image marker.
+R_API bool read_flag(const std::string& top_dir, const std::string& image_marker = IMAGE_MARKER);
 
 // GET /auth_status: password_set, whether this is an appliance, and whether
 // the caller is on this machine (loopback).

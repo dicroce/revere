@@ -240,3 +240,52 @@ void test_r_onvif_events::test_cell_motion_rules()
     catch (const std::exception&) { threw = true; }
     RTF_ASSERT(threw);
 }
+
+namespace
+{
+// A CreatePullPointSubscription reply whose ReferenceParameters are these.
+string _create_with(const string& reference_parameters)
+{
+    return "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+           "xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\" "
+           "xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\"><s:Body><tev:CreatePullPointSubscriptionResponse>"
+           "<tev:SubscriptionReference><wsa:Address>http://10.0.0.5/sub</wsa:Address>"
+           "<wsa:ReferenceParameters>" + reference_parameters + "</wsa:ReferenceParameters></tev:SubscriptionReference>"
+           "<wsnt:CurrentTime>2026-12-09T20:00:00Z</wsnt:CurrentTime><wsnt:TerminationTime>2026-12-09T20:01:00Z</wsnt:TerminationTime>"
+           "</tev:CreatePullPointSubscriptionResponse></s:Body></s:Envelope>";
+}
+
+string _nested(int depth)
+{
+    string open, close;
+    for (int i = 0; i < depth; ++i)
+    {
+        open += "<a>";
+        close += "</a>";
+    }
+    return open + "x" + close;
+}
+
+bool _create_throws(const string& xml)
+{
+    try { parse_create_pull_point_response(xml); }
+    catch (const runtime_error&) { return true; }
+    return false;
+}
+}
+
+// A camera's ReferenceParameters are walked and echoed back: nesting past any real use is refused (deep enough, the
+// walk would run out of stack), and so is a pile of them.
+void test_r_onvif_events::test_reference_parameters_are_bounded()
+{
+    auto ok = parse_create_pull_point_response(_create_with(_nested(64)));
+    RTF_ASSERT(ok.reference_parameters.size() == 1);
+    RTF_ASSERT(_create_throws(_create_with(_nested(65))));
+    RTF_ASSERT(_create_throws(_create_with(_nested(200000))));
+
+    string many;
+    for (int i = 0; i < 32; ++i)
+        many += "<a>x</a>";
+    RTF_ASSERT(parse_create_pull_point_response(_create_with(many)).reference_parameters.size() == 32);
+    RTF_ASSERT(_create_throws(_create_with(many + "<a>x</a>")));
+}

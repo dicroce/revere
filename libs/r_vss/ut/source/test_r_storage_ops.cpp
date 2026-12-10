@@ -99,6 +99,61 @@ void test_r_storage_ops::test_copy_keeps_sources_until_commit()
     RTF_ASSERT(fs::exists(_to / "cam.nts") && fs::exists(_to / "cam.mdb"));
 }
 
+// A camera's thumbnail database was open when its files were listed, so SQLite's -shm and -wal were there; closing it
+// removed them before their turn. The move goes on without them, by rename or by copy. Another file gone by its turn
+// still fails the move, which puts everything back.
+void test_r_storage_ops::test_a_database_sidecar_gone_by_its_turn_is_skipped()
+{
+    for(bool copy : {false, true})
+    {
+        teardown();   // the last round's folder, so none is left behind
+        setup();
+        auto moves = _camera_files();
+        _write(_from / "cam.thumbs.db", "thumbs");
+        moves.push_back({(_from / "cam.thumbs.db").string(), (_to / "cam.thumbs.db").string()});
+        moves.push_back({(_from / "cam.thumbs.db-shm").string(), (_to / "cam.thumbs.db-shm").string()});
+        moves.push_back({(_from / "cam.thumbs.db-wal").string(), (_to / "cam.thumbs.db-wal").string()});
+        r_storage_op op;
+        bool committed = false;
+        auto rename = [](const string& src, const string& dst) { std::error_code ec; fs::rename(src, dst, ec); return !ec; };
+        bool threw = false;
+        try
+        {
+            if(copy)
+                move_storage_files(moves, op, [&]() { committed = true; }, _no_rename);
+            else
+                move_storage_files(moves, op, [&]() { committed = true; }, rename);
+        }
+        catch(const std::exception&) { threw = true; }
+        RTF_ASSERT(!threw);
+        RTF_ASSERT(committed);
+        RTF_ASSERT(_read(_to / "cam.thumbs.db") == "thumbs" && _read(_to / "cam.mdb") == "motion");
+        RTF_ASSERT(fs::file_size(_to / "cam.nts") == 9 * 1024 * 1024);
+        RTF_ASSERT(!fs::exists(_to / "cam.thumbs.db-shm") && !fs::exists(_to / "cam.thumbs.db-wal"));
+        RTF_ASSERT(!fs::exists(_from / "cam.nts") && !fs::exists(_from / "cam.thumbs.db"));
+
+        // The database itself gone: the move fails, and what it moved goes back.
+        teardown();   // the last round's folder, so none is left behind
+        setup();
+        moves = _camera_files();
+        moves.push_back({(_from / "cam.thumbs.db").string(), (_to / "cam.thumbs.db").string()});
+        committed = false;
+        threw = false;
+        try
+        {
+            if(copy)
+                move_storage_files(moves, op, [&]() { committed = true; }, _no_rename);
+            else
+                move_storage_files(moves, op, [&]() { committed = true; }, rename);
+        }
+        catch(const std::exception&) { threw = true; }
+        RTF_ASSERT(threw);
+        RTF_ASSERT(!committed);
+        RTF_ASSERT(fs::exists(_from / "cam.nts") && fs::exists(_from / "cam.mdb"));
+        RTF_ASSERT(!fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb"));
+    }
+}
+
 void test_r_storage_ops::test_cancel_partway_puts_everything_back()
 {
     // Same filesystem for the recording, then a cancel while the motion file copies:

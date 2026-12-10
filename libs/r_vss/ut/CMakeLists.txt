@@ -47,6 +47,8 @@ add_executable(
     source/test_r_recap.cpp
     include/test_r_motion_events_query.h
     source/test_r_motion_events_query.cpp
+    include/test_r_analytics_query.h
+    source/test_r_analytics_query.cpp
     include/test_r_client_errors.h
     source/test_r_client_errors.cpp
     include/test_r_event_timing.h
@@ -63,6 +65,8 @@ add_executable(
     source/test_r_ptz_session.cpp
     include/test_r_rtsp_transport.h
     source/test_r_rtsp_transport.cpp
+    include/test_r_rtsp_login.h
+    source/test_r_rtsp_login.cpp
     include/test_r_restart_backoff.h
     source/test_r_restart_backoff.cpp
     include/test_r_playback_restream.h
@@ -73,6 +77,8 @@ add_executable(
     source/test_r_lag_watchdog.cpp
     include/test_r_ts_discipline.h
     source/test_r_ts_discipline.cpp
+    include/test_r_pressure.h
+    source/test_r_pressure.cpp
     include/test_r_key_frame_reply.h
     source/test_r_key_frame_reply.cpp
     include/test_r_failure_reason.h
@@ -81,6 +87,8 @@ add_executable(
     source/test_r_transcode_check.cpp
     include/test_r_export_output.h
     source/test_r_export_output.cpp
+    include/test_r_export_pieces.h
+    source/test_r_export_pieces.cpp
     include/test_r_export_audio.h
     source/test_r_export_audio.cpp
     include/test_r_system_plugin_dirs.h
@@ -115,12 +123,24 @@ add_executable(
     source/test_r_audio_policy.cpp
     include/test_r_ws_auth.h
     source/test_r_ws_auth.cpp
+    include/test_ut_keys.h
+    source/test_ut_keys.cpp
     include/test_r_appliance.h
     source/test_r_appliance.cpp
+    include/test_r_request_origin.h
+    source/test_r_request_origin.cpp
     include/test_r_web_password.h
     source/test_r_web_password.cpp
+    include/test_r_erase_check.h
+    include/test_r_agent_token.h
+    source/test_r_erase_check.cpp
+    source/test_r_agent_token.cpp
     include/test_r_plugin_action_request.h
     source/test_r_plugin_action_request.cpp
+    include/test_r_video_range.h
+    source/test_r_video_range.cpp
+    include/test_r_rtsp_address.h
+    source/test_r_rtsp_address.cpp
     include/test_r_rtsp_auth.h
     source/test_r_rtsp_auth.cpp
     include/test_r_rtsp_logins.h
@@ -128,6 +148,8 @@ add_executable(
     include/rtsp_test_client.h
     include/test_r_storage_ops.h
     source/test_r_storage_ops.cpp
+    include/test_r_storage_folder.h
+    source/test_r_storage_folder.cpp
     include/test_r_teardown_queue.h
     source/test_r_teardown_queue.cpp
     include/test_r_restream_opus.h
@@ -146,6 +168,8 @@ add_executable(
     source/test_r_system_plugin_action.cpp
     include/test_r_call_gate.h
     source/test_r_call_gate.cpp
+    include/test_r_fmp4_window.h
+    source/test_r_fmp4_window.cpp
     include/test_r_plugin_notifier.h
     source/test_r_plugin_notifier.cpp
     include/test_r_system_plugin_motion.h

@@ -321,7 +321,22 @@ vector<r_detection> r_detection_planner::look_done(const r_look& look, bool got_
             for (auto& d : detections)
                 if (is_new(d))
                     s.result.first_found.push_back(d);
-            first_found = s.result.first_found;
+        }
+        // Goes out at once when its class group is new to the session: a bird first must not hold a person back.
+        for (auto& d : detections)
+        {
+            if (!is_new(d))
+                continue;
+            auto group = alert_group_of(d.class_name);
+            if (group.empty())
+                group = d.class_name;
+            if (s.groups_sent.count(group) == 0)
+                first_found.push_back(d);
+        }
+        for (auto& d : first_found)
+        {
+            auto group = alert_group_of(d.class_name);
+            s.groups_sent.insert(group.empty() ? d.class_name : group);
         }
     }
     s.seen.insert(s.seen.end(), detections.begin(), detections.end());

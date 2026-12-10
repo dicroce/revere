@@ -40,6 +40,15 @@ add_executable(
     source/test_camera_properties_pane.cpp
     include/test_scope_end.h
     source/test_scope_end.cpp
+    include/test_service_unit.h
+    source/test_service_unit.cpp
+    ../source/service_unit.cpp
+    include/test_service_access.h
+    source/test_service_access.cpp
+    ../source/service_access.cpp
+    include/test_start_checks.h
+    source/test_start_checks.cpp
+    ../source/utils.cpp
 )
 
 target_include_directories(

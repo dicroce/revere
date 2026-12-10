@@ -86,8 +86,19 @@ public:
 // added by RTSP URL) with an address.
 R_API bool camera_events_wanted(const r_disco::r_camera& camera);
 
+// Whether the camera says it is a Reolink: its ONVIF device information's
+// manufacturer or model names Reolink, or the model is an RLC- or RLN- one
+// (any case). Reolink's own API takes the camera's login in the URL, over
+// plain HTTP: only a camera that says it is a Reolink is ever sent it.
+R_API bool reolink_api_worth_trying(const r_disco::r_camera& camera);
+
+// make_camera_events' probe for the Reolink fallback: false at once, with
+// nothing sent, for a camera that doesn't say it is a Reolink; otherwise
+// whether Reolink's API at the camera's address and port answers a poll.
+R_API bool reolink_probe(const r_disco::r_camera& camera, int port = 80);
+
 // The events for a camera (null if camera_events_wanted() is false): ONVIF,
-// with Reolink's API as the fallback (see r_camera_events_chain).
+// with Reolink's API as the fallback for a Reolink (see r_camera_events_chain).
 R_API std::unique_ptr<r_camera_events> make_camera_events(const r_disco::r_camera& camera, r_camera_events::transition_fn on_transition);
 
 }

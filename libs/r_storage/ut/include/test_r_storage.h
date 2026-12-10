@@ -15,6 +15,7 @@ public:
       TEST(test_r_storage::test_r_storage_file_query_newest_gop_past_end);
       TEST(test_r_storage::test_r_storage_file_query_newest_gop_across_blocks);
       TEST(test_r_storage::test_r_storage_file_query_newest_gop_empty);
+      TEST(test_r_storage::test_r_storage_file_query_key_backup_limit);
       TEST(test_r_storage::test_r_storage_file_async_writes_reach_storage);
       TEST(test_r_storage::test_r_storage_file_async_full_queue_waits);
       TEST(test_r_storage::test_r_storage_file_async_audio_and_video);
@@ -70,6 +71,7 @@ public:
     void test_r_storage_file_query_newest_gop_past_end();
     void test_r_storage_file_query_newest_gop_across_blocks();
     void test_r_storage_file_query_newest_gop_empty();
+    void test_r_storage_file_query_key_backup_limit();
     void test_r_storage_file_async_writes_reach_storage();
     void test_r_storage_file_async_full_queue_waits();
     void test_r_storage_file_async_audio_and_video();

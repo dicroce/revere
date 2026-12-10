@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -46,16 +48,21 @@ class Api:
     def __init__(self, base_url: str, token: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
+        # A signed-in person's session and the web password it was opened with (sign_in), for what the local token
+        # may not do.
+        self.session: str | None = None
+        self.web_password: str | None = None
+        self._sign_in_lock = threading.Lock()
 
     def request(self, method: str, path: str, query: dict | None = None, body: dict | None = None,
-                timeout: float = 60.0) -> tuple[int, bytes]:
-        """Send HTTP request; returns (status, body bytes)."""
+                timeout: float = 60.0, token: str | None = None) -> tuple[int, bytes]:
+        """Send HTTP request; returns (status, body bytes). `token` replaces the local token for this request."""
         url = self.base_url + path
         if query:
             encoded = urllib.parse.urlencode(query)
             url += "?" + encoded
 
-        headers = {"Authorization": f"Bearer {self.token}"}
+        headers = {"Authorization": f"Bearer {token or self.token}"}
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
@@ -183,14 +190,36 @@ class Api:
             "profiles": profiles,
         }
 
+    def sign_in(self) -> str:
+        """Sign in as a person and return the session's token, once: later calls return the same one.
+
+        The local token is what a plugin holds, and the recorder lets it neither remove a camera nor delete
+        recordings: those take a person's session, and deleting takes the web password again with the request. A
+        throwaway recorder has no web password, so one is set here (the local token may, from this machine).
+        """
+        with self._sign_in_lock:
+            if self.session is None:
+                password = secrets.token_urlsafe(12)
+                self.post_json("/set_password", body={"new_password": password})
+                answer = self.post_json("/login", body={"password": password})
+                token = answer.get("token") if isinstance(answer, dict) else None
+                if not token:
+                    raise ApiError(0, "the recorder's /login answered without a token")
+                self.session, self.web_password = token, password
+            return self.session
+
     def remove_camera(self, camera_id: str, delete_files: bool = True) -> dict:
-        """POST /remove_camera."""
-        body = {"camera_id": camera_id, "delete_files": delete_files}
-        return self.post_json("/remove_camera", body=body)
+        """POST /remove_camera, as a signed-in person, with the web password for the files it deletes."""
+        session = self.sign_in()
+        body = {"camera_id": camera_id, "delete_files": delete_files, "password": self.web_password}
+        status, answer = self.request("POST", "/remove_camera", body=body, token=session)
+        if status != 200:
+            raise ApiError(status, answer.decode("utf-8", errors="replace"))
+        return json.loads(answer)
 
     def thumbnails(self, camera_id: str, start: datetime.datetime, end: datetime.datetime,
                    every_s: int | None = None) -> list[tuple[datetime.datetime, bytes]]:
-        """GET /thumbnails: the camera's thumbnail strip for a span, as (time, JPEG) pairs, oldest first."""
+        """GET /thumbnails: the camera's thumbnail strip for a span, as (time, WebP) pairs, oldest first."""
         query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
         if every_s is not None:
             query["every_s"] = every_s
@@ -198,6 +227,19 @@ class Api:
         if status != 200:
             raise ApiError(status, body.decode("utf-8", errors="replace"))
         return unpack_thumbnails(body)
+
+    def thumbnails_raw(self, camera_id: str, start: datetime.datetime, end: datetime.datetime,
+                       every_s: int | None = None) -> tuple[int, bytes]:
+        """GET /thumbnails as it came: (status, body), for callers that compare answers byte for byte."""
+        query = {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)}
+        if every_s is not None:
+            query["every_s"] = every_s
+        return self.request("GET", "/thumbnails", query=query)
+
+    def picture_at(self, camera_id: str, at: datetime.datetime, width: int = 640) -> tuple[int, bytes]:
+        """GET /jpg for one recorded moment and size: (status, body)."""
+        return self.request("GET", "/jpg", query={"camera_id": camera_id, "start_time": iso(at),
+                                                  "width": width, "height": width * 9 // 16}, timeout=30.0)
 
     def strip_from(self, camera_id: str) -> datetime | None:
         """Where the camera's thumbnail strip begins (the X-Strip-From header of /thumbnails), or None for no strip."""
@@ -211,6 +253,17 @@ class Api:
         except Exception as e:
             raise ApiError(0, str(e)) from e
         return datetime.fromtimestamp(ms / 1000, tz=timezone.utc) if ms > 0 else None
+
+    def thumbnails_more(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> bool:
+        """Whether a span holds more pictures than one /thumbnails answer does (its X-Thumbnail-More header)."""
+        url = self.base_url + "/thumbnails?" + urllib.parse.urlencode(
+            {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)})
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=60.0) as resp:
+                return resp.headers.get("X-Thumbnail-More", "0") == "1"
+        except Exception as e:
+            raise ApiError(0, str(e)) from e
 
     def contents(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> list[tuple[datetime.datetime, datetime.datetime]]:
         """GET /contents; returns sorted list of (start, end) datetimes."""
@@ -265,14 +318,20 @@ def gaps(segments: list[tuple[datetime.datetime, datetime.datetime]]) -> list[tu
 
 
 def unpack_thumbnails(body: bytes) -> list[tuple[datetime.datetime, bytes]]:
-    """A /thumbnails body: for each picture its time (8 bytes, ms since the epoch, big-endian), its length (4 bytes,
-    big-endian) and its JPEG. Stops at a record that is cut short."""
+    """A /thumbnails body: for each picture its time (8 bytes, ms since the epoch, big-endian), what is known of it
+    (2 bytes of length, big-endian, then that much JSON), its length (4 bytes, big-endian) and its image (a WebP).
+    Stops at a record that is cut short."""
     out = []
     at = 0
-    while at + 12 <= len(body):
+    while at + 10 <= len(body):
         ts_ms = int.from_bytes(body[at:at + 8], "big")
-        size = int.from_bytes(body[at + 8:at + 12], "big")
-        at += 12
+        about = int.from_bytes(body[at + 8:at + 10], "big")
+        at += 10
+        if about > len(body) - at or len(body) - at - about < 4:
+            break
+        at += about
+        size = int.from_bytes(body[at:at + 4], "big")
+        at += 4
         if size > len(body) - at:
             break
         out.append((datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc), body[at:at + size]))

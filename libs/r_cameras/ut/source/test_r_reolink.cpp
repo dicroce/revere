@@ -2,6 +2,11 @@
 #include "r_cameras/r_camera_events_chain.h"
 #include "r_cameras/reolink/r_reolink_api.h"
 #include "r_cameras/reolink/r_reolink_events.h"
+#include "r_cameras/r_camera_events.h"
+#include "r_utils/r_socket.h"
+#include <thread>
+#include <chrono>
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -233,4 +238,123 @@ void test_r_reolink::test_chain_keeps_the_cameras_clock()
 
     chain.read_clock();
     RTF_ASSERT_EQUAL(onvif_clock_reads, 1);
+}
+
+// The probe sends the camera's login in the URL over plain HTTP: only to a camera that says it is a Reolink.
+void test_r_reolink::test_probe_asks_only_a_reolink()
+{
+    r_disco::r_camera cam;
+    RTF_ASSERT(!reolink_api_worth_trying(cam));
+    cam.manufacturer.set_value("Reolink");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    cam.manufacturer.set_value("REOLINK Innovation Limited");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    cam.manufacturer.set_value("");
+    RTF_ASSERT(!reolink_api_worth_trying(cam));
+    cam.manufacturer.set_value("Hikvision");
+    RTF_ASSERT(!reolink_api_worth_trying(cam));
+    // What our Reolinks report over ONVIF.
+    cam.manufacturer.set_value("REOLINK");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    // By the model alone.
+    cam.manufacturer.set_value("IPC");
+    cam.model.set_value("RLC-510A");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    cam.model.set_value("rln-410");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    cam.model.set_value("Reolink Video Doorbell");
+    RTF_ASSERT(reolink_api_worth_trying(cam));
+    // Not a model that merely contains the letters.
+    cam.model.set_value("XRLC-510A");
+    RTF_ASSERT(!reolink_api_worth_trying(cam));
+    cam.model.set_value("Tapo C120");
+    RTF_ASSERT(!reolink_api_worth_trying(cam));
+    cam.model.set_value("");
+
+    const int port = RTF_NEXT_PORT();
+    r_utils::r_socket listener;
+    listener.bind(port, "127.0.0.1");
+    listener.listen();
+
+    cam.ipv4.set_value("127.0.0.1");
+    cam.rtsp_username.set_value("admin");
+    cam.rtsp_password.set_value("secret");
+
+    // Another make: false, and nothing reaches it.
+    RTF_ASSERT(!reolink_probe(cam, port));
+    uint64_t wait = 300;
+    RTF_ASSERT(!listener.wait_till_recv_wont_block(wait));
+
+    // A Reolink is asked (it answers nothing useful here, so the probe fails).
+    cam.manufacturer.set_value("Reolink");
+    bool found = true;
+    thread probe([&]() { found = reolink_probe(cam, port); });
+    bool connected = false;
+    string request;
+    try
+    {
+        wait = 5000;
+        connected = listener.wait_till_recv_wont_block(wait);
+        if(connected)
+        {
+            auto conn = listener.accept();
+            char buf[512] = {0};
+            uint64_t w = 5000;
+            if(conn.wait_till_recv_wont_block(w))
+            {
+                auto n = conn.recv(buf, sizeof(buf) - 1);
+                if(n > 0)
+                    request.assign(buf, (size_t)n);
+            }
+            conn.close();
+        }
+    }
+    catch(...) {}
+    probe.join();
+    RTF_ASSERT(connected);
+    RTF_ASSERT(request.find("GET /cgi-bin/api.cgi?") == 0 && request.find("cmd=GetMdState") != string::npos);
+    RTF_ASSERT(!found);
+}
+
+// A camera that says megabytes are coming and then sends none: the poll fails when the headers are in, not when the
+// read times out.
+void test_r_reolink::test_an_oversized_reply_is_refused_at_once()
+{
+    const int port = RTF_NEXT_PORT();
+    r_utils::r_socket listener;
+    listener.bind(port, "127.0.0.1");
+    listener.listen();
+
+    atomic<bool> done{false};
+    bool threw = false;
+    int64_t ms = 0;
+    thread poll([&]() {
+        auto started = chrono::steady_clock::now();
+        try
+        {
+            r_reolink_client client("127.0.0.1", r_utils::r_nullable<string>(), r_utils::r_nullable<string>(), port);
+            client.poll();
+        }
+        catch(const exception&) { threw = true; }
+        ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - started).count();
+        done = true;
+    });
+
+    vector<r_utils::r_socket> held;
+    while(!done)
+    {
+        uint64_t wait = 20;
+        if(!listener.wait_till_recv_wont_block(wait))
+            continue;
+        held.push_back(listener.accept());
+        const string reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 104857600\r\n\r\n[";
+        held.back().send(reply.c_str(), reply.size());
+    }
+    poll.join();
+    for(auto& c : held)
+        c.close();
+    listener.close();
+
+    RTF_ASSERT(threw);
+    RTF_ASSERT(ms < 2000);
 }

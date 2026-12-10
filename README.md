@@ -127,7 +127,7 @@ Every release also ships a native `aarch64` build for Raspberry Pi 4/5 and other
   ```bash
   sudo /opt/revere/revere --install-service
   ```
-  Then open `http://<pi-address>:8088/` from another machine on your LAN.
+  The web UI listens on the Pi itself only, so reach it from another machine through an SSH tunnel (see [Reaching the web UI from another computer](#reaching-the-web-ui-from-another-computer)).
 - Upgrading is just installing the newer `.deb` the same way; a running service is restarted automatically. `sudo apt remove revere` uninstalls the service but leaves your recordings in `/var/lib/revere`.
 - For cloud access, releases include a matching arm64 plugin installer, `revere-vX.Y.Z-linux-arm64-cloud.run`. Point it at the service's data directory when installing into a headless setup:
   ```bash
@@ -154,13 +154,36 @@ systemctl status revere
 journalctl -u revere -f
 ```
 
-Then open http://localhost:8088/ in a browser. On first run you'll be asked to set a system password, after which you can add and manage cameras from the web UI.
+Then open http://localhost:8088/ in a browser on that machine, or from another computer as below. On first run you'll be asked to set a system password, after which you can add and manage cameras from the web UI.
 
 By default recordings, the database and the encryption key live under `/var/lib/revere`. To put them somewhere else (e.g. a dedicated storage volume), pass the path through at install time:
 
 ```bash
 sudo /usr/local/revere/revere --install-service --data-dir /mnt/storage/revere
 ```
+
+The service runs with systemd's sandbox options: it can't gain privileges, the operating system's own directories (`/usr`, `/etc`, `/boot`) are read-only to it, and home directories and the shared `/tmp` are hidden from it. If Revere or its data directory is in a home directory or in `/tmp`, that one option is left out, and the installer says so. To change an option, add a drop-in with `sudo systemctl edit revere`. A service installed by an older Revere keeps its unit as it was until you run `--install-service` again.
+
+The AppImage and the Snap can't install the service: build from source (or use the arm64 `.deb`) and run `--install-service` from there.
+
+#### Reaching the web UI from another computer
+
+The web UI (http://localhost:8088/) listens on the machine Revere runs on and nowhere else. On a server with no screen, open an SSH tunnel from the computer you're using:
+
+```bash
+ssh -L 8088:localhost:8088 you@your-server
+```
+
+and, while it's open, browse to http://localhost:8088/ on that computer. Set the system password this way on first run.
+
+To let browsers and Vision on other computers connect without a tunnel, turn on remote access. Revere then listens for encrypted connections on port 8443 on every network interface, and signing in needs the system password. The desktop app does this from its **Remote access…** menu item; on a headless install, write the setting into the data directory and restart (if `web_settings.json` is already there, set `"remote_access": true` in it instead):
+
+```bash
+echo '{"remote_access": true}' | sudo -u revere tee /var/lib/revere/web_settings.json
+sudo systemctl restart revere
+```
+
+Then browse to `https://your-server:8443/`. The certificate is Revere's own: check that the fingerprint your browser shows matches the one Revere logs at start-up (`journalctl -u revere | grep fingerprint`).
 
 To remove the service (this leaves your recordings and the `revere` user intact):
 

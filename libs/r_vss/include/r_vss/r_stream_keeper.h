@@ -21,8 +21,10 @@
 #include "r_vss/r_tier_controller.h"
 #include "r_vss/r_tier_outputs.h"
 #include "r_vss/r_rtsp_transport.h"
+#include "r_vss/r_rtsp_login.h"
 #include "r_vss/r_restart_backoff.h"
 #include "r_vss/r_lag_watchdog.h"
+#include "r_vss/r_pressure.h"
 #include "r_vss/r_keep_awake.h"
 #include "r_vss/r_teardown_queue.h"
 #include "r_vss/r_network_watch.h"
@@ -166,6 +168,12 @@ struct r_stream_status
     std::string rtsp_transport;
     bool rtsp_transport_fallback {false};
 
+    // Which logins the camera's RTSP server offered when its stream was last started (r_rtsp_login.h); known only
+    // once it has answered. In the clear: Basic is the best it offers, so the password crosses the network readable.
+    bool rtsp_login_known {false};
+    std::vector<std::string> rtsp_login_schemes;
+    bool rtsp_login_in_the_clear {false};
+
     // How far its frames reach us behind live (see r_lag_watchdog), its lag
     // reconnects in the last hour, and whether that flags it as more than its
     // network can carry (LAG_FLAG_MESSAGE).
@@ -276,6 +284,17 @@ public:
     R_API ~r_stream_keeper() noexcept;
 
     R_API void start();
+
+    // Revere's own pressure as JSON (r_pressure_monitor::json): what plugins get from get_pressure() and /system_load serves.
+    // Empty while pressure is off (pressure_enabled): plugins then get none.
+    R_API std::string pressure_json() const;
+
+    // Whether revere measures its pressure: off by default, kept in config/pressure.json (r_pressure.h). Turning it on
+    // starts the CPU sampling (once start() has run); off stops it. Saved on each change. Safe from any thread. Set
+    // from the local API (POST /system_load_enabled) and the desktop's Settings menu; a cloud or app toggle later
+    // would go through that same local API, as the audio policy does.
+    R_API bool pressure_enabled() const { return _pressure_enabled; }
+    R_API void set_pressure_enabled(bool enabled);
     // False when a camera's teardown was still stuck at the bound and was left
     // running (r_teardown_queue::finish): the caller should exit without
     // freeing anything more.
@@ -426,6 +445,9 @@ public:
     // Streams lost and restarted (dead contexts replaced), in memory since
     // revere started; see reconnect_log.
     R_API const reconnect_log& reconnects() const { return _reconnects; }
+    // What each camera's stream went through over the last day (lag reconnects, stream failures, stalls), in memory
+    // since revere started; see health_event_log.
+    R_API const health_event_log& health_events() const { return _health_events; }
 
     R_API void suspend(const std::string& camera_id);
     R_API void resume(const std::string& camera_id);
@@ -625,6 +647,8 @@ private:
     std::set<std::string> _record_file_clash_logged;
     // Per camera, kept across reconnects; protected by _streams_mutex
     std::map<std::string, r_rtsp_transport> _rtsp_transports;
+    // Asks each camera which logins its stream offers, on its own thread (r_rtsp_login.h).
+    r_rtsp_login_watch _login_watch;
     // Per camera: how soon a stream that died may start again (r_restart_backoff).
     std::map<std::string, r_restart_backoff> _restart_backoffs;
     // Each camera's analytics writer, kept across its stream's reconnects so a reconnect doesn't take a fresh block of
@@ -633,6 +657,10 @@ private:
     // Set as stop() begins: the cameras are stopped first, and none is reaped or started again after.
     std::atomic<bool> _stopping {false};
     reconnect_log _reconnects;
+    health_event_log _health_events;
+    // New lagging episodes in each camera's watchdog count, and runs of stream failures (both keeper thread only).
+    stall_counter _stall_episodes;
+    failure_runs _failure_runs;
     // Reconnects asked for by a camera's lag watchdog, with their backoff.
     r_lag_reconnects _lag_reconnects;
     // Logs a teardown stuck past TEARDOWN_STUCK_MS, once per 30 s of it.
@@ -683,6 +711,13 @@ private:
     void _tend_mail_rings(const std::vector<r_disco::r_camera>& assigned);
     r_motion_event_tee _motion_tee;
     r_motion_engine _motionEngine;
+    // Revere's own pressure (r_pressure.h), made in the constructor with its sources. Stopped before the engine and the
+    // plugin host go (a plugin reads it).
+    std::unique_ptr<r_pressure_monitor> _pressure;
+    std::atomic<bool> _pressure_enabled {false};
+    // Turning pressure on or off, and start(): one at a time, so the monitor's thread is started or stopped once.
+    std::mutex _pressure_switch_lock;
+    bool _pressure_may_run {false};   // start() has run; under _pressure_switch_lock
     r_system_plugin_host _system_plugin_host;
     r_cloud_install _cloud_install;   // after _system_plugin_host, which it loads into: destroyed first
     r_plugin_store _plugin_store;     // the same: it loads into _system_plugin_host
@@ -759,7 +794,7 @@ private:
     r_tier_controller _tiers;
     std::map<std::string, int64_t> _mog2_starts;                       // camera id -> its MOG2 event's start
     std::map<std::string, int64_t> _camera_class_starts;               // camera id + "|" + class -> start (tier 2)
-    std::map<std::string, std::vector<r_detection>> _emitted_first;    // camera id -> first found, already on the bus (tier 3)
+    r_pass_sent _emitted_first;                                        // camera id -> every find of its session already on the bus (tier 3)
     // Tier 3's parked cars (r_tier_outputs' pass_*): the detection pass's own static anchors, kept across restarts in
     // the top dir's detection_pass_static_anchors.json. The YOLO plugin's are its own (tier 1). Thread-safe.
     r_early_alerts _pass_anchors;

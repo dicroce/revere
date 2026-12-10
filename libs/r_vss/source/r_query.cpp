@@ -7,6 +7,7 @@
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_blob_tree.h"
+#include "r_utils/3rdparty/json/json.h"
 #include "r_disco/r_camera.h"
 #include "r_disco/r_record_file.h"
 #include "r_storage/r_storage_file.h"
@@ -22,7 +23,9 @@
 #include "r_av/r_muxer.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <iterator>
 #include <regex>
 #include <array>
 #include <thread>
@@ -911,7 +914,7 @@ vector<uint8_t> r_vss::query_get_rgb24_frame(const std::string& top_dir, r_devic
     R_THROW(("Unable to decode frame."));
 }
 
-vector<uint8_t> r_vss::query_get_video(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, bool substream, bool newest_gop_past_end)
+vector<uint8_t> r_vss::query_get_video(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, bool substream, bool newest_gop_past_end, int64_t max_key_backup_bytes, int64_t extend_to_ms, const std::function<bool(int64_t)>& claim)
 {
     auto maybe_camera = devices.get_camera_by_id(camera_id);
 
@@ -935,7 +938,10 @@ vector<uint8_t> r_vss::query_get_video(const std::string& top_dir, r_devices& de
         R_STORAGE_MEDIA_TYPE_ALL,
         chrono::duration_cast<std::chrono::milliseconds>(start.time_since_epoch()).count(),
         chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count(),
-        newest_gop_past_end
+        newest_gop_past_end,
+        max_key_backup_bytes,
+        extend_to_ms,
+        claim
     );
 }
 
@@ -1277,10 +1283,9 @@ void r_vss::query_remove_audio_blocks(const std::string& top_dir, r_devices& dev
     r_storage_file::remove_audio_blocks(file_name, r_time_utils::tp_to_epoch_millis(start), r_time_utils::tp_to_epoch_millis(end));
 }
 
-vector<r_metadata_entry> r_vss::query_get_analytics(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end, const r_nullable<string>& stream_tag)
+// Where a camera's analytics are kept: beside its recording, the same name with .mdnts for .nts.
+static string _analytics_path(const string& top_dir, r_devices& devices, const string& camera_id)
 {
-    vector<r_metadata_entry> result;
-
     auto maybe_camera = devices.get_camera_by_id(camera_id);
     if(maybe_camera.is_null())
         R_STHROW(r_not_found_exception, ("Unknown camera id: %s", camera_id.c_str()));
@@ -1288,45 +1293,77 @@ vector<r_metadata_entry> r_vss::query_get_analytics(const string& top_dir, r_dev
     if(maybe_camera.value().record_file_path.is_null())
         R_STHROW(r_not_found_exception, ("Camera has no recording file."));
 
-    // Construct metadata file path (same as recording file but with .mdnts extension)
-    auto record_file_path = maybe_camera.value().record_file_path.value();
-    
-    // Get the full storage path (handles both legacy and new formats)
-    auto storage_path = _get_storage_path(record_file_path, top_dir);
-    
-    // Remove .nts extension if present and add .mdnts
-    std::string full_path = storage_path;
+    // The full storage path (handles both legacy and new formats)
+    string full_path = _get_storage_path(maybe_camera.value().record_file_path.value(), top_dir);
     if(full_path.size() > 4 && full_path.substr(full_path.size() - 4) == ".nts")
-    {
         full_path = full_path.substr(0, full_path.size() - 4);
-    }
-    full_path += ".mdnts";
+    return full_path + ".mdnts";
+}
 
-    // Check if metadata file exists
+vector<r_metadata_entry> r_vss::query_get_analytics(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end, const r_nullable<string>& stream_tag)
+{
+    vector<r_metadata_entry> result;
+
+    auto full_path = _analytics_path(top_dir, devices, camera_id);
+
+    // No metadata file is no analytics yet, not an error.
     if(!r_fs::file_exists(full_path))
-    {
-        // Return empty result if no metadata file exists (not an error)
         return result;
-    }
 
     try
     {
-        // Open the metadata file reader
         r_md_storage_file_reader reader(full_path);
 
-        // Query metadata entries within the time range
         int64_t start_ms = r_time_utils::tp_to_epoch_millis(start);
         int64_t end_ms = r_time_utils::tp_to_epoch_millis(end);
-        
-        if(!stream_tag.is_null())
+
+        result = stream_tag.is_null() ? reader.query_all(start_ms, end_ms) : reader.query_stream(stream_tag.value(), start_ms, end_ms);
+    }
+    catch(const exception& e)
+    {
+        R_LOG_ERROR("Error reading analytics data: %s", e.what());
+    }
+
+    return result;
+}
+
+int64_t r_vss::analytics_entry_end_ms(const string& json_data)
+{
+    try
+    {
+        auto j = nlohmann::json::parse(json_data, nullptr, false);
+        if(!j.is_object() || !j.contains("analytics") || !j["analytics"].is_object())
+            return INT64_MIN;
+        auto end = j["analytics"].find("motion_end_time");
+        if(end == j["analytics"].end() || !end->is_string() || end->get<string>().empty())
+            return INT64_MIN;
+        return r_time_utils::tp_to_epoch_millis(r_time_utils::iso_8601_to_tp(end->get<string>()));
+    }
+    catch(const exception&)
+    {
+        return INT64_MIN;
+    }
+}
+
+vector<r_metadata_entry> r_vss::analytics_still_going(const string& mdnts_path, int64_t start_ms, const r_nullable<string>& stream_tag)
+{
+    vector<r_metadata_entry> result;
+
+    if(!r_fs::file_exists(mdnts_path))
+        return result;
+
+    try
+    {
+        r_md_storage_file_reader reader(mdnts_path);
+
+        // Up to the millisecond before the window: an entry stored at its very start is the window's own.
+        int64_t from_ms = start_ms - ANALYTICS_REACH_BACK_MS;
+        auto before = stream_tag.is_null() ? reader.query_all(from_ms, start_ms - 1) : reader.query_stream(stream_tag.value(), from_ms, start_ms - 1);
+
+        for(auto& entry : before)
         {
-            // Query specific stream tag
-            result = reader.query_stream(stream_tag.value(), start_ms, end_ms);
-        }
-        else
-        {
-            // Query all streams
-            result = reader.query_all(start_ms, end_ms);
+            if(analytics_entry_end_ms(entry.json_data) > start_ms)
+                result.push_back(std::move(entry));
         }
     }
     catch(const exception& e)
@@ -1334,6 +1371,14 @@ vector<r_metadata_entry> r_vss::query_get_analytics(const string& top_dir, r_dev
         R_LOG_ERROR("Error reading analytics data: %s", e.what());
     }
 
+    return result;
+}
+
+vector<r_metadata_entry> r_vss::query_get_analytics_reaching(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end, const r_nullable<string>& stream_tag)
+{
+    auto result = analytics_still_going(_analytics_path(top_dir, devices, camera_id), r_time_utils::tp_to_epoch_millis(start), stream_tag);
+    auto in_window = query_get_analytics(top_dir, devices, camera_id, start, end, stream_tag);
+    result.insert(result.end(), std::make_move_iterator(in_window.begin()), std::make_move_iterator(in_window.end()));
     return result;
 }
 

@@ -9,10 +9,10 @@ from revere_harness import catalog, full
 def test_the_full_check_lists_every_part_and_defaults_to_all_of_them():
     suite = catalog.get("full")
     names = [p["name"] for p in catalog.FULL_PARTS]
-    assert names == ["smoke", "cameras", "discovery", "recording", "many_cameras", "reconnect_storm", "add_remove", "api_hammer",
-                     "soak", "disk_full"]
+    assert names == ["smoke", "cameras", "discovery", "recording", "liveview", "many_cameras", "reconnect_storm", "add_remove",
+                     "api_hammer", "soak", "disk_full"]
     # Smoke is covered by the others; the soak and the full disk are opt-in.
-    assert catalog.validate("full", {})["parts"] == "cameras,discovery,recording,many_cameras,reconnect_storm,add_remove,api_hammer"
+    assert catalog.validate("full", {})["parts"] == "cameras,discovery,recording,liveview,many_cameras,reconnect_storm,add_remove,api_hammer"
     assert suite["params"][0]["choices"] == names
 
 
@@ -99,7 +99,7 @@ def test_a_full_check_runs_each_part_and_writes_the_release_summary(tmp_path, mo
     assert storm["recorder"] == {"cpu_max": 250.0, "rss_max_mb": 900.0, "rss_last_mb": 880.0, "threads_max": 120, "fds_max": 5}
     assert storm["status"] == "passed" and storm["folder"].endswith("reconnect_storm")
     results = json.loads((out / "results.json").read_text())
-    assert results["suite"] == "full" and results["summary"]["passed"] == 7
+    assert results["suite"] == "full" and results["summary"]["passed"] == 8
     assert "Load: reconnect storm: a step" in [s["name"] for s in results["steps"]]
 
 

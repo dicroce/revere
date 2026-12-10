@@ -2,6 +2,7 @@
 // winsock2.h before anything that reaches <windows.h> (see r_storage/r_storage_file.h).
 #include "r_utils/r_socket.h"
 #include "r_vss/r_event_split.h"
+#include "r_storage/r_write_delay.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_rtsp_auth.h"
 #include "r_vss/r_early_alerts.h"
@@ -221,6 +222,25 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         return true;
     });
 
+    // Revere's own pressure (r_pressure.h): what it pulls each 2 s, and what the motion engine tells it. Plugins read it
+    // with get_pressure(). The hardware encoder sessions have no source yet (that signal stays unknown).
+    {
+        r_pressure_sources sources;
+        sources.cpu_ticks = [](r_cpu_ticks& t) { return read_cpu_ticks(t); };
+        sources.take_write_delay_max = []() { return r_storage::take_write_delay_max(); };
+        sources.motion_queue_size = [this]() { return _motionEngine.get_queue_size(); };
+        sources.camera_flagged_lagging = [this]() {
+            std::lock_guard<std::mutex> g(_status_cache_mutex);
+            for(const auto& s : _status_cache)
+                if(s.falling_behind)
+                    return true;
+            return false;
+        };
+        _pressure = std::make_unique<r_pressure_monitor>(std::move(sources));
+        _motionEngine.set_pressure(_pressure.get());
+        // Off unless it was turned on (r_pressure.h): nothing samples until then.
+        _pressure_enabled = load_pressure_enabled(top_dir);
+    }
     _motionEngine.start();
     _system_plugin_host.connect_detection_bus(_meph);
     // Plugins may talk to doorbells (r_system_plugin.h's talk functions).
@@ -239,6 +259,8 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
     });
     // A change to a camera's plugin setting names one of revere's cameras (change_plugin_setup).
     _system_plugin_host.set_camera_lookup([this](const string& camera_id) { return !_devices.get_camera_by_id(camera_id).is_null(); });
+    // After the frame source: a plugin's table is made once, by whichever comes first, and the frame source goes in it then.
+    _system_plugin_host.set_pressure_source([this]() { return pressure_json(); });
     _system_plugin_host.start_all();
 
     // No Revere Cloud running: a computer that has left the cloud manages its own audio policy again, with the same
@@ -273,6 +295,9 @@ r_stream_keeper::~r_stream_keeper() noexcept
     _set_mail_rings(nullptr, string());
 
     _system_plugin_host.stop_all();
+    // After the plugins (they read it) and before the engine it reads.
+    if(_pressure)
+        _pressure->stop();
     _motionEngine.stop();
 
     // Clear the streams map BEFORE destroying server objects
@@ -336,6 +361,31 @@ r_nullable<r_disco::r_camera> r_stream_keeper::_stream_camera(const string& came
     return camera;
 }
 
+string r_stream_keeper::pressure_json() const
+{
+    // Off: no pressure (get_pressure returns -1 for an empty answer).
+    if(!_pressure || !_pressure_enabled)
+        return string();
+    return _pressure->json(chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void r_stream_keeper::set_pressure_enabled(bool enabled)
+{
+    std::lock_guard<std::mutex> g(_pressure_switch_lock);
+    if(enabled == _pressure_enabled)
+        return;
+    _pressure_enabled = enabled;
+    save_pressure_enabled(_top_dir, enabled);
+    if(_pressure && _pressure_may_run)
+    {
+        if(enabled)
+            _pressure->start();
+        else
+            _pressure->stop();
+    }
+    R_LOG_INFO("Pressure: %s", enabled ? "on: revere measures its own load for plugins and /system_load" : "off: nothing samples the CPU");
+}
+
 void r_stream_keeper::start()
 {
     if(_running)
@@ -343,6 +393,13 @@ void r_stream_keeper::start()
 
     _running = true;
     _stopping = false;
+
+    {
+        std::lock_guard<std::mutex> g(_pressure_switch_lock);
+        _pressure_may_run = true;
+        if(_pressure && _pressure_enabled)
+            _pressure->start();
+    }
 
     g_signal_connect(
         _server,
@@ -770,6 +827,8 @@ void r_stream_keeper::_update_status_cache()
     {
         _total_motion_dropped += motion_dropped;
         _current_overflow_flags |= r_overflow_type::motion_detection;
+        if(_pressure)
+            _pressure->note_motion_dropped(motion_dropped, chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count());
     }
 
     // Check for live restreaming overflow
@@ -1379,7 +1438,7 @@ void r_stream_keeper::_pass_found(const string& camera_id, const vector<r_detect
         _meph.emit_detection(d);
 
     std::lock_guard<std::mutex> g(_tier_lock);
-    _emitted_first[camera_id] = reported;
+    _emitted_first.add(camera_id, reported);
 }
 
 void r_stream_keeper::_pass_session(const r_detection_session& session)
@@ -1387,12 +1446,7 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
     vector<r_detection> already;
     {
         std::lock_guard<std::mutex> g(_tier_lock);
-        auto it = _emitted_first.find(session.camera_id);
-        if(it != _emitted_first.end())
-        {
-            already = it->second;
-            _emitted_first.erase(it);
-        }
+        already = _emitted_first.take(session.camera_id);
     }
 
     // A person check for the tier controller: the pass's YOLO against the
@@ -1619,6 +1673,9 @@ void r_stream_keeper::reap_reconnects(std::map<std::string, std::shared_ptr<r_re
         if(it->second->dead())
         {
             R_LOG_WARNING("Dead stream detected, removing: %s", it->first.c_str());
+            // One failure for a run of them: a camera that can't be reached dies again at each retry.
+            if(_failure_runs.failed(it->first))
+                _health_events.record(it->first, health_event::stream_failure);
             // Only an attempt over the transport the fallback
             // chose counts: a camera set to UDP never uses it,
             // and one bounced after a settings change starts over.
@@ -1832,6 +1889,12 @@ void r_stream_keeper::post_frame_to_motion_engine(r_pipeline::r_gst_buffer buffe
 bool r_stream_keeper::_lag_reconnect(const string& camera_id, r_recording_context& rc)
 {
     auto lag = rc.ingest_lag();
+    // A lagging episode is a stall; a new stream starts its count again from 0.
+    for(int n = _stall_episodes.fresh(camera_id, lag.episodes); n > 0; --n)
+        _health_events.record(camera_id, health_event::stall);
+    // Sending video again ends a run of failures.
+    if(rc.receiving_video())
+        _failure_runs.streaming(camera_id);
     if(!lag.wants_reconnect)
         return false;
 
@@ -1849,6 +1912,7 @@ bool r_stream_keeper::_lag_reconnect(const string& camera_id, r_recording_contex
     if(action != lag_reconnect)
         return false;
 
+    _health_events.record(camera_id, health_event::lag_reconnect);
     R_LOG_WARNING("ingest lag[%s]: %lld ms behind live for %lld ms (camera time at %.2fx real time); reconnecting to drop the backlog "
                   "(lag reconnect %d in the last hour; the next is held off %llds)%s%s",
                   name.c_str(), (long long)lag.lag_ms, (long long)lag.behind_for_ms, lag.rate,
@@ -2409,6 +2473,7 @@ void r_stream_keeper::_entry_point()
                             rc = it->second;
                         // A bounce follows a settings change: try TCP afresh
                         _rtsp_transports.erase(cmd.first.id);
+                        _login_watch.forget(cmd.first.id);
                     }
 
                     // Stop the recording context WITHOUT holding _streams_mutex
@@ -2727,6 +2792,12 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
             _recording_from_sub[camera.id] = from_sub;
             if(from_sub)
                 R_LOG_INFO("Camera %s records from its smaller stream", camera.id.c_str());
+            // Which logins the stream's address offers: asked on the watch's thread, never here.
+            {
+                auto opened = recording_camera(camera, sub_away);
+                if(!opened.rtsp_url.is_null())
+                    _login_watch.check(camera.id, opened.rtsp_url.value());
+            }
             // Its events: the camera's subscription, kept from before when it's the same camera with the same
             // settings (a reconnect); made and attached once the lock is let go (_settle_camera_events), since a
             // subscription replaced tells the context it was attached to, which may be one going away.
@@ -2742,6 +2813,8 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         {
             auto& fc = _failed_cameras[camera.id];
             fc.attempt_count++;
+            if(_failure_runs.failed(camera.id))
+                _health_events.record(camera.id, health_event::stream_failure);
             fc.friendly_name = name;
             fc.last_error = e.what();
             // Exponential backoff: 1, 2, 4, 8, ..., capped at 300s (5 min).
@@ -2868,9 +2941,11 @@ void r_stream_keeper::_tend_substreams()
             mi.tier_1 = motion_tier(id) == motion_tier_1;
             mi.sub_w = cam.sub_width.is_null() ? 0 : cam.sub_width.value();
             mi.sub_h = cam.sub_height.is_null() ? 0 : cam.sub_height.value();
-            if(!cam.video_codec.is_null() && !cam.video_codec_parameters.is_null())
+            // Only for a camera set to it: the size is read out of an SPS.
+            if(mi.sub_analysis)
             {
-                auto main_size = r_disco::main_picture_size(cam.video_codec.value(), cam.video_codec_parameters.value());
+                const auto running = c.context->latest_key_codec();
+                auto main_size = motion_main_size(cam, running.first, running.second);
                 mi.main_w = main_size.first;
                 mi.main_h = main_size.second;
             }
@@ -2961,6 +3036,8 @@ vector<shared_ptr<r_recording_context>> r_stream_keeper::_remove_recording_conte
         _failed_cameras.erase(camera.id);
         // Changed or gone: its subscription ends too (a changed one starts again with the new settings).
         _events_to_drop.push_back(camera.id);
+        // And what its stream's login offered: a changed one is asked again when it starts.
+        _login_watch.forget(camera.id);
 
         if(_streams.count(camera.id) > 0)
         {
@@ -3017,6 +3094,13 @@ vector<r_stream_status> r_stream_keeper::_fetch_stream_status() const
             s.rtsp_transport = c.second->rtsp_protocols();
             const bool set_udp = !s.camera.rtsp_transport.is_null() && s.camera.rtsp_transport.value() == "UDP";
             s.rtsp_transport_fallback = !set_udp && s.rtsp_transport == "UDP";
+            auto login = _login_watch.offer(c.first);
+            if(!login.is_null())
+            {
+                s.rtsp_login_known = true;
+                s.rtsp_login_schemes = login.value().schemes;
+                s.rtsp_login_in_the_clear = rtsp_login_in_the_clear(login.value());
+            }
             auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
             s.ingest_lag = c.second->ingest_lag();
             s.lag_reconnects_1h = _lag_reconnects.recent(c.first, now_ms);

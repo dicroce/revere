@@ -4,6 +4,7 @@
 #include "r_disco/r_agent.h"
 #include "r_disco/r_devices.h"
 #include "r_utils/r_secure_store.h"
+#include "r_utils/r_test_key_dir.h"
 #include "r_disco/r_camera_move.h"
 #include <chrono>
 #include <map>
@@ -31,8 +32,8 @@ void test_r_disco::setup()
 
 void test_r_disco::teardown()
 {
-    // test_sql_in_a_camera_id's encryption key.
-    r_secure_store::set_key_dir(string());
+    // test_sql_in_a_camera_id's encryption key: back to the one every other test here uses.
+    r_test_key_dir::again();
     auto key = string(TEST_KEY_DIR) + PATH_SLASH + "encryption.key";
     if(r_fs::file_exists(key))
         r_fs::remove_file(key);
@@ -1930,4 +1931,281 @@ void test_r_disco::test_a_hold_is_kept_across_a_restart()
         RTF_ASSERT(g.holds() == 0 && g.host.checks.back().second.is_null());
     }
     std::filesystem::remove_all(dir);
+}
+
+// Discovery hears a name from whatever answers under a camera's id. A camera that hasn't been added takes it; one that
+// has keeps its own, and still takes the rest (the address it's at).
+void test_r_disco::test_discovery_does_not_rename_an_added_camera()
+{
+    r_devices devices("top_dir");
+    devices.start();
+
+    auto sc = discovered("cam-1", "Front");
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    sc.camera_name = "Front Door";
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    RTF_ASSERT(devices.get_camera_by_id("cam-1").value().camera_name.value() == "Front Door");
+
+    auto camera = devices.get_camera_by_id("cam-1").value();
+    camera.state = "assigned";
+    devices.save_camera(camera);
+
+    sc.camera_name = "Someone else";
+    sc.ipv4 = "10.0.0.77";
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    auto after = devices.get_camera_by_id("cam-1").value();
+    RTF_ASSERT(after.camera_name.value() == "Front Door");
+    RTF_ASSERT(after.ipv4.value() == "10.0.0.77");
+    RTF_ASSERT(after.state == "assigned");
+
+    devices.stop();
+}
+
+// A device chooses the id it's found under. One that changes it every time doesn't fill the table: past the limit a
+// new id takes the place of the one heard from longest ago, and added cameras aren't counted or replaced.
+void test_r_disco::test_discovered_cameras_are_limited()
+{
+    r_devices devices("top_dir");
+    devices.start();
+
+    auto mine = discovered("added", "Mine");
+    devices.insert_or_update_devices({{mine, hash_stream_config(mine)}});
+    auto camera = devices.get_camera_by_id("added").value();
+    camera.state = "assigned";
+    devices.save_camera(camera);
+
+    auto count_discovered = [&]() {
+        int n = 0;
+        for(auto& c : devices.get_all_cameras())
+            if(c.state == "discovered")
+                ++n;
+        return n;
+    };
+
+    vector<pair<r_stream_config, string>> batch;
+    for(int i = 0; i < MAX_DISCOVERED_CAMERAS; ++i)
+    {
+        auto sc = discovered("found-" + to_string(i), "Found");
+        batch.push_back({sc, hash_stream_config(sc)});
+    }
+    devices.insert_or_update_devices(batch);
+    RTF_ASSERT(count_discovered() == MAX_DISCOVERED_CAMERAS);
+
+    // Three more: still at the limit, the three oldest gone, the newest in.
+    batch.clear();
+    for(int i = 0; i < 3; ++i)
+    {
+        auto sc = discovered("late-" + to_string(i), "Late");
+        batch.push_back({sc, hash_stream_config(sc)});
+    }
+    devices.insert_or_update_devices(batch);
+    RTF_ASSERT(count_discovered() == MAX_DISCOVERED_CAMERAS);
+    RTF_ASSERT(devices.get_camera_by_id("found-0").is_null());
+    RTF_ASSERT(devices.get_camera_by_id("found-2").is_null());
+    RTF_ASSERT(!devices.get_camera_by_id("found-3").is_null());
+    RTF_ASSERT(!devices.get_camera_by_id("late-2").is_null());
+
+    // One that is already there is updated in place, and takes nobody's.
+    auto again = discovered("found-3", "Renamed");
+    devices.insert_or_update_devices({{again, hash_stream_config(again)}});
+    RTF_ASSERT(count_discovered() == MAX_DISCOVERED_CAMERAS);
+    RTF_ASSERT(!devices.get_camera_by_id("found-4").is_null());
+
+    auto kept = devices.get_camera_by_id("added");
+    RTF_ASSERT(!kept.is_null() && kept.value().state == "assigned");
+
+    devices.stop();
+}
+
+void test_r_disco::test_a_dropped_camera_is_found_again()
+{
+    // The agent only passes on a camera that is new or changed, so a real camera that never changes has the oldest
+    // row in the table: the first to go when ids flood in. It has to be listed again once discovery next hears it.
+    r_devices devices("top_dir");
+    r_agent agent("top_dir");
+    agent.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ devices.insert_or_update_devices(scs); });
+    devices.set_discovered_dropped_cb([&](const string& id){ agent.discovered_camera_dropped(id); });
+    devices.start();
+
+    auto real = discovered("real", "Front Door");
+    agent.process_discovered({real});
+    RTF_ASSERT(!devices.get_camera_by_id("real").is_null());
+
+    // A pass that hears it, unchanged, among enough made-up ids to fill the table.
+    vector<r_stream_config> flood = {real};
+    for(int i = 0; i < MAX_DISCOVERED_CAMERAS; ++i)
+        flood.push_back(discovered("made-up-" + to_string(i), "Made up"));
+    agent.process_discovered(flood);
+    RTF_ASSERT(devices.get_camera_by_id("real").is_null());
+
+    // The next pass hears it again, still unchanged: listed.
+    agent.process_discovered({real});
+    auto back = devices.get_camera_by_id("real");
+    RTF_ASSERT(!back.is_null() && back.value().state == "discovered");
+    RTF_ASSERT(back.value().camera_name.value() == "Front Door");
+
+    // And a pass after that, with nothing dropped in between, passes nothing on (it isn't written at every pass).
+    int passed = 0;
+    agent.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ passed += (int)scs.size(); });
+    agent.process_discovered({real});
+    RTF_ASSERT(passed == 0);
+
+    devices.stop();
+}
+
+void test_r_disco::test_remembered_configs_are_limited()
+{
+    r_agent agent("top_dir");
+    int passed = 0;
+    agent.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ passed += (int)scs.size(); });
+
+    auto real = discovered("real", "Front Door");
+    agent.process_discovered({real});
+    RTF_ASSERT(passed == 1 && agent.remembered_configs() == 1);
+
+    // A device that answers under a new id every time, a few each pass: what is remembered stops growing.
+    int n = 0;
+    for(int pass = 0; pass < 300; ++pass)
+    {
+        vector<r_stream_config> heard = {real};
+        for(int i = 0; i < 8; ++i)
+            heard.push_back(discovered("made-up-" + to_string(n++), "Made up"));
+        agent.process_discovered(heard);
+        RTF_ASSERT(agent.remembered_configs() <= MAX_REMEMBERED_CONFIGS);
+    }
+    RTF_ASSERT(n > (int)MAX_REMEMBERED_CONFIGS);
+
+    // The real camera, heard at every pass, was passed on once only.
+    RTF_ASSERT(passed == 1 + n);
+
+    // Under the limit nothing is forgotten: a camera that misses a pass isn't passed on again.
+    r_agent under_limit("top_dir");
+    int under_limit_passed = 0;
+    under_limit.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ under_limit_passed += (int)scs.size(); });
+    auto other = discovered("other", "Back Door");
+    under_limit.process_discovered({real, other});
+    under_limit.process_discovered({other});
+    under_limit.process_discovered({real, other});
+    RTF_ASSERT(under_limit_passed == 2 && under_limit.remembered_configs() == 2);
+}
+
+// The stored row's URLs and whether its credentials read back as the plain text given (they're kept encrypted).
+static map<string, r_nullable<string>> stored_row(const string& id)
+{
+    r_db::r_sqlite_conn conn(cameras_db_path(), false);
+    auto stmt = conn.prepare("SELECT * FROM cameras WHERE id=?;");
+    stmt.bind(1, id);
+    return stmt.exec().front();
+}
+
+void test_r_disco::test_a_saved_camera_keeps_no_login_in_its_url()
+{
+    // Under a key of this test's own (never the user's).
+    r_fs::mkdir_p(TEST_KEY_DIR);
+    r_secure_store::set_key_dir(TEST_KEY_DIR);
+    {
+        r_devices devices("top_dir");
+        devices.start();
+        r_camera c;
+        c.id = "cam-1";
+        c.state = "assigned";
+        c.rtsp_url = string("rtsp://admin:s3cret@10.0.0.5/stream1");
+        c.sub_rtsp_url = string("rtsp://admin:s3cret@10.0.0.5/stream2");
+        devices.save_camera(c);
+
+        auto saved = devices.get_camera_by_id("cam-1").value();
+        RTF_ASSERT(saved.rtsp_url.value() == "rtsp://10.0.0.5/stream1");
+        RTF_ASSERT(saved.sub_rtsp_url.value() == "rtsp://10.0.0.5/stream2");
+        RTF_ASSERT(saved.rtsp_username.value() == "admin");
+        RTF_ASSERT(saved.rtsp_password.value() == "s3cret");
+        devices.stop();
+    }
+    auto row = stored_row("cam-1");
+    RTF_ASSERT(row.at("rtsp_url").value() == "rtsp://10.0.0.5/stream1");
+    RTF_ASSERT(row.at("sub_rtsp_url").value() == "rtsp://10.0.0.5/stream2");
+    RTF_ASSERT(row.at("rtsp_password").value().find("s3cret") == string::npos);
+}
+
+void test_r_disco::test_discovery_keeps_no_login_in_the_url()
+{
+    r_fs::mkdir_p(TEST_KEY_DIR);
+    r_secure_store::set_key_dir(TEST_KEY_DIR);
+    r_devices devices("top_dir");
+    devices.start();
+
+    // A camera that gives its login in its stream's URL: the login becomes its credentials.
+    auto sc = discovered("cam-1", "Front");
+    sc.rtsp_url = "rtsp://admin:s3cret@10.0.0.5/stream1";
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    auto found = devices.get_camera_by_id("cam-1").value();
+    RTF_ASSERT(found.rtsp_url.value() == "rtsp://10.0.0.5/stream1");
+    RTF_ASSERT(found.rtsp_username.value() == "admin");
+    RTF_ASSERT(found.rtsp_password.value() == "s3cret");
+
+    // One that has credentials keeps them.
+    found.rtsp_username = string("owner");
+    found.rtsp_password = string("mine");
+    devices.save_camera(found);
+    sc.rtsp_url = "rtsp://viewer:other@10.0.0.5/stream1";
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    auto again = devices.get_camera_by_id("cam-1").value();
+    RTF_ASSERT(again.rtsp_url.value() == "rtsp://10.0.0.5/stream1");
+    RTF_ASSERT(again.rtsp_username.value() == "owner");
+    RTF_ASSERT(again.rtsp_password.value() == "mine");
+
+    devices.stop();
+}
+
+void test_r_disco::test_db_upgrade_moves_logins_out_of_urls()
+{
+    r_fs::mkdir_p(TEST_KEY_DIR);
+    r_secure_store::set_key_dir(TEST_KEY_DIR);
+    if(r_fs::file_exists(cameras_db_path()))
+        r_fs::remove_file(cameras_db_path());
+    make_cameras_db(14, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "sub_mode TEXT",
+                         "sub_status TEXT", "sub_rtsp_url TEXT", "sub_analysis INTEGER", "record_from TEXT"});
+    {
+        // A camera saved by an older build, with the login in its URLs.
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET rtsp_url='rtsp://admin:s3cret@10.0.0.5/stream1', sub_rtsp_url='rtsp://admin:s3cret@10.0.0.5/stream2';");
+    }
+
+    r_devices devices("top_dir");
+    devices.start();
+    auto c = devices.get_camera_by_id("cam-1").value();
+    RTF_ASSERT(c.rtsp_url.value() == "rtsp://10.0.0.5/stream1");
+    RTF_ASSERT(c.sub_rtsp_url.value() == "rtsp://10.0.0.5/stream2");
+    RTF_ASSERT(c.rtsp_username.value() == "admin");
+    RTF_ASSERT(c.rtsp_password.value() == "s3cret");
+    devices.stop();
+
+    auto row = stored_row("cam-1");
+    RTF_ASSERT(row.at("rtsp_url").value() == "rtsp://10.0.0.5/stream1");
+    RTF_ASSERT(row.at("rtsp_username").value() != "admin");
+}
+
+void test_r_disco::test_db_upgrade_leaves_credentials_it_cant_read()
+{
+    // An ONVIF camera whose stored credentials won't decrypt (here, not encrypted at all): it keeps its own, so the
+    // pass takes the login out of its URL and leaves the columns exactly as they were, not encrypted a second time.
+    r_fs::mkdir_p(TEST_KEY_DIR);
+    r_secure_store::set_key_dir(TEST_KEY_DIR);
+    if(r_fs::file_exists(cameras_db_path()))
+        r_fs::remove_file(cameras_db_path());
+    make_cameras_db(14, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "sub_mode TEXT",
+                         "sub_status TEXT", "sub_rtsp_url TEXT", "sub_analysis INTEGER", "record_from TEXT"});
+    {
+        r_db::r_sqlite_conn conn(cameras_db_path(), true);
+        conn.exec("UPDATE cameras SET xaddrs='http://10.0.0.5/onvif/device_service', rtsp_username='owner', rtsp_password='mine', "
+                  "rtsp_url='rtsp://viewer:other@10.0.0.5/stream1';");
+    }
+
+    r_devices devices("top_dir");
+    devices.start();
+    devices.stop();
+
+    auto row = stored_row("cam-1");
+    RTF_ASSERT(row.at("rtsp_url").value() == "rtsp://10.0.0.5/stream1");
+    RTF_ASSERT(row.at("rtsp_username").value() == "owner");
+    RTF_ASSERT(row.at("rtsp_password").value() == "mine");
 }

@@ -2,6 +2,7 @@
 #ifndef r_http_r_client_response_h
 #define r_http_r_client_response_h
 
+#include <chrono>
 #include <list>
 #include <vector>
 #include <map>
@@ -29,6 +30,12 @@ public:
     R_API r_client_response& operator = (const r_client_response& obj);
 
     R_API void read_response(r_utils::r_socket_base& socket, uint64_t timeout_millis = 10000);
+
+    // Limits for a reply from something that isn't trusted (a camera). read_response() throws when the body
+    // (Content-Length, the chunks together, or one multipart part) is larger than max_body_bytes, or when the whole
+    // reply hasn't arrived total_millis after read_response() began: timeout_millis alone is per wait, so a sender
+    // that trickles bytes would never time out. 0 means no limit, which is the default.
+    R_API void set_limits(size_t max_body_bytes, uint64_t total_millis);
 
     R_API std::string get_message();
 
@@ -73,6 +80,8 @@ private:
     bool _add_line(std::list<std::string>& lines, const std::string& line);
     void _process_request_lines(const std::list<std::string>& requestLines);
     void _process_body(r_utils::r_socket_base& socket, uint64_t timeout_millis);
+    uint64_t _left(uint64_t timeout_millis) const;
+    void _check_body_size(uint64_t bytes) const;
 
     bool _is_end_of_line(char* buffer)
     {
@@ -89,6 +98,9 @@ private:
     std::vector<uint8_t> _chunk;
     bool _streaming;
     std::vector<uint8_t> _headerOverRead;
+    size_t _maxBodyBytes {0};
+    uint64_t _totalMillis {0};
+    std::chrono::steady_clock::time_point _deadline;
 };
 
 }

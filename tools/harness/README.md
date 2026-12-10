@@ -10,11 +10,15 @@ On macOS, or to keep the harness apart from the machine, it runs in a Linux cont
 
 ## Setup
 
-Build Revere first. Then install it to a local folder:
+Build Revere first, as `RelWithDebInfo`, then install it to a local folder:
 
 ```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build
 cmake --install build --prefix build/stage
 ```
+
+Use `RelWithDebInfo` so the recorder is optimised and keeps its debug symbols: a crash or a slow stretch found by a run can then be read from the binary. (A plain `cmake -B build` builds Release, which is optimised too but has no symbols.) Don't compare figures from a Debug build with figures from an optimised one. The harness container builds `RelWithDebInfo` as well, then strips the symbols from the image's copy of the recorder.
 
 The harness looks for the recorder in `build/stage/revere` by default. It falls back to `/usr/local/revere`. Use `--revere-dir DIR` to override this path.
 
@@ -116,18 +120,21 @@ The stress suite runs one scenario per run, chosen with the `scenario` parameter
 | `add_remove` | Adds and removes every camera in a loop (at least three times, which the growth check needs) and checks none is left assigned |
 | `api_hammer` | Runs parallel clients sending a mix of valid requests, bad requests and a wrong token, and checks the answers and that recording continues |
 | `disk_full` | Puts the recorder's data on a 96 MB tmpfs and adds cameras until one is refused, then checks the refusal is clean and the cameras that fit keep recording |
+| `export_load` | Records for the given minutes, then exports `export_minutes` of one camera while every camera keeps recording. Checks the export finishes and downloads, that the file's video and sound cover the range in order with nothing left out or written twice, and that recording has no gap. Reports a table of three phases (before, during and after the export): how long `/cameras` and `/contents` took to answer, the recorder's intake lag, its slow storage writes, and its CPU and memory. The cameras play real clips where the machine has some (a folder named by `REVERE_HARNESS_CLIPS`, or `~/.local/share/revere-harness/clips`, with a `manifest.json`; see `clips.py`), because the test picture compresses to a small part of the set bitrate. Growth is judged on the recording before the export, and only when that lasts 10 minutes or more |
 
-Parameters: `scenario`, `cameras` (default 8), `minutes` (default 3), `resolution` (640x360, 1280x720 or 1920x1080), `fps` (default 10), `bitrate_kbps` (default 800), `clients` (default 8).
+Parameters: `scenario`, `cameras` (default 8), `minutes` (default 3), `resolution` (640x360, 1280x720 or 1920x1080), `fps` (default 10), `bitrate_kbps` (default 800), `clients` (default 8), `export_minutes` (default 5), `phase_seconds` (default 30).
 
-Every stress scenario ends by checking the recorder is still running and stops cleanly, and by a growth check on the recorder's private memory, thread count and open file descriptors. The check looks only at the time the scenario's load was running, and only at the second half of that, so set-up and settling are left out. A line is fitted to each measure; a measure fails the step when it grows faster than 2 MB, 0.5 threads or 0.5 descriptors a minute and also ends clearly above where it began (medians of the first and last quarter). "Clearly" is half of what growth at that rate would add over the judged time, and at least 4 MB, 2 threads or 4 descriptors, so a few descriptors coming and going do not count and a longer run catches slower growth: growth of 3 MB a minute is caught from 4 minutes of load, and of 2 MB a minute from about 30. Private memory is resident memory minus file-backed pages; the recorder maps its pre-allocated files, so total resident memory grows by design. A second half under 75 seconds is not judged; use `minutes=3` or more for the check to count, and a soak of 30 minutes or more to see slow growth. A reconnect storm is judged only from `minutes=10`: the recorder's memory settles over the first ten minutes of a storm (measured: 388 MB early, 414 MB at 14 minutes, level at about 429 MB from 28 minutes), and a shorter storm cannot tell that from growth.
+Every stress scenario ends by checking the recorder is still running and stops cleanly, and by a growth check on the recorder's private memory, thread count and open file descriptors. The check looks only at the time the scenario's load was running, and only at the second half of that, so set-up and settling are left out. A line is fitted to each measure; a measure fails the step when it grows faster than 2 MB, 0.5 threads or 0.5 descriptors a minute and also ends clearly above where it began (medians of the first and last quarter). "Clearly" is half of what growth at that rate would add over the judged time, and at least 4 MB, 2 threads or 4 descriptors, so a few descriptors coming and going do not count and a longer run catches slower growth: growth of 3 MB a minute is caught from 4 minutes of load, and of 2 MB a minute from about 30. Private memory is resident memory minus file-backed pages; the recorder maps its pre-allocated files, so total resident memory grows by design. The recorder opens each camera's event-picture file for good when the camera's first event picture is due, minutes into a run: that one-time rise in open descriptors is measured at the moment it happens and set aside (8 descriptors a camera at most), and the step's line says how many were. A second half under 75 seconds is not judged; use `minutes=3` or more for the check to count, and a soak of 30 minutes or more to see slow growth. A reconnect storm is judged only from `minutes=10`: the recorder's memory settles over the first ten minutes of a storm (measured: 388 MB early, 414 MB at 14 minutes, level at about 429 MB from 28 minutes), and a shorter storm cannot tell that from growth.
 
 The fake cameras default to 1280x720 at 15 frames a second and 1500 kbps when the harness runs natively, and to 640x360 at 10 frames a second and 500 kbps in the container. At 1280x720 and 15 frames a second, four software-encoded cameras and the recorder needed more than the four CPUs of a typical container: the cameras delivered video at a fraction of real time, and the recorder reconnected to them to drop the backlog ("ingest lag ... reconnecting to drop the backlog" in `syslog.log`), which the tests then reported as gaps. Raise the size only on a host with cores to spare.
 
 Every fake camera encodes its own video, so many cameras cost the host CPU as well as the recorder. Measured on one desktop machine, a camera at 640x360 and 10 frames a second used about 4% of one core; 1920x1080 has nine times the pixels and costs roughly in proportion, so 64 cameras at 1080p need a machine with many free cores. When the host cannot keep up, the cameras themselves fall behind and the run reports lagging cameras that are not the recorder's doing. The resource table in the report shows what one camera and the recorder used.
 
+The liveview suite (about 4 minutes) records four fake cameras for two minutes, then asks the recorder for what the web live view asks for: `/transcode_fmp4` with `passthrough=1`. Checks: a few seconds at the live edge answer 200 with fMP4 data; twelve requests at once, three rounds, are all answered 200 and the recorder's memory stays bounded; a window of ten minutes comes back no larger than a clamped (30 second) window. It stops itself if the host has under 4 GB of memory available.
+
 ### Full check
 
-`tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
+`tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording, liveview) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
 
 ## Findings
 
@@ -179,6 +186,7 @@ Each fake camera is its own process in its own network namespace. It joins a bri
 - `suites/discovery.py`: Discovery suite definition.
 - `growth.py`: Growth check.
 - `suites/recording.py`: Recording suite definition.
+- `suites/liveview.py`: Live view suite definition.
 - `suites/stress.py`: Stress suite definition.
 - `web.py` and `web_page.html`: The control page.
 - `redact.py`: Masks credentials in everything written to the terminal, the event log and the reports.

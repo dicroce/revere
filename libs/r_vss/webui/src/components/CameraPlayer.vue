@@ -166,6 +166,7 @@ const FALLBACK_CODECS = 'avc1.4d4029'
 const PT_WINDOW_MIN_MS   = 4000
 const PT_WINDOW_MAX_MS   = 60000
 const PT_LIVE_MARGIN_MS  = 5000
+const LIVE_MAX_BEHIND_MS   = 90000   // a live passthrough window start further behind the head than this skips ahead (over any GOP: waiting for a 60 s one is not falling behind)
 // Stream mode per camera, remembered for the page session so later seeks don't
 // re-probe: 'passthrough' | 'transcode'. Unset = probe on the next start.
 const streamModeByCamera = new Map()
@@ -297,6 +298,7 @@ let waitingForData = false      // live: caught up to the head, polling for more
 const status = ref(null)
 let session        = 0          // startPlayback generation; stale awaits bail out
 let lastAppendMs   = 0          // wall-clock of the last window queued for append
+let keyWaitMs      = 0          // wall-clock of the last 'waiting for a key frame' reply (X-Revere-Wait)
 let liveRestarts   = 0          // consecutive live restarts without fresh data
 let liveRestartAt  = 0          // wall-clock of the last live restart
 let liveRestartTimer = null
@@ -345,6 +347,8 @@ let stallChecking = false
 async function checkLiveStall(minIdleMs) {
   if (!liveMode || !mediaSource || stallChecking) return
   if (Date.now() - lastAppendMs < minIdleMs) return
+  // The server said to wait for the next key frame: not a stall, however long the camera's GOP is.
+  if (Date.now() - keyWaitMs < minIdleMs) return
   stallChecking = true
   const mySession = session
   try { await loadSegments(windowStartMs) } finally { stallChecking = false }
@@ -702,6 +706,10 @@ async function fetchNextWindow() {
       }
     }
 
+    // Live passthrough that fell far behind the head (a stalled tab): skip ahead rather than ask for it all, which the
+    // server caps at one window per request anyway.
+    if (liveMode && passthrough && liveHeadMs() - windowStartMs > LIVE_MAX_BEHIND_MS)
+      windowStartMs = Math.max(seg.startMs, liveHeadMs() - PT_LIVE_MARGIN_MS)
     const winStart = Math.max(windowStartMs, seg.startMs)  // snap into the segment
     // Passthrough windows must hold at least one whole GOP (ptWindowMs grows on
     // an empty reply); live passthrough simply asks for everything up to the head.
@@ -739,6 +747,7 @@ async function fetchNextWindow() {
     const frameDur = Number(res.headers.get('X-Revere-Frame-Duration-Ms'))
     if (frameDur > 0) ptFrameMs = frameDur
     const buf = await res.arrayBuffer()
+    if (res.headers.get('X-Revere-Wait')) { keyWaitMs = Date.now(); if (status.value === 'reconnecting') status.value = null }
 
     if (buf && buf.byteLength) {
       if (!ensureSourceBuffer()) return                // codec rejected: fallback / 'codec'

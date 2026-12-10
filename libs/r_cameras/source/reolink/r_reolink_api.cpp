@@ -14,6 +14,7 @@ using namespace std;
 using json = nlohmann::json;
 
 static const uint64_t TIMEOUT_MS = 4000;
+static const size_t MAX_REPLY_BYTES = 256 * 1024;
 
 // The camera's error for a failed command, for messages.
 static string _error_of(const json& cmd)
@@ -94,7 +95,9 @@ string r_reolink_client::_get(const string& cmd)
     request.add_header("Connection", "close");
     request.write_request(sok, TIMEOUT_MS);
 
+    // The camera's JSON state is a few hundred bytes. The whole of it within the timeout, and no flood.
     r_http::r_client_response response;
+    response.set_limits(MAX_REPLY_BYTES, TIMEOUT_MS);
     response.read_response(sok, TIMEOUT_MS);
     if (response.get_status() != 200)
         throw runtime_error("Reolink " + cmd + ": HTTP " + to_string(response.get_status()));

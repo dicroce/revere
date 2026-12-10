@@ -2,6 +2,7 @@
 #ifndef __revere_ws_h
 #define __revere_ws_h
 
+#include "r_vss/r_fmp4_window.h"
 #include "r_http/r_web_server.h"
 #include "r_http/r_http_exception.h"
 #include "r_utils/r_socket.h"
@@ -12,6 +13,7 @@
 #include "r_disco/r_devices.h"
 #include "r_disco/r_agent.h"
 #include "r_vss/r_substream_setup.h"
+#include "r_vss/r_camera_stats.h"
 #include "r_storage/r_storage_file.h"
 #include "r_vss/r_query.h"
 #include "r_vss/r_storage_ops.h"
@@ -147,8 +149,8 @@ public:
     R_API bool remote_access_active() const;
     R_API void set_remote_access(bool enabled);
 
-    // Appliance mode (r_vss/r_appliance.h): read from <top_dir>/appliance.json
-    // once, at startup.
+    // Appliance mode (r_vss/r_appliance.h: <top_dir>/appliance.json, or the
+    // image's marker): read once, at startup.
     R_API bool appliance() const;
 private:
     // Route table, registered on both the HTTP and HTTPS servers.
@@ -169,6 +171,8 @@ private:
     static r_utils::r_nullable<std::string> _request_token(const r_http::r_server_request& request);
     // The client's address, or "" if it can't be read.
     static std::string _peer_ip(r_utils::r_socket_base& conn);
+    // from_the_appliance_agent() for a request on route, with its agent token checked against the box's hash file.
+    bool _from_the_agent(r_utils::r_socket_base& conn, const r_http::r_server_request& request, const char* route);
     // True when conn is the HTTPS listener's.
     static bool _is_tls(r_utils::r_socket_base& conn);
     // Mints the local API token and publishes it to <top_dir>/local_api_token.
@@ -188,6 +192,8 @@ private:
     r_http::r_server_response _get_contents(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_version(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _get_system_load(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_system_load_enabled(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_cameras(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
@@ -299,6 +305,10 @@ private:
     // Starts kind ("move", "reset" or "retention") on its own thread, or
     // returns false when one is already running.
     bool _start_storage_op(const std::string& kind, const r_disco::r_camera& camera, std::function<void(r_storage_op&)> work);
+    // Null when the request may delete recordings (r_erase_check.h), else the refusal to send. typed: the web
+    // password that came with it.
+    r_utils::r_nullable<r_http::r_server_response> _refuse_erase(r_utils::r_socket_base& conn, const r_http::r_server_request& request,
+                                                                const r_utils::r_nullable<std::string>& typed);
 
     void _measure_entry_point();
     void _measure(const std::string& job_id);
@@ -313,12 +323,17 @@ private:
     bool _system_password_set() const;
     r_utils::r_nullable<std::string> _load_system_password();
     void _store_system_password(const std::string& password);
+    // Before any route (r_request_origin.h): throws 403 for a request addressed to another host name, or a
+    // changing one from another site's page.
+    void _check_request_origin(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     bool _token_valid(const r_http::r_server_request& request);
     void _require_auth(const r_http::r_server_request& request);   // throws 401 if not authorized
 
     void _evict_oldest_transcode_session();
 
     void _export_entry_point();
+    void _admit_export(const export_job& job);
+    void _set_export_percent(const std::string& job_id, int percent);
     void _export(export_job& job);
     void _transcode_export(export_job& job);
 
@@ -328,6 +343,8 @@ private:
     r_stream_keeper& _stream_keeper;
     // The smaller-stream setups asked for from elsewhere (POST /camera_substream), which run behind their requests.
     r_substream_setups _substream_setups;
+    // Each camera's coverage of the last day, read from its recording in the background (/cameras reports it).
+    coverage_cache _coverage;
     // Plain HTTP on loopback only: the desktop web UI (http://localhost is a
     // secure context, so no certificate warning), the in-process cloud plugin,
     // vision and local MCP clients. HTTPS carries the same routes for remote
@@ -348,14 +365,15 @@ private:
     // spins up a software encoder; without a cap, several simultaneous viewers
     // (or one plus the recorder) could starve the box. Over-limit requests get a
     // 503 and the client retries.
-    static constexpr int MAX_FMP4_TRANSCODES = 4;
+    static constexpr int MAX_FMP4_TRANSCODES = 2;   // was 4: four software transcodes of a high-resolution stream peaked at several GB
     std::atomic<int> _fmp4_active {0};
 
     // Separate, higher ceiling for the remux-only passthrough mode: no codec is
     // involved, each request is a storage read plus an in-memory mux, so a grid
     // of live tiles can run many at once without touching the transcode budget.
-    static constexpr int MAX_FMP4_PASSTHROUGH = 24;
+    static constexpr int MAX_FMP4_PASSTHROUGH = 12;   // a 12-tile grid polls once per tile; more only piled up behind a stalled viewer
     std::atomic<int> _fmp4_passthrough_active {0};
+    r_fmp4_budget _fmp4_budget;
 
     std::thread _export_th;
     std::atomic<bool> _export_running {false};
@@ -413,6 +431,10 @@ private:
     r_ws_auth _auth;
     // The local web password and its routes (/auth_status, /set_password).
     r_web_password _password;
+    // The names this machine answers to, for _check_request_origin. Set once, before the servers start.
+    std::vector<std::string> _own_names;
+    // REVERE_ALLOWED_ORIGINS: a proxy's own origins, for _check_request_origin.
+    std::vector<std::string> _allowed_origins;
 };
 
 }

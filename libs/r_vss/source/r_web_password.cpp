@@ -1,5 +1,6 @@
 #include "r_vss/r_web_password.h"
 #include "r_vss/r_appliance.h"
+#include "r_vss/r_agent_token.h"
 #include "r_http/r_http_exception.h"
 #include "r_http/r_methods.h"
 #include "r_utils/r_credential_crypto.h"
@@ -231,7 +232,19 @@ r_server_response r_web_password::post_set_password(r_socket_base& conn, const r
         auto token = request_token(request);
         auto local = _auth.local_token();
         if(!token.is_null() && !local.empty() && r_ws_auth::constant_time_equal(token.value(), local))
+        {
             auth = r_appliance::set_password_auth::local_token;
+            // On a box the local token stands for the agent, which alone sets the password: with the agent's own token
+            // too, where one is set up (r_agent_token.h).
+            if(_appliance)
+            {
+                auto agent = check_agent_token(request.get_header(AGENT_TOKEN_HEADER), read_agent_token_hash(AGENT_TOKEN_HASH_FILE));
+                const bool enough = agent_token_enough(agent);
+                log_agent_token(agent, "/set_password", enough);
+                if(!enough)
+                    auth = r_appliance::set_password_auth::none;
+            }
+        }
         else if(!token.is_null() && _auth.valid(token.value()))
             auth = r_appliance::set_password_auth::session_token;
         else if(!password_set_now && !_appliance && r_local_api_token::is_loopback_host(address) &&

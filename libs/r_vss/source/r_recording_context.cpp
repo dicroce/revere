@@ -1140,6 +1140,14 @@ void r_recording_context::_close_camera_motion_ring()
     _camera_motion_ring.reset();
 }
 
+pair<string, string> r_recording_context::latest_key_codec() const
+{
+    std::lock_guard<std::mutex> g(_latest_key_lock);
+    if(!_has_latest_key)
+        return {string(), string()};
+    return {_latest_key_codec_name, _latest_key_codec_parameters};
+}
+
 r_nullable<r_live_key_frame> r_recording_context::latest_key_frame() const
 {
     r_nullable<r_live_key_frame> out;

@@ -4,6 +4,7 @@
 #include "r_vss/r_live_restream_host.h"
 #include "r_vss/r_lag_watchdog.h"
 #include "r_vss/r_rtsp_auth.h"
+#include "r_disco/r_substream.h"
 #include <gst/rtsp-server/rtsp-server.h>
 #include "r_pipeline/r_arg.h"
 #include "r_utils/r_file.h"
@@ -192,6 +193,19 @@ string r_vss::lag_flag_message(const r_camera& camera)
 bool r_vss::substream_wanted(const r_camera& camera)
 {
     return substream_in_use(camera) && !camera.sub_rtsp_url.is_null() && !camera.sub_rtsp_url.value().empty() && !camera.record_file_path.is_null();
+}
+
+pair<uint16_t, uint16_t> r_vss::motion_main_size(const r_camera& camera, const string& running_codec, const string& running_parameters)
+{
+    if(!running_codec.empty() && !running_parameters.empty())
+    {
+        auto running = r_disco::main_picture_size(running_codec, running_parameters);
+        if(running.first > 0 && running.second > 0)
+            return running;
+    }
+    if(!camera.video_codec.is_null() && !camera.video_codec_parameters.is_null())
+        return r_disco::main_picture_size(camera.video_codec.value(), camera.video_codec_parameters.value());
+    return {0, 0};
 }
 
 string r_vss::substream_mount_path(const r_camera& camera)

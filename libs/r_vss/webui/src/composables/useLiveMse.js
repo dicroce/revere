@@ -27,6 +27,7 @@ const RETRY_BASE_MS     = 500
 const MAX_CONSEC_FAILS  = 6      // then give up and leave the poster up
 const BEHIND_S          = 20     // evict buffered media older than this
 const MAX_LAG_S         = 8      // if the playhead falls this far behind the live edge, jump
+const MAX_BEHIND_MS      = 90000  // if the next window starts this far behind now, skip ahead (over any GOP: waiting for a 60 s one is not falling behind)
 const FALLBACK_CODECS   = 'avc1.4d4029'
 
 // Global budget so a big grid can't open a session per off-screen tile; tiles
@@ -86,6 +87,9 @@ export function useLiveMse(videoRef, getCameraId, opts = {}) {
     if (!running || fetching) return
     fetching = true
     try {
+      // A stalled tab leaves nextStartMs far behind. Asking for everything since made the server load it all; skip
+      // ahead to just behind the live edge instead (the next window starts on a key frame, so it plays).
+      if (Date.now() - nextStartMs > MAX_BEHIND_MS) nextStartMs = Date.now() - LIVE_MARGIN_MS
       const res = await fetchOnce(windowUrl(nextStartMs, Date.now()))
       if (!running) return
 

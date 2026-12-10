@@ -34,6 +34,11 @@ namespace r_disco
 //       - onvif may have a GUID somewhere but if it doesn't, it looks like you can read /proc/net/arp to get HW addresses of recent connections
 //
 
+// How many cameras' configs the agent remembers having passed on. A device chooses its id, so without a limit one
+// that changes its id at every reply would grow the list without end. Past it, only what the latest discovery heard
+// is remembered: a camera that missed that one is passed on again when it's next heard.
+constexpr size_t MAX_REMEMBERED_CONFIGS = 1024;
+
 typedef std::function<void(const std::vector<std::pair<r_stream_config, std::string>>&)> changed_streams_cb;
 typedef std::function<std::pair<r_utils::r_nullable<std::string>, r_utils::r_nullable<std::string>>(const std::string&)> credential_cb;
 typedef std::function<bool(const std::string&)> is_recording_cb;
@@ -261,11 +266,25 @@ public:
     // Drops what the agent remembers of a camera that was removed, its unconfirmed address included.
     R_API void forget(const std::string& id);
 
+    // One discovery pass: of the devices it heard, passes on (apply_discovered_changes) each that is new, or whose
+    // config isn't the one last passed on for its id. What the 60 s discovery calls with what answered.
+    R_API void process_discovered(const std::vector<r_stream_config>& devices);
+
+    // A found camera's row was dropped to make room for another (r_devices, MAX_DISCOVERED_CAMERAS). Its config is
+    // forgotten at the next pass, so if the camera is still out there that pass reports it again; without this it
+    // would stay unlisted until its config changed or a restart. Only notes the id, so it is safe on any thread,
+    // r_devices' own included.
+    R_API void discovered_camera_dropped(const std::string& id);
+
+    // How many cameras' configs are remembered as passed on.
+    R_API size_t remembered_configs();
+
 private:
     std::pair<r_utils::r_nullable<std::string>, r_utils::r_nullable<std::string>> _get_credentials(const std::string& id);
     bool _is_recording(const std::string& id);
     void _entry_point();
     void _process_new_or_changed_streams_configs();
+    void _process_discovered_locked(const std::vector<r_stream_config>& devices);
 
     // Spawns (if eligible and not already in flight) a detached worker that
     // re-interrogates the given assigned camera in the background and either
@@ -289,6 +308,8 @@ private:
     r_utils::r_timer _timer;
     std::mutex _device_config_hashes_mutex;
     std::map<std::string, std::string> _device_config_hashes;
+    std::mutex _dropped_mutex;
+    std::vector<std::string> _dropped;
     // Serializes the on-demand ONVIF operations (get_camera_profiles /
     // interrogate_camera) which can now be driven concurrently by the desktop
     // "Record" wizard thread and the web server's measure-camera worker. These

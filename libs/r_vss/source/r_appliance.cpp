@@ -13,13 +13,25 @@ string r_appliance::path(const string& top_dir)
     return top_dir + PATH_SLASH + "appliance.json";
 }
 
-bool r_appliance::read_flag(const string& top_dir)
+static bool _image_marker_exists(const string& image_marker)
+{
+    try
+    {
+        return !image_marker.empty() && r_fs::file_exists(image_marker);
+    }
+    catch(...)
+    {
+        return false;
+    }
+}
+
+bool r_appliance::read_flag(const string& top_dir, const string& image_marker)
 {
     auto p = path(top_dir);
     try
     {
         if(!r_fs::file_exists(p))
-            return false;
+            return _image_marker_exists(image_marker);
         auto bytes = r_fs::read_file(p);
         // Don't throw on a bad file: the message would quote its contents,
         // and those include the claim secret.
@@ -33,8 +45,9 @@ bool r_appliance::read_flag(const string& top_dir)
     }
     catch(...)
     {
-        R_LOG_WARNING("r_appliance: couldn't read %s; appliance mode stays off", p.c_str());
-        return false;
+        const bool image = _image_marker_exists(image_marker);
+        R_LOG_WARNING("r_appliance: couldn't read %s; appliance mode %s", p.c_str(), image ? "on (the appliance image)" : "stays off");
+        return image;
     }
 }
 

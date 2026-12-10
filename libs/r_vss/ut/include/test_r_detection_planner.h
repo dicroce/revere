@@ -20,6 +20,7 @@ public:
       TEST(test_r_detection_planner::test_cut_keeps_what_was_there);
       TEST(test_r_detection_planner::test_cut_waits_for_looks);
       TEST(test_r_detection_planner::test_cut_carries_the_chains_first_frame);
+      TEST(test_r_detection_planner::test_a_new_class_group_goes_out_at_once);
     RTF_FIXTURE_END();
 
     virtual ~test_r_detection_planner() throw() {}
@@ -43,4 +44,5 @@ public:
     void test_cut_keeps_what_was_there();
     void test_cut_waits_for_looks();
     void test_cut_carries_the_chains_first_frame();
+    void test_a_new_class_group_goes_out_at_once();
 };

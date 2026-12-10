@@ -539,3 +539,59 @@ void test_r_detection_planner::test_cut_carries_the_chains_first_frame()
         RTF_ASSERT(f[i].chain_first_frame[0].class_name == "bicycle");
     }
 }
+
+void test_r_detection_planner::test_a_new_class_group_goes_out_at_once()
+{
+    // A bird is found first; a person turns up in a later look. The person is returned by that look, not held for
+    // the end of the session, and a second bird or person after that returns nothing.
+    P p;
+    p.motion("a", "", true, 1000);
+    auto pre = p.next_look(1000);
+    p.look_done(pre.value(), true, -2000, {}, 1200);
+
+    auto bird = _det("bird", 10, 10, 40, 40);
+    auto person = _det("person", 300, 100, 380, 300);
+
+    auto first = p.next_look(3000);
+    RTF_ASSERT(first.value().kind == look_first);
+    auto got = p.look_done(first.value(), true, 2900, {bird}, 3100);
+    RTF_ASSERT_EQUAL(got.size(), (size_t)1);
+    RTF_ASSERT(got[0].class_name == "bird");
+
+    int64_t t = 3100;
+    auto next = [&]() {
+        t += P::FOLLOW_UP_FOUND_MS;
+        auto l = p.next_look(t);
+        while (!l.is_null() && l.value().kind != look_follow_up)
+        {
+            p.look_done(l.value(), true, l.value().ts, {}, t);
+            l = p.next_look(t);
+        }
+        RTF_ASSERT(!l.is_null());
+        return l.value();
+    };
+
+    auto l2 = next();
+    got = p.look_done(l2, true, t - 100, {bird, person}, t);
+    RTF_ASSERT_EQUAL(got.size(), (size_t)1);
+    RTF_ASSERT(got[0].class_name == "person");
+
+    // A dog (the bird's group), and the person moved: both groups are already out.
+    auto l3 = next();
+    got = p.look_done(l3, true, t - 100, {_det("dog", 200, 10, 230, 40), _det("person", 100, 100, 180, 300)}, t);
+    RTF_ASSERT(got.empty());
+
+    // A group with no alert class (a backpack) counts as its own.
+    auto l4 = next();
+    got = p.look_done(l4, true, t - 100, {_det("backpack", 50, 50, 90, 120)}, t);
+    RTF_ASSERT_EQUAL(got.size(), (size_t)1);
+    RTF_ASSERT(got[0].class_name == "backpack");
+
+    // The session still reports what was first found.
+    p.motion("a", "", false, t + 100);
+    vector<r_detection_session> f;
+    _run(p, t + 100, t + 100 + 60000, [](const r_look&) { return vector<r_detection>(); }, nullptr, &f);
+    RTF_ASSERT_EQUAL(f.size(), (size_t)1);
+    RTF_ASSERT_EQUAL(f[0].first_found.size(), (size_t)1);
+    RTF_ASSERT(f[0].first_found[0].class_name == "bird");
+}

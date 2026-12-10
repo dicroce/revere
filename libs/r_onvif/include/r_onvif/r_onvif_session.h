@@ -5,6 +5,7 @@
 #include "r_utils/r_nullable.h"
 #include "r_utils/r_macro.h"
 #include <array>
+#include <chrono>
 #include <vector>
 #include <stdbool.h>
 #include <functional>
@@ -12,7 +13,7 @@
 #include <mutex>
 #include <pugixml.hpp>
 
-namespace r_utils { class r_socket_base; }
+namespace r_utils { class r_socket_base; class r_udp_socket; }
 
 namespace r_onvif
 {
@@ -37,10 +38,25 @@ R_API std::vector<discovery_reply> discover(const std::string& uuid, const std::
 // result feeds through filter_discovered() identically.
 R_API std::vector<discovery_reply> discover_unicast(const std::string& uuid, const std::vector<std::string>& target_ips, const std::function<bool()>& should_continue = {});
 
+// Reads probe replies into discovered until the socket's receive timeout has run out max_timeouts times, a receive
+// fails, or the caller asks to stop. It also stops at max_replies replies in all, or after max_time, whichever comes
+// first: a device that answers without end would otherwise keep discovery from ever returning.
+constexpr size_t MAX_PROBE_REPLIES = 1024;
+constexpr int MAX_PROBE_READ_MS = 10000;
+R_API void read_probe_replies(r_utils::r_udp_socket& sock, int max_timeouts, const std::function<bool()>& should_continue, std::vector<discovery_reply>& discovered,
+                              size_t max_replies = MAX_PROBE_REPLIES, std::chrono::milliseconds max_time = std::chrono::milliseconds(MAX_PROBE_READ_MS));
+
 // Whether an HTTP redirect's Location stays on original_host: a path, or an
 // absolute URL to the same host (any port). ONVIF calls refuse any other
 // redirect rather than send their credentials to another host.
 R_API bool redirect_stays_on_host(const std::string& original_host, const std::string& location);
+
+// url, sent to host instead when it names another host: the scheme, port, path
+// and query are kept, and a user:password@ part is dropped. A url already on
+// host (case ignored) comes back unchanged. Addresses a camera hands back (its
+// service addresses, stream URIs) go through this, so the stored credentials
+// only ever go to the camera's own address.
+R_API std::string url_on_host(const std::string& url, const std::string& host);
 
 struct discovered_info
 {
@@ -621,6 +637,7 @@ private:
     bool _time_known {false};   // _time_offset_seconds is the camera's word, not the 0 assumed when it didn't answer
     mutable soap_version _soap_ver;
     mutable auth_mode _auth_mode;
+    bool _other_host_warned {false};   // the "service address named another host" warning is logged once
     std::shared_ptr<r_onvif_interrupt> _interrupt;
 };
 
