@@ -4814,7 +4814,7 @@ r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, c
             R_STHROW(r_http_400_exception, ("Missing rtsp_url."));
 
         // The recorder connects to whatever this says, so it has to be a camera's address (r_rtsp_address.h).
-        auto rtsp_url = rtsp_address_trimmed(req["rtsp_url"].get<string>());
+        auto rtsp_url = rtsp_address_as_saved(req["rtsp_url"].get<string>());
         auto problem = rtsp_address_problem(rtsp_url);
         if(!problem.empty())
             return _json_error(response_bad_request, problem);

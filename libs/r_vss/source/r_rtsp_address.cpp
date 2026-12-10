@@ -7,13 +7,23 @@ namespace r_vss
 
 static const char* const EXAMPLE = "rtsp://192.168.0.20:554/stream";
 
-string rtsp_address_trimmed(const string& typed)
+static char _lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+string rtsp_address_as_saved(const string& typed)
 {
     static const char* const AROUND = " \t\r\n";
     auto first = typed.find_first_not_of(AROUND);
     if(first == string::npos)
         return string();
-    return typed.substr(first, typed.find_last_not_of(AROUND) - first + 1);
+    auto address = typed.substr(first, typed.find_last_not_of(AROUND) - first + 1);
+
+    auto scheme_end = address.find("://");
+    for(size_t i = 0; scheme_end != string::npos && i < scheme_end; ++i)
+        address[i] = _lower(address[i]);
+    return address;
 }
 
 string rtsp_address_problem(const string& address)
@@ -30,10 +40,7 @@ string rtsp_address_problem(const string& address)
     auto scheme_end = address.find("://");
     string scheme = (scheme_end == string::npos) ? string() : address.substr(0, scheme_end);
     for(auto& c : scheme)
-    {
-        if(c >= 'A' && c <= 'Z')
-            c = (char)(c - 'A' + 'a');
-    }
+        c = _lower(c);
     if(scheme != "rtsp" && scheme != "rtsps")
         return string("A camera's address starts with rtsp:// or rtsps://, like ") + EXAMPLE + ".";
 

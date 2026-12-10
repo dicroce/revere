@@ -80,12 +80,26 @@ void test_r_rtsp_address::test_no_control_characters()
 
 void test_r_rtsp_address::test_a_paste_is_trimmed()
 {
-    RTF_ASSERT(rtsp_address_trimmed("  rtsp://192.168.0.20/stream \r\n") == "rtsp://192.168.0.20/stream");
-    RTF_ASSERT(rtsp_address_trimmed("\trtsp://cam/a b\t") == "rtsp://cam/a b");
-    RTF_ASSERT(rtsp_address_trimmed("rtsp://cam/") == "rtsp://cam/");
-    RTF_ASSERT(rtsp_address_trimmed(" \r\n\t ").empty());
-    RTF_ASSERT(rtsp_address_trimmed("").empty());
+    RTF_ASSERT(rtsp_address_as_saved("  rtsp://192.168.0.20/stream \r\n") == "rtsp://192.168.0.20/stream");
+    RTF_ASSERT(rtsp_address_as_saved("\trtsp://cam/a b\t") == "rtsp://cam/a b");
+    RTF_ASSERT(rtsp_address_as_saved("rtsp://cam/") == "rtsp://cam/");
+    RTF_ASSERT(rtsp_address_as_saved(" \r\n\t ").empty());
+    RTF_ASSERT(rtsp_address_as_saved("").empty());
     // Trimmed first, then checked: a line end around the address is fine, one inside it is not.
-    RTF_ASSERT(_taken(rtsp_address_trimmed("rtsp://192.168.0.20/stream\n")));
-    RTF_ASSERT(!_taken(rtsp_address_trimmed("rtsp://192.168.0.20/\nstream")));
+    RTF_ASSERT(_taken(rtsp_address_as_saved("rtsp://192.168.0.20/stream\n")));
+    RTF_ASSERT(!_taken(rtsp_address_as_saved("rtsp://192.168.0.20/\nstream")));
+}
+
+void test_r_rtsp_address::test_the_scheme_is_saved_in_lower_case()
+{
+    RTF_ASSERT(rtsp_address_as_saved("RTSP://192.168.0.20/h264") == "rtsp://192.168.0.20/h264");
+    RTF_ASSERT(rtsp_address_as_saved("  Rtsps://Cam.Local/Live \n") == "rtsps://Cam.Local/Live");
+    // Only the scheme: a name, a login and a path are left as typed.
+    RTF_ASSERT(rtsp_address_as_saved("RTSP://Admin:PassWord@CAM/Stream?A=B") == "rtsp://Admin:PassWord@CAM/Stream?A=B");
+    RTF_ASSERT(rtsp_address_as_saved("rtsp://cam/a") == "rtsp://cam/a");
+    // Nothing that reads as a scheme, nothing changed.
+    RTF_ASSERT(rtsp_address_as_saved("CAM.LOCAL:554/Stream") == "CAM.LOCAL:554/Stream");
+    // What is saved is still checked: lower case doesn't make another scheme a camera's.
+    RTF_ASSERT(!_taken(rtsp_address_as_saved("FILE:///etc/passwd")));
+    RTF_ASSERT(_taken(rtsp_address_as_saved("RTSPS://192.168.0.20/h264")));
 }
