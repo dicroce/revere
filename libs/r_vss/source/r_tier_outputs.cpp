@@ -29,8 +29,20 @@ r_detection r_vss::camera_report(const string& camera_id, const string& class_na
     return d;
 }
 
-bool r_vss::reported_class(const string& class_name)
+bool r_vss::unlikely_class(const string& class_name)
 {
+    return class_name == "train" || class_name == "airplane" || class_name == "aeroplane" || class_name == "boat";
+}
+
+bool r_vss::recorded_class(const string& class_name, bool record_unlikely)
+{
+    return record_unlikely || !unlikely_class(class_name);
+}
+
+bool r_vss::reported_class(const string& class_name, bool record_unlikely)
+{
+    if(unlikely_class(class_name))
+        return record_unlikely;
     auto g = detection_group(class_name);
     return g == "person" || g == "vehicle" || g == "animal";
 }
