@@ -973,7 +973,7 @@ void test_r_disco::test_db_upgrade_from_mac_at_version_8()
     RTF_ASSERT(camera.value().firmware_version.value() == "1.3.7");
     RTF_ASSERT(camera.value().mac.value() == "aa:bb:cc:dd:ee:ff");
 
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     auto columns = db_columns();
     for(auto c : {"manufacturer", "model", "firmware_version", "mac"})
         RTF_ASSERT(columns.count(c) == 1);
@@ -985,7 +985,7 @@ void test_r_disco::test_db_upgrade_from_device_info_at_version_8()
     make_cameras_db(8, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT"});
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().model.value() == "C500");
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     RTF_ASSERT(db_columns().count("mac") == 1);
 }
 
@@ -997,16 +997,16 @@ void test_r_disco::test_db_upgrade_repairs_a_missing_column()
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().model.value() == "C500");
     RTF_ASSERT(db_columns().count("model") == 1);
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
 }
 
 void test_r_disco::test_db_upgrade_keeps_a_newer_version()
 {
     // A database a newer build has used keeps its version.
-    make_cameras_db(15, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT"});
+    make_cameras_db(16, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT"});
     auto camera = start_and_save_device_info();
     RTF_ASSERT(!camera.is_null());
-    RTF_ASSERT_EQUAL(db_version(), 15);
+    RTF_ASSERT_EQUAL(db_version(), 16);
 }
 
 // The camera's substream choice after an upgrade from the given version, with the old computer-wide switch's file as given
@@ -1068,12 +1068,12 @@ void test_r_disco::test_db_upgrade_twice()
     // A new database, then a second start on it: nothing to add, nothing fails.
     auto first = start_and_save_device_info();
     RTF_ASSERT(first.value().manufacturer.value() == "TP-Link");
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     auto columns = db_columns();
     auto second = start_and_save_device_info();
     RTF_ASSERT(second.value().manufacturer.value() == "TP-Link");
     RTF_ASSERT(db_columns() == columns);
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
 }
 
 void test_r_disco::test_db_upgrade_from_version_7()
@@ -1088,7 +1088,7 @@ void test_r_disco::test_db_upgrade_from_version_7()
     auto camera = start_and_save_device_info();
     RTF_ASSERT(camera.value().manufacturer.value() == "TP-Link");
     RTF_ASSERT(camera.value().firmware_version.value() == "1.3.7");
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     auto after = db_columns();
     for(auto c : {"manufacturer", "model", "firmware_version", "mac"})
         RTF_ASSERT(after.count(c) == 1);
@@ -1128,7 +1128,7 @@ void test_r_disco::test_startup_logs_the_database()
     auto lines = log.lines();
     RTF_ASSERT_EQUAL(lines.size(), (size_t)1);
     RTF_ASSERT(lines[0].find(string("top_dir") + PATH_SLASH + "db" + PATH_SLASH + "cameras.db") != string::npos);
-    RTF_ASSERT(lines[0].find("(schema version 14, was 0)") != string::npos);
+    RTF_ASSERT(lines[0].find("(schema version 15, was 0)") != string::npos);
 }
 
 static r_stream_config discovered(const string& id, const string& name);
@@ -1475,7 +1475,7 @@ void test_r_disco::test_db_upgrade_existing_camera_has_no_substream()
     RTF_ASSERT(c.sub_rtsp_url.is_null());
     RTF_ASSERT(c.sub_analysis.is_null() || c.sub_analysis.value() == 0);   // an existing camera finds motion where it did
     devices.stop();
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     auto columns = db_columns();
     for(auto col : {"sub_mode", "sub_status", "sub_onvif_profile_token", "sub_rtsp_url", "sub_video_codec",
                     "sub_video_codec_parameters", "sub_video_timebase", "sub_width", "sub_height", "sub_key_interval_ms", "sub_analysis"})
@@ -1636,7 +1636,7 @@ void test_r_disco::test_db_upgrade_adds_press_source()
     RTF_ASSERT(camera_press_source(c) == "onvif");
     devices.stop();
     RTF_ASSERT(db_columns().count("press_source") == 1);
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
 }
 
 void test_r_disco::test_db_upgrade_from_13_adds_record_from()
@@ -1651,9 +1651,88 @@ void test_r_disco::test_db_upgrade_from_13_adds_record_from()
     RTF_ASSERT(c.record_from.is_null());
     RTF_ASSERT(!record_from_sub(c));
     devices.stop();
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     RTF_ASSERT(db_columns().count("record_from") == 1);
     RTF_ASSERT(db_columns().count("press_source") == 1);
+}
+
+// A stop (POST /stop_camera) is kept across a restart, and nothing else that saves the camera undoes it.
+void test_r_disco::test_stopped_camera_stays_stopped()
+{
+    {
+        r_devices devices("top_dir");
+        devices.start();
+        auto c = substream_camera(devices);
+        RTF_ASSERT(!c.stopped);
+        // Only an added camera can be stopped.
+        RTF_ASSERT(!devices.set_camera_stopped("cam-1", true, "plugin"));
+        RTF_ASSERT(!devices.set_camera_stopped("no-such-camera", true, "plugin"));
+        c.state = "assigned";
+        devices.save_camera(c);
+        auto before = devices.get_camera_by_id("cam-1").value();
+
+        RTF_ASSERT(devices.set_camera_stopped("cam-1", true, "plugin"));
+        auto stopped = devices.get_camera_by_id("cam-1").value();
+        RTF_ASSERT(stopped.stopped);
+        RTF_ASSERT(stopped.stopped_by == "plugin");
+        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        RTF_ASSERT(stopped.stopped_at_ms > now_ms - 60000 && stopped.stopped_at_ms <= now_ms);
+        RTF_ASSERT(devices.get_assigned_cameras().front().stopped);
+        // A copy read before the stop, saved after it (a settings change, a move followed), keeps it stopped.
+        RTF_ASSERT(!before.stopped);
+        before.friendly_name = string("Garage");
+        devices.save_camera(before);
+        RTF_ASSERT(devices.get_camera_by_id("cam-1").value().stopped);
+        RTF_ASSERT(devices.get_camera_by_id("cam-1").value().stopped_by == "plugin");
+        RTF_ASSERT(devices.get_camera_by_id("cam-1").value().stopped_at_ms == stopped.stopped_at_ms);
+        RTF_ASSERT(devices.get_camera_by_id("cam-1").value().friendly_name.value() == "Garage");
+        // So does the camera being found again.
+        r_stream_config sc;
+        sc.id = "cam-1";
+        sc.ipv4 = "10.0.0.6";
+        sc.rtsp_url = "rtsp://10.0.0.6/stream1";
+        devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+        RTF_ASSERT(devices.get_camera_by_id("cam-1").value().stopped);
+        devices.stop();
+    }
+    {
+        // A restart.
+        r_devices devices("top_dir");
+        devices.start();
+        RTF_ASSERT(devices.get_camera_by_id("cam-1").value().stopped);
+        RTF_ASSERT(devices.get_camera_by_id("cam-1").value().stopped_by == "plugin");
+        RTF_ASSERT(devices.set_camera_stopped("cam-1", false, "person"));
+        auto started = devices.get_camera_by_id("cam-1").value();
+        RTF_ASSERT(!started.stopped);
+        RTF_ASSERT(started.stopped_by.empty() && started.stopped_at_ms == 0);
+
+        // Removed while stopped, then added again: it records. A stop is not something the camera keeps.
+        RTF_ASSERT(devices.set_camera_stopped("cam-1", true, "plugin"));
+        auto removed = devices.get_camera_by_id("cam-1").value();
+        devices.unassign_camera(removed);
+        RTF_ASSERT(!devices.get_camera_by_id("cam-1").value().stopped);
+        RTF_ASSERT(!devices.set_camera_stopped("cam-1", true, "plugin"));   // not added: can't be stopped
+        auto again = devices.get_camera_by_id("cam-1").value();
+        again.state = "assigned";
+        devices.save_camera(again);
+        RTF_ASSERT(!devices.get_camera_by_id("cam-1").value().stopped);
+        devices.stop();
+    }
+}
+
+void test_r_disco::test_db_upgrade_from_14_adds_stopped()
+{
+    // A camera from version 14 is not stopped after the upgrade, and keeps what it had.
+    make_cameras_db(14, {"manufacturer TEXT", "model TEXT", "firmware_version TEXT", "mac TEXT", "press_source TEXT", "record_from TEXT"});
+    RTF_ASSERT(db_columns().count("stopped") == 0);
+    r_devices devices("top_dir");
+    devices.start();
+    auto c = devices.get_camera_by_id("cam-1").value();
+    RTF_ASSERT(!c.stopped);
+    devices.stop();
+    RTF_ASSERT_EQUAL(db_version(), 15);
+    RTF_ASSERT(db_columns().count("stopped") == 1);
+    RTF_ASSERT(db_columns().count("record_from") == 1);
 }
 
 void test_r_disco::test_db_upgrade_existing_camera_has_no_kind()
@@ -1667,7 +1746,7 @@ void test_r_disco::test_db_upgrade_existing_camera_has_no_kind()
     RTF_ASSERT(c.kind.is_null());
     RTF_ASSERT(camera_kind(c) == "camera");
     devices.stop();
-    RTF_ASSERT_EQUAL(db_version(), 14);
+    RTF_ASSERT_EQUAL(db_version(), 15);
     RTF_ASSERT(db_columns().count("kind") == 1);
 }
 

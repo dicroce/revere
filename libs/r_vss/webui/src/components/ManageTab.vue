@@ -41,8 +41,8 @@
           <li v-for="c in recording" :key="c.id">
             <span
               class="dot"
-              :class="c.receiving_video ? 'rec-ok' : 'rec-bad'"
-              :title="c.receiving_video ? 'Connected' : (c.stream_failed ? 'Stream failed' : 'Not connected')"
+              :class="recordingDot(c).cls"
+              :title="recordingDot(c).title"
             ></span>
             <span class="cam-name">{{ c.friendly_name || c.camera_name || c.id }}</span>
             <span class="cam-ip">{{ c.ipv4 }}</span>
@@ -58,11 +58,26 @@
               @click="askProperties(c)"
             >Properties</button>
             <button
+              v-if="c.stopped"
+              class="ghost small"
+              :disabled="!authed || stopBusy === c.id"
+              :title="authed ? 'Start recording again' : 'Sign in to manage'"
+              @click="doStart(c)"
+            >Start</button>
+            <button
+              v-else
+              class="ghost small"
+              :disabled="!authed || stopBusy === c.id"
+              :title="authed ? 'Stop recording, and keep what it recorded' : 'Sign in to manage'"
+              @click="askStop(c)"
+            >Stop</button>
+            <button
               class="ghost small danger"
               :disabled="!authed"
               :title="authed ? 'Stop recording and remove' : 'Sign in to manage'"
               @click="askRemove(c)"
             >Remove</button>
+            <p v-if="c.stopped" class="cam-stopped">{{ stoppedLine(c) }} Start it to record again.</p>
             <!-- An address change: held (confirm on the recorder) or followed. -->
             <p
               v-if="c.camera_move"
@@ -92,6 +107,23 @@
       @close="storageCamera = null"
       @done="onStorageDone"
     />
+
+    <!-- stop confirmation -->
+    <div v-if="stopTarget" class="overlay" @mousedown="onBackdropDown" @mouseup.self="backdropPress && cancelStop()">
+      <div class="dialog">
+        <header><h3>Stop Recording</h3></header>
+        <div class="body">
+          <p>Stop recording <strong>{{ stopTarget.friendly_name || stopTarget.camera_name || stopTarget.id }}</strong>?</p>
+          <p v-for="note in STOP_NOTES" :key="note" class="muted">{{ note }}</p>
+          <p v-if="stopError" class="err">{{ stopError }}</p>
+        </div>
+        <footer>
+          <button class="ghost" :disabled="stopBusy" @click="cancelStop">Cancel</button>
+          <span class="spacer"></span>
+          <button class="primary" :disabled="stopBusy" @click="confirmStop">Stop Recording</button>
+        </footer>
+      </div>
+    </div>
 
     <!-- remove confirmation -->
     <div v-if="removeTarget" class="overlay" @mousedown="onBackdropDown" @mouseup.self="backdropPress && cancelRemove()">
@@ -328,7 +360,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUpdated, onUnmounted } from 'vue'
 import {
   isAuthed, getCameras, getDiscoveryStatus,
-  removeCamera, updateCameraProperties, forgetCamera, addRtspCamera,
+  removeCamera, stopCamera, startCamera, updateCameraProperties, forgetCamera, addRtspCamera,
   getDoorbellPresses, getDoorbellMailSetup, startDoorbellPressTest, newDoorbellMailLogin,
 } from '../api.js'
 import KeepAwakeSection from './KeepAwakeSection.vue'
@@ -339,6 +371,7 @@ import { doorbellChoice } from '../utils/cameraKind.js'
 import { pressSourceChoice, pressTestLines, pressTestVerdict, mailStatusLines, mailSetupRows, mailSetupAfterRead, newPasswordAfter, passwordShown, mailSetupError } from '../utils/doorbellSetup.js'
 import { unsaved } from '../utils/unsaved.js'
 import { removeReady } from '../utils/eraseBody.js'
+import { STOP_NOTES, recordingDot, stoppedLine } from '../utils/cameraStop.js'
 import { activeSection, sameTabs, isScrollKey } from '../utils/propsSections.js'
 
 const cameras = ref([])
@@ -667,6 +700,49 @@ function onRecorded() {
   refresh()
 }
 
+const stopTarget = ref(null)
+const stopBusy = ref(null)   // the id of the camera being stopped or started
+const stopError = ref('')
+
+function askStop(camera) {
+  if (!authed.value) return
+  stopTarget.value = camera
+  stopError.value = ''
+}
+
+function cancelStop() {
+  if (stopBusy.value) return
+  stopTarget.value = null
+}
+
+async function confirmStop() {
+  if (!stopTarget.value || stopBusy.value) return
+  stopBusy.value = stopTarget.value.id
+  stopError.value = ''
+  try {
+    await stopCamera(stopTarget.value.id)
+    stopTarget.value = null
+    await refresh()
+  } catch (e) {
+    stopError.value = e.message
+  } finally {
+    stopBusy.value = null
+  }
+}
+
+async function doStart(camera) {
+  if (!authed.value || stopBusy.value) return
+  stopBusy.value = camera.id
+  try {
+    await startCamera(camera.id)
+    await refresh()
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    stopBusy.value = null
+  }
+}
+
 function askRemove(camera) {
   if (!authed.value) return
   removeTarget.value = camera
@@ -880,6 +956,7 @@ section h2 {
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .dot.rec-ok { background: #4caf72; }
 .dot.rec-bad { background: #e05555; }
+.dot.rec-stopped { background: #8a8f98; }
 .dot.new { background: #2d6cdf; }
 .cam-name { font-weight: 500; }
 .cam-ip { color: #888; font-size: 0.85rem; }
@@ -887,6 +964,7 @@ section h2 {
 .cam-move { flex-basis: 100%; margin: 0.25rem 0 0; font-size: 0.85rem; line-height: 1.4; }
 .cam-move.held { color: #e0a84a; }
 .cam-move.followed { color: #999; }
+.cam-stopped { flex-basis: 100%; margin: 0.25rem 0 0; font-size: 0.85rem; line-height: 1.4; color: #999; }
 .cam-list li > .primary, .cam-list li > .cam-codec { margin-left: auto; }
 .cam-list li > .primary { margin-left: auto; }
 

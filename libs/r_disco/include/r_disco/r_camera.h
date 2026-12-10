@@ -87,6 +87,12 @@ struct r_camera
     // on a link that cannot carry its main stream. "sub" only takes effect while the substream is usable; otherwise
     // the camera records from main and this stays as the person set it, so it applies again when the substream does.
     r_utils::r_nullable<std::string> record_from;
+    // Stopped (POST /stop_camera): kept, with its recordings, and not recorded from until it is started again, across
+    // restarts. Only r_devices::set_camera_stopped() changes these in the database: save_camera() keeps what is stored
+    // while the camera stays added, so a copy read before a stop can't undo it, and clears them when it is removed.
+    bool stopped {false};
+    std::string stopped_by;        // who asked (r_vss caller_kind: "person", "agent" or "plugin"); "" when not stopped
+    int64_t stopped_at_ms {0};     // when, ms since the epoch; 0 when not stopped
 
     // What the device is: "camera" or "doorbell", as the person chose it; null until they do (camera_kind()).
     r_utils::r_nullable<std::string> kind;

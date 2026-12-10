@@ -188,6 +188,14 @@ class Api:
         body = {"camera_id": camera_id, "delete_files": delete_files}
         return self.post_json("/remove_camera", body=body)
 
+    def stop_camera(self, camera_id: str) -> dict:
+        """POST /stop_camera: the camera stops recording until it is started, across restarts; its video is kept."""
+        return self.post_json("/stop_camera", {"camera_id": camera_id})
+
+    def start_camera(self, camera_id: str) -> dict:
+        """POST /start_camera."""
+        return self.post_json("/start_camera", {"camera_id": camera_id})
+
     def thumbnails(self, camera_id: str, start: datetime.datetime, end: datetime.datetime,
                    every_s: int | None = None) -> list[tuple[datetime.datetime, bytes]]:
         """GET /thumbnails: the camera's thumbnail strip for a span, as (time, WebP) pairs, oldest first."""

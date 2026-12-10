@@ -2360,6 +2360,9 @@ void r_stream_keeper::_entry_point()
                         // A camera held for a different device at its address stops recording (r_address_check.h).
                         for(auto& rc : _remove_recording_contexts(_cameras_held_for_address(cameras)))
                             doomed.push_back(rc);
+                        // A camera a person stopped (r_camera::stopped) stops recording; its files stay.
+                        for(auto& rc : _remove_recording_contexts(_cameras_stopped(cameras)))
+                            doomed.push_back(rc);
 
                         // A camera whose audio setting changed starts again with it, so its next segment has its
                         // audio, or none (r_audio_policy.h).
@@ -2640,6 +2643,24 @@ vector<r_camera> r_stream_keeper::_cameras_held_for_address(const vector<r_camer
     return held;
 }
 
+// The running cameras a person has stopped (r_camera::stopped), from the stored cameras: the running copies are from
+// when each started. Called with _streams_mutex held.
+vector<r_camera> r_stream_keeper::_cameras_stopped(const vector<r_camera>& running)
+{
+    std::set<std::string> stopped;
+    for(const auto& c : _devices.get_assigned_cameras_cached())
+        if(c.stopped)
+            stopped.insert(c.id);
+    vector<r_camera> out;
+    for(const auto& c : running)
+        if(stopped.count(c.id) > 0)
+        {
+            R_LOG_INFO("Camera %s is stopped: its recording ends, and its recordings are kept", c.id.c_str());
+            out.push_back(c);
+        }
+    return out;
+}
+
 // The recording cameras whose stream is not the one they should be on now: recording from main but set to the smaller
 // stream and it works, or the other way round. The stored camera, not the context's copy: the substream's state changes
 // in the database. Called with _streams_mutex held.
@@ -2713,6 +2734,13 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         // Its old context still holds the camera's files and stream tags.
         if(_teardowns.pending(camera.id))
             continue;
+
+        // Stopped by a person: not started, and not a failure either (its card says stopped, from /cameras).
+        if(camera.stopped)
+        {
+            _failed_cameras.erase(camera.id);
+            continue;
+        }
 
         auto name = camera.friendly_name.is_null() ?
             (camera.camera_name.is_null() ? camera.id : camera.camera_name.value()) :

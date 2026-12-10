@@ -33,6 +33,8 @@ export default defineConfig({
       '/measure_result':   'http://localhost:8088',
       '/configure_camera': 'http://localhost:8088',
       '/remove_camera':    'http://localhost:8088',
+      '/stop_camera':      'http://localhost:8088',
+      '/start_camera':     'http://localhost:8088',
       '/update_camera_properties': 'http://localhost:8088',
       '/forget_camera':    'http://localhost:8088',
       '/add_rtsp_camera':  'http://localhost:8088',

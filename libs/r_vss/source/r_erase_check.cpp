@@ -16,6 +16,24 @@ bool r_vss::from_the_appliance_agent(const r_ws_auth& auth, const r_nullable<str
     return appliance && !token.is_null() && auth.is_local_token(token.value()) && r_local_api_token::is_loopback_host(address);
 }
 
+string r_vss::caller_kind(const r_ws_auth& auth, const r_nullable<string>& token, bool from_the_agent)
+{
+    if(from_a_person(auth, token))
+        return "person";
+    if(from_the_agent)
+        return "agent";
+    return "plugin";
+}
+
+string r_vss::caller_kind_words(const string& kind)
+{
+    if(kind == "person")
+        return "a signed-in person";
+    if(kind == "agent")
+        return "the appliance's agent";
+    return "a plugin or local helper";
+}
+
 erase_check r_vss::check_erase(r_ws_auth& auth, const r_nullable<string>& token, const string& address, const r_nullable<string>& typed,
                                const r_nullable<string>& stored, bool appliance, r_ws_auth::clock::time_point now)
 {
