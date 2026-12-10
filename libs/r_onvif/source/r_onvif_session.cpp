@@ -68,6 +68,44 @@ bool r_onvif::redirect_stays_on_host(const string& original_host, const string& 
     return !host.empty() && r_string_utils::to_lower(host) == r_string_utils::to_lower(original_host);
 }
 
+string r_onvif::url_on_host(const string& url, const string& host)
+{
+    auto scheme_end = url.find("://");
+    if (scheme_end == string::npos)
+        return url;
+    auto authority_start = scheme_end + 3;
+    auto authority_end = url.find_first_of("/?#", authority_start);
+    string authority = url.substr(authority_start, authority_end == string::npos ? string::npos : authority_end - authority_start);
+    string rest = authority_end == string::npos ? string() : url.substr(authority_end);
+
+    auto at = authority.rfind('@');
+    if (at != string::npos)
+        authority = authority.substr(at + 1);
+
+    string url_host = authority, port;
+    if (!authority.empty() && authority[0] == '[')
+    {
+        auto close = authority.find(']');
+        url_host = authority.substr(0, close == string::npos ? string::npos : close + 1);
+        if (close != string::npos && close + 1 < authority.size() && authority[close + 1] == ':')
+            port = authority.substr(close + 1);
+    }
+    else
+    {
+        auto colon = authority.rfind(':');
+        if (colon != string::npos)
+        {
+            url_host = authority.substr(0, colon);
+            port = authority.substr(colon);
+        }
+    }
+
+    string own = (host.find(':') != string::npos && host[0] != '[') ? "[" + host + "]" : host;
+    if (r_string_utils::to_lower(url_host) == r_string_utils::to_lower(own))
+        return url;
+    return url.substr(0, authority_start) + own + port + rest;
+}
+
 static pair<int, string> _http_interact(
     string host,
     int port,
@@ -1190,6 +1228,20 @@ pair<int, string> r_onvif::r_onvif_cam::_soap_request(
     int net_attempts
 )
 {
+    // Service addresses come from the camera's replies. Whatever host one names,
+    // the request (and its UsernameToken) goes to the camera's own address.
+    string own_host = host;
+    if (r_string_utils::to_lower(host) != r_string_utils::to_lower(_service_host))
+    {
+        if (!_other_host_warned)
+        {
+            _other_host_warned = true;
+            R_LOG_WARNING("ONVIF: a service address named %s; sending to the camera's own address %s",
+                          host.c_str(), _service_host.c_str());
+        }
+        own_host = _service_host;
+    }
+
     // Determine which SOAP version(s) to try
     vector<soap_version> versions_to_try;
     if (_soap_ver == soap_version::unknown)
@@ -1219,7 +1271,7 @@ pair<int, string> r_onvif::r_onvif_cam::_soap_request(
             string body = _build_soap_envelope(ver, auth, build_body, username, password, _time_offset_seconds, build_header);
 
             // Pass SOAP version and action to set appropriate headers
-            result = _http_interact(host, port, "POST", uri, body, ver, soap_action, timeout_ms, net_attempts, log_request, _interrupt.get());
+            result = _http_interact(own_host, port, "POST", uri, body, ver, soap_action, timeout_ms, net_attempts, log_request, _interrupt.get());
 
             // Check if successful
             if (result.first == 200)
@@ -1678,7 +1730,12 @@ string r_onvif::r_onvif_cam::get_stream_uri(onvif_media_service media_service, o
     if (!node)
         throw std::runtime_error("Uri not found in GetStreamUri response");
 
-    return node.node().child_value();
+    // The stream opens with the stored login, so it opens on the camera's own address.
+    string stream_uri = node.node().child_value();
+    string own = url_on_host(stream_uri, _service_host);
+    if (own != stream_uri)
+        R_LOG_WARNING("ONVIF: the stream URI named another host; using the camera's own address %s", _service_host.c_str());
+    return own;
 }
 
 // ---------------------------------------------------------------------------
