@@ -1,5 +1,6 @@
 #include "r_vss/r_erase_check.h"
 #include "r_vss/r_appliance.h"
+#include "r_utils/r_local_api_token.h"
 
 using namespace r_vss;
 using namespace r_utils;
@@ -8,6 +9,11 @@ using namespace std;
 bool r_vss::from_a_person(const r_ws_auth& auth, const r_nullable<string>& token)
 {
     return !token.is_null() && !auth.is_local_token(token.value());
+}
+
+bool r_vss::from_the_appliance_agent(const r_ws_auth& auth, const r_nullable<string>& token, bool appliance, const string& address)
+{
+    return appliance && !token.is_null() && auth.is_local_token(token.value()) && r_local_api_token::is_loopback_host(address);
 }
 
 erase_check r_vss::check_erase(r_ws_auth& auth, const r_nullable<string>& token, const string& address, const r_nullable<string>& typed,

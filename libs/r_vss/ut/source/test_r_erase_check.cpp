@@ -32,6 +32,30 @@ void test_r_erase_check::test_only_a_person()
     RTF_ASSERT(check_erase(auth, _n(session), LAN, _n("hunter22"), _n("hunter22"), false) == erase_check::allowed);
 }
 
+// An appliance's agent: the local token, over loopback, on an appliance. Nothing else.
+void test_r_erase_check::test_appliance_agent()
+{
+    r_ws_auth auth;
+    auth.set_local_token(LOCAL);
+    auto session = auth.issue_session();
+
+    RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1"));
+    RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "::1"));
+
+    // Not on an ordinary install, where the local token is only a plugin's.
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), false, "127.0.0.1"));
+    // Not from another machine, even with the token.
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), true, LAN));
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), true, ""));
+    // A person's session is a person, and no token or a wrong one is nobody.
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(session), true, "127.0.0.1"));
+    RTF_ASSERT(!from_the_appliance_agent(auth, NONE, true, "127.0.0.1"));
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(string(64, 'b')), true, "127.0.0.1"));
+
+    // It is not a person: on an appliance too, the password check itself still refuses the local token.
+    RTF_ASSERT(check_erase(auth, _n(LOCAL), "127.0.0.1", _n("hunter22"), _n("hunter22"), true) == erase_check::not_a_person);
+}
+
 void test_r_erase_check::test_password_is_asked_again()
 {
     r_ws_auth auth;

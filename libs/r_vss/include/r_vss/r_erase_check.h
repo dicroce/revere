@@ -22,6 +22,13 @@ namespace r_vss
 // Whether the token is a person's session and not the local token. The caller has already checked it is valid.
 R_API bool from_a_person(const r_ws_auth& auth, const r_utils::r_nullable<std::string>& token);
 
+// Whether the request comes from an appliance's own management agent: on an appliance, the local token over loopback.
+// An appliance is run from the Revere app, and the app's requests reach the recorder through that agent, which also
+// sets the web password this way (r_appliance.h). So there the local token already stands for the owner, and it
+// removes a camera or resizes its recordings without a session or a typed password. Off an appliance this is never
+// true, and no other route takes it in a person's place.
+R_API bool from_the_appliance_agent(const r_ws_auth& auth, const r_utils::r_nullable<std::string>& token, bool appliance, const std::string& address);
+
 enum class erase_check
 {
     allowed,

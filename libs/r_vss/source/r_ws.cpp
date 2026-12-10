@@ -4444,7 +4444,9 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn
     // The local token is a system plugin's: a plugin must not be able to stop a camera recording, move its files or
     // turn another plugin off, so these routes take a signed-in person's token only (r_erase_check.h). A POST never
     // reads the session cookie (r_web_password::request_token), so a page on another site can't post here either.
-    if(!from_a_person(_auth, _request_token(request)))
+    // An appliance's own agent stands for its owner here (from_the_appliance_agent).
+    const bool agent = from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn));
+    if(!agent && !from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person removes a camera.");
 
     try
@@ -4456,7 +4458,7 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn
 
         auto camera_id    = req["camera_id"].get<string>();
         bool delete_files = req.value("delete_files", false);
-        if(delete_files)
+        if(delete_files && !agent)
         {
             auto refused = _refuse_erase(conn, request, _typed_password(req));
             if(!refused.is_null())
@@ -5072,7 +5074,8 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn,
 r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    if(!from_a_person(_auth, _request_token(request)))
+    const bool agent = from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn));
+    if(!agent && !from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person resizes a camera's recordings.");
 
     try
@@ -5098,9 +5101,12 @@ r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket
 
         auto sz = required_file_size_for_retention_hours((int64_t)(days * 24.0), bps);
 
-        auto refused = _refuse_erase(conn, request, _typed_password(req));
-        if(!refused.is_null())
-            return refused.value();
+        if(!agent)
+        {
+            auto refused = _refuse_erase(conn, request, _typed_password(req));
+            if(!refused.is_null())
+                return refused.value();
+        }
 
         auto top_dir = _top_dir;
         auto& stream_keeper = _stream_keeper;
