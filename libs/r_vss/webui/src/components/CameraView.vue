@@ -361,4 +361,13 @@ kbd {
   background: #111;
   border-top: 1px solid #363636;
 }
+
+/* A phone: the actions drop to a row of their own when they don't fit beside the name (a recording that plays adds
+   the speed and frame buttons), and wrap inside that row if they must, so the page doesn't scroll sideways. */
+@media (max-width: 700px) {
+  .header { flex-wrap: wrap; gap: 0.4rem 0.75rem; padding: 0.6rem 0.75rem; }
+  .title { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+  .actions { flex-wrap: wrap; justify-content: flex-end; gap: 0.2rem; }
+  .help { right: 0.75rem; }
+}
 </style>

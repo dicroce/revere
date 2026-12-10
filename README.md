@@ -162,6 +162,8 @@ By default recordings, the database and the encryption key live under `/var/lib/
 sudo /usr/local/revere/revere --install-service --data-dir /mnt/storage/revere
 ```
 
+The service runs with systemd's sandbox options: it can't gain privileges, the operating system's own directories (`/usr`, `/etc`, `/boot`) are read-only to it, and home directories and the shared `/tmp` are hidden from it. If Revere or its data directory is in a home directory or in `/tmp`, that one option is left out, and the installer says so. To change an option, add a drop-in with `sudo systemctl edit revere`. A service installed by an older Revere keeps its unit as it was until you run `--install-service` again.
+
 The AppImage and the Snap can't install the service: build from source (or use the arm64 `.deb`) and run `--install-service` from there.
 
 #### Reaching the web UI from another computer

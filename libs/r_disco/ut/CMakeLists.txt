@@ -11,6 +11,8 @@ add_executable(
     source/test_r_sweep_backoff.cpp
     include/test_r_url_login.h
     source/test_r_url_login.cpp
+    include/test_ut_keys.h
+    source/test_ut_keys.cpp
 )
 
 target_include_directories(

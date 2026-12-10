@@ -612,3 +612,41 @@ void test_r_websocket::test_handshake_rejects_header_injection() {
     client_sock.close();
     server_thread.join();
 }
+
+// A server that refuses the upgrade: its status line is in the error as it was sent, % signs and all.
+void test_r_websocket::test_handshake_refusal_is_reported_as_sent() {
+    int port = RTF_NEXT_PORT();
+    const std::string status = "HTTP/1.1 503 Busy %s%s%s%s %d%% %n%n";
+
+    std::thread server_thread([port, status]() {
+        r_socket server_sock;
+        server_sock.bind(port, "0.0.0.0");
+        server_sock.listen();
+        r_socket client_conn = server_sock.accept();
+
+        r_server_request request;
+        request.read_request(client_conn);
+
+        const std::string answer = status + "\r\nContent-Length: 0\r\n\r\n";
+        r_networking::r_send(client_conn, answer.data(), answer.size());
+    });
+
+    rtf_usleep(100000);  // Give server time to start
+
+    r_socket client_sock;
+    client_sock.connect("127.0.0.1", port);
+
+    std::string what;
+    try
+    {
+        r_websocket::perform_client_handshake(client_sock, "localhost", "/ws");
+    }
+    catch(const r_exception& e)
+    {
+        what = e.what();
+    }
+    RTF_ASSERT(what.find("expected 101 status, got: " + status) != std::string::npos);
+
+    client_sock.close();
+    server_thread.join();
+}

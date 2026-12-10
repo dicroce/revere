@@ -171,6 +171,8 @@ private:
     static r_utils::r_nullable<std::string> _request_token(const r_http::r_server_request& request);
     // The client's address, or "" if it can't be read.
     static std::string _peer_ip(r_utils::r_socket_base& conn);
+    // from_the_appliance_agent() for a request on route, with its agent token checked against the box's hash file.
+    bool _from_the_agent(r_utils::r_socket_base& conn, const r_http::r_server_request& request, const char* route);
     // True when conn is the HTTPS listener's.
     static bool _is_tls(r_utils::r_socket_base& conn);
     // Mints the local API token and publishes it to <top_dir>/local_api_token.
@@ -330,6 +332,7 @@ private:
     void _evict_oldest_transcode_session();
 
     void _export_entry_point();
+    void _admit_export(const export_job& job);
     void _set_export_percent(const std::string& job_id, int percent);
     void _export(export_job& job);
     void _transcode_export(export_job& job);
