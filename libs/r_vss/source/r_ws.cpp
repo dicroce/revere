@@ -1131,7 +1131,8 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"audio_codec", (c.audio_codec.is_null())?"":c.audio_codec.value()},
                     {"state", c.state},
                     // Stopped (POST /stop_camera): not recording, on purpose, until started again. By whom
-                    // ("person", "agent" or "plugin", r_erase_check.h caller_kind) and when (ms since the epoch);
+                    // ("person", "agent" or "plugin", r_erase_check.h caller_kind; "desktop", the recorder's own
+                    // window) and when (ms since the epoch);
                     // "" and 0 while it isn't stopped.
                     {"stopped", c.stopped},
                     {"stopped_by", c.stopped_by},

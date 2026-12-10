@@ -12,6 +12,7 @@ const STOPPED_BY = {
   person: 'someone signed in',
   agent: "this appliance's agent",
   plugin: 'a plugin (such as Revere Cloud)',
+  desktop: 'someone at the recorder',
 }
 
 function defaultTime(ms) {
