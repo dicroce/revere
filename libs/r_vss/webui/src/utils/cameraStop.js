@@ -4,7 +4,7 @@
 // recordings stay; "keep only motion in older video" still clears old video without motion, as it did while recording.
 export const STOP_NOTES = [
   'It stops recording until you start it again, even after Revere restarts.',
-  'Its recordings are kept; your retention settings still apply.',
+  'Its video is kept as long as you chose to keep it.',
 ]
 
 // Who stopped it, in words (/cameras stopped_by): a stop from the Revere app arrives through the cloud plugin.

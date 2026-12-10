@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { STOP_NOTES, recordingDot, stoppedLine } from '../src/utils/cameraStop.js'
 
 test('stopping says the recordings are kept, as the apps do', () => {
-  assert.ok(STOP_NOTES.includes('Its recordings are kept; your retention settings still apply.'))
+  assert.ok(STOP_NOTES.includes('Its video is kept as long as you chose to keep it.'))
 })
 
 test('a stopped camera reads as stopped, not as a failure', () => {
