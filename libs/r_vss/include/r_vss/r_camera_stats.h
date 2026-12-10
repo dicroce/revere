@@ -210,7 +210,7 @@ private:
 R_API std::array<int, 24> motion_hour_buckets(const std::vector<motion_event_info>& events, std::chrono::system_clock::time_point day_start);
 
 // The kind of object a detection's class_name is, as the pane groups them:
-// "people", "vehicles", "animals", or the class name itself for anything else.
+// "person", "vehicle", "animal", or the class name itself for anything else.
 // The same groups alerts use (alert_group_of): a train, an airplane or a boat is itself, not a vehicle.
 R_API std::string detection_group(const std::string& class_name);
 

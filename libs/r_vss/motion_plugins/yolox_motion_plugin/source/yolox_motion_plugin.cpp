@@ -8,6 +8,7 @@
 #include "r_utils/r_std_utils.h"
 #include "r_vss/r_detection_cap.h"
 #include "r_vss/r_event_split.h"
+#include "r_vss/r_tier_outputs.h"
 #include <memory>
 #include <vector>
 #include <algorithm>
@@ -752,6 +753,7 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
     for (const auto& detection : it->second) {
         if (disproven.find(detection.class_id) != disproven.end()) continue;
         if (is_static_detection(detection)) continue;
+        if (!r_vss::recorded_class(get_class_name(detection.class_id))) continue;
         class_counts[detection.class_id]++;
         if (max_confidence.find(detection.class_id) == max_confidence.end()) {
             max_confidence[detection.class_id] = detection.score;
@@ -781,6 +783,8 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
     for (const auto& detection : it->second) {
         if (disproven.find(detection.class_id) != disproven.end()) continue;
         if (is_static_detection(detection)) continue;
+        // A train, airplane or boat, when those are left out of the record (r_vss::RECORD_UNLIKELY_CLASSES).
+        if (!r_vss::recorded_class(get_class_name(detection.class_id))) continue;
         valid.push_back(&detection);
         for_split.push_back({detection.timestamp, get_class_name(detection.class_id)});
     }
@@ -875,6 +879,8 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
     for (const auto& detection : it->second) {
         if (disproven.find(detection.class_id) != disproven.end()) continue;
         if (is_static_detection(detection)) continue;
+        // Left out of the record, so not on the bus either.
+        if (!r_vss::recorded_class(get_class_name(detection.class_id))) continue;
         // Already on the bus, sent early.
         if (_early.sent_early(camera_id, get_class_name(detection.class_id), detection.timestamp)) continue;
 
