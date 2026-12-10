@@ -76,13 +76,15 @@ inline std::optional<int64_t> end_mog2_window(std::map<std::string, int64_t>& st
 // the session's end if the record keeps it. notes, if given: a line for each
 // one held, and for each vehicle sent (with the nearest anchor). frame, if
 // given, is the look's whole frame (unfiltered): a vehicle that is only part
-// of a parked one, with the rest unseen in it, is held too.
+// of a parked one, with the rest unseen in it, is held too, and so is a
+// vehicle behind a much larger person or animal (r_early_alerts::behind_a_mover).
 R_API std::vector<r_detection> pass_alert_now(const r_early_alerts& anchors, const std::string& camera_id, const std::vector<r_detection>& found,
                                               std::vector<std::string>* notes = nullptr, const std::vector<r_detection>* frame = nullptr);
 
 // The session's detections the record keeps: less each vehicle on an active
 // anchor that was already there before the session (in the pre-roll or the
-// first frame), as is_parked_vehicle decides. notes, if given: for each
+// first frame), as is_parked_vehicle decides, or that was in place whenever
+// the session's looks (session.seen) saw it. notes, if given: for each
 // vehicle class, how many were kept and left out, and for the first kept,
 // its box and the nearest anchor.
 R_API std::vector<r_detection> pass_record(const r_early_alerts& anchors, const r_detection_session& session,
@@ -92,7 +94,9 @@ R_API std::vector<r_detection> pass_record(const r_early_alerts& anchors, const 
 // carries on in a new session), as tier 1 learns once per motion chain
 // (r_early_alerts::event_ended): nothing from a session that was cut, and from
 // the chain's first frame (chain_first_frame) to its final session's last
-// frame. True if they changed.
+// frame. A session that is a whole motion (not carried on from a cut) is also
+// learnt from by its looks: a vehicle in one place through them. True if they
+// changed.
 R_API bool pass_learn(r_early_alerts& anchors, const r_detection_session& session, std::vector<std::string>* notes = nullptr);
 
 // What the detection pass has put on the bus, per camera, for the session's end: each find goes out as its look makes

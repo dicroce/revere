@@ -87,8 +87,13 @@ private:
     {
         int64_t ts {0};
         std::vector<r_vss::r_early_alerts::r_seen> start_seen, end_seen;
+        std::vector<r_vss::r_early_alerts::r_look> looks;
     };
     std::map<std::string, std::vector<r_vss::r_early_alerts::r_seen>> _camera_chain_start_seen;
+    // Every look of the chain so far, as YOLO saw the whole frame (vehicles only): what tells a vehicle that sat
+    // still all event from one that arrived (r_early_alerts::in_place_through).
+    std::map<std::string, std::vector<r_vss::r_early_alerts::r_look>> _camera_chain_looks;
+    void _note_look(const std::string& camera_id, int64_t ts, const std::vector<Detection>& whole_frame);
     std::map<std::string, pending_anchors> _camera_pending_anchors;
     void _learn_pending_anchors(const std::string& camera_id);
     std::map<std::string, std::set<int>> _camera_disproven_classes; // Classes detected but not overlapping motion

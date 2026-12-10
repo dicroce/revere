@@ -84,6 +84,28 @@ static vector<r_early_alerts::r_seen> _seen(const vector<r_detection>& dets)
     return out;
 }
 
+// The session's looks, a whole frame each (by ts), for telling a vehicle that sat in one place through them.
+static vector<r_early_alerts::r_look> _looks(const vector<r_detection>& seen)
+{
+    vector<r_early_alerts::r_look> out;
+    map<int64_t, size_t> at;
+    for(const auto& d : seen)
+    {
+        if(is_camera_report(d))
+            continue;
+        auto found = at.find(d.ts);
+        if(found == at.end())
+        {
+            if(out.size() >= (size_t)r_early_alerts::MAX_LOOKS)
+                continue;
+            found = at.emplace(d.ts, out.size()).first;
+            out.push_back({d.ts, {}});
+        }
+        out[found->second].seen.push_back({d.class_name, _box(d)});
+    }
+    return out;
+}
+
 static bool _same_detection(const r_detection& a, const r_detection& b)
 {
     return a.ts == b.ts && a.class_name == b.class_name && a.x1 == b.x1 && a.y1 == b.y1 && a.x2 == b.x2 && a.y2 == b.y2;
@@ -133,6 +155,13 @@ vector<r_detection> r_vss::pass_alert_now(const r_early_alerts& anchors, const s
             }
             continue;
         }
+        // A vehicle behind something larger that moves: its motion, not the vehicle's.
+        if(frame && !is_camera_report(d) && r_early_alerts::behind_a_mover(d.class_name, _box(d), same))
+        {
+            if(notes)
+                notes->push_back(_at(d) + ": held, behind something larger that moves");
+            continue;
+        }
         if(notes && alert_group_of(d.class_name) == "vehicle")
             notes->push_back(_at(d) + ": sent, " + anchors.nearest_anchor(camera_id, d.class_name, _box(d), d.ts));
         out.push_back(d);
@@ -146,6 +175,7 @@ vector<r_detection> r_vss::pass_record(const r_early_alerts& anchors, const r_de
     auto before = _seen(session.pre_roll);
     auto first = _seen(session.first_frame);
     before.insert(before.end(), first.begin(), first.end());
+    const auto looks = _looks(session.seen);
 
     // Per vehicle class: what was kept and left out, and the first few left out with why, for the log.
     struct tally { int kept {0}, parked {0}; const r_detection* first_kept {nullptr}; vector<string> left_out; };
@@ -162,7 +192,7 @@ vector<r_detection> r_vss::pass_record(const r_early_alerts& anchors, const r_de
         auto same = vehicle ? _rest_of_frame(session.seen, d) : vector<r_early_alerts::r_seen>();
         string why;
         if(vehicle && anchors.is_parked_vehicle(session.camera_id, d.class_name, _box(d), d.ts, before, session.seen.empty() ? nullptr : &same,
-                                                notes ? &why : nullptr))
+                                                notes ? &why : nullptr, session.seen.empty() ? nullptr : &looks))
         {
             auto& t = vehicles[d.class_name];
             ++t.parked;
@@ -204,5 +234,9 @@ bool r_vss::pass_learn(r_early_alerts& anchors, const r_detection_session& sessi
     // From the chain's first frame, never a carried-on session's own (the frame at the cut).
     const auto& start = session.continues ? session.chain_first_frame : session.first_frame;
     anchors.event_started(session.camera_id);
-    return anchors.event_ended(session.camera_id, session.end_ms, _seen(start), _seen(session.last_frame), notes);
+    // The looks of a session that carried on from a cut are only the chain's last part: a van that pulled up in an
+    // earlier part would look as if it had sat there all along. So only a whole motion's looks are learnt from.
+    const auto looks = _looks(session.seen);
+    return anchors.event_ended(session.camera_id, session.end_ms, _seen(start), _seen(session.last_frame), notes,
+                               (session.continues || looks.empty()) ? nullptr : &looks);
 }

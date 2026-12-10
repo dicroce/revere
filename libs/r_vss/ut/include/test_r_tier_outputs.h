@@ -14,6 +14,8 @@ public:
       TEST(test_r_tier_outputs::test_pass_learns_once_per_chain);
       TEST(test_r_tier_outputs::test_a_sessions_finds_are_all_kept_for_its_end);
       TEST(test_r_tier_outputs::test_pass_part_of_parked_vehicle);
+      TEST(test_r_tier_outputs::test_pass_truck_behind_a_cat);
+      TEST(test_r_tier_outputs::test_pass_passing_vehicle_over_a_parked_one);
     RTF_FIXTURE_END();
 
     virtual ~test_r_tier_outputs() throw() {}
@@ -30,4 +32,6 @@ public:
     void test_pass_learns_once_per_chain();
     void test_a_sessions_finds_are_all_kept_for_its_end();
     void test_pass_part_of_parked_vehicle();
+    void test_pass_truck_behind_a_cat();
+    void test_pass_passing_vehicle_over_a_parked_one();
 };
