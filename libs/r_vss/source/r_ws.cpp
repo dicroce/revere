@@ -4642,9 +4642,13 @@ r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, 
     return response;
 }
 
-r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
+r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
+    // Forgetting drops any camera's row, an assigned one's too, which stops it recording: the same gate as removing
+    // one (a person, or an appliance's own agent).
+    if(!from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn)) && !from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person forgets a camera.");
 
     try
     {

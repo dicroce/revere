@@ -130,5 +130,8 @@ void test_r_erase_check::test_refusals_in_words()
         RTF_ASSERT(!erase_check_message(c).empty());
     }
     RTF_ASSERT_EQUAL(erase_check_status(erase_check::locked_out), 429);
+    // The lockout says how long, and it is r_ws_auth's own.
+    RTF_ASSERT_EQUAL(erase_check_message(erase_check::locked_out), string("Too many wrong passwords; try again in 30 seconds."));
+    RTF_ASSERT_EQUAL((int)r_ws_auth::LOCKOUT.count(), 30);
     RTF_ASSERT(erase_check_message(erase_check::password_wrong) != erase_check_message(erase_check::password_missing));
 }

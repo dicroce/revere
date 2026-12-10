@@ -43,7 +43,7 @@ string r_vss::erase_check_message(erase_check c)
     {
         case erase_check::allowed: return string();
         case erase_check::not_a_person: return "Only a signed-in person does this.";
-        case erase_check::locked_out: return "Too many wrong passwords; try again in a little while.";
+        case erase_check::locked_out: return "Too many wrong passwords; try again in " + to_string(r_ws_auth::LOCKOUT.count()) + " seconds.";
         case erase_check::password_missing: return "This deletes recordings: enter the web password to go ahead.";
         case erase_check::password_wrong: return "That isn't the web password.";
         case erase_check::no_password_set: return "Set a web password first: deleting recordings asks for it.";

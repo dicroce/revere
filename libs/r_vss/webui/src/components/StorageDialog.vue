@@ -56,7 +56,7 @@
 
         <label v-if="destructive && deleteConfirmed" class="erase-password">
           <span class="label">Web password, to delete the recordings</span>
-          <input v-model="password" type="password" autocomplete="current-password" @keyup.enter="start" />
+          <input v-model="password" v-focus type="password" autocomplete="current-password" :disabled="starting" @keyup.enter="start" />
         </label>
 
         <p v-if="error" class="err">{{ error }}</p>
@@ -81,7 +81,7 @@
           <span class="spacer"></span>
           <button
             :class="destructive ? 'danger-solid' : 'primary'"
-            :disabled="starting || !canStart"
+            :disabled="!canStart"
             @click="start"
           >{{ mode === 'move' ? 'Move' : 'Resize' }}</button>
         </template>
@@ -101,6 +101,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { getStorageInfo, moveStorage, changeRetention, getStorageOp, cancelStorageOp } from '../api.js'
+import { storageReady } from '../utils/eraseBody.js'
 
 // mode: 'move' (Move storage, including Start fresh) or 'retention'.
 const props = defineProps({
@@ -127,10 +128,15 @@ const days = ref(1)
 const newSizeText = ref('')
 
 const destructive = computed(() => props.mode === 'retention' || startFresh.value)
-const canStart = computed(() => {
-  if (props.mode === 'move')
-    return newDir.value.trim() !== '' && (!startFresh.value || (deleteConfirmed.value && password.value !== ''))
-  return !!info.value && info.value.byte_rate > 0 && days.value > 0 && deleteConfirmed.value && password.value !== ''
+const canStart = computed(() => storageReady({
+  mode: props.mode, starting: starting.value, newDir: newDir.value, startFresh: startFresh.value,
+  deleteConfirmed: deleteConfirmed.value, password: password.value, byteRate: info.value ? info.value.byte_rate : 0, days: days.value,
+}))
+// The password field takes the keyboard when it appears.
+const vFocus = { mounted: (el) => el.focus() }
+// Unticking the deletion takes its password and its refusal off the screen.
+watch(() => destructive.value && deleteConfirmed.value, (asked) => {
+  if (!asked) { password.value = ''; error.value = '' }
 })
 const runningText = computed(() => {
   if (props.mode === 'retention') return 'Resizing the recording file...'
