@@ -494,10 +494,14 @@ jobs:
         run: |
           set -euo pipefail
           version="$(git -C revere describe --tags --match 'v[0-9]*' --always)"
+          # The plugin's settings (its setup.json, r_plugin_setup.h), signed into the manifest when this revere_cloud has
+          # them: a tag of it from before they existed has none.
+          setup=""
+          if [ -f revere_cloud/setup.json ]; then setup=revere_cloud/setup.json; fi
           python3 revere/scripts/release/write_plugin_manifest.py \
             --plugin "${GITHUB_WORKSPACE}/build/system_plugins/revere_cloud_system_plugin.so" \
             --version "${version#v}" --platform linux --arch x86_64 --asset-platform linux \
-            --out cloud
+            --out cloud ${setup:+--setup "$setup"}
 
       # The Apple Home plugin, in the same folder: the sign job signs every manifest there.
       # While its catalog entry is held, this writes nothing (write_plugin_manifest.py).
