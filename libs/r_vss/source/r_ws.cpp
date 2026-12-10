@@ -18,6 +18,7 @@
 #include "r_vss/r_export_audio.h"
 #include "r_vss/r_recap.h"
 #include "r_vss/r_stream_keeper.h"
+#include "r_vss/r_rtsp_address.h"
 #include "r_vss/r_rtsp_auth.h"
 #include "r_vss/r_rtsp_logins_api.h"
 #include "r_vss/r_query.h"
@@ -4799,6 +4800,8 @@ r_http::r_server_response r_ws::_post_camera_move_dismiss(r_utils::r_socket_base
     return _answer_camera_move(request, false);
 }
 
+static r_server_response _json_error(status_code code, const string& message);
+
 r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
@@ -4807,8 +4810,14 @@ r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, c
     {
         auto req = request_json(request.get_body_as_string());
 
-        if(!req.contains("rtsp_url") || req["rtsp_url"].get<string>().empty())
+        if(!req.contains("rtsp_url") || !req["rtsp_url"].is_string())
             R_STHROW(r_http_400_exception, ("Missing rtsp_url."));
+
+        // The recorder connects to whatever this says, so it has to be a camera's address (r_rtsp_address.h).
+        auto rtsp_url = rtsp_address_trimmed(req["rtsp_url"].get<string>());
+        auto problem = rtsp_address_problem(rtsp_url);
+        if(!problem.empty())
+            return _json_error(response_bad_request, problem);
 
         // Manually-added RTSP camera. Mirrors the desktop "Add RTSP Source
         // Camera" dialog: a bare camera row in the discovered state, identified
@@ -4819,7 +4828,7 @@ r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, c
         c.camera_name.set_value(req.value("camera_name", string()));
         if(req.contains("ipv4") && !req["ipv4"].get<string>().empty())
             c.ipv4.set_value(req["ipv4"].get<string>());
-        c.rtsp_url.set_value(req["rtsp_url"].get<string>());
+        c.rtsp_url.set_value(rtsp_url);
 
         auto username = req.value("rtsp_username", string());
         if(!username.empty())
