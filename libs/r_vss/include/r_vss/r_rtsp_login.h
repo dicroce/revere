@@ -33,7 +33,8 @@ struct r_rtsp_login_offer
     std::vector<std::string> schemes;   // a 401's WWW-Authenticate schemes, lower case, each once, as offered
 };
 
-// What a camera page says for a camera whose login crosses the network readable.
+// What a camera page says for a camera whose login crosses the network readable: what is wrong, and what to do.
+// The only place the sentence is written; the web UI shows what /cameras gives it.
 R_API const char* rtsp_login_message();
 
 // The offer in an RTSP answer's head (its status line and headers; anything after the blank line is ignored).

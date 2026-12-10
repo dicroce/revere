@@ -3036,6 +3036,8 @@ vector<shared_ptr<r_recording_context>> r_stream_keeper::_remove_recording_conte
         _failed_cameras.erase(camera.id);
         // Changed or gone: its subscription ends too (a changed one starts again with the new settings).
         _events_to_drop.push_back(camera.id);
+        // And what its stream's login offered: a changed one is asked again when it starts.
+        _login_watch.forget(camera.id);
 
         if(_streams.count(camera.id) > 0)
         {

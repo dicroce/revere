@@ -73,7 +73,8 @@ void schemes_in(const string& value, vector<string>& out)
 
 const char* r_vss::rtsp_login_message()
 {
-    return "This camera only offers an unencrypted login.";
+    return "This camera only offers an unencrypted login, so its password can be read on your network. "
+           "Turn on Digest authentication in the camera's settings if it has it, or keep this camera on a network you trust.";
 }
 
 r_rtsp_login_offer r_vss::rtsp_login_offer_of(const string& answer_head)

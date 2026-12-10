@@ -187,7 +187,8 @@ void test_r_rtsp_login::test_in_the_clear()
     RTF_ASSERT(!rtsp_login_in_the_clear(some(200, {"basic"}).value()));
     RTF_ASSERT(!rtsp_login_in_the_clear(some(0, {"basic"}).value()));
 
-    RTF_ASSERT_EQUAL(string(rtsp_login_message()), string("This camera only offers an unencrypted login."));
+    RTF_ASSERT_EQUAL(string(rtsp_login_message()), string("This camera only offers an unencrypted login, so its password can be read on your network. "
+                            "Turn on Digest authentication in the camera's settings if it has it, or keep this camera on a network you trust."));
 }
 
 void test_r_rtsp_login::test_target_and_request()

@@ -4,14 +4,15 @@ import assert from 'node:assert/strict'
 import { loginWarning } from '../src/utils/loginWarning.js'
 
 test('a camera whose login is unencrypted shows the recorder\'s message', () => {
-  const camera = { rtsp_login: { schemes: ['basic'], unencrypted: true, message: 'This camera only offers an unencrypted login.' } }
-  assert.equal(loginWarning(camera), 'This camera only offers an unencrypted login.')
+  const words = 'This camera only offers an unencrypted login, so its password can be read on your network. Turn on Digest authentication.'
+  assert.equal(loginWarning({ rtsp_login: { schemes: ['basic'], unencrypted: true, message: words } }), words)
   assert.equal(loginWarning({ rtsp_login: { schemes: ['basic'], unencrypted: true, message: 'Other words.' } }), 'Other words.')
 })
 
-test('an unencrypted login with no message still says so', () => {
-  assert.equal(loginWarning({ rtsp_login: { schemes: ['basic'], unencrypted: true } }), 'This camera only offers an unencrypted login.')
-  assert.equal(loginWarning({ rtsp_login: { schemes: ['basic'], unencrypted: true, message: '' } }), 'This camera only offers an unencrypted login.')
+test('the words are the recorder\'s alone: with none, nothing is shown', () => {
+  assert.equal(loginWarning({ rtsp_login: { schemes: ['basic'], unencrypted: true } }), '')
+  assert.equal(loginWarning({ rtsp_login: { schemes: ['basic'], unencrypted: true, message: '' } }), '')
+  assert.equal(loginWarning({ rtsp_login: { schemes: ['basic'], unencrypted: true, message: 7 } }), '')
 })
 
 test('a camera that offers Digest, or needs no login, shows nothing', () => {
