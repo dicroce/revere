@@ -56,7 +56,7 @@
 
         <label v-if="destructive && deleteConfirmed" class="erase-password">
           <span class="label">Web password, to delete the recordings</span>
-          <input v-model="password" v-focus type="password" autocomplete="current-password" :disabled="starting" @keyup.enter="start" />
+          <input ref="passwordField" v-model="password" v-focus type="password" autocomplete="current-password" :disabled="starting" @keyup.enter="start" />
         </label>
 
         <p v-if="error" class="err">{{ error }}</p>
@@ -99,7 +99,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { getStorageInfo, moveStorage, changeRetention, getStorageOp, cancelStorageOp } from '../api.js'
 import { storageReady } from '../utils/eraseBody.js'
 
@@ -122,6 +122,7 @@ const newDir = ref('')
 const startFresh = ref(false)
 const deleteConfirmed = ref(false)
 const password = ref('')
+const passwordField = ref(null)
 
 const info = ref(null)
 const days = ref(1)
@@ -202,6 +203,8 @@ async function start() {
   } finally {
     starting.value = false
   }
+  // Refused: the field was off while the request was out, so it gets the keyboard back for another try.
+  if (error.value) nextTick(() => passwordField.value?.focus())
 }
 
 async function cancel() {

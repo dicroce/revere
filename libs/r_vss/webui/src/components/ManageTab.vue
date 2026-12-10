@@ -107,7 +107,7 @@
           </label>
           <label v-if="deleteFiles" class="erase-password">
             <span>Web password, to delete the recordings</span>
-            <input v-model="removePassword" v-focus type="password" autocomplete="current-password" :disabled="removeBusy" @keyup.enter="confirmRemove" />
+            <input ref="removePasswordField" v-model="removePassword" v-focus type="password" autocomplete="current-password" :disabled="removeBusy" @keyup.enter="confirmRemove" />
           </label>
           <p v-if="removeBusy" class="muted">Removing… {{ deleteFiles ? '(deleting files)' : '' }}</p>
           <p v-if="removeError" class="err">{{ removeError }}</p>
@@ -356,6 +356,7 @@ const forgetting = ref(null)
 const removeTarget = ref(null)
 const deleteFiles = ref(false)
 const removePassword = ref('')
+const removePasswordField = ref(null)
 const removeBusy = ref(false)
 const removeError = ref('')
 const canRemove = computed(() => removeReady({ busy: removeBusy.value, deleteFiles: deleteFiles.value, password: removePassword.value }))
@@ -694,6 +695,8 @@ async function confirmRemove() {
   } finally {
     removeBusy.value = false
   }
+  // Refused: the field was off while the request was out, so it gets the keyboard back for another try.
+  if (removeError.value) nextTick(() => removePasswordField.value?.focus())
 }
 
 function askProperties(camera) {
