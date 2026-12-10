@@ -503,3 +503,21 @@ void test_r_tier_outputs::test_pass_part_of_parked_vehicle()
     auto small_car = frame({_pd("car", 310, 205, 15, 12, T)});
     RTF_ASSERT_EQUAL(pass_alert_now(weak, "cats", small_car, nullptr, &small_car).size(), (size_t)1);
 }
+
+void test_r_tier_outputs::test_a_sessions_finds_are_all_kept_for_its_end()
+{
+    // A bird goes out at once, then a person: both are on the bus, so neither goes out again at the session's end.
+    r_pass_sent sent;
+    const int64_t T = 1000;
+    sent.add("cats", {_pd("bird", 10, 10, 30, 30, T)});
+    sent.add("cats", {_pd("person", 300, 100, 80, 200, T + 40000)});
+    sent.add("door", {_pd("car", 50, 50, 100, 60, T)});
+    auto cats = sent.take("cats");
+    RTF_ASSERT_EQUAL(cats.size(), (size_t)2);
+    RTF_ASSERT(cats[0].class_name == "bird");
+    RTF_ASSERT(cats[1].class_name == "person");
+    // Given once; another camera's are its own.
+    RTF_ASSERT(sent.take("cats").empty());
+    RTF_ASSERT_EQUAL(sent.take("door").size(), (size_t)1);
+    RTF_ASSERT(sent.take("nobody").empty());
+}

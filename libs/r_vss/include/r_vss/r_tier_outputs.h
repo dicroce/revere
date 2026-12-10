@@ -95,6 +95,36 @@ R_API std::vector<r_detection> pass_record(const r_early_alerts& anchors, const 
 // frame. True if they changed.
 R_API bool pass_learn(r_early_alerts& anchors, const r_detection_session& session, std::vector<std::string>* notes = nullptr);
 
+// What the detection pass has put on the bus, per camera, for the session's end: each find goes out as its look makes
+// it, and the session's detections that are the same as one already sent aren't sent again. Not thread-safe (the
+// stream keeper holds its tier lock around it).
+class r_pass_sent final
+{
+public:
+    // A find sent: kept with the camera's earlier ones in the session, not in place of them.
+    void add(const std::string& camera_id, const std::vector<r_detection>& sent)
+    {
+        auto& all = _sent[camera_id];
+        all.insert(all.end(), sent.begin(), sent.end());
+    }
+
+    // Everything sent for the camera's session, which is over: given once.
+    std::vector<r_detection> take(const std::string& camera_id)
+    {
+        std::vector<r_detection> out;
+        auto it = _sent.find(camera_id);
+        if(it != _sent.end())
+        {
+            out = std::move(it->second);
+            _sent.erase(it);
+        }
+        return out;
+    }
+
+private:
+    std::map<std::string, std::vector<r_detection>> _sent;
+};
+
 }
 
 #endif

@@ -1379,7 +1379,7 @@ void r_stream_keeper::_pass_found(const string& camera_id, const vector<r_detect
         _meph.emit_detection(d);
 
     std::lock_guard<std::mutex> g(_tier_lock);
-    _emitted_first[camera_id] = reported;
+    _emitted_first.add(camera_id, reported);
 }
 
 void r_stream_keeper::_pass_session(const r_detection_session& session)
@@ -1387,12 +1387,7 @@ void r_stream_keeper::_pass_session(const r_detection_session& session)
     vector<r_detection> already;
     {
         std::lock_guard<std::mutex> g(_tier_lock);
-        auto it = _emitted_first.find(session.camera_id);
-        if(it != _emitted_first.end())
-        {
-            already = it->second;
-            _emitted_first.erase(it);
-        }
+        already = _emitted_first.take(session.camera_id);
     }
 
     // A person check for the tier controller: the pass's YOLO against the
