@@ -335,7 +335,7 @@ onUnmounted(() => clearInterval(pollId))
 
 /* A phone: the logo and Sign out share the first row and the tabs take the second, so the page doesn't scroll
    sideways. The tabs scroll inside their own row if a longer set ever doesn't fit. */
-@media (max-width: 640px) {
+@media (max-width: 700px) {
   .header { flex-wrap: wrap; gap: 0.5rem 0.75rem; padding: 0.6rem 0.75rem; }
   .header .spacer { display: none; }
   .signout { order: 1; margin-left: auto; }

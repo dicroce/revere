@@ -426,7 +426,7 @@ onUnmounted(() => {
 }
 
 /* A phone: the two halves of the control row stack instead of running past the edge of the page. */
-@media (max-width: 640px) {
+@media (max-width: 700px) {
   .controls { flex-wrap: wrap; height: auto; min-height: 32px; gap: 0.3rem 0.5rem; padding: 0.3rem 0.6rem; }
   .right { flex-wrap: wrap; justify-content: flex-end; min-width: 0; margin-left: auto; }
 }
