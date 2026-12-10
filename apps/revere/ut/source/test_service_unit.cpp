@@ -2,6 +2,9 @@
 #include "service_unit.h"
 #include <string>
 #include <vector>
+#include <filesystem>
+#include <sstream>
+#include <system_error>
 
 using namespace revere;
 using namespace std;
@@ -24,6 +27,22 @@ void test_service_unit::test_a_path_systemd_would_split_or_expand_is_quoted()
     RTF_ASSERT_EQUAL(systemd_quote("/mnt/a\"b\\c"), string("\"/mnt/a\\\"b\\\\c\""));
     RTF_ASSERT_EQUAL(systemd_quote("/mnt/it's;x"), string("\"/mnt/it's;x\""));
     RTF_ASSERT_EQUAL(systemd_quote(""), string("\"\""));
+}
+
+// The service user's home is hidden from the service, or doesn't exist: a library that keeps a cache (dconf) keeps it
+// in the data directory instead of failing to make one and saying so in the log.
+void test_service_unit::test_caches_go_in_the_data_directory()
+{
+    auto has = [](const string& unit, const string& line) { return unit.find("\n" + line + "\n") != string::npos; };
+    RTF_ASSERT(has(service_unit_text("/opt/revere/revere", "/var/lib/revere", "/var/lib/revere/secret", "revere"),
+                   "Environment=XDG_CACHE_HOME=/var/lib/revere/.cache"));
+    // Quoted as a whole where systemd would split it; a % doubled, a $ left alone (Environment= doesn't expand it).
+    RTF_ASSERT(has(service_unit_text("/opt/revere/revere", "/mnt/my disk/revere", "/mnt/my disk/revere/secret", "revere"),
+                   "Environment=\"XDG_CACHE_HOME=/mnt/my disk/revere/.cache\""));
+    RTF_ASSERT(has(service_unit_text("/opt/revere/revere", "/mnt/100%/revere", "/mnt/100%/revere/secret", "revere"),
+                   "Environment=\"XDG_CACHE_HOME=/mnt/100%%/revere/.cache\""));
+    RTF_ASSERT(has(service_unit_text("/opt/revere/revere", "/mnt/$x/revere", "/mnt/$x/revere/secret", "revere"),
+                   "Environment=\"XDG_CACHE_HOME=/mnt/$x/revere/.cache\""));
 }
 
 void test_service_unit::test_a_path_with_a_line_break_is_refused()
@@ -136,4 +155,183 @@ void test_service_unit::test_a_path_is_one_word_for_a_shell()
     RTF_ASSERT_EQUAL(shell_quote("/mnt/my disk"), string("'/mnt/my disk'"));
     RTF_ASSERT_EQUAL(shell_quote("/mnt/it's"), string("'/mnt/it'\\''s'"));
     RTF_ASSERT_EQUAL(shell_quote("/mnt/$HOME;rm"), string("'/mnt/$HOME;rm'"));
+}
+
+// The unit's lines, whole.
+static vector<string> unit_lines(const string& unit)
+{
+    vector<string> lines;
+    istringstream in(unit);
+    string line;
+    while(getline(in, line))
+        lines.push_back(line);
+    return lines;
+}
+
+static bool has_line(const string& unit, const string& line)
+{
+    for(auto& l : unit_lines(unit))
+        if(l == line)
+            return true;
+    return false;
+}
+
+// Whether the unit sets this option at all (a comment that names it doesn't count).
+static bool sets(const string& unit, const string& option)
+{
+    for(auto& l : unit_lines(unit))
+        if(l.compare(0, option.size() + 1, option + "=") == 0)
+            return true;
+    return false;
+}
+
+void test_service_unit::test_the_unit_keeps_the_service_to_what_it_needs()
+{
+    auto unit = service_unit_text("/opt/revere/revere", "/var/lib/revere", "/var/lib/revere/secret", "revere", service_places());
+    for(auto line : {"NoNewPrivileges=yes", "CapabilityBoundingSet=", "AmbientCapabilities=", "ProtectSystem=full",
+                     "ProtectHome=yes", "PrivateTmp=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
+                     "ProtectKernelLogs=yes", "ProtectControlGroups=yes", "ProtectHostname=yes", "RestrictSUIDSGID=yes",
+                     "RestrictNamespaces=yes", "LockPersonality=yes", "SystemCallArchitectures=native",
+                     "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"})
+        RTF_ASSERT(has_line(unit, line));
+
+    // What would stop hardware video decoding, GStreamer's compiled code, or the cameras and the cloud.
+    for(auto option : {"PrivateDevices", "ProtectClock", "DeviceAllow", "DevicePolicy", "MemoryDenyWriteExecute",
+                       "IPAddressDeny", "PrivateNetwork", "SystemCallFilter"})
+        RTF_ASSERT(!sets(unit, option));
+
+    // Each option is in [Service], and the rest of the unit is as it was.
+    auto lines = unit_lines(unit);
+    size_t service = 0, install = 0, sandbox = 0;
+    for(size_t i = 0; i < lines.size(); ++i)
+    {
+        if(lines[i] == "[Service]") service = i;
+        if(lines[i] == "[Install]") install = i;
+        if(lines[i] == "NoNewPrivileges=yes") sandbox = i;
+    }
+    RTF_ASSERT(service > 0 && service < sandbox && sandbox < install);
+    RTF_ASSERT(has_line(unit, "ExecStart=/opt/revere/revere --headless --data-dir /var/lib/revere --secret-dir /var/lib/revere/secret"));
+    RTF_ASSERT(has_line(unit, "User=revere") && has_line(unit, "Group=revere") && has_line(unit, "WantedBy=multi-user.target"));
+    RTF_ASSERT(service_unit_option(unit, "--data-dir") == "/var/lib/revere");
+}
+
+void test_service_unit::test_the_data_directory_stays_writable()
+{
+    // Under ProtectSystem=full a data directory in /usr or /etc would be read-only without this. The - is "if it
+    // exists": the secret directory is made on the first run.
+    RTF_ASSERT(has_line(service_unit_text("/usr/local/revere/revere", "/usr/local/revere/data", "/etc/revere/secret", "revere", service_places()),
+                        "ReadWritePaths=-/usr/local/revere/data -/etc/revere/secret"));
+
+    // A path systemd would split or expand is one quoted word; a $ is itself in a path list, a % is doubled.
+    RTF_ASSERT(has_line(service_unit_text("/opt/revere/revere", "/mnt/my disk", "/mnt/my disk/secret", "revere", service_places()),
+                        "ReadWritePaths=\"-/mnt/my disk\" \"-/mnt/my disk/secret\""));
+    RTF_ASSERT(has_line(service_unit_text("/opt/revere/revere", "/mnt/50%/$x", "/mnt/s", "revere", service_places()),
+                        "ReadWritePaths=\"-/mnt/50%%/$x\" -/mnt/s"));
+    RTF_ASSERT(has_line(service_unit_text("/opt/revere/revere", "/mnt/a\"b\\c", "/mnt/s", "revere", service_places()),
+                        "ReadWritePaths=\"-/mnt/a\\\"b\\\\c\" -/mnt/s"));
+
+    // Still one line each, whatever the paths.
+    auto unit = service_unit_text("/opt/my apps/revere", "/mnt/my disk", "/mnt/my disk/secret", "revere", service_places());
+    size_t exec = 0, rw = 0;
+    for(auto& l : unit_lines(unit))
+    {
+        exec += l.compare(0, 10, "ExecStart=") == 0;
+        rw += l.compare(0, 15, "ReadWritePaths=") == 0;
+    }
+    RTF_ASSERT(exec == 1 && rw == 1);
+}
+
+void test_service_unit::test_a_path_under_a_directory()
+{
+    RTF_ASSERT(service_path_under("/home", "/home"));
+    RTF_ASSERT(service_path_under("/home/", "/home"));
+    RTF_ASSERT(service_path_under("/home/me/revere", "/home"));
+    RTF_ASSERT(service_path_under("/home/me/../you/data", "/home"));
+    RTF_ASSERT(service_path_under("/srv/../home/me", "/home"));
+    RTF_ASSERT(service_path_under("/run/user/1000/x", "/run/user"));
+
+    // A name that only starts the same, a parent, and a path that leaves again.
+    RTF_ASSERT(!service_path_under("/homestead/data", "/home"));
+    RTF_ASSERT(!service_path_under("/", "/home"));
+    RTF_ASSERT(!service_path_under("/run", "/run/user"));
+    RTF_ASSERT(!service_path_under("/home/../srv/video", "/home"));
+    RTF_ASSERT(!service_path_under("/var/lib/revere", "/tmp"));
+    RTF_ASSERT(!service_path_under("", "/home") && !service_path_under("/home/me", ""));
+}
+
+void test_service_unit::test_a_home_or_tmp_install_is_not_hidden_from_itself()
+{
+    const string exe = "/opt/revere/revere", data = "/var/lib/revere", secret = "/var/lib/revere/secret";
+
+    // Outside both: both options.
+    auto plain = service_unit_text(exe, data, secret, "revere");
+    RTF_ASSERT(has_line(plain, "ProtectHome=yes") && has_line(plain, "PrivateTmp=yes"));
+
+    // The program, the data or the secret directory in a home: ProtectHome= would hide it, so it is not set.
+    for(auto unit : {service_unit_text("/home/me/revere/revere", data, secret, "revere"),
+                     service_unit_text(exe, "/home/me/recordings", "/home/me/recordings/secret", "revere"),
+                     service_unit_text(exe, data, "/root/revere-secret", "revere"),
+                     service_unit_text(exe, "/run/user/1000/revere", secret, "revere")})
+    {
+        RTF_ASSERT(!sets(unit, "ProtectHome"));
+        RTF_ASSERT(has_line(unit, "PrivateTmp=yes"));
+        RTF_ASSERT(has_line(unit, "NoNewPrivileges=yes") && has_line(unit, "ProtectSystem=full"));
+    }
+
+    // The same for /tmp and /var/tmp and PrivateTmp=.
+    for(auto unit : {service_unit_text("/tmp/revere/revere", data, secret, "revere"),
+                     service_unit_text(exe, "/var/tmp/revere", "/var/tmp/revere/secret", "revere")})
+    {
+        RTF_ASSERT(!sets(unit, "PrivateTmp"));
+        RTF_ASSERT(has_line(unit, "ProtectHome=yes"));
+    }
+
+    // Names that only look alike are outside.
+    auto alike = service_unit_text(exe, "/homes/video", "/tmpfiles/secret", "revere");
+    RTF_ASSERT(has_line(alike, "ProtectHome=yes") && has_line(alike, "PrivateTmp=yes"));
+
+    // Given the places, the text follows them and not the paths.
+    service_places both;
+    both.in_a_home = true;
+    both.in_tmp = true;
+    auto told = service_unit_text(exe, data, secret, "revere", both);
+    RTF_ASSERT(!sets(told, "ProtectHome") && !sets(told, "PrivateTmp"));
+    RTF_ASSERT(service_places_of({exe, data, secret}).in_a_home == false && service_places_of({exe, data, secret}).in_tmp == false);
+
+    // And the installer says which it left out.
+    RTF_ASSERT(service_sandbox_notes(service_places()).empty());
+    RTF_ASSERT(service_sandbox_notes(both).find("home directory") != string::npos);
+    RTF_ASSERT(service_sandbox_notes(both).find("/tmp") != string::npos);
+    service_places home_only;
+    home_only.in_a_home = true;
+    RTF_ASSERT(service_sandbox_notes(home_only).find("/tmp") == string::npos);
+    RTF_ASSERT(service_sandbox_notes(home_only).back() == '\n');
+}
+
+void test_service_unit::test_a_link_into_a_home_counts()
+{
+#ifndef _WIN32
+    // A data directory reached through a link that leads into a home directory.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto dir = fs::temp_directory_path() / "revere_ut_service_link";
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    fs::create_directory_symlink("/home", dir / "video", ec);
+    if(ec)
+    {
+        fs::remove_all(dir, ec);
+        return;   // no links here
+    }
+    auto followed = service_paths_with_links_followed({(dir / "video" / "recordings").string()});
+    auto places = service_places_of({(dir / "video" / "recordings").string()});
+    fs::remove_all(dir, ec);
+
+    RTF_ASSERT(followed.size() == 2 && followed[1] == "/home/recordings");
+    RTF_ASSERT(places.in_a_home);
+
+    // One that exists nowhere is kept as written.
+    auto none = service_paths_with_links_followed({"/no-such-dir-for-revere-ut/x"});
+    RTF_ASSERT(none.size() == 1 && none[0] == "/no-such-dir-for-revere-ut/x");
+#endif
 }

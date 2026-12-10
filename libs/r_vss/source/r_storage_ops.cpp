@@ -132,6 +132,19 @@ static vector<pair<string, string>> _storage_file_pairs(const string& top_dir, c
     return files;
 }
 
+// Whether path is one of SQLite's sidecars (-shm, -wal, -journal): there only while the database is open, and removed
+// when its last connection closes, which also writes what they held into the database itself.
+static bool _sqlite_sidecar(const string& path)
+{
+    for(const char* end : {"-shm", "-wal", "-journal"})
+    {
+        auto n = strlen(end);
+        if(path.size() > n && path.compare(path.size() - n, n, end) == 0)
+            return true;
+    }
+    return false;
+}
+
 // Copy src to dst in chunks. progress_cb returns false to cancel.
 static void _copy_file_chunked(const string& src, const string& dst, std::function<bool(uint64_t, uint64_t)> progress_cb)
 {
@@ -202,6 +215,15 @@ void r_vss::move_storage_files(
         for(auto& [src, dst] : moves)
         {
             if(op.cancel_requested) R_THROW(("Cancelled"));
+
+            // A database's sidecar listed while it was open and gone now that it's closed: nothing to move. Any other
+            // file that's gone still fails the move.
+            {
+                std::error_code gone;
+                if(_sqlite_sidecar(src) && !std::filesystem::exists(src, gone) && !gone)
+                    continue;
+            }
+
             op.set_status("Moving: " + std::filesystem::path(src).filename().string());
 
             std::error_code ec;
@@ -284,6 +306,10 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
 
         stream_keeper.suspend(camera.id);
         suspended = true;
+
+        // Again, now the camera's files are closed: closing them removes SQLite's sidecars (-shm, -wal), which were
+        // listed above if they were there then.
+        files = _storage_file_pairs(top_dir, camera);
 
         if(files.empty())
         {

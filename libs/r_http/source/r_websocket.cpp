@@ -295,7 +295,8 @@ void r_websocket::perform_client_handshake(
         // Log the actual response for debugging
         std::string status_line = response.substr(0, response.find("\r\n"));
         std::string error_msg = "WebSocket upgrade failed - expected 101 status, got: " + status_line;
-        R_THROW((error_msg.c_str()));
+        // The text, never the format: the status line is whatever the server sent.
+        R_THROW(("%s", error_msg.c_str()));
     }
 
     // Check Upgrade header
