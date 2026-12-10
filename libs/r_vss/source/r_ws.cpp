@@ -39,6 +39,7 @@
 #include "r_utils/r_qr_code.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_disco/r_camera.h"
+#include "r_disco/r_url_login.h"
 #include "r_disco/providers/r_onvif_provider.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
@@ -1131,7 +1132,8 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"manufacturer", (c.manufacturer.is_null())?"":c.manufacturer.value()},
                     {"model", (c.model.is_null())?"":c.model.value()},
                     {"firmware_version", (c.firmware_version.is_null())?"":c.firmware_version.value()},
-                    {"rtsp_url", (c.rtsp_url.is_null())?"":c.rtsp_url.value()},
+                    // Never with a login in it: that's kept with the camera's credentials.
+                    {"rtsp_url", (c.rtsp_url.is_null())?"":r_disco::split_url_login(c.rtsp_url.value()).url},
                     {"video_codec", (c.video_codec.is_null())?"":c.video_codec.value()},
                     {"audio_codec", (c.audio_codec.is_null())?"":c.audio_codec.value()},
                     {"state", c.state},
