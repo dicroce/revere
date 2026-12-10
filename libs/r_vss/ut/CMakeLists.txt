@@ -128,7 +128,9 @@ add_executable(
     include/test_r_web_password.h
     source/test_r_web_password.cpp
     include/test_r_erase_check.h
+    include/test_r_agent_token.h
     source/test_r_erase_check.cpp
+    source/test_r_agent_token.cpp
     include/test_r_plugin_action_request.h
     source/test_r_plugin_action_request.cpp
     include/test_r_rtsp_auth.h

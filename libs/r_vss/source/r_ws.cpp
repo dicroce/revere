@@ -467,6 +467,18 @@ string r_ws::_peer_ip(r_socket_base& conn)
     return r_web_password::peer_ip(conn);
 }
 
+bool r_ws::_from_the_agent(r_socket_base& conn, const r_http::r_server_request& request, const char* route)
+{
+    if(!appliance())
+        return false;
+    auto token = _request_token(request);
+    auto agent = check_agent_token(request.get_header(AGENT_TOKEN_HEADER), read_agent_token_hash(AGENT_TOKEN_HASH_FILE));
+    const bool ok = from_the_appliance_agent(_auth, token, true, _peer_ip(conn), agent);
+    if(!token.is_null() && _auth.is_local_token(token.value()))
+        log_agent_token(agent, route, ok);
+    return ok;
+}
+
 bool r_ws::_is_tls(r_socket_base& conn)
 {
     return r_web_password::is_tls(conn);
@@ -4451,7 +4463,7 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn
     // turn another plugin off, so these routes take a signed-in person's token only (r_erase_check.h). A POST never
     // reads the session cookie (r_web_password::request_token), so a page on another site can't post here either.
     // An appliance's own agent stands for its owner here (from_the_appliance_agent).
-    const bool agent = from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn));
+    const bool agent = _from_the_agent(conn, request, "/remove_camera");
     if(!agent && !from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person removes a camera.");
 
@@ -4653,7 +4665,7 @@ r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base& conn
     _require_auth(request);
     // Forgetting drops any camera's row, an assigned one's too, which stops it recording: the same gate as removing
     // one (a person, or an appliance's own agent).
-    if(!from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn)) && !from_a_person(_auth, _request_token(request)))
+    if(!_from_the_agent(conn, request, "/forget_camera") && !from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person forgets a camera.");
 
     try
@@ -5084,7 +5096,7 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn,
 r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    const bool agent = from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn));
+    const bool agent = _from_the_agent(conn, request, "/storage_change_retention");
     if(!agent && !from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person resizes a camera's recordings.");
 
