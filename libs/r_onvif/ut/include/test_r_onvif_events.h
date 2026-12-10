@@ -15,6 +15,7 @@ public:
       TEST(test_r_onvif_events::test_packbits);
       TEST(test_r_onvif_events::test_cell_masks);
       TEST(test_r_onvif_events::test_cell_motion_rules);
+      TEST(test_r_onvif_events::test_reference_parameters_are_bounded);
     RTF_FIXTURE_END();
 
     virtual ~test_r_onvif_events() throw() {}
@@ -31,4 +32,5 @@ public:
     void test_packbits();
     void test_cell_masks();
     void test_cell_motion_rules();
+    void test_reference_parameters_are_bounded();
 };

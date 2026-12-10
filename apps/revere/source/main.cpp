@@ -3058,6 +3058,8 @@ int main(int argc, char** argv)
     }
 
     agent.set_stream_change_cb(bind(&r_disco::r_devices::insert_or_update_devices, &devices, placeholders::_1));
+    // A found camera dropped to make room is one discovery must report again if it still answers.
+    devices.set_discovered_dropped_cb(bind(&r_disco::r_agent::discovered_camera_dropped, &agent, placeholders::_1));
     agent.set_credential_cb(bind(&r_disco::r_devices::get_credentials, &devices, placeholders::_1));
     agent.set_is_recording_cb(bind(&r_vss::r_stream_keeper::is_recording, &streamKeeper, placeholders::_1));
     agent.set_receiving_video_cb(bind(&r_vss::r_stream_keeper::receiving_video_now, &streamKeeper, placeholders::_1));

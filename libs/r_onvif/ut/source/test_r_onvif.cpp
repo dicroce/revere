@@ -8,6 +8,8 @@
 #include "r_utils/r_std_utils.h"
 #include <string.h>
 #include <map>
+#include <chrono>
+#include "r_utils/r_udp_socket.h"
 #include <atomic>
 #include <thread>
 
@@ -325,4 +327,113 @@ void test_r_onvif::test_camera_addresses_stay_on_its_host()
     RTF_ASSERT(media_calls == 1);
     RTF_ASSERT(credentials_seen);
     RTF_ASSERT(uri == "rtsp://127.0.0.1:8554/live?ch=1");
+}
+
+// Something that answers a probe without end: the socket never goes quiet, so reading stops at a number of replies,
+// or after a time, whichever comes first.
+void test_r_onvif::test_probe_replies_stop_at_a_limit()
+{
+    int port = RTF_NEXT_PORT();
+    r_udp_socket sock;
+    sock.set_recv_timeout(std::chrono::milliseconds(2000));
+    sock.bind(port, "127.0.0.1");
+
+    std::atomic<bool> stop{false};
+    std::thread flood([&]() {
+        try
+        {
+            r_udp_socket out;
+            out.set_send_timeout(std::chrono::milliseconds(200));
+            out.bind(0, "127.0.0.1");
+            r_socket_address to(port, "127.0.0.1");
+            const std::string reply = "reply";
+            while (!stop)
+            {
+                out.sendto((const uint8_t*)reply.c_str(), reply.size(), to, true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        catch (...) {}
+    });
+
+    auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count();
+    };
+
+    // By count.
+    std::vector<discovery_reply> by_count;
+    auto started = std::chrono::steady_clock::now();
+    read_probe_replies(sock, 1, {}, by_count, 50, std::chrono::milliseconds(8000));
+    auto count_ms = ms_since(started);
+
+    // By time.
+    std::vector<discovery_reply> by_time;
+    started = std::chrono::steady_clock::now();
+    read_probe_replies(sock, 1, {}, by_time, 1000000, std::chrono::milliseconds(500));
+    auto time_ms = ms_since(started);
+
+    stop = true;
+    flood.join();
+
+    RTF_ASSERT(by_count.size() == 50);
+    RTF_ASSERT(count_ms < 4000);
+    RTF_ASSERT(!by_time.empty());
+    RTF_ASSERT(time_ms >= 450 && time_ms < 2000);
+
+    // Quiet again, it ends on the socket's timeout as before, well inside the limits.
+    std::vector<discovery_reply> quiet;
+    uint8_t drain[64];
+    r_socket_address from(0);
+    sock.set_recv_timeout(std::chrono::milliseconds(100));
+    while (sock.recvfrom(drain, sizeof(drain), from) > 0) {}
+    started = std::chrono::steady_clock::now();
+    read_probe_replies(sock, 2, {}, quiet);
+    RTF_ASSERT(quiet.empty());
+    RTF_ASSERT(ms_since(started) < 1000);
+}
+
+// A camera that says gigabytes are coming and then sends none. Each call fails when the headers are in. Without the
+// limit each would wait out its 30 second read, and the first contact makes several.
+void test_r_onvif::test_an_oversized_reply_is_refused_at_once()
+{
+    int port = RTF_NEXT_PORT();
+    r_socket listener;
+    listener.bind(port, "127.0.0.1");
+    listener.listen();
+
+    std::atomic<bool> done{false};
+    int64_t ms = 0;
+    bool time_known = true;
+    std::thread client([&]() {
+        auto started = std::chrono::steady_clock::now();
+        try
+        {
+            r_onvif_cam cam("127.0.0.1", port, "http", "/onvif/device_service", r_nullable<string>(), r_nullable<string>());
+            time_known = !cam.clock_offset_seconds().is_null();
+        }
+        catch (...) {}
+        ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        done = true;
+    });
+
+    int requests = 0;
+    std::vector<r_socket> held;
+    while (!done)
+    {
+        uint64_t wait = 20;
+        if (!listener.wait_till_recv_wont_block(wait))
+            continue;
+        held.push_back(listener.accept());
+        ++requests;
+        const string reply = "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length: 2147483647\r\n\r\n<";
+        held.back().send(reply.c_str(), reply.size());
+    }
+    client.join();
+    for (auto& c : held)
+        c.close();
+    listener.close();
+
+    RTF_ASSERT(requests >= 2);
+    RTF_ASSERT(!time_known);
+    RTF_ASSERT(ms < 15000);
 }
