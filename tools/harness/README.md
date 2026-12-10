@@ -50,6 +50,14 @@ tools/harness/run.sh stress --param scenario=reconnect_storm --param cameras=8 -
 
 Unknown or out-of-range parameters are refused before anything starts. Exit code 2 means a bad parameter; 130 means the run was interrupted.
 
+A suite kept outside the harness, beside the code it tests, runs from its file:
+
+```bash
+tools/harness/run.sh <revere_cloud>/fakey_belfry/harness/cloud.py --param plugin=<revere_cloud_system_plugin.so>
+```
+
+Its parameters aren't in the catalog: they reach `ctx.params` as given, as text, and the suite checks them itself.
+
 ## Exit Codes
 
 - 0: All steps passed.
@@ -67,7 +75,7 @@ Inside the sandbox, tests have their own loopback and ports. There is no route t
 
 The code follows strict safety rules. First, the harness only signals processes it started itself. It uses their process handle. It never signals by name. Second, before anything starts, a guard checks that it is PID 1 of its own namespace. It also checks that no `revere` or `vision` process is visible. The run stops if this check fails. Third, after the run, outside the sandbox, it checks that every recorder or viewer that was running before is still running.
 
-The sandbox mounts empty tmpfs directories over /run/dbus, /run/user, /tmp/.X11-unix and /run/systemd/journal. It removes the D-Bus, display, audio and SSH agent variables from the environment (DBUS_SESSION_BUS_ADDRESS, DISPLAY, WAYLAND_DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR and similar). Nothing a test starts can talk to the desktop session by accident. A later visible-UI mode will pass in only what it needs.
+The sandbox mounts empty tmpfs directories over /run/dbus, /run/user, /tmp/.X11-unix, /run/systemd/journal, and the sockets of the machine's name lookup daemons (/run/systemd/resolve, /run/nscd, /run/avahi-daemon). Without the last three, a lookup that asks systemd-resolved first got the real address of a name through its socket, which the network namespace does not cut off; now a name resolves only from the files the run sees. It removes the D-Bus, display, audio and SSH agent variables from the environment (DBUS_SESSION_BUS_ADDRESS, DISPLAY, WAYLAND_DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR and similar). Nothing a test starts can talk to the desktop session by accident. A later visible-UI mode will pass in only what it needs.
 
 It mounts its own sysfs. The guard stops the run unless the only network interface is lo. Later guard calls allow lo plus the bridge (br0) and camera links (vc...) the harness itself creates.
 
@@ -194,6 +202,8 @@ Each fake camera is its own process in its own network namespace. It joins a bri
 ## Adding a Suite
 
 Write `suites/<name>.py` with a `run(run, ctx)` function. Wrap each check in `with run.step("..."):`. Use `run.check(condition, message)` for assertions. Use `run.skip(reason)` to skip steps. Also add an entry to `catalog.py`. Parameters arrive in `ctx.params`. `ctx.snap(caption, rtsp_url)` saves a snapshot. `ctx.reporter.note(text)` adds a note. Register the suite in `SUITES` in cli.py.
+
+A suite that belongs with other code (a plugin's, say) can stay there instead, as a `.py` file with the same `run(run, ctx)`, run by its path. `sandbox.bind_over(path, source)` binds a file over another for the run's processes only, such as a hosts file that sends a service's name to a stand-in on loopback.
 
 ## Build Note
 
