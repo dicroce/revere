@@ -22,6 +22,7 @@ public:
       TEST(test_r_http::test_server_request_chunked_callback);
       TEST(test_r_http::test_server_request_max_body);
       TEST(test_r_http::test_server_request_chunked_max_body);
+      TEST(test_r_http::test_server_request_line_is_not_a_header);
       TEST(test_r_http::test_web_server_max_request_body);
       TEST(test_r_http::test_server_request_read_deadline);
       TEST(test_r_http::test_web_server_read_deadline);
@@ -65,6 +66,7 @@ public:
     void test_server_request_chunked_callback();
     void test_server_request_max_body();
     void test_server_request_chunked_max_body();
+    void test_server_request_line_is_not_a_header();
     void test_web_server_max_request_body();
     void test_server_request_read_deadline();
     void test_web_server_read_deadline();

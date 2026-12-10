@@ -1392,6 +1392,8 @@ struct raw_read
     std::string body;
     size_t body_capacity {0};
     size_t chunks {0};
+    int method {-1};
+    std::string uri;
 };
 
 raw_read _read_raw(const std::string& raw, size_t max_body, bool with_chunk_callback = false, bool close_after_send = false)
@@ -1416,6 +1418,8 @@ raw_read _read_raw(const std::string& raw, size_t max_body, bool with_chunk_call
                 request.read_request(conn, 5000);
                 result.outcome = "ok";
                 result.body = request.get_body_as_string();
+                result.method = request.get_method();
+                result.uri = request.get_uri().get_full_raw_uri();
             }
             catch(r_http_413_exception&) { result.outcome = "413"; }
             catch(r_http_400_exception&) { result.outcome = "400"; }
@@ -1503,6 +1507,27 @@ void test_r_http::test_server_request_max_body()
     r_server_request assigned;
     assigned = request;
     RTF_ASSERT(assigned.get_max_body_size() == 4096);
+}
+
+// A request's method and address come from its request line and nowhere else: a header named after one of them is
+// refused, in any letter case, rather than taken in the request line's place.
+void test_r_http::test_server_request_line_is_not_a_header()
+{
+    auto plain = _read_raw("GET /thing?a=1 HTTP/1.1\r\nHost: x\r\nX-Method: DELETE\r\nUri-Hint: /other\r\n\r\n", 16);
+    RTF_ASSERT(plain.outcome == "ok");
+    RTF_ASSERT(plain.method == METHOD_GET);
+    RTF_ASSERT(plain.uri == "/thing?a=1");
+
+    for(const char* header : {"method: DELETE", "Method: DELETE", "METHOD:POST", "uri: /other", "Uri: /other", "URI:/other",
+                              "http_version: HTTP/0.9", "Http_Version: HTTP/1.0"})
+    {
+        auto r = _read_raw(std::string("GET /thing HTTP/1.1\r\nHost: x\r\n") + header + "\r\n\r\n", 16);
+        RTF_ASSERT(r.outcome == "400");
+    }
+
+    // Before the other headers, after them, and on a request with a body.
+    RTF_ASSERT(_read_raw("GET /thing HTTP/1.1\r\nuri: /other\r\nHost: x\r\n\r\n", 16).outcome == "400");
+    RTF_ASSERT(_read_raw("POST /in HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nmethod: GET\r\n\r\nx", 16).outcome == "400");
 }
 
 // Chunks are held to the same limit, together: the chunk that would take the body past it is refused before it's

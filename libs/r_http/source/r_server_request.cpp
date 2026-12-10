@@ -322,6 +322,12 @@ void r_server_request::_process_request_lines(const list<string>& requestLines)
             const string key = iter->substr(0, firstColon);
             const string val = firstColon + 1 < iter->size() ? iter->substr(firstColon + 1) : "";
 
+            // The request line's parts are kept among the headers under these names, so a header with one of them
+            // would replace what the request line said, after it was read. No client has a reason to send one.
+            const string name = r_string_utils::to_lower(key);
+            if(name == "method" || name == "uri" || name == "http_version")
+                R_STHROW(r_http_400_exception, ("A request header can't be named %s.", name.c_str()));
+
             _set_header(key, r_string_utils::strip_eol(val));
         }
     }
