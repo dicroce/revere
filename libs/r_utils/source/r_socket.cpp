@@ -2,6 +2,7 @@
 #include "r_utils/r_socket.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_md5.h"
+#include <cstring>
 
 #ifdef IS_LINUX
 #include <ifaddrs.h>
@@ -272,7 +273,17 @@ void r_raw_socket::bind( int port, const string& ip )
         create( _addr.address_family() );
 
     if( ::bind( _sok, _addr.get_sock_addr(), _addr.sock_addr_size() ) )
-        R_STHROW( r_socket_exception, ( "Unable to bind given port and IP.") );
+    {
+        // Which port, and why: one already taken is the usual case, and says what to look for.
+#ifdef IS_WINDOWS
+        const int e = ::WSAGetLastError();
+        const std::string why = (e == WSAEADDRINUSE || e == WSAEACCES)
+            ? r_string_utils::format("taken or not allowed, WSA error %d", e) : r_string_utils::format("WSA error %d", e);
+#else
+        const std::string why = strerror(errno);
+#endif
+        R_STHROW( r_socket_exception, ( "Unable to bind %s port %d (%s).", ip.empty() ? "any address" : ip.c_str(), port, why.c_str()) );
+    }
 }
 
 r_raw_socket r_raw_socket::accept()
