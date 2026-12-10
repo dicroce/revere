@@ -104,9 +104,17 @@ void r_early_alerts::event_started(const string& camera_id, bool continues)
 {
     lock_guard<mutex> g(_mtx);
     auto& ev = _events[camera_id];
+    // A chain is one event to the person: what it sent stays sent, and what it held behind a mover stays held.
     auto chain_sent = continues ? ev.classes_sent : set<string>();
+    auto chain_held = continues ? ev.held_behind : vector<r_seen>();
     ev = event_state();
     ev.classes_sent = std::move(chain_sent);
+    ev.held_behind = std::move(chain_held);
+}
+
+bool r_early_alerts::whole_event(const vector<r_look>* looks)
+{
+    return looks && looks->size() < (size_t)MAX_LOOKS;
 }
 
 static float _area(const r_box& b)
@@ -308,6 +316,8 @@ bool r_early_alerts::is_parked_vehicle(const string& camera_id, const string& cl
 {
     if(alert_group_of(class_name) != "vehicle")
         return false;
+    if(!whole_event(looks))
+        looks = nullptr;
     lock_guard<mutex> g(_mtx);
     auto it = _anchors.find(camera_id);
     if(it == _anchors.end())
@@ -442,8 +452,16 @@ bool r_early_alerts::event_ended(const string& camera_id, int64_t ts, const vect
 
     // Vehicles that sat in one place through the event's looks, whatever its first and last frames showed. A
     // sighting each, never a strong anchor by itself; one the frames above already counted isn't counted twice.
-    if(looks)
+    // Each class name the detector gave a place is its own sighting (it calls one vehicle a truck in one look and
+    // a car in the next, and an anchor is per class).
+    if(whole_event(looks))
     {
+        auto vehicle_at = [](const vector<r_seen>& frame, const r_seen& s) {
+            for(const auto& f : frame)
+                if(alert_group_of(f.class_name) == "vehicle" && same_place(s.class_name, f.box, s.box, SIGHTING_IOU))
+                    return true;
+            return false;
+        };
         vector<r_seen> done;
         for(const auto& l : *looks)
             for(const auto& s : l.seen)
@@ -452,7 +470,7 @@ bool r_early_alerts::event_ended(const string& camera_id, int64_t ts, const vect
                     continue;
                 bool again = false;
                 for(const auto& d : done)
-                    again = again || same_place(s.class_name, d.box, s.box, SIGHTING_IOU);
+                    again = again || (d.class_name == s.class_name && same_place(s.class_name, d.box, s.box, SIGHTING_IOU));
                 if(again)
                     continue;
                 done.push_back(s);
@@ -460,6 +478,14 @@ bool r_early_alerts::event_ended(const string& camera_id, int64_t ts, const vect
                     continue;
 
                 const string seen = s.class_name + " " + box_text(s.box) + ": in one place through the event's looks";
+                // There when the event began and gone when it ended: it drove off after the looks that saw it
+                // sitting. That is a vehicle leaving, not one parked.
+                if(vehicle_at(start_frame, s) && !vehicle_at(end_frame, s))
+                {
+                    if(notes)
+                        notes->push_back(seen + ", but in the start frame and not the end frame: not learnt");
+                    continue;
+                }
                 anchor* match = nullptr;
                 float match_iou = 0.0f;
                 for(auto& a : anchors)

@@ -190,8 +190,11 @@ public:
     // How long after an anchor was last seen sitting there a vehicle on it, missed in the start frame, is still
     // taken to be the parked one. Longer ago than this it may have left and come back: it needs the start frame.
     static constexpr int64_t STILL_THERE_MS = 2 * 60 * 60 * 1000;
-    // Stored looks per event; later ones are not kept.
+    // Stored looks per event; later ones are not kept. A list this long may be missing the event's later looks, where
+    // a vehicle could have moved unseen, so it is read as no looks at all (whole_event): nothing is learnt from it and
+    // no vehicle is taken as parked on it.
     enum { MAX_LOOKS = 512 };
+    R_API static bool whole_event(const std::vector<r_look>* looks);
 
     // Whether a vehicle box is behind a larger person or animal in the same frame (same_frame: the frame's
     // detections over the motion; box itself may be among them).
