@@ -35,8 +35,12 @@ string r_vss::read_agent_token_hash(const string& path, string* problem)
         problem->clear();
     std::error_code ec;
     auto st = filesystem::status(path, ec);
-    if(!filesystem::exists(st))
+    if(st.type() == filesystem::file_type::not_found)
         return string();   // not set up: no box, or an agent that doesn't make one yet
+    // Anything else that stops the look is one that can't be read: a folder on the way the recorder may not search
+    // (its type is then "none", not "not found").
+    if(ec)
+        return _unusable(path, "can't be read", problem);
     if(!filesystem::is_regular_file(st))
         return _unusable(path, "isn't a file", problem);
 

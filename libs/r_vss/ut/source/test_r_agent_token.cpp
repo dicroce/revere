@@ -32,6 +32,7 @@ void test_r_agent_token::teardown()
 {
     std::error_code ec;
     fs::permissions(_root / "locked", fs::perms::owner_read | fs::perms::owner_write, ec);
+    fs::permissions(_root / "sealed", fs::perms::owner_all, ec);
     fs::remove_all(_root, ec);
 }
 
@@ -94,6 +95,12 @@ void test_r_agent_token::test_a_hash_file_that_cant_be_used_is_none()
         auto locked = _write("locked", string(64, 'c'));
         fs::permissions(locked, fs::perms::none);
         RTF_ASSERT(_unusable(locked));
+
+        // In a folder the recorder may not search (root's 0700 folder, say): unusable, not "not there".
+        fs::create_directories(_root / "sealed");
+        auto sealed = _write("sealed/hash", string(64, 'c'));
+        fs::permissions(_root / "sealed", fs::perms::none);
+        RTF_ASSERT(_unusable(sealed));
     }
 #endif
 }
