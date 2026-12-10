@@ -223,6 +223,18 @@ void r_pressure_monitor::start()
 {
     if(_running.exchange(true))
         return;
+    // What was noted while it was off isn't "lately": storage and the motion engine go on noting while the monitor is
+    // stopped, and the first tick would take the longest write wait since it last ran, maybe hours ago. Taken and
+    // dropped here, with the write ticks and the last minute's detection latencies. The hour's per-minute baseline
+    // stays: it is the machine's usual, not a current reading.
+    if(_sources.take_write_delay_max)
+        _sources.take_write_delay_max();
+    {
+        lock_guard<mutex> g(_lock);
+        _write_ticks.clear();
+        _write_delay_ms = 0;
+        _detect_recent.clear();
+    }
     _thread = thread(&r_pressure_monitor::_entry_point, this);
 }
 

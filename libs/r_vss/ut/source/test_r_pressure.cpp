@@ -4,9 +4,12 @@
 #include "r_storage/r_write_delay.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_file.h"
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <random>
 #include <string>
+#include <thread>
 
 using namespace r_vss;
 using namespace std;
@@ -523,4 +526,57 @@ void test_r_pressure::test_pressure_is_off_unless_turned_on()
     RTF_ASSERT(!load_pressure_enabled(top));
     std::error_code ec;
     std::filesystem::remove_all(top, ec);
+}
+
+void test_r_pressure::test_start_forgets_what_was_noted_while_off()
+{
+    // On the monitor's own clock, so its thread's first tick (if it runs before stop()) is in the same windows.
+    const auto now_ms = [] { return chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count(); };
+    // Like storage: the longest wait since it was last taken, then none. Called from the monitor's own thread (its
+    // first tick), it waits to be let go, so what start() left can be read before any tick replaces it.
+    int64_t delay = -1;
+    const auto test_thread = this_thread::get_id();
+    atomic<bool> in_tick{false}, let_go{false};
+    r_pressure_sources s;
+    s.take_write_delay_max = [&]() {
+        if(this_thread::get_id() != test_thread)
+        {
+            in_tick = true;
+            while(!let_go)
+                this_thread::sleep_for(chrono::milliseconds(5));
+        }
+        int64_t d = delay;
+        delay = -1;
+        return d;
+    };
+    r_pressure_monitor m(s);
+
+    // Before it was turned off: writes falling further behind every tick (high), and slow detections.
+    const int64_t base = now_ms() - 40000;
+    for(int i = 0; i < 15; ++i)
+    {
+        delay = 1500 + 100 * i;
+        m.tick(base + 2000 * i);
+    }
+    RTF_ASSERT(state_of(m.evaluate(base + 28000), "write_delay") == HI);
+    // While off, storage noted a 5 s wait and the engine a slow detection.
+    delay = 5000;
+    m.note_detection_latency(9000, now_ms());
+
+    // Turned on: none of that is "lately". Read while the first tick waits on the source.
+    m.start();
+    for(int i = 0; i < 1000 && !in_tick; ++i)
+        this_thread::sleep_for(chrono::milliseconds(5));
+    RTF_ASSERT(in_tick);
+    const int64_t t = now_ms();
+    const bool ok = state_of(m.evaluate(t), "write_delay") == OK;
+    const auto in = m.inputs(t);
+    const bool taken = delay == -1;
+    let_go = true;
+    m.stop();
+    RTF_ASSERT(ok);
+    RTF_ASSERT(in.write_delay_ms == 0);
+    RTF_ASSERT(!in.write_delay_growing);
+    RTF_ASSERT(!in.detection_known);
+    RTF_ASSERT(taken);
 }
