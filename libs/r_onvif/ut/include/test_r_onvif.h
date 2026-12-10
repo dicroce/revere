@@ -10,6 +10,8 @@ public:
       TEST(test_r_onvif::test_unicast_probes_are_paced);
       TEST(test_r_onvif::test_discovery_uses_only_the_senders_services);
       TEST(test_r_onvif::test_redirects_stay_on_host);
+      TEST(test_r_onvif::test_url_on_host);
+      TEST(test_r_onvif::test_camera_addresses_stay_on_its_host);
     RTF_FIXTURE_END();
 
     virtual ~test_r_onvif() throw() {}
@@ -22,4 +24,6 @@ public:
     void test_unicast_probes_are_paced();
     void test_discovery_uses_only_the_senders_services();
     void test_redirects_stay_on_host();
+    void test_url_on_host();
+    void test_camera_addresses_stay_on_its_host();
 };

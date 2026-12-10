@@ -8,6 +8,8 @@
 #include "r_utils/r_std_utils.h"
 #include <string.h>
 #include <map>
+#include <atomic>
+#include <thread>
 
 using namespace std;
 using namespace r_onvif;
@@ -216,4 +218,111 @@ void test_r_onvif::test_redirects_stay_on_host()
     RTF_ASSERT(!redirect_stays_on_host("10.0.0.5", "http://10.0.0.66/onvif/device_service"));
     RTF_ASSERT(!redirect_stays_on_host("10.0.0.5", "http://10.0.0.5.example.com/x"));
     RTF_ASSERT(!redirect_stays_on_host("10.0.0.5", "http:///x"));
+}
+
+void test_r_onvif::test_url_on_host()
+{
+    // Already on the camera's host: unchanged.
+    RTF_ASSERT(url_on_host("rtsp://10.0.0.5:554/h264?ch=1", "10.0.0.5") == "rtsp://10.0.0.5:554/h264?ch=1");
+    RTF_ASSERT(url_on_host("rtsp://Camera.LOCAL/live", "camera.local") == "rtsp://Camera.LOCAL/live");
+    RTF_ASSERT(url_on_host("rtsp://admin:pw@10.0.0.5/live", "10.0.0.5") == "rtsp://admin:pw@10.0.0.5/live");
+
+    // Another host: moved to the camera's, port, path and query kept.
+    RTF_ASSERT(url_on_host("rtsp://10.0.0.66:8554/h264?ch=1", "10.0.0.5") == "rtsp://10.0.0.5:8554/h264?ch=1");
+    RTF_ASSERT(url_on_host("http://127.0.0.1/onvif/media", "10.0.0.5") == "http://10.0.0.5/onvif/media");
+    RTF_ASSERT(url_on_host("rtsp://10.0.0.5.example.com/live", "10.0.0.5") == "rtsp://10.0.0.5/live");
+    RTF_ASSERT(url_on_host("rtsp://evil.example", "10.0.0.5") == "rtsp://10.0.0.5");
+    RTF_ASSERT(url_on_host("rtsp://10.0.0.66?x=1", "10.0.0.5") == "rtsp://10.0.0.5?x=1");
+
+    // A user part never decides the host, and is dropped with it.
+    RTF_ASSERT(url_on_host("rtsp://10.0.0.5@10.0.0.66:554/live", "10.0.0.5") == "rtsp://10.0.0.5:554/live");
+    RTF_ASSERT(url_on_host("rtsp://u:p@10.0.0.66/live", "10.0.0.5") == "rtsp://10.0.0.5/live");
+
+    // IPv6, either side.
+    RTF_ASSERT(url_on_host("rtsp://[fe80::1]:554/live", "10.0.0.5") == "rtsp://10.0.0.5:554/live");
+    RTF_ASSERT(url_on_host("rtsp://10.0.0.66:554/live", "fd00::5") == "rtsp://[fd00::5]:554/live");
+    RTF_ASSERT(url_on_host("rtsp://[FD00::5]:554/live", "fd00::5") == "rtsp://[FD00::5]:554/live");
+
+    // Not a URL: left alone.
+    RTF_ASSERT(url_on_host("/onvif/media", "10.0.0.5") == "/onvif/media");
+}
+
+// A camera on 127.0.0.1 whose media service address and stream URI name other hosts. The media call still reaches
+// it (127.0.0.2 is loopback too, but nothing listens there), and the stream URI comes back on its address.
+void test_r_onvif::test_camera_addresses_stay_on_its_host()
+{
+    int port = RTF_NEXT_PORT();
+    r_socket listener;
+    listener.bind(port, "127.0.0.1");
+    listener.listen();
+
+    // The client runs on its own thread; this one plays the camera until the client is done.
+    std::atomic<bool> done{false};
+    string uri;
+    std::thread client([&]() {
+        try
+        {
+            r_onvif_cam cam("127.0.0.1", port, "http", "/onvif/device_service",
+                            r_nullable<string>("admin"), r_nullable<string>("pw"));
+            uri = cam.get_stream_uri("http://127.0.0.2:" + to_string(port) + "/onvif/media", "profile_1");
+        }
+        catch (...) {}
+        done = true;
+    });
+
+    int media_calls = 0;
+    bool credentials_seen = false;
+    for (int i = 0; i < 200 && !done; ++i)
+    {
+        uint64_t wait = 50;
+        if (!listener.wait_till_recv_wont_block(wait))
+            continue;
+        auto conn = listener.accept();
+        string request;
+        char buf[4096];
+        for (int reads = 0; reads < 100; ++reads)
+        {
+            auto header_end = request.find("\r\n\r\n");
+            if (header_end != string::npos)
+            {
+                auto cl = r_string_utils::to_lower(request).find("content-length:");
+                size_t len = cl == string::npos ? 0 : (size_t)stoi(request.substr(cl + 15));
+                if (request.size() >= header_end + 4 + len)
+                    break;
+            }
+            uint64_t w = 2000;
+            if (!conn.wait_till_recv_wont_block(w))
+                break;
+            auto n = conn.recv(buf, sizeof(buf));
+            if (n <= 0)
+                break;
+            request.append(buf, n);
+        }
+        string body;
+        if (request.find("GetSystemDateAndTime") != string::npos)
+            body = "<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime><tt:UTCDateTime>"
+                   "<tt:Date><tt:Year>2026</tt:Year><tt:Month>12</tt:Month><tt:Day>9</tt:Day></tt:Date>"
+                   "<tt:Time><tt:Hour>20</tt:Hour><tt:Minute>0</tt:Minute><tt:Second>0</tt:Second></tt:Time>"
+                   "</tt:UTCDateTime></tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>";
+        else if (request.find("GetStreamUri") != string::npos)
+        {
+            ++media_calls;
+            credentials_seen = request.find("UsernameToken") != string::npos;
+            body = "<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>rtsp://10.9.9.9:8554/live?ch=1</tt:Uri>"
+                   "</trt:MediaUri></trt:GetStreamUriResponse>";
+        }
+        string envelope = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+                          "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\" xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" "
+                          "xmlns:tt=\"http://www.onvif.org/ver10/schema\"><s:Body>" + body + "</s:Body></s:Envelope>";
+        string response = "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nConnection: close\r\nContent-Length: " +
+                          to_string(envelope.size()) + "\r\n\r\n" + envelope;
+        conn.send(response.c_str(), response.size());
+        conn.close();
+    }
+    client.join();
+    listener.close();
+
+    RTF_ASSERT(media_calls == 1);
+    RTF_ASSERT(credentials_seen);
+    RTF_ASSERT(uri == "rtsp://127.0.0.1:8554/live?ch=1");
 }
