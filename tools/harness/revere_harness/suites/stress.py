@@ -905,7 +905,22 @@ class _Observer:
         return result
 
 
-def _export_table(results: list[dict], export: dict) -> str:
+SYNC_S = 1.0               # how far apart the video and the sound of an exported file may end
+TRANSCODE_FRAMES_APART = 3 # a transcoded export may differ from a plain one of the same footage by a frame or two at its ends
+TRANSCODE_SIZE = (640, 360)
+TRANSCODE_KBPS = 800
+
+
+def _sync_problems(video: list[float], sound: list[float]) -> list[str]:
+    """Whether an exported file's sound and video end together (a stream that loses a little at every piece of the
+    export ends early)."""
+    if len(video) < 2 or len(sound) < 2:
+        return []
+    apart = abs(video[-1] - sound[-1])
+    return [f"the video ends at {video[-1]:.1f} s and the sound at {sound[-1]:.1f} s"] if apart > SYNC_S else []
+
+
+def _export_table(results: list[dict], exports: list[dict]) -> str:
     head = ("| phase | seconds | /cameras p50/p95/max ms | /contents p50/p95/max ms | no answer in 10 s | ingest lag max ms | "
             "lagging looks | gaps | slow writes (max ms) | write queue full | restream overflows | recorder CPU mean/max % | "
             "recorder RSS max MB |\n"
@@ -914,14 +929,65 @@ def _export_table(results: list[dict], export: dict) -> str:
             f"{r['contents_p50_ms']}/{r['contents_p95_ms']}/{r['contents_max_ms']} | {r['no_answer']} | {r['ingest_lag_max_ms']} | "
             f"{r['lagging_looks']}/{r['looks']} | {r['gaps']} | {r['slow_writes']} ({r['slow_write_max_ms']}) | {r['queue_full']} | "
             f"{r['restream_overflow']} | {r['cpu_mean']}/{r['cpu_max']} | {r['rss_max_mb']} |" for r in results]
-    line = (f"Export: {export['minutes']:g} minutes of {export['camera']}, {export['seconds']:.0f} s, "
-            f"{export['bytes'] / 2**20:.1f} MB, {'failed' if export['failed'] else 'finished'}")
-    return line + "\n\n" + head + "\n" + "\n".join(rows)
+    lines = [f"{e['kind']}: {e['minutes']:g} minutes of {e['camera']}, {e['seconds']:.0f} s, {e['bytes'] / 2**20:.1f} MB, "
+             f"{e['video_frames']} video frames, {'failed' if e['failed'] else 'finished'}" for e in exports]
+    return "\n".join(lines) + "\n\n" + head + "\n" + "\n".join(rows)
+
+
+def _export_once(rig: _Rig, kind: str, path: str, query: dict, phase: str) -> tuple[dict, dict]:
+    """Asks for one export, watches the recorder while it runs, downloads the file and reads its packet times.
+    Returns what happened to the export (with "problems", empty for a whole file) and the phase's observations."""
+    run, ctx = rig.run, rig.ctx
+    name = rig.names[0]
+    asked = (query["end"] - query["start"]).total_seconds()
+    export = {"kind": kind, "camera": name, "minutes": round(asked / 60, 2), "seconds": 0.0, "bytes": 0, "failed": True,
+              "video_frames": 0, "problems": []}
+    sent = {key: value for key, value in query.items() if key not in ("start", "end")}
+    sent.update(camera_id=rig.ids[name], start_time=_iso(query["start"]), end_time=_iso(query["end"]))
+    status, body = rig.api.request("GET", path, query=sent)
+    run.check(status == 200, f"{path} answered {status}: {body[:200]!r}")
+    job = json.loads(body)["id"]
+    observer = _Observer(rig)
+    observer.start()
+    began, progress = time.monotonic(), {}
+    while time.monotonic() - began < EXPORT_TIMEOUT_S:
+        try:
+            progress = rig.api.get_json("/export_progress", id=job)
+        except ApiError:
+            progress = {}
+        if progress.get("failed") or progress.get("percent_complete", 0) >= 100:
+            break
+        ctx.reporter.progress(f"{kind.lower()} {progress.get('percent_complete', 0)}% after {time.monotonic() - began:.0f} s")
+        time.sleep(1.0)
+    export["seconds"] = round(time.monotonic() - began, 1)
+    result = observer.stop(phase)
+    export["failed"] = bool(progress.get("failed")) or progress.get("percent_complete", 0) < 100
+    if export["failed"]:
+        export["problems"] = [f"it {'failed' if progress.get('failed') else 'did not finish'} after {export['seconds']:.0f} s "
+                              f"({progress.get('percent_complete', 0)}%)"]
+        return export, result
+    status, body = rig.api.request("GET", "/export_download", query={"id": job}, timeout=120.0)
+    export["bytes"] = len(body) if status == 200 else 0
+    if not export["bytes"]:
+        export["problems"] = [f"the download answered {status} with {len(body)} bytes"]
+        return export, result
+    # The file is whole: every stream covers the range asked for, in order, with nothing left out or written twice,
+    # and the streams end together.
+    saved = pathlib.Path(ctx.out_dir) / sent["file_name"]
+    saved.write_bytes(body)
+    video = probe.packet_times(saved, "v:0")
+    export["video_frames"] = len(video)
+    export["problems"] = _file_problems(video, asked, "video")
+    if rig.cams[0].spec.audio != "none":
+        sound = probe.packet_times(saved, "a:0")
+        export["problems"] += _file_problems(sound, asked, "sound") + _sync_problems(video, sound)
+    saved.unlink()
+    return export, result
 
 
 def _export_load(rig: _Rig, record_seconds: float, params: dict) -> None:
-    """Records, then exports one camera's footage while every camera keeps recording, and reports what the export
-    costs recording and the API next to a baseline with no export."""
+    """Records, then exports one camera's footage while every camera keeps recording, as it is and then transcoded,
+    and reports what each export costs recording and the API next to a baseline with no export."""
     run, ctx = rig.run, rig.ctx
     with run.step(f"record {record_seconds / 60:g} minutes of footage to export"):
         rig.need_recording()
@@ -936,73 +1002,52 @@ def _export_load(rig: _Rig, record_seconds: float, params: dict) -> None:
         run.check(not stale, f"not advancing after {waited:.0f} s: {stale}")
     recorded_from = utcnow() - timedelta(seconds=record_seconds)
     results: list[dict] = []
+    exports: list[dict] = []
     phase = float(params["phase_seconds"])
-    with run.step(f"baseline, no export, for {phase:g} s"):
+
+    def watch(label: str) -> None:
         rig.need_recording()
         observer = _Observer(rig)
         observer.start()
         time.sleep(phase)
-        results.append(observer.stop("baseline, no export"))
-        ctx.reporter.note(f"baseline: {results[-1]}")
-    # The export's memory is in the table; growth is judged on the recording before it.
+        results.append(observer.stop(label))
+        ctx.reporter.note(f"{label}: {results[-1]}")
+
+    def export(kind: str, path: str, query: dict, label: str) -> None:
+        rig.need_recording()
+        done, result = _export_once(rig, kind, path, query, label)
+        exports.append(done)
+        results.append(result)
+        ctx.reporter.note(f"{label}: {done} {result}")
+        run.check(not done["problems"], f"the {kind.lower()}: " + "; ".join(done["problems"]))
+        run.check(result["not_receiving_looks"] == 0,
+                  f"a camera was not receiving in {result['not_receiving_looks']} of {result['looks']} looks during the {kind.lower()}")
+        run.check(result["gaps"] == 0, f"{result['gaps']} gaps in the recordings made during the {kind.lower()}")
+
+    with run.step(f"baseline, no export, for {phase:g} s"):
+        watch("baseline, no export")
+    # The exports' memory is in the table; growth is judged on the recording before them.
     rig.load_ended = ctx.sampler.elapsed()
     name = rig.names[0]
-    export = {"camera": name, "minutes": 0.0, "seconds": 0.0, "bytes": 0, "failed": True, "file_problems": []}
+    # Both exports are of the same footage, so the transcoded one must have every frame the plain one has.
+    end = utcnow() - timedelta(seconds=5)
+    start = max(recorded_from + timedelta(seconds=5), end - timedelta(minutes=float(params["export_minutes"])))
     with run.step(f"export {name} while every camera records"):
-        rig.need_recording()
-        end = utcnow() - timedelta(seconds=5)
-        start = max(recorded_from + timedelta(seconds=5), end - timedelta(minutes=float(params["export_minutes"])))
-        export["minutes"] = round((end - start).total_seconds() / 60, 2)
-        status, body = rig.api.request("GET", "/export", query={"camera_id": rig.ids[name], "start_time": _iso(start),
-                                                               "end_time": _iso(end), "file_name": "export_load.mp4"})
-        run.check(status == 200, f"/export answered {status}: {body[:200]!r}")
-        job = json.loads(body)["id"]
-        observer = _Observer(rig)
-        observer.start()
-        began, progress = time.monotonic(), {}
-        while time.monotonic() - began < EXPORT_TIMEOUT_S:
-            try:
-                progress = rig.api.get_json("/export_progress", id=job)
-            except ApiError:
-                progress = {}
-            if progress.get("failed") or progress.get("percent_complete", 0) >= 100:
-                break
-            ctx.reporter.progress(f"export {progress.get('percent_complete', 0)}% after {time.monotonic() - began:.0f} s")
-            time.sleep(1.0)
-        export["seconds"] = round(time.monotonic() - began, 1)
-        results.append(observer.stop("export running"))
-        ctx.reporter.note(f"export: {results[-1]}")
-        export["failed"] = bool(progress.get("failed")) or progress.get("percent_complete", 0) < 100
-        if not export["failed"]:
-            status, body = rig.api.request("GET", "/export_download", query={"id": job}, timeout=120.0)
-            export["bytes"] = len(body) if status == 200 else 0
-        run.check(not export["failed"] and export["bytes"] > 0,
-                  f"the export {'failed' if progress.get('failed') else 'did not finish'} after {export['seconds']:.0f} s "
-                  f"({progress.get('percent_complete', 0)}%), {export['bytes']} bytes downloaded")
-        # The file is whole: every stream covers the range asked for, in order, with nothing left out or written twice.
-        saved = pathlib.Path(ctx.out_dir) / "export_load.mp4"
-        saved.write_bytes(body)
-        asked = (end - start).total_seconds()
-        problems = _file_problems(probe.packet_times(saved, "v:0"), asked, "video")
-        if rig.cams[0].spec.audio != "none":
-            problems += _file_problems(probe.packet_times(saved, "a:0"), asked, "sound")
-        saved.unlink()
-        export["file_problems"] = problems
-        run.check(not problems, "the exported file: " + "; ".join(problems))
-        result = results[-1]
-        run.check(result["not_receiving_looks"] == 0,
-                  f"a camera was not receiving in {result['not_receiving_looks']} of {result['looks']} looks during the export")
-        run.check(result["gaps"] == 0, f"{result['gaps']} gaps in the recordings made during the export")
+        export("Export", "/export", {"start": start, "end": end, "file_name": "export_load.mp4"}, "export running")
     with run.step(f"after the export, for {phase:g} s"):
         # The exported file is still reaching the disk for a while after the export ends.
-        rig.need_recording()
-        observer = _Observer(rig)
-        observer.start()
-        time.sleep(phase)
-        results.append(observer.stop("after the export"))
-        ctx.reporter.note(f"after: {results[-1]}")
+        watch("after the export")
+    with run.step(f"transcoded export of {name} while every camera records"):
+        width, height = TRANSCODE_SIZE
+        export("Transcoded export", "/transcode_export",
+               {"start": start, "end": end, "file_name": "export_load_transcoded.mp4", "width": width, "height": height,
+                "bitrate": TRANSCODE_KBPS * 1000, "framerate_num": int(params["fps"]), "framerate_den": 1},
+               "transcoded export running")
+        plain, transcoded = exports[0]["video_frames"], exports[-1]["video_frames"]
+        run.check(len(exports) == 2 and abs(plain - transcoded) <= TRANSCODE_FRAMES_APART,
+                  f"the transcoded file has {transcoded} video frames and the plain export of the same footage {plain}")
     with run.step("the table"):
-        table = _export_table(results, export)
+        table = _export_table(results, exports)
         ctx.reporter.note(table)
         (ctx.out_dir / "export_load.md").write_text(table + "\n")
-        (ctx.out_dir / "export_load.json").write_text(json.dumps({"export": export, "phases": results}, indent=2))
+        (ctx.out_dir / "export_load.json").write_text(json.dumps({"exports": exports, "phases": results}, indent=2))
