@@ -100,6 +100,7 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "streams_state.h"
 #include "configure_state.h"
 #include "scope_end.h"
+#include "service_unit.h"
 #include "rtsp_source_camera_config.h"
 
 #include "R_32x32.h"
@@ -2481,17 +2482,41 @@ static void _uninstall_keep_awake_rule()
     }
 }
 
+static std::string _env(const char* name)
+{
+    const char* v = getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
 static int _install_systemd_service(const std::string& data_dir_arg, const std::string& secret_dir_arg)
 {
+    // Before the root check: there's no point in running it again with sudo.
+    auto refusal = revere::service_install_refusal(_env("APPIMAGE"), _env("SNAP"));
+    if(!refusal.empty())
+    {
+        fprintf(stderr, "%s\n", refusal.c_str());
+        return 1;
+    }
+
     if(geteuid() != 0)
     {
         fprintf(stderr, "revere --install-service must be run as root (try: sudo revere --install-service)\n");
         return 1;
     }
 
-    std::string data_dir   = data_dir_arg.empty()   ? std::string("/var/lib/revere") : data_dir_arg;
-    std::string secret_dir = secret_dir_arg.empty() ? (data_dir + "/secret")         : secret_dir_arg;
+    // The unit runs from / and not from here, so relative paths are made absolute against where this was run.
+    const auto cwd = r_fs::working_directory();
+    std::string data_dir   = revere::absolute_service_path(data_dir_arg.empty() ? std::string("/var/lib/revere") : data_dir_arg, cwd);
+    std::string secret_dir = secret_dir_arg.empty() ? (data_dir + "/secret") : revere::absolute_service_path(secret_dir_arg, cwd);
     std::string exe_path   = r_fs::current_exe_path();
+
+    std::string unit = revere::service_unit_text(exe_path, data_dir, secret_dir, REVERE_SERVICE_USER);
+    if(unit.empty())
+    {
+        fprintf(stderr, "systemd can't run a path with a line break or another control character in it: %s, %s or %s\n",
+                exe_path.c_str(), data_dir.c_str(), secret_dir.c_str());
+        return 1;
+    }
 
     // 1. Create the dedicated system user if it doesn't exist.
     if(getpwnam(REVERE_SERVICE_USER) == nullptr)
@@ -2529,23 +2554,6 @@ static int _install_systemd_service(const std::string& data_dir_arg, const std::
     chmod(data_dir.c_str(), 0700);
 
     // 3. Write the unit with the running binary's absolute path baked in.
-    std::string unit =
-        "[Unit]\n"
-        "Description=Revere Video Surveillance System\n"
-        "After=network-online.target\n"
-        "Wants=network-online.target\n"
-        "\n"
-        "[Service]\n"
-        "Type=simple\n"
-        "ExecStart=" + exe_path + " --headless --data-dir " + data_dir + " --secret-dir " + secret_dir + "\n"
-        "User=" + REVERE_SERVICE_USER + "\n"
-        "Group=" + REVERE_SERVICE_USER + "\n"
-        "Restart=always\n"
-        "RestartSec=3\n"
-        "\n"
-        "[Install]\n"
-        "WantedBy=multi-user.target\n";
-
     try
     {
         r_fs::write_file(reinterpret_cast<const uint8_t*>(unit.data()), unit.size(), REVERE_SERVICE_UNIT);
@@ -2573,7 +2581,8 @@ static int _install_systemd_service(const std::string& data_dir_arg, const std::
     printf("  Data dir:  %s\n", data_dir.c_str());
     printf("  Status:    systemctl status revere\n");
     printf("  Logs:      journalctl -u revere -f\n");
-    printf("  Web UI:    http://localhost:8088/\n");
+    printf("  Web UI:    http://localhost:8088/ (on this machine only; from another computer, open\n");
+    printf("             a tunnel first: ssh -L 8088:localhost:8088 <this machine>)\n");
     return 0;
 }
 
@@ -2589,8 +2598,22 @@ static int _uninstall_systemd_service()
     // and the 'revere' user intact so recordings/credentials aren't destroyed.
     system("systemctl disable --now revere.service");
 
+    // Where the unit kept its data, to say so once the unit is gone.
+    std::string data_dir, secret_dir;
     if(r_fs::file_exists(REVERE_SERVICE_UNIT))
     {
+        try
+        {
+            auto bytes = r_fs::read_file(REVERE_SERVICE_UNIT);
+            std::string text(bytes.begin(), bytes.end());
+            data_dir = revere::service_unit_option(text, "--data-dir");
+            secret_dir = revere::service_unit_option(text, "--secret-dir");
+        }
+        catch(const std::exception& e)
+        {
+            fprintf(stderr, "Could not read %s: %s\n", REVERE_SERVICE_UNIT, e.what());
+        }
+
         try
         {
             r_fs::remove_file(REVERE_SERVICE_UNIT);
@@ -2606,7 +2629,10 @@ static int _uninstall_systemd_service()
     _uninstall_keep_awake_rule();
 
     printf("\nRevere service removed. The '%s' user and its data dir were left intact.\n", REVERE_SERVICE_USER);
-    printf("  Remove recordings + credentials:  sudo rm -rf /var/lib/revere\n");
+    if(!data_dir.empty())
+        printf("  Remove recordings + credentials:  sudo rm -rf %s\n", revere::shell_quote(data_dir).c_str());
+    if(!secret_dir.empty() && (data_dir.empty() || secret_dir.rfind(data_dir + "/", 0) != 0))
+        printf("  Remove the encryption key:        sudo rm -rf %s\n", revere::shell_quote(secret_dir).c_str());
     printf("  Remove the service user:          sudo userdel %s\n", REVERE_SERVICE_USER);
     return 0;
 }
