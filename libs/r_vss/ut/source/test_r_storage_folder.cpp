@@ -105,29 +105,39 @@ void test_r_storage_folder::test_a_service_says_why_a_home_folder_cant_be_used()
     // A folder in a home that isn't there (nothing is made under /home).
     const string in_home = "/home/.revere-storage-folder-ut-not-there/recordings";
     RTF_ASSERT(!fs::exists("/home/.revere-storage-folder-ut-not-there"));
-    const string hint = "can't see into home folders";
+    const string reinstall = "install the service again", access = "give it access";
 
     auto plain = storage_folder_problem(in_home);
     RTF_ASSERT(!plain.empty());
-    RTF_ASSERT(plain.find(hint) == string::npos);
+    RTF_ASSERT(plain.find(reinstall) == string::npos && plain.find(access) == string::npos);
 
-    // As a service that can't see into homes: the same answer, and why.
-    auto as_service = storage_folder_problem(in_home, true);
-    RTF_ASSERT(as_service.find(plain) == 0);
-    RTF_ASSERT(as_service.find(hint) != string::npos);
+    // A service installed with home folders hidden: the same answer, and to install it again.
+    auto hidden = storage_folder_problem(in_home, service_homes::hidden);
+    RTF_ASSERT(hidden.find(plain) == 0);
+    RTF_ASSERT(hidden.find(reinstall) != string::npos && hidden.find(access) == string::npos);
+
+    // One that sees them, running as a user of its own: to give that user access.
+    auto visible = storage_folder_problem(in_home, service_homes::visible);
+    RTF_ASSERT(visible.find(plain) == 0);
+    RTF_ASSERT(visible.find(access) != string::npos && visible.find(reinstall) == string::npos);
+    RTF_ASSERT(visible.find("runs as a service, as ") != string::npos);
 
     // Not for a folder outside the homes, nor for one it can use.
     auto missing = (_root / "not-there").string();
     if(!in_a_home_folder(missing))
-        RTF_ASSERT(storage_folder_problem(missing, true) == storage_folder_problem(missing));
-    RTF_ASSERT(storage_folder_problem(_root.string(), true).empty());
+    {
+        RTF_ASSERT(storage_folder_problem(missing, service_homes::hidden) == storage_folder_problem(missing));
+        RTF_ASSERT(storage_folder_problem(missing, service_homes::visible) == storage_folder_problem(missing));
+    }
+    RTF_ASSERT(storage_folder_problem(_root.string(), service_homes::hidden).empty());
+    RTF_ASSERT(storage_folder_problem(_root.string(), service_homes::visible).empty());
 
-    // Only a systemd service hides the homes.
+    // Only a systemd service gets a hint.
     auto invocation = getenv("INVOCATION_ID");
     string saved = invocation ? invocation : "";
 #ifndef IS_WINDOWS
     unsetenv("INVOCATION_ID");
-    RTF_ASSERT(!homes_hidden());
+    RTF_ASSERT(how_revere_sees_homes() == service_homes::not_a_service);
     if(invocation)
         setenv("INVOCATION_ID", saved.c_str(), 1);
 #endif

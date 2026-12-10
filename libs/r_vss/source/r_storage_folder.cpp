@@ -6,6 +6,10 @@
 #include <fstream>
 #include <random>
 #include <system_error>
+#ifndef IS_WINDOWS
+#include <pwd.h>
+#include <unistd.h>
+#endif
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -23,16 +27,26 @@ bool r_vss::in_a_home_folder(const string& dir)
     return false;
 }
 
-bool r_vss::homes_hidden()
+r_vss::service_homes r_vss::how_revere_sees_homes()
 {
     if(getenv("INVOCATION_ID") == nullptr)
-        return false;
+        return service_homes::not_a_service;
     error_code ec;
     fs::directory_iterator it("/home", ec);
-    return ec || it == fs::directory_iterator();
+    return (ec || it == fs::directory_iterator()) ? service_homes::hidden : service_homes::visible;
 }
 
-string r_vss::storage_folder_problem(const string& dir, bool homes_hidden)
+// The name of the user Revere runs as, in quotes, or "its own user" when it can't be told.
+static string _service_user()
+{
+#ifndef IS_WINDOWS
+    if(auto pw = getpwuid(geteuid()); pw && pw->pw_name && *pw->pw_name)
+        return string("the user \"") + pw->pw_name + "\"";
+#endif
+    return "its own user";
+}
+
+string r_vss::storage_folder_problem(const string& dir, service_homes homes)
 {
     if(dir.empty() || !fs::path(dir).is_absolute())
         return "Enter the full path of a folder on the machine Revere runs on.";
@@ -51,8 +65,13 @@ string r_vss::storage_folder_problem(const string& dir, bool homes_hidden)
     if(!made)
     {
         string problem = "Revere can't keep recordings in " + dir + ": it needs a folder there, on the machine Revere runs on, that Revere may write in.";
-        if(homes_hidden && in_a_home_folder(dir))
-            problem += " Revere runs as a service, which can't see into home folders (/home, /root and /run/user): choose a folder outside them, such as one under /srv or /mnt.";
+        if(homes != service_homes::not_a_service && in_a_home_folder(dir))
+        {
+            if(homes == service_homes::hidden)
+                problem += " This Revere service was installed with home folders hidden from it: install the service again (revere --install-service) to let it use one, or choose a folder outside them, such as one under /srv or /mnt.";
+            else
+                problem += " Revere runs as a service, as " + _service_user() + ", which may not write in another user's home folder: give it access to the folder (see the README), or choose one outside home folders, such as under /srv or /mnt.";
+        }
         return problem;
     }
 

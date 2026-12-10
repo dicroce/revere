@@ -5058,7 +5058,7 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn,
 
         // A folder on the machine Revere runs on, which the web UI can't browse, and that Revere can write in (one
         // answer for every folder it can't use, so the answer doesn't say which exist).
-        auto folder_problem = storage_folder_problem(new_dir, homes_hidden());
+        auto folder_problem = storage_folder_problem(new_dir, how_revere_sees_homes());
         if(!folder_problem.empty())
             return _json_error(response_bad_request, folder_problem);
         std::error_code ec;

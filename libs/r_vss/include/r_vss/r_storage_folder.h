@@ -12,16 +12,22 @@ namespace r_vss
 // which this finds out by making one there and removing it. A path with no folder at it, a file, and a folder Revere
 // may not write in all get the same answer, so the answer doesn't tell which paths exist on the machine.
 //
-// homes_hidden says Revere can't see into home folders (homes_hidden()): then a path in one that it can't use gets a
-// line more, saying why and where to look instead. It goes by the path typed alone, so it tells nothing more.
-R_API std::string storage_folder_problem(const std::string& dir, bool homes_hidden = false);
+// When Revere runs as a service (how_revere_sees_homes()), a path in a home folder that it can't use gets a line more,
+// saying why and what to do. It goes by the path typed and how Revere runs, so it tells nothing more.
+enum class service_homes
+{
+    not_a_service,
+    hidden,    // a service installed with home folders hidden from it (ProtectHome=yes, by an older Revere)
+    visible    // a service that sees them, running as a user of its own
+};
+R_API std::string storage_folder_problem(const std::string& dir, service_homes homes = service_homes::not_a_service);
 
 // Whether dir is in a home folder: /home, /root or /run/user, or one of them.
 R_API bool in_a_home_folder(const std::string& dir);
 
-// Whether Revere runs as a systemd service (INVOCATION_ID is set) that can't see into home folders: its /home is empty
-// or can't be read, as the service's ProtectHome=yes leaves it.
-R_API bool homes_hidden();
+// How Revere sees home folders: not_a_service unless systemd runs it (INVOCATION_ID is set); then hidden when its
+// /home is empty or can't be read, as ProtectHome=yes leaves it, and visible otherwise.
+R_API service_homes how_revere_sees_homes();
 
 }
 
