@@ -29,6 +29,22 @@ void test_service_unit::test_a_path_systemd_would_split_or_expand_is_quoted()
     RTF_ASSERT_EQUAL(systemd_quote(""), string("\"\""));
 }
 
+// The service user's home is hidden from the service, or doesn't exist: a library that keeps a cache (dconf) keeps it
+// in the data directory instead of failing to make one and saying so in the log.
+void test_service_unit::test_caches_go_in_the_data_directory()
+{
+    auto has = [](const string& unit, const string& line) { return unit.find("\n" + line + "\n") != string::npos; };
+    RTF_ASSERT(has(service_unit_text("/opt/revere/revere", "/var/lib/revere", "/var/lib/revere/secret", "revere"),
+                   "Environment=XDG_CACHE_HOME=/var/lib/revere/.cache"));
+    // Quoted as a whole where systemd would split it; a % doubled, a $ left alone (Environment= doesn't expand it).
+    RTF_ASSERT(has(service_unit_text("/opt/revere/revere", "/mnt/my disk/revere", "/mnt/my disk/revere/secret", "revere"),
+                   "Environment=\"XDG_CACHE_HOME=/mnt/my disk/revere/.cache\""));
+    RTF_ASSERT(has(service_unit_text("/opt/revere/revere", "/mnt/100%/revere", "/mnt/100%/revere/secret", "revere"),
+                   "Environment=\"XDG_CACHE_HOME=/mnt/100%%/revere/.cache\""));
+    RTF_ASSERT(has(service_unit_text("/opt/revere/revere", "/mnt/$x/revere", "/mnt/$x/revere/secret", "revere"),
+                   "Environment=\"XDG_CACHE_HOME=/mnt/$x/revere/.cache\""));
+}
+
 void test_service_unit::test_a_path_with_a_line_break_is_refused()
 {
     RTF_ASSERT(systemd_quote("/mnt/a\nb").empty());

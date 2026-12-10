@@ -7,6 +7,7 @@ public:
       TEST(test_service_unit::test_a_plain_path_is_written_as_it_is);
       TEST(test_service_unit::test_a_path_systemd_would_split_or_expand_is_quoted);
       TEST(test_service_unit::test_a_path_with_a_line_break_is_refused);
+      TEST(test_service_unit::test_caches_go_in_the_data_directory);
       TEST(test_service_unit::test_the_unit_gives_back_the_paths_it_was_written_with);
       TEST(test_service_unit::test_an_older_unit_with_bare_paths_is_read);
       TEST(test_service_unit::test_a_unit_without_the_option_gives_nothing);
@@ -30,6 +31,7 @@ public:
     void test_a_plain_path_is_written_as_it_is();
     void test_a_path_systemd_would_split_or_expand_is_quoted();
     void test_a_path_with_a_line_break_is_refused();
+    void test_caches_go_in_the_data_directory();
     void test_the_unit_gives_back_the_paths_it_was_written_with();
     void test_an_older_unit_with_bare_paths_is_read();
     void test_a_unit_without_the_option_gives_nothing();

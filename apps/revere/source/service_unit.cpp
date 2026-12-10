@@ -165,7 +165,9 @@ string revere::service_unit_text(const string& exe_path, const string& data_dir,
     // In a path list a $ is itself, as in the program's path, and a leading - means "if it exists": the secret
     // directory is made on the first run.
     auto data_rw = systemd_quote_program("-" + data_dir), secret_rw = systemd_quote_program("-" + secret_dir);
-    if(exe.empty() || data.empty() || secret.empty() || data_rw.empty() || secret_rw.empty())
+    // Environment= doesn't expand a $ either, and takes the same quotes.
+    auto cache_env = systemd_quote_program("XDG_CACHE_HOME=" + data_dir + "/.cache");
+    if(exe.empty() || data.empty() || secret.empty() || data_rw.empty() || secret_rw.empty() || cache_env.empty())
         return string();
     return
         "[Unit]\n"
@@ -178,6 +180,8 @@ string revere::service_unit_text(const string& exe_path, const string& data_dir,
         "ExecStart=" + exe + " --headless --data-dir " + data + " --secret-dir " + secret + "\n"
         "User=" + user + "\n"
         "Group=" + user + "\n"
+        "# The libraries' caches (dconf's, say) go in the data directory: the service user has no home it can write.\n"
+        "Environment=" + cache_env + "\n"
         "Restart=always\n"
         "RestartSec=3\n"
         "\n"
