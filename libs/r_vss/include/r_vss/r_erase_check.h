@@ -16,12 +16,27 @@ namespace r_vss
 // helper holds. Routes that stop a camera recording, move its files, or turn a plugin on or off take a person's
 // session only (from_a_person): one plugin must not be able to do these to the system or to another plugin.
 //
+// One exception: stopping and starting a camera (/stop_camera, /start_camera) also takes the local token, so the cloud
+// plugin can carry a stop asked for in the app (where the cloud lets only an organization's admins ask, and records
+// who did). A stop is shown on the camera wherever it is listed, is undone by a start, and deletes nothing; and every
+// stop and start is logged with who asked (caller_kind), which the camera shows too (/cameras stopped_by). A system
+// plugin runs inside the recorder's own process, so this rule guards against other holders of the token more than
+// against a plugin.
+//
 // Deleting recordings takes more: the web password, typed again with the request. A session lasts a day and a browser
 // left open has one, so "are you sure" as a flag the caller sends proved nothing about who was asking. Wrong
 // passwords count against the same per-address limit as /login (r_ws_auth), so this is no extra way to guess it.
 
 // Whether the token is a person's session and not the local token. The caller has already checked it is valid.
 R_API bool from_a_person(const r_ws_auth& auth, const r_utils::r_nullable<std::string>& token);
+
+// Who sent a request with a valid token: "person" (a signed-in person's session), "agent" (an appliance's own agent, as
+// the route has found it: from_the_appliance_agent) or "plugin" (the local token otherwise: a system plugin or a local
+// helper).
+R_API std::string caller_kind(const r_ws_auth& auth, const r_utils::r_nullable<std::string>& token, bool from_the_agent);
+
+// A caller_kind in words, for the log.
+R_API std::string caller_kind_words(const std::string& kind);
 
 // Whether the request comes from an appliance's own management agent: on an appliance, the local token over loopback.
 // An appliance is run from the Revere app, and the app's requests reach the recorder through that agent, which also

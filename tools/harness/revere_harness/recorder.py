@@ -160,6 +160,18 @@ class Recorder:
 
         return self.proc.returncode
 
+    def restart(self, ready_timeout: float = 30.0) -> int:
+        """Stops the recorder and starts it again on the same data; returns the exit code of the stop. The log so far
+        is kept beside the new one, as recorder-1.log (then -2, ...)."""
+        ret = self.stop()
+        if self.log_path.exists():
+            n = 1
+            while (kept := self.log_path.with_name(f"{self.log_path.stem}-{n}{self.log_path.suffix}")).exists():
+                n += 1
+            self.log_path.rename(kept)
+        self.start(ready_timeout)
+        return ret
+
     @property
     def pid(self) -> int | None:
         if self.proc is not None:
