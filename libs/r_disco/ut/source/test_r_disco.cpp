@@ -2015,3 +2015,75 @@ void test_r_disco::test_discovered_cameras_are_limited()
 
     devices.stop();
 }
+
+void test_r_disco::test_a_dropped_camera_is_found_again()
+{
+    // The agent only passes on a camera that is new or changed, so a real camera that never changes has the oldest
+    // row in the table: the first to go when ids flood in. It has to be listed again once discovery next hears it.
+    r_devices devices("top_dir");
+    r_agent agent("top_dir");
+    agent.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ devices.insert_or_update_devices(scs); });
+    devices.set_discovered_dropped_cb([&](const string& id){ agent.discovered_camera_dropped(id); });
+    devices.start();
+
+    auto real = discovered("real", "Front Door");
+    agent.process_discovered({real});
+    RTF_ASSERT(!devices.get_camera_by_id("real").is_null());
+
+    // A pass that hears it, unchanged, among enough made-up ids to fill the table.
+    vector<r_stream_config> flood = {real};
+    for(int i = 0; i < MAX_DISCOVERED_CAMERAS; ++i)
+        flood.push_back(discovered("made-up-" + to_string(i), "Made up"));
+    agent.process_discovered(flood);
+    RTF_ASSERT(devices.get_camera_by_id("real").is_null());
+
+    // The next pass hears it again, still unchanged: listed.
+    agent.process_discovered({real});
+    auto back = devices.get_camera_by_id("real");
+    RTF_ASSERT(!back.is_null() && back.value().state == "discovered");
+    RTF_ASSERT(back.value().camera_name.value() == "Front Door");
+
+    // And a pass after that, with nothing dropped in between, passes nothing on (it isn't written at every pass).
+    int passed = 0;
+    agent.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ passed += (int)scs.size(); });
+    agent.process_discovered({real});
+    RTF_ASSERT(passed == 0);
+
+    devices.stop();
+}
+
+void test_r_disco::test_remembered_configs_are_limited()
+{
+    r_agent agent("top_dir");
+    int passed = 0;
+    agent.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ passed += (int)scs.size(); });
+
+    auto real = discovered("real", "Front Door");
+    agent.process_discovered({real});
+    RTF_ASSERT(passed == 1 && agent.remembered_configs() == 1);
+
+    // A device that answers under a new id every time, a few each pass: what is remembered stops growing.
+    int n = 0;
+    for(int pass = 0; pass < 300; ++pass)
+    {
+        vector<r_stream_config> heard = {real};
+        for(int i = 0; i < 8; ++i)
+            heard.push_back(discovered("made-up-" + to_string(n++), "Made up"));
+        agent.process_discovered(heard);
+        RTF_ASSERT(agent.remembered_configs() <= MAX_REMEMBERED_CONFIGS);
+    }
+    RTF_ASSERT(n > (int)MAX_REMEMBERED_CONFIGS);
+
+    // The real camera, heard at every pass, was passed on once only.
+    RTF_ASSERT(passed == 1 + n);
+
+    // Under the limit nothing is forgotten: a camera that misses a pass isn't passed on again.
+    r_agent small("top_dir");
+    int small_passed = 0;
+    small.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ small_passed += (int)scs.size(); });
+    auto other = discovered("other", "Back Door");
+    small.process_discovered({real, other});
+    small.process_discovered({other});
+    small.process_discovered({real, other});
+    RTF_ASSERT(small_passed == 2 && small.remembered_configs() == 2);
+}

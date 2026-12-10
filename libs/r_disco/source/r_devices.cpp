@@ -432,6 +432,10 @@ void r_devices::_entry_point()
                     auto& conn = _held_db(held);
                     auto written = _insert_or_update_devices(conn, cmd.first.configs);
                     _checkpoint(conn, "PASSIVE");
+                    // A dropped camera that is still out there is one its reporter must report again.
+                    if(_discovered_dropped_cb)
+                        for(const auto& id : written.dropped)
+                            _discovered_dropped_cb(id);
                     cmd.second.set_value(written);
                 }
                 else if(cmd.first.type == GET_CAMERA_BY_ID)
@@ -883,7 +887,7 @@ vector<map<string, r_nullable<string>>> _select_camera(const r_sqlite_conn& conn
 
 }
 
-void r_devices::_insert_or_update_device(const r_db::r_sqlite_conn& conn, const r_stream_config& stream_config, const std::string& hash) const
+void r_devices::_insert_or_update_device(const r_db::r_sqlite_conn& conn, const r_stream_config& stream_config, const std::string& hash, vector<string>& dropped) const
 {
     // Why not replace into? Because replace into replaces the whole row, and for the update case here we need
     // to make sure we only update the columns we have values for.
@@ -899,7 +903,16 @@ void r_devices::_insert_or_update_device(const r_db::r_sqlite_conn& conn, const 
         // one heard from longest ago makes room: a real camera is heard again at every discovery, a made-up id isn't.
         auto found = conn.exec("SELECT COUNT(*) AS n FROM cameras WHERE state='discovered';");
         if(!found.empty() && !found.front().at("n").is_null() && r_string_utils::s_to_int(found.front().at("n").value()) >= MAX_DISCOVERED_CAMERAS)
-            conn.exec("DELETE FROM cameras WHERE id=(SELECT id FROM cameras WHERE state='discovered' ORDER BY last_update_time ASC, rowid ASC LIMIT 1);");
+        {
+            auto oldest = conn.exec("SELECT id FROM cameras WHERE state='discovered' ORDER BY last_update_time ASC, rowid ASC LIMIT 1;");
+            if(!oldest.empty() && !oldest.front().at("id").is_null())
+            {
+                auto stmt = conn.prepare("DELETE FROM cameras WHERE id=? AND state='discovered';");
+                stmt.bind(1, oldest.front().at("id").value());
+                stmt.exec();
+                dropped.push_back(oldest.front().at("id").value());
+            }
+        }
     }
 
     r_bound_columns cols;
@@ -1056,14 +1069,15 @@ r_camera r_devices::_create_camera(const map<string, r_nullable<string>>& row) c
 
 r_devices_cmd_result r_devices::_insert_or_update_devices(const r_db::r_sqlite_conn& conn, const vector<pair<r_stream_config, string>>& stream_configs) const
 {
+    r_devices_cmd_result result;
     r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
         for(auto& sc : stream_configs)
         {
-            _insert_or_update_device(conn, sc.first, sc.second);
+            _insert_or_update_device(conn, sc.first, sc.second, result.dropped);
         }
     });
 
-    return r_devices_cmd_result();
+    return result;
 }
 
 r_devices_cmd_result r_devices::_get_camera_by_id(const r_sqlite_conn& conn, const string& id) const
