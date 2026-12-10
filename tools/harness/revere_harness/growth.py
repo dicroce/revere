@@ -62,8 +62,49 @@ def _median(values: list[float]) -> float:
     return ordered[len(ordered) // 2]
 
 
-def analyse(rows: list[dict[str, Any]], min_seconds: float = 60.0, since: float | None = None) -> list[dict[str, Any]]:
+# Around a known step: how far its time may be from the sample that shows it, and how much of the metric on each side
+# says what it was before and after.
+STEP_SETTLE_S = 3.0
+STEP_WINDOW_S = 6.0
+
+
+def without_steps(rows: list[dict[str, Any]], metric: str, steps: list[tuple[float, float]]) -> tuple[list[dict[str, Any]], float]:
+    """The rows with a metric's known one-time steps taken out, and how much was taken out in all.
+
+    A step is (time, allowance): something the process did once, by design, that raised the metric for good, such as
+    opening a file it then keeps open. It is not growth, but a line fitted across it has a slope. The rise is measured
+    where it happened (the metric's median just after the time, less its median just before) and every later row is
+    lowered by it, by the allowance at most. So only what rose at that moment is set aside: a rise anywhere else, or
+    more than the allowance there, still counts. A step too near either end to measure is left in.
+    """
+    out = [dict(row) for row in rows]
+    removed = 0.0
+    for at, allowance in sorted(steps):
+        before = [r[metric] for r in out if metric in r and at - STEP_SETTLE_S - STEP_WINDOW_S <= r["time"] < at - STEP_SETTLE_S]
+        after = [r[metric] for r in out if metric in r and at + STEP_SETTLE_S < r["time"] <= at + STEP_SETTLE_S + STEP_WINDOW_S]
+        if not before or not after:
+            continue
+        level = _median(before)
+        rise = min(allowance, _median(after) - level)
+        if rise <= 0:
+            continue
+        # From the first sample that shows it; one between the time's two sides, if none of them does yet.
+        showing = [r["time"] for r in out if metric in r and at - STEP_SETTLE_S <= r["time"] <= at + STEP_SETTLE_S
+                   and r[metric] >= level + rise / 2.0]
+        start = showing[0] if showing else at + STEP_SETTLE_S
+        for row in out:
+            if metric in row and row["time"] >= start:
+                row[metric] -= rise
+        removed += rise
+    return out, removed
+
+
+def analyse(rows: list[dict[str, Any]], min_seconds: float = 60.0, since: float | None = None,
+            steps: dict[str, list[tuple[float, float]]] | None = None) -> list[dict[str, Any]]:
     """Analyse resource growth in the second half of a run, or of the part of it after `since`.
+
+    `steps` are a metric's known one-time steps (without_steps): they are taken out before the line is fitted, and a
+    result says how much was, as "set_aside".
 
     The first half is left out, so growth while the load settles is ignored. If the second half
     covers less than min_seconds, returns [] (too short to judge).
@@ -72,6 +113,9 @@ def analyse(rows: list[dict[str, Any]], min_seconds: float = 60.0, since: float 
     half, so one odd sample does not decide. A metric is flagged only when its slope is above the
     threshold and it also rose by more than min_rise(metric, minutes of that half).
     """
+    set_aside: dict[str, float] = {}
+    for metric, known in (steps or {}).items():
+        rows, set_aside[metric] = without_steps(rows, metric, known)
     if since is not None:
         rows = [row for row in rows if row["time"] >= since]
     if not rows:
@@ -101,6 +145,8 @@ def analyse(rows: list[dict[str, Any]], min_seconds: float = 60.0, since: float 
             "min_rise": min_rise(metric, minutes),
             "flagged": slope > threshold and (last_val - first_val) > min_rise(metric, minutes),
         })
+        if set_aside.get(metric):
+            results[-1]["set_aside"] = set_aside[metric]
     return results
 
 
@@ -145,7 +191,8 @@ def describe(label: str, result: dict[str, Any]) -> str:
     last_val = result["last"]
 
     basis = result.get("basis", "over the second half of the run")
+    aside = f"; {result['set_aside']:g} set aside as one-time steps" if result.get("set_aside") else ""
     return (
         f"{label} {metric} grew {slope:.1f} per minute {basis} "
-        f"({first_val:.1f} -> {last_val:.1f}), threshold {threshold}"
+        f"({first_val:.1f} -> {last_val:.1f}), threshold {threshold}{aside}"
     )
