@@ -13,6 +13,7 @@
 #include "r_vss/r_fmp4_window.h"
 #include "r_vss/r_fmp4_reply.h"
 #include "r_vss/r_export_output.h"
+#include "r_vss/r_export_pieces.h"
 #include "r_vss/r_export_audio.h"
 #include "r_vss/r_recap.h"
 #include "r_vss/r_stream_keeper.h"
@@ -1267,7 +1268,7 @@ static float _compute_framerate(const r_blob_tree& bt)
     }
 
     // Need at least one inter-frame delta to average; otherwise the division
-    // below is a divide-by-zero (SIGFPE). Reachable when a chunk has 0 or 1 video
+    // below is a divide-by-zero (SIGFPE). Reachable when a piece has 0 or 1 video
     // frames, or non-increasing timestamps.
     if(deltas.empty())
         R_THROW(("Cannot compute framerate: no usable video frame deltas."));
@@ -1277,7 +1278,7 @@ static float _compute_framerate(const r_blob_tree& bt)
     return (float)1000 / (float)avg_delta;
 }
 
-// Drops frames already written by an earlier export chunk (see _export()). Tracks the
+// Drops frames already written by an earlier export piece (see _export()). Tracks the
 // last accepted timestamp per stream; a frame is accepted only if it is strictly later.
 struct export_ts_filter
 {
@@ -1341,6 +1342,16 @@ static void _log_export_audio(const string& job_id, const string& codec_name, co
         R_LOG_INFO("[EXPORT] Job %s: the camera's %s audio is encoded as AAC for this file type.", job_id.c_str(), codec_name.c_str());
     else if(audio.what() == r_export_audio::mode::drop)
         R_LOG_WARNING("[EXPORT] Job %s: exported without audio: %s.", job_id.c_str(), audio.why_dropped().c_str());
+}
+
+// While the export runs. 100 is left to _export_entry_point(), once the file is written and renamed (or the job
+// failed): the last piece is read well before that, and a client that downloads at 100% must find the file there.
+void r_ws::_set_export_percent(const string& job_id, int percent)
+{
+    lock_guard<mutex> lock(_export_progress_mutex);
+    auto it = _export_progress.find(job_id);
+    if(it != _export_progress.end())
+        it->second.percent_complete = min(percent, 99);
 }
 
 void r_ws::_export_entry_point()
@@ -1461,50 +1472,36 @@ void r_ws::_export(export_job& job)
     r_muxer muxer(output.temp_path());
     muxer.enable_faststart();
 
-    auto qs = job.start_time;
-    auto qe = job.end_time;
-
     int64_t ts_first_frame = 0;
-    bool done = false;
 
-    // query_get_video() backs up to the key frame before each chunk's start, so every
-    // chunk after the first begins with frames the previous chunk already wrote. Writing
-    // them again sends DTS backwards, the muxer throws, and the whole chunk used to be
-    // dropped: exports lost every other 5 minute chunk. Skip anything at or before the
+    // query_get_video() backs up to the key frame before each piece's start, so every
+    // piece after the first begins with frames the previous piece already wrote. Writing
+    // them again sends DTS backwards, the muxer throws, and the whole piece used to be
+    // dropped: exports lost every other piece. Skip anything at or before the
     // last timestamp written for that stream.
     export_ts_filter ts_filter;
 
     unique_ptr<r_export_audio> audio;
 
-    while(!done)
+    // A short piece at a time: see EXPORT_PIECE.
+    r_export_pieces pieces(job.start_time, job.end_time);
+    system_clock::time_point rs, re;
+    while(pieces.next(rs, re))
     {
         if(!_export_running) break;
 
-        auto rs = qs;
-        auto re = rs;
-        if(rs + chrono::minutes(5) >= qe)
-        {
-            re = qe;
-            done = true;
-        }
-        else re = rs + chrono::minutes(5);
-
         auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
-        qs = re;
-
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-            auto total_ms = duration_cast<milliseconds>(job.end_time - job.start_time).count();
-            auto done_ms  = duration_cast<milliseconds>(qs - job.start_time).count();
-            auto pit = _export_progress.find(job.id);
-            if(pit != _export_progress.end())
-                pit->second.percent_complete = (total_ms > 0) ? (int)(done_ms * 100 / total_ms) : 100;
-        }
+        _set_export_percent(job.id, pieces.percent_done());
 
         try
         {
             uint32_t version = 0;
             auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
+            qr_buffer = vector<uint8_t>();
+
+            // No frames: a gap in the recording. Nothing to write, and nothing went wrong.
+            if(!bt.has_key("frames"))
+                continue;
 
             _check_timestamps(bt);
 
@@ -1579,9 +1576,6 @@ void r_ws::_export(export_job& job)
                 output.opened();
             }
 
-            if(!bt.has_key("frames"))
-                R_THROW(("Blob tree missing frames."));
-
             auto n_frames = bt["frames"].size();
             for(size_t fi = 0; fi < n_frames; ++fi)
             {
@@ -1621,7 +1615,7 @@ void r_ws::_export(export_job& job)
         }
         catch(const exception& ex)
         {
-            R_LOG_WARNING("_export(): skipping chunk [%s -> %s]: %s",
+            R_LOG_WARNING("_export(): skipping piece [%s -> %s]: %s",
                 r_time_utils::tp_to_iso_8601(rs, false).c_str(),
                 r_time_utils::tp_to_iso_8601(re, false).c_str(),
                 ex.what()
@@ -3501,9 +3495,6 @@ void r_ws::_transcode_export(export_job& job)
     string output_codec = job.codec;
     AVRational framerate{(int)framerate_num, (int)framerate_den};
 
-    auto qs = job.start_time;
-    auto qe = job.end_time;
-
     bool has_audio = false;
     int64_t ts_first_frame = 0;
     int64_t encoder_frame_count = 0;
@@ -3511,43 +3502,32 @@ void r_ws::_transcode_export(export_job& job)
     unique_ptr<r_video_decoder> decoder;
     unique_ptr<r_video_encoder> encoder;
 
-    // Chunks overlap by up to a GOP (see _export()). Without this, the overlapping video
-    // was decoded and re-encoded twice (a repeated stutter at every chunk boundary) and the
-    // overlapping audio went backwards, making the muxer throw and drop the rest of the chunk.
+    // Pieces overlap by up to a GOP (see _export()). Without this, the overlapping video
+    // was decoded and re-encoded twice (a repeated stutter at every piece boundary) and the
+    // overlapping audio went backwards, making the muxer throw and drop the rest of the piece.
     export_ts_filter ts_filter;
 
     unique_ptr<r_export_audio> audio;
 
-    bool done = false;
-    while(!done)
+    // A short piece at a time: see EXPORT_PIECE.
+    r_export_pieces pieces(job.start_time, job.end_time);
+    system_clock::time_point rs, re;
+    while(pieces.next(rs, re))
     {
         if(!_export_running) break;
 
-        auto rs = qs;
-        auto re = rs;
-        if(rs + chrono::minutes(5) >= qe)
-        {
-            re = qe;
-            done = true;
-        }
-        else re = rs + chrono::minutes(5);
-
         auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
-        qs = re;
-
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-            auto total_ms = duration_cast<milliseconds>(job.end_time - job.start_time).count();
-            auto done_ms  = duration_cast<milliseconds>(qs - job.start_time).count();
-            auto pit = _export_progress.find(job.id);
-            if(pit != _export_progress.end())
-                pit->second.percent_complete = (total_ms > 0) ? (int)(done_ms * 100 / total_ms) : 100;
-        }
+        _set_export_percent(job.id, pieces.percent_done());
 
         try
         {
             uint32_t version = 0;
             auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
+            qr_buffer = vector<uint8_t>();
+
+            // No frames: a gap in the recording. Nothing to write, and nothing went wrong.
+            if(!bt.has_key("frames"))
+                continue;
 
             if(!output.is_open())
             {
@@ -3611,9 +3591,6 @@ void r_ws::_transcode_export(export_job& job)
                 output.opened();
             }
 
-            if(!bt.has_key("frames"))
-                R_THROW(("Blob tree missing frames."));
-
             size_t n_frames = bt["frames"].size();
             for(size_t fi = 0; fi < n_frames; ++fi)
             {
@@ -3673,7 +3650,7 @@ void r_ws::_transcode_export(export_job& job)
         }
         catch(const exception& ex)
         {
-            R_LOG_WARNING("_transcode_export(): skipping chunk [%s -> %s]: %s",
+            R_LOG_WARNING("_transcode_export(): skipping piece [%s -> %s]: %s",
                 r_time_utils::tp_to_iso_8601(rs, false).c_str(),
                 r_time_utils::tp_to_iso_8601(re, false).c_str(),
                 ex.what()

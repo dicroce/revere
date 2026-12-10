@@ -326,6 +326,7 @@ private:
     void _evict_oldest_transcode_session();
 
     void _export_entry_point();
+    void _set_export_percent(const std::string& job_id, int percent);
     void _export(export_job& job);
     void _transcode_export(export_job& job);
 

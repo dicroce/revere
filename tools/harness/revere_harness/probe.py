@@ -25,6 +25,28 @@ def ffprobe_streams(url: str, timeout: float = 15.0) -> list[dict]:
         return []
 
 
+def packet_times(path: pathlib.Path, stream: str = "v:0", timeout: float = 120.0) -> list[float]:
+    """The decode time, in seconds, of every packet of one stream of a media file, in file order; [] when the file
+    or the stream cannot be read."""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries", "packet=dts_time", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return []
+    if proc.returncode != 0:
+        return []
+    times = []
+    for line in proc.stdout.splitlines():
+        field = line.strip().split(",")[0]
+        try:
+            times.append(float(field))
+        except ValueError:
+            continue
+    return times
+
+
 def onvif_probe(timeout: float = 3.0, target: str | None = None, expect: int | None = None) -> list[dict]:
     probe_msg = (
         '<?xml version="1.0" encoding="utf-8"?>'
