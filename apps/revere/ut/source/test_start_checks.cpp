@@ -2,6 +2,7 @@
 #include "utils.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_socket.h"
+#include <filesystem>
 #include <string>
 
 using namespace revere;
@@ -46,6 +47,43 @@ void test_start_checks::test_a_data_dir_that_can_be_made_is_made()
     RTF_ASSERT_EQUAL(data_dir_problem(), string());
     r_fs::rmdir(dir);
     r_fs::rmdir(top);
+}
+
+// A data directory Revere makes is closed to the computer's other accounts; one it finds, and the directories above
+// a new one, keep the permissions they have.
+void test_start_checks::test_a_new_data_dir_is_its_users_alone()
+{
+#ifndef IS_WINDOWS
+    namespace fs = std::filesystem;
+    auto mode = [](const string& path) { return (unsigned)(fs::status(fs::u8path(path)).permissions() & fs::perms::mask); };
+
+    auto top = r_fs::temp_file_name(".", "ddmode_");
+    auto dir = top + PATH_SLASH + "revere";
+    set_data_dir(dir);
+    RTF_ASSERT_EQUAL(top_dir(), dir);
+    RTF_ASSERT(mode(dir) == 0700);
+    // The directory above it was made on the way, the ordinary way, and is left that way.
+    auto above = mode(top);
+
+    // Opened up by its user, it stays as they left it.
+    fs::permissions(fs::u8path(dir), fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec);
+    RTF_ASSERT_EQUAL(top_dir(), dir);
+    RTF_ASSERT(mode(dir) == 0755);
+    RTF_ASSERT(sub_dir("config").find(dir) == 0);
+    RTF_ASSERT(mode(dir) == 0755);
+    RTF_ASSERT(mode(top) == above);
+
+    // One that was there before Revere came is not touched either.
+    auto found = r_fs::temp_file_name(".", "ddfound_");
+    r_fs::mkdir(found);
+    auto found_mode = mode(found);
+    set_data_dir(found);
+    RTF_ASSERT_EQUAL(top_dir(), found);
+    RTF_ASSERT(mode(found) == found_mode);
+
+    fs::remove_all(fs::u8path(top));
+    fs::remove_all(fs::u8path(found));
+#endif
 }
 
 void test_start_checks::test_a_data_dir_that_cant_be_made_says_why()
