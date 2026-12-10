@@ -762,6 +762,67 @@ void test_r_http::test_web_server_skips_abandoned_request()
     RTF_ASSERT(server.counted == 1);
 }
 
+// The request check runs before any route, on every method; what it throws is the answer, and the route never
+// runs. A request it lets through is routed as before.
+void test_r_http::test_web_server_request_check()
+{
+    int port = RTF_NEXT_PORT();
+    std::atomic<int> routed{0}, checked{0};
+    r_web_server<r_socket> server(port, "127.0.0.1");
+    auto route = [&](const r_web_server<r_socket>&, r_socket&, const r_server_request&) {
+        ++routed;
+        r_server_response response;
+        response.set_content_type("text/plain");
+        response.set_body("ok");
+        return response;
+    };
+    server.add_route(METHOD_GET, "/thing", route);
+    server.add_route(METHOD_POST, "/thing", route);
+    server.set_request_check([&](r_socket&, const r_server_request& request) {
+        ++checked;
+        auto marker = request.get_header("x-refuse");
+        if(!marker.is_null())
+            R_STHROW(r_http_403_exception, ("refused by the check"));
+    });
+    server.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    auto status_of = [&](int method, const char* path, bool refuse) {
+        r_socket sok;
+        sok.connect("127.0.0.1", port);
+        r_client_request request("127.0.0.1", port);
+        request.set_method(method);
+        request.set_uri(path);
+        if(refuse)
+            request.add_header("X-Refuse", "1");
+        if(method == METHOD_POST)
+        {
+            request.set_content_type("text/plain");
+            request.set_body("x");
+        }
+        request.write_request(sok);
+        r_client_response response;
+        response.read_response(sok);
+        return response.get_status();
+    };
+
+    RTF_ASSERT(status_of(METHOD_GET, "/thing", false) == 200);
+    RTF_ASSERT(routed == 1 && checked == 1);
+
+    RTF_ASSERT(status_of(METHOD_GET, "/thing", true) == 403);
+    RTF_ASSERT(status_of(METHOD_POST, "/thing", true) == 403);
+    RTF_ASSERT(routed == 1 && checked == 3);
+
+    // Before the route is looked up: a path with no route is refused by the check, not answered 404.
+    RTF_ASSERT(status_of(METHOD_GET, "/nothing-here", true) == 403);
+    RTF_ASSERT(status_of(METHOD_GET, "/nothing-here", false) == 404);
+
+    RTF_ASSERT(status_of(METHOD_POST, "/thing", false) == 200);
+    RTF_ASSERT(routed == 2);
+
+    server.stop();
+}
+
 // With the worker busy and the queue full, a new connection is answered with
 // 503 and Retry-After instead of waiting.
 void test_r_http::test_web_server_busy_503()

@@ -30,6 +30,7 @@ public:
       TEST(test_r_http::test_web_server_busy_503_trickling_client);
       TEST(test_r_http::test_web_server_immediate_start_stop);
       TEST(test_r_http::test_web_server_port_taken);
+      TEST(test_r_http::test_web_server_request_check);
       TEST(test_r_http::test_web_server_destroyed_with_request_in_flight);
       TEST(test_r_http::test_web_server_https);
       TEST(test_r_http::test_tls_peer_closed);
@@ -69,6 +70,7 @@ public:
     void test_web_server_busy_503_trickling_client();
     void test_web_server_immediate_start_stop();
     void test_web_server_port_taken();
+    void test_web_server_request_check();
     void test_web_server_destroyed_with_request_in_flight();
     void test_web_server_https();
     void test_tls_peer_closed();

@@ -230,6 +230,15 @@ public:
 
     uint64_t request_read_deadline() const { return _readDeadlineMs; }
 
+    // A check every request passes before any route runs, the static files and OPTIONS included. It refuses a
+    // request by throwing an r_http exception (403, say), which is answered like a route's own. Set it before
+    // start().
+    typedef std::function<void(SOK_T& conn, const r_server_request& request)> request_check;
+    void set_request_check( request_check check )
+    {
+        _requestCheck = std::move(check);
+    }
+
     void add_route( int method, const std::string& path, http_cb cb )
     {
         _cbs[method][path] = cb;
@@ -350,6 +359,9 @@ private:
 
         try
         {
+            if( _requestCheck )
+                _requestCheck(conn, request);
+
             auto foundMethod = _cbs.find(request.get_method());
 
             if( foundMethod == _cbs.end() )
@@ -456,6 +468,7 @@ private:
 
     size_t _maxBodySize {r_server_request::DEFAULT_MAX_BODY_SIZE};
     uint64_t _readDeadlineMs {DEFAULT_REQUEST_READ_DEADLINE_MS};
+    request_check _requestCheck;
     std::map<int, std::map<std::string, http_cb>> _cbs;
     std::map<std::string, r_utils::r_blob_tree> _bundles;
     r_utils::r_server_threaded<SOK_T> _server;

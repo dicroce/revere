@@ -6,6 +6,8 @@
 #include "r_vss/r_plugin_setup_request.h"
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
+#include "r_vss/r_request_origin.h"
+#include <cstdlib>
 #include "r_vss/r_storage_summary.h"
 #include "r_vss/r_ws_client_errors.h"
 #include "r_vss/r_export_output.h"
@@ -316,6 +318,17 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
         R_LOG_WARNING("r_ws: couldn't keep a recorder id in %s; /version reports none", top_dir.c_str());
     _add_routes(_http);
     _add_routes(_https);
+
+    // Before any route: the request is addressed to this machine, and a changing one from a browser comes from
+    // the recorder's own pages (r_request_origin.h).
+    {
+        const char* allowed = getenv("REVERE_ALLOWED_HOSTS");
+        _own_names = r_request_origin::own_names(r_request_origin::machine_name(), allowed ? string(allowed) : string());
+        const char* origins = getenv("REVERE_ALLOWED_ORIGINS");
+        _allowed_origins = r_request_origin::allowed_origins(origins ? string(origins) : string());
+    }
+    _http.set_request_check([this](r_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
+    _https.set_request_check([this](r_ssl_server_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
 
     // Cache the OS-protected master key once (used to encrypt/decrypt the system
     // password). Best-effort: if secure storage is unavailable the auth helpers
@@ -5697,6 +5710,19 @@ void r_ws::clear_system_password()
     _password.clear();
     // Invalidate any outstanding web sessions.
     _auth.revoke_all_sessions();
+}
+
+void r_ws::_check_request_origin(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
+{
+    switch(r_request_origin::check(request.get_method(), _is_tls(conn), request.get_header("host"), request.get_header("origin"), _own_names, _allowed_origins))
+    {
+        case r_request_origin::verdict::allow:
+            return;
+        case r_request_origin::verdict::unknown_host:
+            R_STHROW(r_http_403_exception, ("This Revere isn't known by that host name. Open it as localhost, or list the name in REVERE_ALLOWED_HOSTS."));
+        case r_request_origin::verdict::other_origin:
+            R_STHROW(r_http_403_exception, ("Requests from another site's page are refused."));
+    }
 }
 
 bool r_ws::_token_valid(const r_http::r_server_request& request)
