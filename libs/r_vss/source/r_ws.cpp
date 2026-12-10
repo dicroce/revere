@@ -19,6 +19,7 @@
 #include "r_vss/r_export_audio.h"
 #include "r_vss/r_recap.h"
 #include "r_vss/r_stream_keeper.h"
+#include "r_vss/r_rtsp_address.h"
 #include "r_vss/r_rtsp_auth.h"
 #include "r_vss/r_rtsp_logins_api.h"
 #include "r_vss/r_query.h"
@@ -26,6 +27,7 @@
 #include "r_vss/r_camera_source_info.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_vss/r_build_info.h"
+#include "r_vss/r_storage_folder.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_string_utils.h"
@@ -466,6 +468,18 @@ r_nullable<string> r_ws::_request_token(const r_server_request& request)
 string r_ws::_peer_ip(r_socket_base& conn)
 {
     return r_web_password::peer_ip(conn);
+}
+
+bool r_ws::_from_the_agent(r_socket_base& conn, const r_http::r_server_request& request, const char* route)
+{
+    if(!appliance())
+        return false;
+    auto token = _request_token(request);
+    auto agent = check_agent_token(request.get_header(AGENT_TOKEN_HEADER), read_agent_token_hash(AGENT_TOKEN_HASH_FILE));
+    const bool ok = from_the_appliance_agent(_auth, token, true, _peer_ip(conn), agent);
+    if(!token.is_null() && _auth.is_local_token(token.value()))
+        log_agent_token(agent, route, ok);
+    return ok;
 }
 
 bool r_ws::_is_tls(r_socket_base& conn)
@@ -1346,6 +1360,24 @@ static void _log_export_audio(const string& job_id, const string& codec_name, co
         R_LOG_WARNING("[EXPORT] Job %s: exported without audio: %s.", job_id.c_str(), audio.why_dropped().c_str());
 }
 
+// A new export's place among those in progress, with the file it will leave: /export_download finds the file here, for
+// a plain export and a transcoded one alike. Throws when too many are running.
+void r_ws::_admit_export(const export_job& job)
+{
+    lock_guard<mutex> lock(_export_progress_mutex);
+
+    size_t inflight = 0;
+    for(const auto& kv : _export_progress)
+        if(kv.second.percent_complete < 100) ++inflight;
+    if(inflight >= MAX_INFLIGHT_EXPORTS)
+        R_THROW(("Too many exports in progress; try again later."));
+
+    auto& p = _export_progress[job.id];
+    p.percent_complete = 0;
+    p.completed_at = {};
+    p.file_path = job.exports_path + PATH_SLASH + job.file_name;
+}
+
 // While the export runs. 100 is left to _export_entry_point(), once the file is written and renamed (or the job
 // failed): the last piece is read well before that, and a client that downloads at 100% must find the file there.
 void r_ws::_set_export_percent(const string& job_id, int percent)
@@ -1433,20 +1465,7 @@ r_http::r_server_response r_ws::_get_export(r_utils::r_socket_base&, const r_htt
         job.file_name = args["file_name"];
         job.exports_path = exports_path;
 
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-
-            size_t inflight = 0;
-            for(const auto& kv : _export_progress)
-                if(kv.second.percent_complete < 100) ++inflight;
-            if(inflight >= MAX_INFLIGHT_EXPORTS)
-                R_THROW(("Too many exports in progress; try again later."));
-
-            auto& p = _export_progress[job.id];
-            p.percent_complete = 0;
-            p.completed_at = {};
-            p.file_path = exports_path + PATH_SLASH + job.file_name;
-        }
+        _admit_export(job);
 
         _export_q.post(job);
 
@@ -3457,17 +3476,7 @@ r_http::r_server_response r_ws::_get_transcode_export(r_utils::r_socket_base&, c
         job.framerate_den = request_number(args["framerate_den"], "framerate_den", r_string_utils::s_to_uint32);
         job.codec = (args.find("codec") != args.end()) ? r_string_utils::to_lower(args["codec"]) : "h264";
 
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-
-            size_t inflight = 0;
-            for(const auto& kv : _export_progress)
-                if(kv.second.percent_complete < 100) ++inflight;
-            if(inflight >= MAX_INFLIGHT_EXPORTS)
-                R_THROW(("Too many exports in progress; try again later."));
-
-            _export_progress[job.id] = {0, {}};
-        }
+        _admit_export(job);
 
         _export_q.post(job);
 
@@ -4459,7 +4468,7 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn
     // turn another plugin off, so these routes take a signed-in person's token only (r_erase_check.h). A POST never
     // reads the session cookie (r_web_password::request_token), so a page on another site can't post here either.
     // An appliance's own agent stands for its owner here (from_the_appliance_agent).
-    const bool agent = from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn));
+    const bool agent = _from_the_agent(conn, request, "/remove_camera");
     if(!agent && !from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person removes a camera.");
 
@@ -4661,7 +4670,7 @@ r_http::r_server_response r_ws::_post_forget_camera(r_utils::r_socket_base& conn
     _require_auth(request);
     // Forgetting drops any camera's row, an assigned one's too, which stops it recording: the same gate as removing
     // one (a person, or an appliance's own agent).
-    if(!from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn)) && !from_a_person(_auth, _request_token(request)))
+    if(!_from_the_agent(conn, request, "/forget_camera") && !from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person forgets a camera.");
 
     try
@@ -4807,6 +4816,8 @@ r_http::r_server_response r_ws::_post_camera_move_dismiss(r_utils::r_socket_base
     return _answer_camera_move(request, false);
 }
 
+static r_server_response _json_error(status_code code, const string& message);
+
 r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
@@ -4815,8 +4826,14 @@ r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, c
     {
         auto req = request_json(request.get_body_as_string());
 
-        if(!req.contains("rtsp_url") || req["rtsp_url"].get<string>().empty())
+        if(!req.contains("rtsp_url") || !req["rtsp_url"].is_string())
             R_STHROW(r_http_400_exception, ("Missing rtsp_url."));
+
+        // The recorder connects to whatever this says, so it has to be a camera's address (r_rtsp_address.h).
+        auto rtsp_url = rtsp_address_as_saved(req["rtsp_url"].get<string>());
+        auto problem = rtsp_address_problem(rtsp_url);
+        if(!problem.empty())
+            return _json_error(response_bad_request, problem);
 
         // Manually-added RTSP camera. Mirrors the desktop "Add RTSP Source
         // Camera" dialog: a bare camera row in the discovered state, identified
@@ -4827,7 +4844,7 @@ r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, c
         c.camera_name.set_value(req.value("camera_name", string()));
         if(req.contains("ipv4") && !req["ipv4"].get<string>().empty())
             c.ipv4.set_value(req["ipv4"].get<string>());
-        c.rtsp_url.set_value(req["rtsp_url"].get<string>());
+        c.rtsp_url.set_value(rtsp_url);
 
         auto username = req.value("rtsp_username", string());
         if(!username.empty())
@@ -5047,12 +5064,12 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn,
         bool start_fresh = req.value("start_fresh", false);
         bool delete_confirmed = req.value("delete_confirmed", false);
 
-        // A folder on the machine Revere runs on, which the web UI can't browse.
+        // A folder on the machine Revere runs on, which the web UI can't browse, and that Revere can write in (one
+        // answer for every folder it can't use, so the answer doesn't say which exist).
+        auto folder_problem = storage_folder_problem(new_dir);
+        if(!folder_problem.empty())
+            return _json_error(response_bad_request, folder_problem);
         std::error_code ec;
-        if(new_dir.empty() || !std::filesystem::path(new_dir).is_absolute())
-            return _json_error(response_bad_request, "Enter the full path of a folder on the machine Revere runs on.");
-        if(!std::filesystem::is_directory(new_dir, ec))
-            return _json_error(response_bad_request, "There's no folder at " + new_dir + " on the machine Revere runs on.");
         if(start_fresh && !delete_confirmed)
             return _json_error(response_bad_request, "Starting fresh deletes this camera's recordings; confirm that first.");
 
@@ -5092,7 +5109,7 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn,
 r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     _require_auth(request);
-    const bool agent = from_the_appliance_agent(_auth, _request_token(request), appliance(), _peer_ip(conn));
+    const bool agent = _from_the_agent(conn, request, "/storage_change_retention");
     if(!agent && !from_a_person(_auth, _request_token(request)))
         return _json_error(response_forbidden, "Only a signed-in person resizes a camera's recordings.");
 

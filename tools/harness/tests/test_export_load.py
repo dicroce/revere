@@ -52,15 +52,23 @@ def _row(phase: str) -> dict:
             "restream_overflow": 1, "cpu_mean": 30.0, "cpu_max": 55.0, "rss_max_mb": 400}
 
 
-def test_the_table_has_the_export_and_one_row_a_phase():
-    export = {"camera": "cam001", "minutes": 5.0, "seconds": 41.0, "bytes": 52 * 2**20, "failed": False}
-    table = stress._export_table([_row("baseline, no export"), _row("export running")], export)
-    assert table.startswith("Export: 5 minutes of cam001, 41 s, 52.0 MB, finished")
+def test_the_table_has_each_export_and_one_row_a_phase():
+    exports = [{"kind": "Export", "camera": "cam001", "minutes": 5.0, "seconds": 41.0, "bytes": 52 * 2**20, "video_frames": 4500, "failed": False},
+               {"kind": "Transcoded export", "camera": "cam001", "minutes": 5.0, "seconds": 20.0, "bytes": 2**20, "video_frames": 4499, "failed": True}]
+    table = stress._export_table([_row("baseline, no export"), _row("export running")], exports)
+    assert table.splitlines()[0] == "Export: 5 minutes of cam001, 41 s, 52.0 MB, 4500 video frames, finished"
+    assert table.splitlines()[1] == "Transcoded export: 5 minutes of cam001, 20 s, 1.0 MB, 4499 video frames, failed"
     lines = [l for l in table.splitlines() if l.startswith("| ")]
     assert len(lines) == 4   # head, rule, 2 rows
     assert lines[0].count("|") == lines[1].count("|") == lines[2].count("|") == lines[3].count("|")
     assert "| baseline, no export | 30.0 | 4/9/12 | 6/15/20 | 0 | 40 | 0/30 | 0 | 3 (120) | 0 | 1 | 30.0/55.0 | 400 |" in table
-    assert "failed" in stress._export_table([], dict(export, failed=True)).splitlines()[0]
+
+
+def test_streams_that_end_apart_are_named():
+    video = [n / 10 for n in range(0, 3000)]
+    assert stress._sync_problems(video, [n / 16 for n in range(0, 4800)]) == []
+    assert stress._sync_problems(video, [n / 16 for n in range(0, 4700)]) == ["the video ends at 299.9 s and the sound at 293.7 s"]
+    assert stress._sync_problems(video, []) == []   # a file with no sound is said so elsewhere
 
 
 class _FakeApi:

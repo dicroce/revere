@@ -13,7 +13,9 @@
 #include <functional>
 #include <deque>
 #include <list>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 #include <chrono>
 #include <atomic>
@@ -25,7 +27,10 @@ namespace r_utils
 // of worker threads. Accepted connections wait in a bounded queue for a free
 // worker; when the queue is full a new connection is handed to the overload
 // callback (if any) and closed, so a burst of slow requests can't pile up an
-// unbounded number of threads.
+// unbounded number of threads. With limits per address set, one address can
+// hold only so many workers at once (more of its connections wait their turn
+// while other addresses' go ahead) and have only so many connections open, so
+// it can't take every worker or fill the queue by itself.
 template<class SOK_T>
 class r_server_threaded
 {
@@ -72,6 +77,28 @@ public:
     // short: the accept loop waits for it. Set before start().
     R_API void set_overload_cb( std::function<void(SOK_T& conn)> overloadCB ) { _overloadCB = overloadCB; }
 
+    // Limits per address (0: no limit). maxWorkers: how many of an address's
+    // connections may be in a worker at once; the rest wait in the queue, and
+    // connections from other addresses behind them are served first.
+    // maxOpen: how many it may have open, in a worker or waiting; one more is
+    // handed to the overload callback and closed, like one that finds the
+    // queue full. Addresses for which exempt() is true are neither limited nor
+    // counted. Set before start().
+    R_API void set_peer_limits( size_t maxWorkers, size_t maxOpen, std::function<bool(const std::string& peer)> exempt = {} )
+    {
+        _maxWorkersPerPeer = maxWorkers;
+        _maxOpenPerPeer = maxOpen;
+        _peerExempt = std::move(exempt);
+    }
+
+    // How many connections the address has open now (in a worker or waiting), as the limits count them.
+    R_API size_t peer_connections( const std::string& peer )
+    {
+        std::lock_guard<std::mutex> g(_lock);
+        auto found = _peers.find( peer );
+        return found == _peers.end() ? 0 : found->second.open;
+    }
+
     // Stop the workers and wait for them. Queued connections that no worker
     // has picked up are closed unanswered; in-flight connections are closed to
     // unblock a handler parked on socket I/O, and a handler busy in compute
@@ -85,7 +112,9 @@ public:
             _shutdown = true;
             for( auto& c : _pending )
             {
-                try { c.close(); } catch(...) {}
+                try { c.conn.close(); } catch(...) {}
+                if( c.counted )
+                    _forget_peer( c.peer, false );
             }
             _pending.clear();
             for( auto& c : _inFlight )
@@ -166,19 +195,34 @@ public:
                 if( _stopRequested )
                     continue;
 
-                bool queued = false;
+                // Who it's from, when the limits count that. Asking doesn't wait on the client (a TLS handshake
+                // comes later, in a worker).
+                std::string peer;
+                bool counted = false;
+                if( _maxWorkersPerPeer > 0 || _maxOpenPerPeer > 0 )
+                {
+                    try { peer = conn.get_peer_ip(); } catch(...) {}
+                    counted = !( _peerExempt && _peerExempt(peer) );
+                }
+
+                bool queued = false, peerFull = false;
                 {
                     std::lock_guard<std::mutex> g(_lock);
-                    if( _pending.size() < _maxPending )
+                    auto found = counted ? _peers.find( peer ) : _peers.end();
+                    if( _maxOpenPerPeer > 0 && found != _peers.end() && found->second.open >= _maxOpenPerPeer )
+                        peerFull = true;
+                    else if( _pending.size() < _maxPending )
                     {
-                        _pending.push_back( std::move(conn) );
+                        _pending.push_back( queued_conn{ std::move(conn), peer, counted } );
+                        if( counted )
+                            ++_peers[peer].open;
                         queued = true;
                     }
                 }
 
                 if( queued )
                     _cond.notify_one();
-                else _overloaded( conn );
+                else _overloaded( conn, peerFull ? &peer : nullptr );
             }
             catch( std::exception& ex )
             {
@@ -217,13 +261,22 @@ private:
         while( true )
         {
             std::shared_ptr<SOK_T> conn;
+            std::string peer;
+            bool counted = false;
             {
                 std::unique_lock<std::mutex> g(_lock);
-                _cond.wait( g, [this](){ return _shutdown || !_pending.empty(); } );
+                // A connection can wait only for its own address's turn: one of that address's connections ending
+                // in a worker, which then looks here again before it waits.
+                _cond.wait( g, [this](){ return _shutdown || _next_ready() != _pending.end(); } );
                 if( _shutdown )
                     return;
-                conn = std::make_shared<SOK_T>( std::move(_pending.front()) );
-                _pending.pop_front();
+                auto next = _next_ready();
+                conn = std::make_shared<SOK_T>( std::move(next->conn) );
+                peer = std::move(next->peer);
+                counted = next->counted;
+                _pending.erase( next );
+                if( counted )
+                    ++_peers[peer].working;
                 _inFlight.push_back( conn );
             }
 
@@ -242,10 +295,57 @@ private:
 
             std::lock_guard<std::mutex> g(_lock);
             _inFlight.remove( conn );
+            if( counted )
+                _forget_peer( peer, true );
         }
     }
 
-    void _overloaded( SOK_T& conn )
+    // A connection waiting for a worker, and the address it's counted under (when counted).
+    struct queued_conn
+    {
+        SOK_T conn;
+        std::string peer;
+        bool counted {false};
+    };
+
+    // An address's connections: open (in a worker or waiting) and in a worker.
+    struct peer_count
+    {
+        size_t open {0};
+        size_t working {0};
+    };
+
+    // The first waiting connection a worker may take: one not counted, or from an address under its worker limit.
+    // Under _lock.
+    typename std::deque<queued_conn>::iterator _next_ready()
+    {
+        for( auto i = _pending.begin(); i != _pending.end(); ++i )
+        {
+            if( !i->counted || _maxWorkersPerPeer == 0 )
+                return i;
+            auto found = _peers.find( i->peer );
+            if( found == _peers.end() || found->second.working < _maxWorkersPerPeer )
+                return i;
+        }
+        return _pending.end();
+    }
+
+    // One fewer open from the address (and in a worker, when it was). Under _lock.
+    void _forget_peer( const std::string& peer, bool working )
+    {
+        auto found = _peers.find( peer );
+        if( found == _peers.end() )
+            return;
+        if( working && found->second.working > 0 )
+            --found->second.working;
+        if( found->second.open > 0 )
+            --found->second.open;
+        if( found->second.open == 0 )
+            _peers.erase( found );
+    }
+
+    // fullPeer: the address that already has its most open, when that's why; null when the queue is full.
+    void _overloaded( SOK_T& conn, const std::string* fullPeer )
     {
         if( _overloadCB )
         {
@@ -253,15 +353,21 @@ private:
         }
         try { conn.close(); } catch(...) {}
 
-        // Log the first refusal, then at most one summary every 10 seconds.
-        ++_refused;
+        // Log the first refusal of each kind, then at most one summary every 10 seconds.
+        auto& refused = fullPeer ? _refusedPeer : _refused;
+        auto& lastLog = fullPeer ? _lastRefusedPeerLog : _lastRefusedLog;
+        ++refused;
         auto now = std::chrono::steady_clock::now();
-        if( _lastRefusedLog == std::chrono::steady_clock::time_point() || now - _lastRefusedLog >= std::chrono::seconds(10) )
+        if( lastLog == std::chrono::steady_clock::time_point() || now - lastLog >= std::chrono::seconds(10) )
         {
-            R_LOG_WARNING("server on port %d busy: %zu connection(s) refused (%zu workers busy, %zu queued)",
-                          _port, _refused, _nWorkers, _maxPending);
-            _lastRefusedLog = now;
-            _refused = 0;
+            if( fullPeer )
+                R_LOG_WARNING("server on port %d: %zu connection(s) refused from addresses that already had %zu open (the last from %s)",
+                              _port, refused, _maxOpenPerPeer, fullPeer->empty() ? "an unknown address" : fullPeer->c_str());
+            else
+                R_LOG_WARNING("server on port %d busy: %zu connection(s) refused (%zu workers busy, %zu queued)",
+                              _port, refused, _nWorkers, _maxPending);
+            lastLog = now;
+            refused = 0;
         }
     }
 
@@ -274,12 +380,18 @@ private:
     size_t _maxPending;
     std::mutex _lock;
     std::condition_variable _cond;
-    std::deque<SOK_T> _pending;
+    std::deque<queued_conn> _pending;
     std::list<std::shared_ptr<SOK_T>> _inFlight;
     std::vector<std::thread> _workers;
     bool _shutdown {false};
     size_t _refused {0};
     std::chrono::steady_clock::time_point _lastRefusedLog;
+    size_t _maxWorkersPerPeer {0};
+    size_t _maxOpenPerPeer {0};
+    std::function<bool(const std::string& peer)> _peerExempt;
+    std::map<std::string, peer_count> _peers;   // counted addresses with a connection open
+    size_t _refusedPeer {0};
+    std::chrono::steady_clock::time_point _lastRefusedPeerLog;
     std::atomic<bool> _running;
     std::atomic<bool> _stopRequested {false};
     std::atomic<bool> _listening {false};

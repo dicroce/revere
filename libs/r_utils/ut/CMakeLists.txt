@@ -5,6 +5,8 @@ add_executable(
     ut
     include/test_r_utils.h
     source/test_r_utils.cpp
+    include/test_r_blocking_q.h
+    source/test_r_blocking_q.cpp
 )
 
 target_include_directories(

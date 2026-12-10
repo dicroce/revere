@@ -70,6 +70,12 @@ public:
     R_API void set_read_deadline(uint64_t deadline_millis);
     R_API uint64_t get_read_deadline() const;
 
+    // How long the request line and headers may take to arrive, from when read_request() is called (0, the default:
+    // no limit of their own). Past it, r_http_408_exception. A client sends its headers at once, so this can be much
+    // shorter than the read deadline, which also covers a body that may be large.
+    R_API void set_header_deadline(uint64_t deadline_millis);
+    R_API uint64_t get_header_deadline() const;
+
 private:
     void _set_header(const std::string& name, const std::string& value);
     std::string _read_headers(r_utils::r_socket_base& socket, uint64_t timeout_millis);
@@ -79,8 +85,9 @@ private:
     void _read_chunked_body(r_utils::r_socket_base& socket, uint64_t timeout_millis);
     bool _read_line(r_utils::r_socket_base& socket, std::string& line, uint64_t timeout_millis);
     void _consume_footer(r_utils::r_socket_base& socket, uint64_t timeout_millis);
-    // Waits for bytes (at most timeout_millis, and never past the read deadline), then takes what has come, up to
-    // len: > 0 bytes read, <= 0 the peer closed. Throws r_http_408_exception past the deadline.
+    // Waits for bytes (at most timeout_millis, and never past the read deadline, or the header deadline while the
+    // headers are read), then takes what has come, up to len: > 0 bytes read, <= 0 the peer closed. Throws
+    // r_http_408_exception past either deadline.
     int _recv_some(r_utils::r_socket_base& socket, void* buf, size_t len, uint64_t timeout_millis);
 
     std::string _initialLine;
@@ -94,6 +101,9 @@ private:
     size_t _maxBodySize;
     uint64_t _readDeadlineMillis;
     std::chrono::steady_clock::time_point _readDeadlineAt;
+    uint64_t _headerDeadlineMillis {0};
+    std::chrono::steady_clock::time_point _headerDeadlineAt;
+    bool _readingHeaders {false};
 };
 
 }
