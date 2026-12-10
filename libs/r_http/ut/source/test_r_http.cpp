@@ -694,8 +694,11 @@ struct blocking_server
     std::atomic<int> blocked {0}, counted {0};
     r_web_server<r_socket> ws;
 
-    blocking_server(int port, size_t max_pending) : ws(port, "127.0.0.1", 1, max_pending)
+    blocking_server(int port, size_t max_pending, size_t workers = 1, std::function<void(r_web_server<r_socket>&)> setup = {}) :
+        ws(port, "127.0.0.1", workers, max_pending)
     {
+        if(setup)
+            setup(ws);
         ws.add_route(METHOD_GET, "/block", [this](const r_web_server<r_socket>&, r_socket&, const r_server_request&){
             ++blocked;
             std::unique_lock<std::mutex> g(m);
@@ -1591,7 +1594,7 @@ struct trickled_read
     std::chrono::milliseconds took {0};
 };
 
-trickled_read _read_trickled(const std::string& at_once, const std::string& trickled, int every_ms, uint64_t deadline_ms)
+trickled_read _read_trickled(const std::string& at_once, const std::string& trickled, int every_ms, uint64_t deadline_ms, uint64_t header_deadline_ms = 0)
 {
     int port = RTF_NEXT_PORT();
     trickled_read result;
@@ -1606,6 +1609,7 @@ trickled_read _read_trickled(const std::string& at_once, const std::string& tric
             auto conn = listener.accept();
             r_server_request request;
             request.set_read_deadline(deadline_ms);
+            request.set_header_deadline(header_deadline_ms);
             auto t0 = std::chrono::steady_clock::now();
             try
             {
@@ -1626,7 +1630,8 @@ trickled_read _read_trickled(const std::string& at_once, const std::string& tric
     RTF_ASSERT(_wait_for([&]() { return listening.load(); }));
     r_socket client;
     client.connect("127.0.0.1", port);
-    r_networking::r_send(client, at_once.data(), at_once.size());
+    if(!at_once.empty())
+        r_networking::r_send(client, at_once.data(), at_once.size());
     for(size_t i = 0; i < trickled.size() && !done; ++i)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(every_ms));
@@ -1731,6 +1736,177 @@ void test_r_http::test_web_server_read_deadline()
     RTF_ASSERT(ran == 1);
 
     ws.stop();
+}
+
+// A request's line and headers have a deadline of their own, shorter than the whole request's: a client that connects
+// and sends little is cut off at it, while a body may still take up to the longer read deadline.
+void test_r_http::test_server_request_header_deadline()
+{
+    r_server_request request;
+    RTF_ASSERT(request.get_header_deadline() == 0);
+    request.set_header_deadline(321);
+    r_server_request copy(request);
+    RTF_ASSERT(copy.get_header_deadline() == 321);
+    r_server_request assigned;
+    assigned = request;
+    RTF_ASSERT(assigned.get_header_deadline() == 321);
+
+    // Headers that never end: cut off at the header deadline, long before the read deadline.
+    auto slow_headers = _read_trickled("POST /in HTTP/1.1\r\n", std::string(200, 'h'), 50, 5000, 400);
+    RTF_ASSERT(slow_headers.outcome == "408");
+    RTF_ASSERT(slow_headers.took >= std::chrono::milliseconds(350) && slow_headers.took < std::chrono::milliseconds(2000));
+
+    // Nothing sent at all.
+    auto silent = _read_trickled("", "", 100, 5000, 400);
+    RTF_ASSERT(silent.outcome == "408");
+    RTF_ASSERT(silent.took < std::chrono::milliseconds(2000));
+
+    // Headers at once, then a body slower than the header deadline but inside the read deadline: read whole.
+    std::string head = "POST /in HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n";
+    auto slow_body = _read_trickled(head, std::string(10, 'b'), 100, 5000, 400);
+    RTF_ASSERT(slow_body.outcome == "ok");
+    RTF_ASSERT(slow_body.body == std::string(10, 'b'));
+    RTF_ASSERT(slow_body.took >= std::chrono::milliseconds(900));
+
+    // Headers a byte at a time, all in time.
+    auto in_time = _read_trickled("", "GET /x HTTP/1.1\r\nHost: x\r\n\r\n", 5, 5000, 3000);
+    RTF_ASSERT(in_time.outcome == "ok");
+}
+
+// A web server answers a client that connects and sends little 408 at the header deadline, long before the whole
+// request's, and its worker goes on to the next request.
+void test_r_http::test_web_server_header_deadline()
+{
+    int port = RTF_NEXT_PORT();
+    std::atomic<int> ran {0};
+    r_web_server<r_socket> ws(port, "127.0.0.1", 1);
+    RTF_ASSERT(r_web_server<r_socket>::DEFAULT_REQUEST_HEADER_DEADLINE_MS == 10000);
+    RTF_ASSERT(ws.request_header_deadline() == r_web_server<r_socket>::DEFAULT_REQUEST_HEADER_DEADLINE_MS);
+    ws.set_request_header_deadline(300);
+    RTF_ASSERT(ws.request_header_deadline() == 300);
+    ws.add_route(METHOD_GET, "/x", [&](const r_web_server<r_socket>&, r_socket&, const r_server_request&) {
+        ++ran;
+        return r_server_response();
+    });
+    ws.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    r_socket idle;
+    idle.connect("127.0.0.1", port);
+    std::string line = "GET /x HTTP/1.1\r\n";
+    r_networking::r_send(idle, line.data(), line.size());
+    auto t0 = std::chrono::steady_clock::now();
+    r_client_response refused;
+    refused.read_response(idle);
+    RTF_ASSERT(refused.get_status() == 408);
+    RTF_ASSERT(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+    RTF_ASSERT(ran == 0);
+
+    // The one worker is free again.
+    r_socket next;
+    _send_get(next, port, "/x");
+    r_client_response answered;
+    answered.read_response(next);
+    RTF_ASSERT(answered.get_status() == 200);
+    RTF_ASSERT(ran == 1);
+
+    ws.stop();
+}
+
+// Waits until the server has closed the connection (it does once it's done with it).
+static bool _closed_by_server(r_socket& sok)
+{
+    char c;
+    uint64_t wait_ms = 3000;
+    return sok.wait_till_recv_wont_block(wait_ms) && sok.recv(&c, 1) == 0;
+}
+
+// One address has at most so many requests worked on at once (more wait their turn, while others' go ahead of them)
+// and so many connections open (past that, 503). Its counts drop as its requests end.
+void test_r_http::test_web_server_peer_limits()
+{
+    RTF_ASSERT(r_web_server<r_socket>::DEFAULT_MAX_WORKERS_PER_PEER == 8);
+    RTF_ASSERT(r_web_server<r_socket>::DEFAULT_MAX_OPEN_PER_PEER == 32);
+
+    int port = RTF_NEXT_PORT();
+    std::atomic<bool> exempt_now {false};
+    // Every test client is 127.0.0.1, so which connections count is the test's choice instead.
+    blocking_server server(port, 16, 4, [&](r_web_server<r_socket>& ws) {
+        ws.set_peer_limits(1, 2, [&](const std::string&) { return exempt_now.load(); });
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    r_socket first;
+    _send_get(first, port, "/block");
+    RTF_ASSERT(_wait_for([&](){ return server.blocked == 1; }));
+
+    // A second from the address waits for the first, though three workers are free.
+    r_socket second;
+    _send_get(second, port, "/block");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    RTF_ASSERT(server.blocked == 1);
+
+    // A third would be its third open: refused.
+    r_socket third;
+    _send_get(third, port, "/count");
+    r_client_response busy;
+    busy.read_response(third);
+    RTF_ASSERT(busy.get_status() == 503);
+    RTF_ASSERT(busy.get_header("Retry-After") == "1");
+    RTF_ASSERT(server.counted == 0);
+
+    // One that isn't counted goes ahead of the waiting one.
+    exempt_now = true;
+    r_socket other;
+    _send_get(other, port, "/count");
+    r_client_response went_ahead;
+    went_ahead.read_response(other);
+    RTF_ASSERT(went_ahead.get_status() == 200);
+    RTF_ASSERT(server.counted == 1);
+    RTF_ASSERT(server.blocked == 1);
+    exempt_now = false;
+
+    // The first ends, and the second gets its turn.
+    server.unblock();
+    r_client_response r1, r2;
+    r1.read_response(first);
+    r2.read_response(second);
+    RTF_ASSERT(r1.get_status() == 200);
+    RTF_ASSERT(r2.get_status() == 200);
+    RTF_ASSERT(server.blocked == 2);
+
+    // Both done with: the address has nothing open or in a worker, so the next is served at once (a count left over
+    // would refuse it or keep it waiting).
+    RTF_ASSERT(_closed_by_server(first));
+    RTF_ASSERT(_closed_by_server(second));
+    r_socket after;
+    _send_get(after, port, "/count");
+    r_client_response served;
+    served.read_response(after);
+    RTF_ASSERT(served.get_status() == 200);
+    RTF_ASSERT(server.counted == 2);
+}
+
+// By default loopback (this machine's web UI, the cloud plugin, vision and the MCP bridge here) isn't limited: ten of
+// its requests are worked on at once, past the eight one address may have.
+void test_r_http::test_web_server_loopback_not_limited()
+{
+    int port = RTF_NEXT_PORT();
+    blocking_server server(port, 16, 10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::vector<r_socket> conns(10);
+    for(auto& c : conns)
+        _send_get(c, port, "/block");
+    RTF_ASSERT(_wait_for([&](){ return server.blocked == 10; }));
+
+    server.unblock();
+    for(auto& c : conns)
+    {
+        r_client_response r;
+        r.read_response(c);
+        RTF_ASSERT(r.get_status() == 200);
+    }
 }
 
 // An answer with nothing in it (no pictures in a span, an empty list) is an empty body, by any of the three ways to set

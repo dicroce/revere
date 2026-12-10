@@ -74,7 +74,10 @@ r_server_request::r_server_request(const r_server_request& obj) :
     _chunk(obj._chunk),
     _maxBodySize(obj._maxBodySize),
     _readDeadlineMillis(obj._readDeadlineMillis),
-    _readDeadlineAt(obj._readDeadlineAt)
+    _readDeadlineAt(obj._readDeadlineAt),
+    _headerDeadlineMillis(obj._headerDeadlineMillis),
+    _headerDeadlineAt(obj._headerDeadlineAt),
+    _readingHeaders(obj._readingHeaders)
 {
 }
 
@@ -95,6 +98,9 @@ r_server_request& r_server_request::operator = (const r_server_request& obj)
     _maxBodySize = obj._maxBodySize;
     _readDeadlineMillis = obj._readDeadlineMillis;
     _readDeadlineAt = obj._readDeadlineAt;
+    _headerDeadlineMillis = obj._headerDeadlineMillis;
+    _headerDeadlineAt = obj._headerDeadlineAt;
+    _readingHeaders = obj._readingHeaders;
 
     return *this;
 }
@@ -102,10 +108,15 @@ r_server_request& r_server_request::operator = (const r_server_request& obj)
 void r_server_request::read_request(r_utils::r_socket_base& socket, uint64_t timeout_millis)
 {
     _headerOverRead.clear();
+    const auto started = chrono::steady_clock::now();
     if(_readDeadlineMillis > 0)
-        _readDeadlineAt = chrono::steady_clock::now() + chrono::milliseconds(_readDeadlineMillis);
+        _readDeadlineAt = started + chrono::milliseconds(_readDeadlineMillis);
+    if(_headerDeadlineMillis > 0)
+        _headerDeadlineAt = started + chrono::milliseconds(_headerDeadlineMillis);
 
+    _readingHeaders = true;
     string headerBlock = _read_headers(socket, timeout_millis);
+    _readingHeaders = false;
 
     // Split header block into lines
     vector<string> lines = r_string_utils::split(headerBlock, "\n");
@@ -434,27 +445,43 @@ uint64_t r_server_request::get_read_deadline() const
     return _readDeadlineMillis;
 }
 
+void r_server_request::set_header_deadline(uint64_t deadline_millis)
+{
+    _headerDeadlineMillis = deadline_millis;
+}
+
+uint64_t r_server_request::get_header_deadline() const
+{
+    return _headerDeadlineMillis;
+}
+
 int r_server_request::_recv_some(r_socket_base& socket, void* buf, size_t len, uint64_t timeout_millis)
 {
     uint64_t wait = timeout_millis;
-    // The wait ends at the deadline (rounded up to a whole ms): nothing by then is the deadline's, not a timeout.
-    bool until_deadline = false;
-    if(_readDeadlineMillis > 0)
-    {
-        auto left_us = chrono::duration_cast<chrono::microseconds>(_readDeadlineAt - chrono::steady_clock::now()).count();
+    // The wait ends at the nearer deadline (rounded up to a whole ms): nothing by then is that deadline's, not a
+    // timeout.
+    const char* missed = nullptr;   // what the deadline the wait ends at is for, when it ends at one
+    uint64_t missed_ms = 0;
+    auto bound = [&](chrono::steady_clock::time_point at, uint64_t ms, const char* what) {
+        auto left_us = chrono::duration_cast<chrono::microseconds>(at - chrono::steady_clock::now()).count();
         if(left_us <= 0)
-            R_STHROW(r_http_408_exception, ("Request not read within %llu ms.", (unsigned long long)_readDeadlineMillis));
+            R_STHROW(r_http_408_exception, ("%s not read within %llu ms.", what, (unsigned long long)ms));
         uint64_t left = ((uint64_t)left_us + 999) / 1000;
         if(left <= wait)
         {
             wait = left;
-            until_deadline = true;
+            missed = what;
+            missed_ms = ms;
         }
-    }
+    };
+    if(_readingHeaders && _headerDeadlineMillis > 0)
+        bound(_headerDeadlineAt, _headerDeadlineMillis, "Request headers");
+    if(_readDeadlineMillis > 0)
+        bound(_readDeadlineAt, _readDeadlineMillis, "Request");
     if(!socket.wait_till_recv_wont_block(wait))
     {
-        if(until_deadline)
-            R_STHROW(r_http_408_exception, ("Request not read within %llu ms.", (unsigned long long)_readDeadlineMillis));
+        if(missed)
+            R_STHROW(r_http_408_exception, ("%s not read within %llu ms.", missed, (unsigned long long)missed_ms));
         R_STHROW(r_socket_exception, ("recv timeout"));
     }
     return socket.recv(buf, len);
