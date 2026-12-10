@@ -4507,6 +4507,8 @@ int main(int argc, char** argv)
             streamKeeper.plugin_store().not_running().size()
         );
         revere::main_window_view_menu(main_window_state);
+        revere::settings_pressure_menu([&]() { return streamKeeper.pressure_enabled(); },
+                                       [&](bool on) { streamKeeper.set_pressure_enabled(on); });
 
         r_utils::r_nullable<std::string> main_status;
 

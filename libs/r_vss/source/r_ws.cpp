@@ -197,6 +197,8 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     auto open_route = [&add](int method, const char* path, handler fn) { add(method, path, fn, false); };
 
     open_route(METHOD_GET, "/version", &r_ws::_get_version);
+    route(METHOD_GET, "/system_load", &r_ws::_get_system_load);
+    route(METHOD_POST, "/system_load_enabled", &r_ws::_post_system_load_enabled);
     route(METHOD_GET, "/cameras", &r_ws::_get_cameras);
     route(METHOD_GET, "/contents", &r_ws::_get_contents);
     route(METHOD_GET, "/motion_events", &r_ws::_get_motion_events);
@@ -937,6 +939,33 @@ static json _coverage_json(const coverage_cache& cache, const string& camera_id)
             {"start_ms", std::chrono::duration_cast<std::chrono::milliseconds>(g.start.time_since_epoch()).count()},
             {"end_ms", std::chrono::duration_cast<std::chrono::milliseconds>(g.end.time_since_epoch()).count()}});
     return {{"recorded_s", cov->recorded.count()}, {"window_s", cov->window.count()}, {"gaps", gaps}};
+}
+
+// Revere's own pressure (r_pressure.h): the level, why, each signal's state (unknown where nothing reports it), the
+// machine's CPU busy fraction now and its 95th percentile over the last day, and the cores, with "enabled": true.
+// What a plugin gets from get_pressure(); the desktop and the web read it for their own displays. Off (the default,
+// r_pressure.h): only {"enabled": false}, and nothing samples the CPU.
+r_http::r_server_response r_ws::_get_system_load(r_utils::r_socket_base&, const r_http::r_server_request&)
+{
+    try
+    {
+        auto pressure = _stream_keeper.pressure_json();
+        auto body = pressure.empty() ? json::object() : json::parse(pressure, nullptr, false);
+        if(!body.is_object())
+            body = json::object();
+        body["enabled"] = !pressure.empty();
+        r_server_response response;
+        response.set_content_type("text/json");
+        response.set_body(body.dump());
+        return response;
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+
+    R_STHROW(r_http_500_exception, ("Failed to get the system load."));
 }
 
 r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_http::r_server_request& request)
@@ -5667,6 +5696,18 @@ r_http::r_server_response r_ws::_get_discovery_status(r_utils::r_socket_base&, c
     j["replies_blocked"] = !warning.empty();
     j["warning"] = warning;
     return _json_reply(j);
+}
+
+// Turns revere's pressure on or off (r_pressure.h): {"enabled": true|false}, answered with {"enabled": ...}. Kept in
+// config/pressure.json. The desktop's Settings menu sets the same. A toggle in the app later would reach it through
+// the cloud plugin calling this route, as the audio policy is set.
+r_http::r_server_response r_ws::_post_system_load_enabled(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    auto req = json::parse(request.get_body_as_string(), nullptr, false);
+    if(!req.is_object() || !req.contains("enabled") || !req["enabled"].is_boolean())
+        return _json_error(response_bad_request, "Expected {\"enabled\": true|false}.");
+    _stream_keeper.set_pressure_enabled(req["enabled"].get<bool>());
+    return _json_reply(json{{"enabled", _stream_keeper.pressure_enabled()}});
 }
 
 r_http::r_server_response r_ws::_post_camera_move_policy(r_utils::r_socket_base&, const r_http::r_server_request& request)
