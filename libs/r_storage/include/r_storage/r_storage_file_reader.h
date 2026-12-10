@@ -12,6 +12,7 @@
 #include <memory>
 #include <climits>
 #include <functional>
+#include <stdexcept>
 
 namespace r_storage
 {
@@ -19,6 +20,20 @@ namespace r_storage
 // Runs one stream's read for query(). A nanots error stops that stream's read only: it is logged with the stream's tag
 // and window, and false is returned. Any other exception passes through.
 R_API bool read_stream_or_warn(const char* stream_tag, int64_t start_ts, int64_t end_ts, const std::function<void()>& read);
+
+// query(): the key frame the answer has to start from is further back than max_key_backup_bytes.
+class r_storage_too_large_exception : public std::runtime_error
+{
+public:
+    explicit r_storage_too_large_exception(const std::string& msg) : std::runtime_error(msg) {}
+};
+
+// query(): claim() refused the next frame.
+class r_storage_busy_exception : public std::runtime_error
+{
+public:
+    explicit r_storage_busy_exception(const std::string& msg) : std::runtime_error(msg) {}
+};
 
 class r_storage_file_reader final
 {
@@ -41,7 +56,21 @@ public:
     // most NEWEST_GOP_REACH_MS before start_ts: a camera that stopped recording earlier still answers with no frames.
     // Off, a start past the newest frame is empty, which callers that wait for new video (a live view's later chunks,
     // an export's end) rely on.
-    R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false);
+    //
+    // max_key_backup_bytes: how much video the walk back from start_ts to its key frame may cover. 0 is no limit, as it
+    // always was (an export needs the key frame wherever it is). The limit is in bytes, not time, because it is memory
+    // that has to be bounded: a camera with a long GOP still answers. Over it, the answer starts at the first key frame
+    // inside the window instead; with none there, r_storage_too_large_exception. A camera that records no key frames
+    // made a live view load the recording since the start of the file.
+    //
+    // extend_to_ts: when the window [key frame, end_ts) holds no second key frame, read on past end_ts, up to
+    // extend_to_ts, until it has one (a whole GOP). Bounded by max_key_backup_bytes too. 0 is no extension.
+    //
+    // claim: asked before each frame is loaded, with its size; false stops the query with r_storage_busy_exception
+    // (a caller's limit on what all its queries hold at once).
+    R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false,
+                                     int64_t max_key_backup_bytes = 0, int64_t extend_to_ts = 0,
+                                     const std::function<bool(int64_t)>& claim = {});
 
     // How far before start_ts the newest frame may be for newest_gop_past_end to answer.
     static constexpr int64_t NEWEST_GOP_REACH_MS = 60000;

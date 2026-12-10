@@ -2,6 +2,7 @@
 #ifndef __revere_ws_h
 #define __revere_ws_h
 
+#include "r_vss/r_fmp4_window.h"
 #include "r_http/r_web_server.h"
 #include "r_http/r_http_exception.h"
 #include "r_utils/r_socket.h"
@@ -351,14 +352,15 @@ private:
     // spins up a software encoder; without a cap, several simultaneous viewers
     // (or one plus the recorder) could starve the box. Over-limit requests get a
     // 503 and the client retries.
-    static constexpr int MAX_FMP4_TRANSCODES = 4;
+    static constexpr int MAX_FMP4_TRANSCODES = 2;   // was 4: four software transcodes of a high-resolution stream peaked at several GB
     std::atomic<int> _fmp4_active {0};
 
     // Separate, higher ceiling for the remux-only passthrough mode: no codec is
     // involved, each request is a storage read plus an in-memory mux, so a grid
     // of live tiles can run many at once without touching the transcode budget.
-    static constexpr int MAX_FMP4_PASSTHROUGH = 24;
+    static constexpr int MAX_FMP4_PASSTHROUGH = 12;   // a 12-tile grid polls once per tile; more only piled up behind a stalled viewer
     std::atomic<int> _fmp4_passthrough_active {0};
+    r_fmp4_budget _fmp4_budget;
 
     std::thread _export_th;
     std::atomic<bool> _export_running {false};

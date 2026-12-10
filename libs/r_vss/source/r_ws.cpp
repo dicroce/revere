@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include "r_vss/r_storage_summary.h"
 #include "r_vss/r_ws_client_errors.h"
+#include "r_vss/r_fmp4_window.h"
+#include "r_vss/r_fmp4_reply.h"
 #include "r_vss/r_export_output.h"
 #include "r_vss/r_export_audio.h"
 #include "r_vss/r_recap.h"
@@ -2744,9 +2746,11 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
 {
     // passthrough=1 selects the remux-only mode (separate budget, no codecs).
     {
-        const auto& pre_args = request.get_uri().get_get_args();
-        auto pit = pre_args.find("passthrough");
-        if(pit != pre_args.end() && (pit->second == "1" || pit->second == "true"))
+        // A copy: get_uri() returns the URI by value, so a reference to its arguments dangled once this line
+        // ended, and the passthrough handler read freed memory (garbled or missing arguments, and whatever sizes
+        // the stale strings held).
+        auto pre_args = request.get_uri().get_get_args();
+        if(fmp4_wants_passthrough(pre_args))
             return _get_passthrough_fmp4(conn, pre_args);
     }
 
@@ -2791,13 +2795,32 @@ r_http::r_server_response r_ws::_get_transcode_fmp4(r_utils::r_socket_base& conn
         // Each window is emitted 0-based (PTS starts at 0). The client positions it
         // on the MSE timeline with SourceBuffer.timestampOffset, so we don't depend
         // on how the muxer writes baseMediaDecodeTime for an independent fragment.
-        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp);
+        r_fmp4_window window;
+        r_fmp4_budget::lease memory(_fmp4_budget);
+        vector<uint8_t> qr_buffer;
+        r_server_response refusal;
+        if(!read_fmp4_or_refuse(conn, [this](){ return _stopping(); }, start_ms,
+            chrono::duration_cast<chrono::milliseconds>(end_tp.time_since_epoch()).count(),
+            chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(),
+            false, window, qr_buffer, refusal, [&](const r_fmp4_read& r) {
+                return query_get_video(_top_dir, _devices, camera_id, chrono::system_clock::time_point(chrono::milliseconds(r.start_ms)),
+                                       chrono::system_clock::time_point(chrono::milliseconds(r.end_ms)), false, false, r.max_gop_bytes, r.extend_to_ms,
+                                       [&](int64_t bytes) { return memory.take(bytes); });
+            }))
+            return refusal;
+        start_ms = window.start_ms;
+        end_tp = chrono::system_clock::time_point(chrono::milliseconds(window.end_ms));
 
         uint32_t version = 0;
         auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
 
-        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters"))
-            R_THROW(("Blob tree missing video codec info."));
+        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters") || bt["video_codec_name"].get_string().empty())
+        {
+            // Nothing recorded in the window.
+            r_server_response empty;
+            empty.set_content_type("video/mp4");
+            return empty;
+        }
 
         auto in_codec_name   = bt["video_codec_name"].get_string();
         auto in_codec_params = bt["video_codec_parameters"].get_string();
@@ -3026,13 +3049,31 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
                              && (args["audio"] == "0" || args["audio"] == "false"));
         bool through_end = flag("through_end");
 
-        auto qr_buffer = query_get_video(_top_dir, _devices, camera_id, start_tp, end_tp);
+        r_fmp4_window window;
+        r_fmp4_budget::lease memory(_fmp4_budget);
+        vector<uint8_t> qr_buffer;
+        r_server_response refusal;
+        if(!read_fmp4_or_refuse(conn, [this](){ return _stopping(); }, start_ms, r_time_utils::tp_to_epoch_millis(end_tp),
+            chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count(),
+            true, window, qr_buffer, refusal, [&](const r_fmp4_read& r) {
+                return query_get_video(_top_dir, _devices, camera_id, chrono::system_clock::time_point(chrono::milliseconds(r.start_ms)),
+                                       chrono::system_clock::time_point(chrono::milliseconds(r.end_ms)), false, false, r.max_gop_bytes, r.extend_to_ms,
+                                       [&](int64_t bytes) { return memory.take(bytes); });
+            }))
+            return refusal;
+        start_ms = window.start_ms;
 
         uint32_t version = 0;
         auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
 
-        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters"))
-            R_THROW(("Blob tree missing video codec info."));
+        if(!bt.has_key("video_codec_name") || !bt.has_key("video_codec_parameters") || bt["video_codec_name"].get_string().empty())
+        {
+            // Nothing recorded in the window: an empty reply, as for a window with no whole GOP.
+            r_server_response empty;
+            empty.set_content_type("video/mp4");
+            empty.add_additional_header("X-Revere-Next-Start", r_string_utils::int64_to_s(start_ms));
+            return empty;
+        }
 
         auto codec_name   = bt["video_codec_name"].get_string();
         auto codec_params = bt["video_codec_parameters"].get_string();
@@ -3067,6 +3108,8 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
             if(vframes[i].key && (first_i == vframes.size() || vframes[i].ts <= start_ms))
                 first_i = i;
         size_t cut_i = vframes.size();
+        through_end = fmp4_through_end(through_end, window,
+                                       (size_t)count_if(vframes.begin(), vframes.end(), [](const vf& f){ return f.key; }));
         if(!through_end)
             for(size_t i = vframes.size(); i > first_i + 1 && cut_i == vframes.size(); --i)
                 if(vframes[i-1].key) cut_i = i - 1;

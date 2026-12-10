@@ -2434,3 +2434,100 @@ void test_r_storage::test_r_storage_file_gap_segment_starts_at_a_key_frame()
             if(r_fs::file_exists(string(name) + ext))
                 r_fs::remove_file(string(name) + ext);
 }
+
+
+// A 60 s GOP (key frames at 0, 60 and 120 s, one frame a second, 64 bytes each), and the byte limit on the walk back.
+void test_r_storage::test_r_storage_file_query_key_backup_limit()
+{
+    r_storage_file::allocate("key_backup_test.nts", 65536, 20);
+    r_storage_file sf("key_backup_test.nts");
+
+    r_nullable<string> vp;
+    vp.set_value(string("vparams"));
+    auto wc = sf.create_write_context("h264", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
+
+    int64_t base = _wall_now_ms() - 300000;
+    for(int i = 0; i < 180; ++i)
+    {
+        vector<uint8_t> frame(64, (uint8_t)i);
+        sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % 60 == 0, base + i * 1000, i * 1000);
+    }
+
+    r_storage_file_reader sfr("key_backup_test.nts");
+    auto read = [&](int from_s, int to_s, int64_t max_bytes, int extend_s = 0) {
+        return _answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + from_s * 1000, base + to_s * 1000, false, max_bytes,
+                                         extend_s ? base + extend_s * 1000 : 0));
+    };
+
+    // A start in the middle of a long GOP answers from its key frame, however long ago that was.
+    auto mid = read(110, 118, 64 * 100);
+    RTF_ASSERT(mid.front() == 60 && mid.size() == 58);
+
+    // A window holding one key frame reads on to the next one (a whole GOP), and stops there.
+    auto gop = read(61, 91, 64 * 100, 121);
+    RTF_ASSERT(gop.front() == 60 && gop.back() == 120 && gop.size() == 61);
+    // ...but never past extend_to, and not at all without it.
+    RTF_ASSERT(read(61, 91, 64 * 100, 110).back() == 109);
+    RTF_ASSERT(read(61, 91, 64 * 100).back() == 90);
+    // A window that already holds a second key frame ends where it was asked to.
+    RTF_ASSERT(read(55, 80, 64 * 100, 170).back() == 79);
+
+    // Over the byte limit with a key frame inside the window: from that one.
+    auto forward = read(50, 70, 64 * 10);
+    RTF_ASSERT(forward.front() == 60 && forward.back() == 69);
+
+    // Over it with none: too large, rather than loading back to the key frame.
+    bool too_large = false;
+    try { read(100, 110, 64 * 10); }
+    catch(const r_storage_too_large_exception&) { too_large = true; }
+    RTF_ASSERT(too_large);
+
+    // No limit, as it always was.
+    RTF_ASSERT(read(100, 110, 0).front() == 60);
+
+    // claim sees every frame before it is loaded, the walked-back ones included, and refusing one stops the query.
+    int64_t claimed = 0;
+    sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 100000, base + 110000, false, 0, 0, [&](int64_t n) { claimed += n; return true; });
+    RTF_ASSERT(claimed == 64 * 50);
+    bool busy = false;
+    try { sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 100000, base + 110000, false, 0, 0, [](int64_t) { return false; }); }
+    catch(const r_storage_busy_exception&) { busy = true; }
+    RTF_ASSERT(busy);
+
+    // Audio follows the video past the end it was asked for.
+    r_storage_file::allocate("key_audio_test.nts", 65536, 20);
+    r_storage_file af("key_audio_test.nts");
+    auto avc = af.create_write_context("h264", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
+    auto aac = af.create_write_context("pcma", vp, R_STORAGE_MEDIA_TYPE_AUDIO);
+    for(int i = 0; i < 180; ++i)
+    {
+        vector<uint8_t> frame(64, (uint8_t)i);
+        af.write_frame(avc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % 60 == 0, base + i * 1000, i * 1000);
+        af.write_frame(aac, R_STORAGE_MEDIA_TYPE_AUDIO, frame.data(), frame.size(), true, base + i * 1000 + 1, i * 1000 + 1);
+    }
+    r_storage_file_reader afr("key_audio_test.nts");
+    auto buf = afr.query(R_STORAGE_MEDIA_TYPE_ALL, base + 61000, base + 91000, false, 64 * 100, base + 121000);
+    uint32_t version = 0;
+    auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+    int64_t last_video = 0, last_audio = 0;
+    for(size_t i = 0; i < bt["frames"].size(); ++i)
+        (bt["frames"][i]["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO ? last_video : last_audio) =
+            bt["frames"][i]["ts"].get_value<int64_t>();
+    RTF_ASSERT(last_video == base + 120000);
+    RTF_ASSERT(last_audio == base + 119001);   // everything before the key frame the video read on to
+
+    // claim covers the audio too: every frame loaded, video and audio, 64 bytes each.
+    int64_t av_claimed = 0;
+    auto av = afr.query(R_STORAGE_MEDIA_TYPE_ALL, base + 61000, base + 71000, false, 0, 0, [&](int64_t n) { av_claimed += n; return true; });
+    auto av_bt = r_blob_tree::deserialize(av.data(), av.size(), version);
+    RTF_ASSERT(av_claimed == 64 * (int64_t)av_bt["frames"].size());
+    // A limit the video fits in and the audio does not.
+    int64_t video_only = 0;
+    afr.query(R_STORAGE_MEDIA_TYPE_VIDEO, base + 61000, base + 71000, false, 0, 0, [&](int64_t n) { video_only += n; return true; });
+    RTF_ASSERT(av_claimed > video_only);
+    int64_t taken = 0;
+    bool audio_busy = false;
+    try { afr.query(R_STORAGE_MEDIA_TYPE_ALL, base + 61000, base + 71000, false, 0, 0, [&](int64_t n) { taken += n; return taken <= video_only; }); }
+    catch(const r_storage_busy_exception&) { audio_busy = true; }
+    RTF_ASSERT(audio_busy);
+}
