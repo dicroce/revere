@@ -592,7 +592,7 @@ void test_r_system_plugin_frames::test_a_plugin_talks_through_the_host()
         RTF_ASSERT(host.run_plugin_action(_name(), "talkopen:door"));
         RTF_ASSERT(host.run_plugin_action(_name(), "talkpush:1"));
         auto l = _lines(_top + "/frames.txt");
-        vector<string> want = {"api version=6 size_ok=1", "talkcap 0", "talkcap -1", "talkopen err=" + to_string(R_TALK_UNSUPPORTED),
+        vector<string> want = {"api version=7 size_ok=1", "talkcap 0", "talkcap -1", "talkopen err=" + to_string(R_TALK_UNSUPPORTED),
                                "talkopen ok", "talkpush 0"};
         RTF_ASSERT(l == want);
 
