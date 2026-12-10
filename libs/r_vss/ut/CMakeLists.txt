@@ -131,6 +131,8 @@ add_executable(
     source/test_r_erase_check.cpp
     include/test_r_plugin_action_request.h
     source/test_r_plugin_action_request.cpp
+    include/test_r_export_name.h
+    source/test_r_export_name.cpp
     include/test_r_rtsp_auth.h
     source/test_r_rtsp_auth.cpp
     include/test_r_rtsp_logins.h
