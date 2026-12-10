@@ -207,6 +207,12 @@ parts:
       - -DCMAKE_BUILD_TYPE=Release
       - -DCMAKE_INSTALL_PREFIX=/
       - -DSNAP_BUILD=TRUE
+      # The Snap is a release: like the release tag builds in CI, it loads only
+      # system plugins whose signed manifest checks out (the cloud plugin's
+      # installer and the in-app install ship one). It's built with
+      # scripts/linux/build_snap.sh, outside CI, so it says so here. A
+      # developer's own Snap, with plugins built alongside it, needs OFF.
+      - -DREVERE_REQUIRE_SIGNED_PLUGINS=ON
       - -DFETCHCONTENT_QUIET=OFF
     build-environment:
       - PKG_CONFIG_PATH: $CRAFT_STAGE/usr/lib/pkgconfig:$CRAFT_STAGE/usr/lib/x86_64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}

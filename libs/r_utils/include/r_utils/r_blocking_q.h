@@ -58,18 +58,21 @@ public:
         return true;
     }
 
+    // The oldest item, or null: when d (if given) passed with nothing posted, or when wake() was called. A wake() made
+    // while nobody is polling is kept until a poll() finds the queue empty, which then returns at once: a thread that
+    // was busy when it was told to stop sees the wake as soon as it has nothing left to do, and doesn't wait for an
+    // item that will never come.
     R_API r_utils::r_nullable<DATA> poll(std::chrono::milliseconds d = {})
     {
         std::unique_lock<std::mutex> g(_lock);
 
-        if(_queue.empty())
+        if(_queue.empty() && !_woken)
         {
             _asleep = true;
             if(d == std::chrono::milliseconds {})
-                _cond.wait(g, [this](){return !this->_queue.empty() || !this->_asleep;});
-            else _cond.wait_for(g, d, [this](){return !this->_queue.empty() || !this->_asleep;});
+                _cond.wait(g, [this](){return !this->_queue.empty() || !this->_asleep || this->_woken;});
+            else _cond.wait_for(g, d, [this](){return !this->_queue.empty() || !this->_asleep || this->_woken;});
         }
-
         r_utils::r_nullable<DATA> result;
 
         if(!_queue.empty())
@@ -77,14 +80,19 @@ public:
             result.assign(std::move(_queue.front()));
             _queue.pop_front();
         }
+        // Only an empty answer uses the wake up: items still queued come out first, and the wake ends the poll after them.
+        else _woken = false;
 
         return result;
     }
 
+    // Ends the poll() under way, or the next one if none is (see poll()). For a stop: the polling thread looks at its
+    // own flag once poll() returns.
     R_API void wake()
     {
         std::unique_lock<std::mutex> g(_lock);
         _asleep = false;
+        _woken = true;
         _cond.notify_one();
     }
 
@@ -124,6 +132,7 @@ private:
     std::condition_variable _cond;
     std::deque<DATA> _queue;
     bool _asleep {false};
+    bool _woken {false};   // a wake() not yet seen by a poll()
     size_t _max_size {0};  // 0 means unbounded
     r_queue_full_policy _policy {r_queue_full_policy::drop_oldest};
     size_t _dropped_count {0};

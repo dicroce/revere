@@ -32,8 +32,18 @@ R_API std::string box_text(const r_box& b);
 // each side is within VEHICLE_JITTER_SIZE of the other's. On a big box that
 // much jitter keeps a high IoU anyway; a car driving past moves further.
 // Persons and animals: IoU only (a far person walking slowly moves little).
+//
+// A parked vehicle with something standing in front of part of it gets a shorter box: on a real camera a truck's
+// box ran from x 64 to 151, 177, 199 or 257 depending on where a cat stood in front of it, its top and bottom the
+// same throughout (IoU 0.41 between the narrowest and the widest). So a vehicle's boxes also match when one lies
+// inside the other (CONTAINED_FRACTION of its area), their tops and their bottoms are each within VEHICLE_JITTER_PX
+// (and HIDDEN_EDGE of the shorter one's height, so a far car's small box isn't matched by one half as big again
+// around it), and the smaller shows at least HIDDEN_SHOWING of the larger's area. A cab doesn't reach the truck's
+// bottom, a car in front doesn't reach its top, and a car driving past at another distance shares neither.
 constexpr float VEHICLE_JITTER_PX = 8.0f;
 constexpr float VEHICLE_JITTER_SIZE = 1.5f;
+constexpr float HIDDEN_SHOWING = 1.0f / 3;
+constexpr float HIDDEN_EDGE = 0.1f;
 R_API bool same_place(const std::string& class_name, const r_box& a, const r_box& b, float iou);
 
 // Whether part lies mostly inside whole: CONTAINED_FRACTION of part's area; or,
@@ -57,6 +67,18 @@ R_API bool mostly_inside(const r_box& part, const r_box& whole);
 constexpr float UPPER_PART_LINE = 0.5f;
 constexpr float UPPER_PART_AREA = 0.5f;
 R_API bool upper_part_of(const r_box& part, const r_box& whole);
+
+// A part of a parked vehicle is smaller than the vehicle: at most PART_AREA of its anchor's area. A box about the
+// anchor's own size lying mostly inside it is another vehicle passing over the spot, not a part of the one parked
+// there (on a real clip an SUV driving by, 86x33, was 67% of a parked car's 109x39 anchor across the street and was
+// held as part of it; the pickup's cab above is 26% of its truck).
+constexpr float PART_AREA = 0.5f;
+
+// A vehicle box counts as behind something that moves when at least MOVER_COVERS of it lies inside a person or
+// animal box MOVER_AREA_RATIO times its area or more, in the same frame. A cat at a feeder fills the frame, and a
+// truck parked across the road sits behind it: the motion over the truck is the cat's.
+constexpr float MOVER_AREA_RATIO = 3.0f;
+constexpr float MOVER_COVERS = 0.5f;
 
 // "person", "vehicle" or "animal" for the classes that alert (as revere_cloud
 // and belfry group them), "" for the rest.
@@ -100,6 +122,17 @@ R_API std::string alert_group_of(const std::string& class_name);
 // end-of-event analysis already treats such a person as static. to_json and
 // from_json keep them across restarts.
 //
+// The first and last frames miss a vehicle YOLO only finds now and then (far off, at night, or only while something
+// stands in front of it), so it was never learnt and alerted in event after event. On a real camera a parked truck
+// was found in about one look in three, mostly while a cat at a feeder stood in front of it, and alerted six times
+// in an evening. Every look of the event is used instead:
+//  - event_ended() also takes the event's looks: a vehicle in the same place in looks STILL_LOOKS_MS or more apart,
+//    with no vehicle seen moving over that place, is a sighting.
+//  - is_parked_vehicle() also takes them: a vehicle on an active anchor seen there within STILL_THERE_MS is parked
+//    if it was in place whenever the event saw it, start frame or not.
+//  - a vehicle behind something larger that moves (behind_a_mover) isn't sent early, nor while it stays where it
+//    was. It still goes in the event's record unless it is parked.
+//
 // Until an event has sent something early, the plugin looks every
 // FAST_LOOK_MS rather than SLOW_LOOK_MS, so someone walking into motion
 // that's already going is seen within a second.
@@ -129,7 +162,8 @@ public:
         early_not_alerting, // not a person, vehicle or animal: at the end only
         early_below_floor, // under MIN_CONFIDENCE
         early_anchored,    // on a static anchor
-        early_already_sent // this event already sent this class
+        early_already_sent, // this event already sent this class
+        early_behind_mover // a vehicle sitting behind a larger person or animal that moves (behind_a_mover)
     };
 
     struct r_decision
@@ -146,6 +180,30 @@ public:
         std::string class_name;
         r_box box;
     };
+    // One look of an event: when, and what it showed.
+    struct r_look
+    {
+        int64_t ts {0};
+        std::vector<r_seen> seen;
+    };
+    static constexpr int64_t STILL_LOOKS_MS = 5000;
+    // How long after an anchor was last seen sitting there a vehicle on it, missed in the start frame, is still
+    // taken to be the parked one. Longer ago than this it may have left and come back: it needs the start frame.
+    static constexpr int64_t STILL_THERE_MS = 2 * 60 * 60 * 1000;
+    // Stored looks per event; later ones are not kept. A list this long may be missing the event's later looks, where
+    // a vehicle could have moved unseen, so it is read as no looks at all (whole_event): nothing is learnt from it and
+    // no vehicle is taken as parked on it.
+    enum { MAX_LOOKS = 512 };
+    R_API static bool whole_event(const std::vector<r_look>* looks);
+
+    // Whether a vehicle box is behind a larger person or animal in the same frame (same_frame: the frame's
+    // detections over the motion; box itself may be among them).
+    R_API static bool behind_a_mover(const std::string& class_name, const r_box& box, const std::vector<r_seen>& same_frame);
+    // Whether a vehicle sat at place through the looks (whole frames, unfiltered): some look shows a vehicle in that
+    // place, the first and last that do are min_span_ms or more apart, and no look shows a vehicle over the place
+    // that isn't in it (one that only covers it, or lies inside it, isn't counted: something driving past, or a
+    // part of what is parked there). A vehicle arriving into the place is seen short of it first, so it didn't sit.
+    R_API static bool in_place_through(const std::string& class_name, const r_box& place, const std::vector<r_look>& looks, int64_t min_span_ms);
 
     // An event started. `continues`: it carries straight on from the camera's previous one (motion_event_continue:
     // the same motion, cut at the max event length), so the classes that chain already sent early stay sent. A
@@ -154,7 +212,10 @@ public:
     R_API void event_started(const std::string& camera_id, bool continues = false);
     // Decides for one detection YOLO found over the motion at ts, and
     // records it as sent if it is.
-    R_API r_decision consider(const std::string& camera_id, const std::string& class_name, float confidence, const r_box& box, int64_t ts);
+    // With same_frame (the look's detections over the motion), a vehicle behind a mover is held
+    // (early_behind_mover), and so is one seen later in the place where it was held.
+    R_API r_decision consider(const std::string& camera_id, const std::string& class_name, float confidence, const r_box& box, int64_t ts,
+                              const std::vector<r_seen>* same_frame = nullptr);
     // Whether a detection is on one of the camera's active anchors of its
     // class, as consider() holds it (early_anchored or early_not_alerting),
     // with no floor and nothing recorded: for the detection pass on tier 3,
@@ -184,8 +245,11 @@ public:
     // whole vehicle was there in start_frame.
     // why, if given, gets the reason when it is, for the log: "on its anchor (IoU 0.91)", "part of a parked vehicle
     // (inside its anchor, IoU 0.14)" or "part of a parked vehicle (upper part, whole vehicle in frame, IoU 0.14)".
+    // With looks (the event's whole frames), a vehicle on an anchor seen sitting there within STILL_THERE_MS is also
+    // parked when it was in place whenever the event saw it (in_place_through): one YOLO missed in the start frame.
+    // why: "on its anchor (IoU 0.91), in place all event".
     R_API bool is_parked_vehicle(const std::string& camera_id, const std::string& class_name, const r_box& box, int64_t ts, const std::vector<r_seen>& start_frame,
-                                 const std::vector<r_seen>* same_frame = nullptr, std::string* why = nullptr) const;
+                                 const std::vector<r_seen>* same_frame = nullptr, std::string* why = nullptr, const std::vector<r_look>* looks = nullptr) const;
     // How long to wait between looks during this camera's event.
     R_API int64_t look_interval_ms(const std::string& camera_id) const;
     // Learns anchors from the detections (unfiltered) in the frames that
@@ -193,8 +257,10 @@ public:
     // notes, if given, gets a line for each person, vehicle or animal in the
     // start frame: its best match in the end frame and what that did to the
     // anchors (nothing, a new one, or one seen again), for the log.
+    // With looks (the event's whole frames), a vehicle that sat in one place through them (in_place_through,
+    // STILL_LOOKS_MS) is a sighting too, whatever the start and end frames showed.
     R_API bool event_ended(const std::string& camera_id, int64_t ts, const std::vector<r_seen>& start_frame, const std::vector<r_seen>& end_frame,
-                           std::vector<std::string>* notes = nullptr);
+                           std::vector<std::string>* notes = nullptr, const std::vector<r_look>* looks = nullptr);
     // For the log, when a detection wasn't held or left out: the camera's
     // anchor of its class that best overlaps box, active or not, as
     // "nearest car anchor [..] WxH: IoU 0.31, 1 sighting, weak, not active",
@@ -226,6 +292,7 @@ private:
     {
         std::set<std::string> classes_sent;
         std::set<std::pair<std::string, int64_t>> sent;
+        std::vector<r_seen> held_behind;   // vehicles held behind a mover this event: where each was
     };
 
     // consider()'s anchor test. PRECONDITION: _mtx held.

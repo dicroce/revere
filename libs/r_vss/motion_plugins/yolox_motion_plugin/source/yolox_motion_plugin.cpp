@@ -154,7 +154,7 @@ void yolox_motion_plugin::_learn_pending_anchors(const std::string& camera_id)
     _camera_pending_anchors.erase(it);
     try {
         std::vector<std::string> notes;
-        if (_early.event_ended(camera_id, p.ts, p.start_seen, p.end_seen, &notes))
+        if (_early.event_ended(camera_id, p.ts, p.start_seen, p.end_seen, &notes, &p.looks))
             _save_anchors();
         R_LOG_INFO("yolox_motion_plugin: anchors on %s: start frame %zu detections, end frame %zu, %zu anchors active",
                    camera_id.c_str(), p.start_seen.size(), p.end_seen.size(), _early.anchor_count(camera_id, p.ts));
@@ -267,6 +267,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
                 _camera_chain_start[msg.camera_id] = msg.ts;
                 _camera_chain_index[msg.camera_id] = 0;
                 _camera_chain_start_seen.erase(msg.camera_id);
+                _camera_chain_looks.erase(msg.camera_id);
             }
             // The records' chain: on into this piece only if the last record ran to the cut.
             if (continues && _camera_record_chain_open.count(msg.camera_id))
@@ -301,6 +302,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
                     for (const auto& d : endpoint_detections)
                         seen.push_back({get_class_name(d.class_id), {d.x1, d.y1, d.x2, d.y2}});
                 }
+                _note_look(msg.camera_id, msg.ts, endpoint_detections);
                 _camera_start_frame_detections[msg.camera_id] = std::move(endpoint_detections);
                 const bool kept = r_vss::has_valid_motion_evidence(msg.motion_bbox, msg.motion_regions);
                 _record_look(msg.camera_id, msg.ts, kept ? detections.size() : 0);
@@ -317,7 +319,9 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
         if (msg.evt == r_vss::motion_event_update) {
             size_t expected_size = msg.width * msg.height * 3;
             if (msg.frame_data.size() == expected_size) {
-                auto detections = detect_persons(msg.frame_data.data(), msg.width, msg.height, msg.camera_id, msg.ts, msg.motion_bbox, msg.motion_regions);
+                std::vector<Detection> whole_frame;
+                auto detections = detect_persons(msg.frame_data.data(), msg.width, msg.height, msg.camera_id, msg.ts, msg.motion_bbox, msg.motion_regions, &whole_frame);
+                _note_look(msg.camera_id, msg.ts, whole_frame);
                 _record_look(msg.camera_id, msg.ts, detections.size());
                 _camera_detections[msg.camera_id].insert(_camera_detections[msg.camera_id].end(), detections.begin(), detections.end());
                 _camera_last_processed_ts[msg.camera_id] = msg.ts;
@@ -352,7 +356,9 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
                 if (should_process) {
                     size_t expected_size = buffered.width * buffered.height * 3;
                     if (buffered.frame_data.size() == expected_size) {
-                        auto detections = detect_persons(buffered.frame_data.data(), buffered.width, buffered.height, buffered.camera_id, buffered.ts, buffered.motion_bbox, buffered.motion_regions);
+                        std::vector<Detection> whole_frame;
+                        auto detections = detect_persons(buffered.frame_data.data(), buffered.width, buffered.height, buffered.camera_id, buffered.ts, buffered.motion_bbox, buffered.motion_regions, &whole_frame);
+                        _note_look(msg.camera_id, buffered.ts, whole_frame);
                         _record_look(msg.camera_id, buffered.ts, detections.size());
                         _camera_detections[msg.camera_id].insert(_camera_detections[msg.camera_id].end(), detections.begin(), detections.end());
                     }
@@ -364,6 +370,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
             if (msg.frame_data.size() == expected_size) {
                 std::vector<Detection> endpoint_detections;
                 auto detections = detect_persons(msg.frame_data.data(), msg.width, msg.height, msg.camera_id, msg.ts, msg.motion_bbox, msg.motion_regions, &endpoint_detections);
+                _note_look(msg.camera_id, msg.ts, endpoint_detections);
                 _camera_end_frame_detections[msg.camera_id] = std::move(endpoint_detections);
                 // Endpoint inference is also used to identify static objects. Do not
                 // promote an unfiltered END-frame recognition when the frame itself
@@ -382,6 +389,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
             pending_anchors pending;
             pending.ts = msg.ts;
             pending.start_seen = _camera_chain_start_seen[msg.camera_id];
+            pending.looks = _camera_chain_looks[msg.camera_id];
             for (const auto& d : _camera_end_frame_detections[msg.camera_id])
                 pending.end_seen.push_back({get_class_name(d.class_id), {d.x1, d.y1, d.x2, d.y2}});
             _camera_pending_anchors[msg.camera_id] = std::move(pending);
@@ -683,8 +691,13 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
 
     // A parked car the camera has seen sit still in earlier events, even if this event's first and last frames
     // missed it (night, IR): left out of the record, so a raccoon's event isn't a vehicle's.
-    const auto is_parked = [this, &start_seen, &camera_id, end_time_ms](const Detection& detection) {
-        return _early.is_parked_vehicle(camera_id, get_class_name(detection.class_id), {detection.x1, detection.y1, detection.x2, detection.y2}, end_time_ms, start_seen);
+    // The event's looks, whole frames: a parked vehicle the start frame missed was in place whenever one saw it.
+    static const std::vector<r_vss::r_early_alerts::r_look> no_looks;
+    auto looks_it = _camera_chain_looks.find(camera_id);
+    const auto& looks = (looks_it != _camera_chain_looks.end()) ? looks_it->second : no_looks;
+    const auto is_parked = [this, &start_seen, &camera_id, end_time_ms, &looks](const Detection& detection) {
+        return _early.is_parked_vehicle(camera_id, get_class_name(detection.class_id), {detection.x1, detection.y1, detection.x2, detection.y2}, end_time_ms, start_seen,
+                                        nullptr, nullptr, &looks);
     };
     // Still between this event's own first and last frames.
     const auto is_still_in_event = [&static_anchors](const Detection& detection) {
@@ -891,11 +904,29 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
     }
 }
 
+void yolox_motion_plugin::_note_look(const std::string& camera_id, int64_t ts, const std::vector<Detection>& whole_frame)
+{
+    auto& looks = _camera_chain_looks[camera_id];
+    if (looks.size() >= (size_t)r_vss::r_early_alerts::MAX_LOOKS)
+        return;
+    r_vss::r_early_alerts::r_look look;
+    look.ts = ts;
+    for (const auto& d : whole_frame) {
+        const char* name = get_class_name(d.class_id);
+        if (r_vss::alert_group_of(name) == "vehicle")
+            look.seen.push_back({name, {d.x1, d.y1, d.x2, d.y2}});
+    }
+    looks.push_back(std::move(look));
+}
+
 void yolox_motion_plugin::_early_alerts_for(const std::string& camera_id, const std::vector<Detection>& detections)
 {
+    std::vector<r_vss::r_early_alerts::r_seen> same_frame;
+    for (const auto& d : detections)
+        same_frame.push_back({get_class_name(d.class_id), {d.x1, d.y1, d.x2, d.y2}});
     for (const auto& d : detections) {
         const char* class_name = get_class_name(d.class_id);
-        auto decision = _early.consider(camera_id, class_name, d.score, {d.x1, d.y1, d.x2, d.y2}, d.timestamp);
+        auto decision = _early.consider(camera_id, class_name, d.score, {d.x1, d.y1, d.x2, d.y2}, d.timestamp, &same_frame);
         switch (decision.verdict) {
             case r_vss::r_early_alerts::early_not_alerting:
             case r_vss::r_early_alerts::early_already_sent:
@@ -907,6 +938,10 @@ void yolox_motion_plugin::_early_alerts_for(const std::string& camera_id, const 
             case r_vss::r_early_alerts::early_anchored:
                 R_LOG_INFO("yolox_motion_plugin: early %s on %s at %.0f%%: held, on a %s static anchor (IoU %.2f)",
                            class_name, camera_id.c_str(), d.score * 100, decision.strong_anchor ? "parked" : "recurring", decision.anchor_iou);
+                continue;
+            case r_vss::r_early_alerts::early_behind_mover:
+                R_LOG_INFO("yolox_motion_plugin: early %s on %s at %.0f%%: held, behind something larger that moves",
+                           class_name, camera_id.c_str(), d.score * 100);
                 continue;
             case r_vss::r_early_alerts::early_sent:
                 break;

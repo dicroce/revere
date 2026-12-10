@@ -8,6 +8,7 @@
 #include "r_http/r_status_codes.h"
 #include "r_http/r_http_exception.h"
 #include "r_utils/r_server_threaded.h"
+#include "r_utils/r_local_api_token.h"
 #include <chrono>
 #include "r_utils/r_socket.h"
 #include "r_utils/r_macro.h"
@@ -132,6 +133,11 @@ public:
         _server(port, std::bind(&r_web_server<SOK_T>::_server_conn_cb, this, std::placeholders::_1), sockAddr, workers, maxPending),
         _serverThread()
     {
+        // This machine's own clients (the web UI here, the cloud plugin, which carries the app's and the cloud's
+        // requests, vision and the MCP bridge on this machine) come from loopback: never limited.
+        set_peer_limits(DEFAULT_MAX_WORKERS_PER_PEER, DEFAULT_MAX_OPEN_PER_PEER,
+                        [](const std::string& peer){ return r_utils::r_local_api_token::is_loopback_host(peer); });
+
         // Every worker busy and the queue full: say so, so the client can
         // back off and retry, rather than leave it waiting.
         _server.set_overload_cb([](SOK_T& conn){
@@ -230,6 +236,29 @@ public:
 
     uint64_t request_read_deadline() const { return _readDeadlineMs; }
 
+    // How long a request's line and headers may take to arrive (DEFAULT_REQUEST_HEADER_DEADLINE_MS unless set; 0 is
+    // no limit of their own). A client sends them at once; one still sending them past it is answered 408 and its
+    // connection closed, so a worker isn't held long by one that connects and sends little or nothing. The body
+    // still has the whole read deadline. Set it before start().
+    static constexpr uint64_t DEFAULT_REQUEST_HEADER_DEADLINE_MS = 10000;
+    void set_request_header_deadline( uint64_t deadline_millis )
+    {
+        _headerDeadlineMs = deadline_millis;
+    }
+
+    uint64_t request_header_deadline() const { return _headerDeadlineMs; }
+
+    // Limits per client address, so one address can't hold every worker or fill the queue (r_server_threaded::
+    // set_peer_limits()): at most maxWorkers of its requests are worked on at once, while more wait their turn
+    // behind other addresses', and at most maxOpen connections open, past which it's answered 503 with a
+    // Retry-After. By default 8 and 32 of the 16 workers, and loopback isn't limited. Set before start().
+    static constexpr size_t DEFAULT_MAX_WORKERS_PER_PEER = 8;
+    static constexpr size_t DEFAULT_MAX_OPEN_PER_PEER = 32;
+    void set_peer_limits( size_t maxWorkers, size_t maxOpen, std::function<bool(const std::string& peer)> exempt = {} )
+    {
+        _server.set_peer_limits(maxWorkers, maxOpen, std::move(exempt));
+    }
+
     // A check every request passes before any route runs, the static files and OPTIONS included. It refuses a
     // request by throwing an r_http exception (403, say), which is answered like a route's own. Set it before
     // start().
@@ -319,6 +348,7 @@ private:
         r_server_request request;
         request.set_max_body_size(_maxBodySize);
         request.set_read_deadline(_readDeadlineMs);
+        request.set_header_deadline(_headerDeadlineMs);
         try
         {
             request.read_request(conn);
@@ -337,7 +367,7 @@ private:
         }
         catch(r_http_400_exception& ex)
         {
-            // A length that isn't a number.
+            // A length that isn't a number, or a header named after a part of the request line.
             R_LOG_WARNING("%s:%d %s", __FILE__, __LINE__, r_utils::r_string_utils::split(std::string(ex.what()), '\n').front().c_str());
             if(conn.valid())
             {
@@ -468,6 +498,7 @@ private:
 
     size_t _maxBodySize {r_server_request::DEFAULT_MAX_BODY_SIZE};
     uint64_t _readDeadlineMs {DEFAULT_REQUEST_READ_DEADLINE_MS};
+    uint64_t _headerDeadlineMs {DEFAULT_REQUEST_HEADER_DEADLINE_MS};
     request_check _requestCheck;
     std::map<int, std::map<std::string, http_cb>> _cbs;
     std::map<std::string, r_utils::r_blob_tree> _bundles;

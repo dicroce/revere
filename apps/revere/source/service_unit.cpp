@@ -4,6 +4,7 @@
 #include <cctype>
 #include <filesystem>
 #include <sstream>
+#include <system_error>
 #include <vector>
 
 using namespace std;
@@ -110,10 +111,63 @@ string revere::absolute_service_path(const string& path, const string& working_d
     return s;
 }
 
-string revere::service_unit_text(const string& exe_path, const string& data_dir, const string& secret_dir, const string& user)
+bool revere::service_path_under(const string& path, const string& dir)
+{
+    auto norm = [](const string& s) {
+        auto n = filesystem::u8path(s).lexically_normal().u8string();
+        while(n.size() > 1 && n.back() == '/')
+            n.pop_back();
+        return n;
+    };
+    const auto p = norm(path), d = norm(dir);
+    if(p.empty() || d.empty())
+        return false;
+    if(p == d || d == "/")
+        return true;
+    return p.size() > d.size() && p.compare(0, d.size(), d) == 0 && p[d.size()] == '/';
+}
+
+vector<string> revere::service_paths_with_links_followed(const vector<string>& paths)
+{
+    vector<string> out;
+    for(auto& path : paths)
+    {
+        out.push_back(path);
+        // What exists of it is followed; the rest (a data directory not made yet) is kept as written.
+        error_code ec;
+        auto followed = filesystem::weakly_canonical(filesystem::u8path(path), ec);
+        if(!ec && !followed.empty() && followed.u8string() != path)
+            out.push_back(followed.u8string());
+    }
+    return out;
+}
+
+revere::service_places revere::service_places_of(const vector<string>& paths)
+{
+    const auto all = service_paths_with_links_followed(paths);
+    auto under_one_of = [&](const vector<string>& dirs) {
+        for(auto& dir : service_paths_with_links_followed(dirs))
+            for(auto& path : all)
+                if(service_path_under(path, dir))
+                    return true;
+        return false;
+    };
+    service_places places;
+    places.in_a_home = under_one_of({"/home", "/root", "/run/user"});
+    places.in_tmp = under_one_of({"/tmp", "/var/tmp"});
+    return places;
+}
+
+string revere::service_unit_text(const string& exe_path, const string& data_dir, const string& secret_dir, const string& user,
+                                 const service_places& places)
 {
     auto exe = systemd_quote_program(exe_path), data = systemd_quote(data_dir), secret = systemd_quote(secret_dir);
-    if(exe.empty() || data.empty() || secret.empty())
+    // In a path list a $ is itself, as in the program's path, and a leading - means "if it exists": the secret
+    // directory is made on the first run.
+    auto data_rw = systemd_quote_program("-" + data_dir), secret_rw = systemd_quote_program("-" + secret_dir);
+    // Environment= doesn't expand a $ either, and takes the same quotes.
+    auto cache_env = systemd_quote_program("XDG_CACHE_HOME=" + data_dir + "/.cache");
+    if(exe.empty() || data.empty() || secret.empty() || data_rw.empty() || secret_rw.empty() || cache_env.empty())
         return string();
     return
         "[Unit]\n"
@@ -126,11 +180,49 @@ string revere::service_unit_text(const string& exe_path, const string& data_dir,
         "ExecStart=" + exe + " --headless --data-dir " + data + " --secret-dir " + secret + "\n"
         "User=" + user + "\n"
         "Group=" + user + "\n"
+        "# The libraries' caches (dconf's, say) go in the data directory: the service user has no home it can write.\n"
+        "Environment=" + cache_env + "\n"
         "Restart=always\n"
         "RestartSec=3\n"
         "\n"
+        "# Revere decodes camera video and loads plugins, so it runs with no more than it needs.\n"
+        "NoNewPrivileges=yes\n"
+        "CapabilityBoundingSet=\n"
+        "AmbientCapabilities=\n"
+        "ProtectSystem=full\n"
+        "ReadWritePaths=" + data_rw + " " + secret_rw + "\n" +
+        (places.in_a_home ? string("# ProtectHome= is left out: the program or its data is in a home directory.\n")
+                          : string("ProtectHome=yes\n")) +
+        (places.in_tmp ? string("# PrivateTmp= is left out: the program or its data is in /tmp or /var/tmp.\n")
+                       : string("PrivateTmp=yes\n")) +
+        "ProtectKernelTunables=yes\n"
+        "ProtectKernelModules=yes\n"
+        "ProtectKernelLogs=yes\n"
+        "ProtectControlGroups=yes\n"
+        "ProtectHostname=yes\n"
+        "RestrictSUIDSGID=yes\n"
+        "RestrictNamespaces=yes\n"
+        "LockPersonality=yes\n"
+        "SystemCallArchitectures=native\n"
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n"
+        "\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n";
+}
+
+string revere::service_sandbox_notes(const service_places& places)
+{
+    string notes;
+    if(places.in_a_home)
+        notes += "Note: Revere or its data is in a home directory, so the service is not kept out of home directories.\n";
+    if(places.in_tmp)
+        notes += "Note: Revere or its data is in /tmp or /var/tmp, so the service shares the system's temporary files.\n";
+    return notes;
+}
+
+string revere::service_unit_text(const string& exe_path, const string& data_dir, const string& secret_dir, const string& user)
+{
+    return service_unit_text(exe_path, data_dir, secret_dir, user, service_places_of({exe_path, data_dir, secret_dir}));
 }
 
 string revere::service_unit_option(const string& unit_text, const string& option)

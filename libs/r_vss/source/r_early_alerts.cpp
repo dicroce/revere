@@ -36,6 +36,15 @@ bool r_vss::same_place(const string& class_name, const r_box& a, const r_box& b,
     const float aw = a.x2 - a.x1, ah = a.y2 - a.y1, bw = b.x2 - b.x1, bh = b.y2 - b.y1;
     if(aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0)
         return false;
+    // The same vehicle with part of it hidden: one box inside the other, the same top and bottom.
+    const float edge = (std::min)(VEHICLE_JITTER_PX, HIDDEN_EDGE * (std::min)(ah, bh));
+    if(fabs(a.y1 - b.y1) <= edge && fabs(a.y2 - b.y2) <= edge)
+    {
+        const float aa = aw * ah, ba = bw * bh;
+        const float ix = (std::min)(a.x2, b.x2) - (std::max)(a.x1, b.x1), iy = (std::min)(a.y2, b.y2) - (std::max)(a.y1, b.y1);
+        if(ix > 0 && iy > 0 && ix * iy >= CONTAINED_FRACTION * (std::min)(aa, ba) && (std::min)(aa, ba) >= HIDDEN_SHOWING * (std::max)(aa, ba))
+            return true;
+    }
     if(max(aw, bw) > VEHICLE_JITTER_SIZE * min(aw, bw) || max(ah, bh) > VEHICLE_JITTER_SIZE * min(ah, bh))
         return false;
     const float dx = fabs((a.x1 + a.x2) - (b.x1 + b.x2)) / 2, dy = fabs((a.y1 + a.y2) - (b.y1 + b.y2)) / 2;
@@ -95,12 +104,84 @@ void r_early_alerts::event_started(const string& camera_id, bool continues)
 {
     lock_guard<mutex> g(_mtx);
     auto& ev = _events[camera_id];
+    // A chain is one event to the person: what it sent stays sent, and what it held behind a mover stays held.
     auto chain_sent = continues ? ev.classes_sent : set<string>();
+    auto chain_held = continues ? ev.held_behind : vector<r_seen>();
     ev = event_state();
     ev.classes_sent = std::move(chain_sent);
+    ev.held_behind = std::move(chain_held);
 }
 
-r_early_alerts::r_decision r_early_alerts::consider(const string& camera_id, const string& class_name, float confidence, const r_box& box, int64_t ts)
+bool r_early_alerts::whole_event(const vector<r_look>* looks)
+{
+    return looks && looks->size() < (size_t)MAX_LOOKS;
+}
+
+static float _area(const r_box& b)
+{
+    return (b.x2 - b.x1) * (b.y2 - b.y1);
+}
+
+// How much of part's area lies inside whole, 0 to 1.
+static float _fraction_inside(const r_box& part, const r_box& whole)
+{
+    const float pa = _area(part);
+    if(pa <= 0)
+        return 0.0f;
+    float ix1 = (std::max)(part.x1, whole.x1), iy1 = (std::max)(part.y1, whole.y1);
+    float ix2 = (std::min)(part.x2, whole.x2), iy2 = (std::min)(part.y2, whole.y2);
+    if(ix1 >= ix2 || iy1 >= iy2)
+        return 0.0f;
+    return (ix2 - ix1) * (iy2 - iy1) / pa;
+}
+
+bool r_early_alerts::behind_a_mover(const string& class_name, const r_box& box, const vector<r_seen>& same_frame)
+{
+    if(alert_group_of(class_name) != "vehicle")
+        return false;
+    const float area = _area(box);
+    if(area <= 0)
+        return false;
+    for(const auto& s : same_frame)
+    {
+        auto group = alert_group_of(s.class_name);
+        if(group != "person" && group != "animal")
+            continue;
+        if(_area(s.box) >= MOVER_AREA_RATIO * area && _fraction_inside(box, s.box) >= MOVER_COVERS)
+            return true;
+    }
+    return false;
+}
+
+bool r_early_alerts::in_place_through(const string& class_name, const r_box& place, const vector<r_look>& looks, int64_t min_span_ms)
+{
+    if(alert_group_of(class_name) != "vehicle")
+        return false;
+    bool seen = false;
+    int64_t first = 0, last = 0;
+    for(const auto& l : looks)
+        for(const auto& s : l.seen)
+        {
+            // Any vehicle class: YOLO calls the same pickup a truck in one look and a car in the next.
+            if(alert_group_of(s.class_name) != "vehicle")
+                continue;
+            if(same_place(class_name, place, s.box, SIGHTING_IOU))
+            {
+                first = seen ? (std::min)(first, l.ts) : l.ts;
+                last = seen ? (std::max)(last, l.ts) : l.ts;
+                seen = true;
+                continue;
+            }
+            // Over the place but not in it. Inside it (a part of what sits there, or its box cut short by something
+            // in front) and covering it (something larger passing) say nothing about what sits there.
+            if(box_iou(place, s.box) > 0.0f && _fraction_inside(s.box, place) < CONTAINED_FRACTION && _fraction_inside(place, s.box) < CONTAINED_FRACTION)
+                return false;
+        }
+    return seen && last - first >= min_span_ms;
+}
+
+r_early_alerts::r_decision r_early_alerts::consider(const string& camera_id, const string& class_name, float confidence, const r_box& box, int64_t ts,
+                                                    const vector<r_seen>* same_frame)
 {
     r_decision d;
     auto group = alert_group_of(class_name);
@@ -122,6 +203,24 @@ r_early_alerts::r_decision r_early_alerts::consider(const string& camera_id, con
     auto a = _anchored_locked(camera_id, class_name, box, ts);
     if(a.verdict == early_anchored)
         return a;
+
+    // Behind something larger that moves: its motion, not the vehicle's. And where it was held it stays held, in
+    // looks that miss the mover too; seen anywhere else, it has moved and goes out.
+    if(group == "vehicle")
+    {
+        if(same_frame && behind_a_mover(class_name, box, *same_frame))
+        {
+            ev.held_behind.push_back({class_name, box});
+            d.verdict = early_behind_mover;
+            return d;
+        }
+        for(const auto& h : ev.held_behind)
+            if(same_place(class_name, h.box, box, SIGHTING_IOU))
+            {
+                d.verdict = early_behind_mover;
+                return d;
+            }
+    }
 
     d.verdict = early_sent;
     ev.classes_sent.insert(class_name);
@@ -163,6 +262,9 @@ const r_early_alerts::anchor* r_early_alerts::_containing_anchor_locked(const st
     for(const auto& a : it->second)
     {
         if(!a.strong || !a.active(ts) || alert_group_of(a.class_name) != "vehicle" || !mostly_inside(box, a.box))
+            continue;
+        // About the anchor's own size: another vehicle over the spot, not a part of the one parked there.
+        if(_area(box) > PART_AREA * _area(a.box))
             continue;
         // The whole vehicle in the same frame: this box is something else in front of it, unless it's an upper part
         // of the vehicle (its cab, boxed as well as the truck).
@@ -210,10 +312,12 @@ bool r_early_alerts::part_of_parked_vehicle(const string& camera_id, const strin
 }
 
 bool r_early_alerts::is_parked_vehicle(const string& camera_id, const string& class_name, const r_box& box, int64_t ts, const vector<r_seen>& start_frame,
-                                       const vector<r_seen>* same_frame, string* why) const
+                                       const vector<r_seen>* same_frame, string* why, const vector<r_look>* looks) const
 {
     if(alert_group_of(class_name) != "vehicle")
         return false;
+    if(!whole_event(looks))
+        looks = nullptr;
     lock_guard<mutex> g(_mtx);
     auto it = _anchors.find(camera_id);
     if(it == _anchors.end())
@@ -229,6 +333,13 @@ bool r_early_alerts::is_parked_vehicle(const string& camera_id, const string& cl
                         *why = "on its anchor (IoU " + iou_text(box_iou(a.box, box)) + ")";
                     return true;
                 }
+            // Missed in the start frame, but in place whenever the event saw it: it didn't arrive during it.
+            if(looks && ts - a.last_seen <= STILL_THERE_MS && in_place_through(class_name, a.box, *looks, 0))
+            {
+                if(why)
+                    *why = "on its anchor (IoU " + iou_text(box_iou(a.box, box)) + "), in place all event";
+                return true;
+            }
         }
     // Only part of a parked vehicle (its cab, the rest hidden or boxed too): parked if the whole vehicle was there before.
     bool whole = false;
@@ -260,7 +371,7 @@ int64_t r_early_alerts::look_interval_ms(const string& camera_id) const
 }
 
 bool r_early_alerts::event_ended(const string& camera_id, int64_t ts, const vector<r_seen>& start_frame, const vector<r_seen>& end_frame,
-                                 vector<string>* notes)
+                                 vector<string>* notes, const vector<r_look>* looks)
 {
     lock_guard<mutex> g(_mtx);
     auto& anchors = _anchors[camera_id];
@@ -337,6 +448,80 @@ bool r_early_alerts::event_ended(const string& camera_id, int64_t ts, const vect
                 notes->push_back(seen + pairing + ": new anchor: " + anchor_state_text(a.sightings, a.strong, a.active(ts)));
         }
         changed = true;
+    }
+
+    // Vehicles that sat in one place through the event's looks, whatever its first and last frames showed. A
+    // sighting each, never a strong anchor by itself; one the frames above already counted isn't counted twice.
+    // Each class name the detector gave a place is its own sighting (it calls one vehicle a truck in one look and
+    // a car in the next, and an anchor is per class).
+    if(whole_event(looks))
+    {
+        auto vehicle_at = [](const vector<r_seen>& frame, const r_seen& s) {
+            for(const auto& f : frame)
+                if(alert_group_of(f.class_name) == "vehicle" && same_place(s.class_name, f.box, s.box, SIGHTING_IOU))
+                    return true;
+            return false;
+        };
+        vector<r_seen> done;
+        for(const auto& l : *looks)
+            for(const auto& s : l.seen)
+            {
+                if(alert_group_of(s.class_name) != "vehicle")
+                    continue;
+                bool again = false;
+                for(const auto& d : done)
+                    again = again || (d.class_name == s.class_name && same_place(s.class_name, d.box, s.box, SIGHTING_IOU));
+                if(again)
+                    continue;
+                done.push_back(s);
+                if(!in_place_through(s.class_name, s.box, *looks, STILL_LOOKS_MS))
+                    continue;
+
+                const string seen = s.class_name + " " + box_text(s.box) + ": in one place through the event's looks";
+                // There when the event began and gone when it ended: it drove off after the looks that saw it
+                // sitting. That is a vehicle leaving, not one parked.
+                if(vehicle_at(start_frame, s) && !vehicle_at(end_frame, s))
+                {
+                    if(notes)
+                        notes->push_back(seen + ", but in the start frame and not the end frame: not learnt");
+                    continue;
+                }
+                anchor* match = nullptr;
+                float match_iou = 0.0f;
+                for(auto& a : anchors)
+                {
+                    if(a.class_name != s.class_name || !same_place(s.class_name, a.box, s.box, ANCHOR_MATCH_IOU))
+                        continue;
+                    auto iou = box_iou(a.box, s.box);
+                    if(!match || iou > match_iou)
+                    {
+                        match = &a;
+                        match_iou = iou;
+                    }
+                }
+                if(match && match->last_seen == ts)
+                    continue;   // counted from the start and end frames
+                if(match)
+                {
+                    ++match->sightings;
+                    match->last_seen = ts;
+                    if(notes)
+                        notes->push_back(seen + ": anchor seen again (IoU " + iou_text(match_iou) + "): " +
+                                         anchor_state_text(match->sightings, match->strong, match->active(ts)));
+                }
+                else
+                {
+                    anchor a;
+                    a.class_name = s.class_name;
+                    a.box = s.box;
+                    a.sightings = 1;
+                    a.last_seen = ts;
+                    anchors.push_back(a);
+                    if(notes)
+                        notes->push_back(seen + ": new anchor: " + anchor_state_text(a.sightings, a.strong, a.active(ts)));
+                }
+                changed = true;
+            }
     }
 
     if(anchors.size() > MAX_ANCHORS)

@@ -19,6 +19,11 @@ public:
       TEST(test_r_early_alerts::test_probe_confirms);
       TEST(test_r_early_alerts::test_log_notes);
       TEST(test_r_early_alerts::test_small_parked_car);
+      TEST(test_r_early_alerts::test_partly_hidden_vehicle_is_the_same_place);
+      TEST(test_r_early_alerts::test_parked_vehicle_learnt_from_looks);
+      TEST(test_r_early_alerts::test_parked_vehicle_missed_in_the_start_frame);
+      TEST(test_r_early_alerts::test_vehicle_behind_a_mover);
+      TEST(test_r_early_alerts::test_passing_vehicle_over_a_parked_one);
     RTF_FIXTURE_END();
 
     virtual ~test_r_early_alerts() throw() {}
@@ -41,4 +46,9 @@ public:
     void test_probe_confirms();
     void test_log_notes();
     void test_small_parked_car();
+    void test_partly_hidden_vehicle_is_the_same_place();
+    void test_parked_vehicle_learnt_from_looks();
+    void test_parked_vehicle_missed_in_the_start_frame();
+    void test_vehicle_behind_a_mover();
+    void test_passing_vehicle_over_a_parked_one();
 };

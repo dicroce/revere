@@ -123,6 +123,8 @@ add_executable(
     source/test_r_audio_policy.cpp
     include/test_r_ws_auth.h
     source/test_r_ws_auth.cpp
+    include/test_ut_keys.h
+    source/test_ut_keys.cpp
     include/test_r_appliance.h
     source/test_r_appliance.cpp
     include/test_r_request_origin.h
@@ -130,9 +132,13 @@ add_executable(
     include/test_r_web_password.h
     source/test_r_web_password.cpp
     include/test_r_erase_check.h
+    include/test_r_agent_token.h
     source/test_r_erase_check.cpp
+    source/test_r_agent_token.cpp
     include/test_r_plugin_action_request.h
     source/test_r_plugin_action_request.cpp
+    include/test_r_rtsp_address.h
+    source/test_r_rtsp_address.cpp
     include/test_r_rtsp_auth.h
     source/test_r_rtsp_auth.cpp
     include/test_r_rtsp_logins.h
@@ -140,6 +146,8 @@ add_executable(
     include/rtsp_test_client.h
     include/test_r_storage_ops.h
     source/test_r_storage_ops.cpp
+    include/test_r_storage_folder.h
+    source/test_r_storage_folder.cpp
     include/test_r_teardown_queue.h
     source/test_r_teardown_queue.cpp
     include/test_r_restream_opus.h
