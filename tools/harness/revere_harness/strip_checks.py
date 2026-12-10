@@ -34,10 +34,14 @@ def bodies_problem(label: str, results: list[tuple[int, bytes]]) -> str | None:
     return None
 
 
+GAP_EDGE_SLACK_S = 2
+
+
 def pictures_in_gap(times: list[datetime], gap_start: datetime, gap_end: datetime,
-                    slack_s: float = THUMB_INTERVAL_S) -> list[datetime]:
-    """The pictures kept from inside a gap in the recording. A picture is of the newest key frame, so one may be dated
-    up to slack_s inside either edge; none further in."""
+                    slack_s: float = GAP_EDGE_SLACK_S) -> list[datetime]:
+    """The pictures kept from inside a gap in the recording. A picture is dated with its key frame's own time, and no
+    frame was recorded in the gap, so none should be inside it; slack_s only allows for how /contents rounds the
+    edges."""
     slack = timedelta(seconds=slack_s)
     return [at for at in times if gap_start + slack < at < gap_end - slack]
 

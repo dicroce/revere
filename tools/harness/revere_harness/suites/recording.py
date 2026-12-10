@@ -292,13 +292,16 @@ def run(run: Run, ctx: object) -> None:
                 run.check(small[0] == 200 and small[1][:2] == b"\xff\xd8" and small[1] != snaps[0][1],
                           "a smaller picture of the same moment came back as the larger one, or not at all")
 
-            with run.step(f"{spec.name}: a span longer than one answer holds is capped and in order"):
+            # A run records for minutes, far short of one answer's cap, so the span must come back whole.
+            with run.step(f"{spec.name}: a three-day span comes back whole and in order"):
                 now = utcnow()
                 status, body = api.thumbnails_raw(cam_id, now - timedelta(days=3), now)
                 run.check(status == 200, f"a three day span answered {status}")
                 times = [at for at, _ in unpack_thumbnails(body)]
                 problem = strip_checks.span_problem(times)
                 run.check(problem is None, problem or "")
+                run.check(not api.thumbnails_more(cam_id, now - timedelta(days=3), now),
+                          "a three day span of a few minutes' recording said it held more than one answer")
 
         # 9. Drop tests on cam1
         _need_recording(run, "cam1", cameras_state)

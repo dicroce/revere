@@ -29,12 +29,13 @@ def test_requests_asked_together_get_one_answer():
 
 def test_a_picture_inside_a_gap_is_found_but_not_one_at_its_edges():
     gap = (T0 + timedelta(seconds=100), T0 + timedelta(seconds=160))
-    # 100 - 120 and 140 - 160 are within the slack of the edges: a picture of the key frame either side of the gap.
-    assert sc.pictures_in_gap(_at(90, 110, 150, 170), *gap) == []
-    assert sc.pictures_in_gap(_at(90, 121, 170), *gap) == _at(121)
-    assert sc.pictures_in_gap(_at(139), *gap) == _at(139)
-    assert sc.pictures_in_gap(_at(140), *gap) == []
-    assert sc.pictures_in_gap(_at(120), *gap) == []
+    # Only 100 - 102 and 158 - 160 are within the slack of the edges, for how /contents rounds them.
+    assert sc.pictures_in_gap(_at(90, 100, 101, 159, 160, 170), *gap) == []
+    assert sc.pictures_in_gap(_at(90, 103, 170), *gap) == _at(103)
+    assert sc.pictures_in_gap(_at(110, 130, 150), *gap) == _at(110, 130, 150)
+    assert sc.pictures_in_gap(_at(157), *gap) == _at(157)
+    assert sc.pictures_in_gap(_at(102), *gap) == []
+    assert sc.pictures_in_gap(_at(158), *gap) == []
 
 
 def test_a_long_span_is_capped_and_rising():

@@ -225,6 +225,17 @@ class Api:
             raise ApiError(0, str(e)) from e
         return datetime.fromtimestamp(ms / 1000, tz=timezone.utc) if ms > 0 else None
 
+    def thumbnails_more(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> bool:
+        """Whether a span holds more pictures than one /thumbnails answer does (its X-Thumbnail-More header)."""
+        url = self.base_url + "/thumbnails?" + urllib.parse.urlencode(
+            {"camera_id": camera_id, "start_time": iso(start), "end_time": iso(end)})
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=60.0) as resp:
+                return resp.headers.get("X-Thumbnail-More", "0") == "1"
+        except Exception as e:
+            raise ApiError(0, str(e)) from e
+
     def contents(self, camera_id: str, start: datetime.datetime, end: datetime.datetime) -> list[tuple[datetime.datetime, datetime.datetime]]:
         """GET /contents; returns sorted list of (start, end) datetimes."""
         query = {
