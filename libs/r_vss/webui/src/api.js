@@ -13,6 +13,7 @@
 //     GET/HEAD, so every write goes through apiFetch().
 
 import { ref } from 'vue'
+import { eraseBody } from './utils/eraseBody.js'
 
 const TOKEN_KEY = 'revere_token'
 
@@ -214,12 +215,12 @@ export async function configureCamera(payload) {
 
 // Stops recording the camera (it returns to Discovered). When deleteFiles is
 // true the server also deletes its storage files, which takes a few seconds
-// while recording handles are released.
-export async function removeCamera(cameraId, deleteFiles) {
+// while recording handles are released, and wants the web password again.
+export async function removeCamera(cameraId, deleteFiles, password) {
   const res = await apiFetch('/remove_camera', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ camera_id: cameraId, delete_files: !!deleteFiles }),
+    body: JSON.stringify(eraseBody({ camera_id: cameraId, delete_files: !!deleteFiles }, !!deleteFiles, password)),
   })
   return res.json()
 }
@@ -418,23 +419,24 @@ export async function getStorageInfo(cameraId, days) {
 }
 
 // Moves the camera's files to newDir, a folder on the machine Revere runs on;
-// with startFresh, deletes its recordings and creates empty files there.
-export async function moveStorage(cameraId, newDir, startFresh, deleteConfirmed) {
+// with startFresh, deletes its recordings and creates empty files there (and
+// wants the web password again).
+export async function moveStorage(cameraId, newDir, startFresh, deleteConfirmed, password) {
   const res = await apiFetch('/storage_move', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ camera_id: cameraId, new_dir: newDir, start_fresh: startFresh, delete_confirmed: deleteConfirmed }),
+    body: JSON.stringify(eraseBody({ camera_id: cameraId, new_dir: newDir, start_fresh: startFresh, delete_confirmed: deleteConfirmed }, !!startFresh, password)),
   })
   return res.json()
 }
 
 // Recreates the recording file for days of video at the current bitrate,
-// deleting the camera's recordings.
-export async function changeRetention(cameraId, days, deleteConfirmed) {
+// deleting the camera's recordings (so it wants the web password again).
+export async function changeRetention(cameraId, days, deleteConfirmed, password) {
   const res = await apiFetch('/storage_change_retention', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ camera_id: cameraId, days, delete_confirmed: deleteConfirmed }),
+    body: JSON.stringify(eraseBody({ camera_id: cameraId, days, delete_confirmed: deleteConfirmed }, true, password)),
   })
   return res.json()
 }

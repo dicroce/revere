@@ -408,9 +408,20 @@ void test_r_utils::test_mkdir_p_over_file()
         fprintf(f, "not a directory");
     }
     bool threw = false;
+    string msg;
     try { r_fs::mkdir_p(path); }
-    catch(const exception&) { threw = true; }
+    catch(const exception& e) { threw = true; msg = r_string_utils::split(string(e.what()), '\n').front(); }
     RTF_ASSERT(threw);
+    // It says which directory, and why: the OS's reason in brackets after the path.
+    RTF_ASSERT(msg.find("Unable to make directory: " + path + " (") != string::npos);
+    RTF_ASSERT(msg.size() > msg.find(path) + path.size() + 3 && msg.back() == ')');
+
+    // A directory under the file fails the same way, from the deepest one it gets to.
+    threw = false;
+    try { r_fs::mkdir_p(path + PATH_SLASH + "logs"); }
+    catch(const exception& e) { threw = true; msg = r_string_utils::split(string(e.what()), '\n').front(); }
+    RTF_ASSERT(threw);
+    RTF_ASSERT(msg.find("Unable to make directory: ") != string::npos && msg.back() == ')');
     r_fs::remove_file(path);
 }
 

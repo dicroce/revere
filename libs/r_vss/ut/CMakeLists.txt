@@ -87,6 +87,8 @@ add_executable(
     source/test_r_transcode_check.cpp
     include/test_r_export_output.h
     source/test_r_export_output.cpp
+    include/test_r_export_pieces.h
+    source/test_r_export_pieces.cpp
     include/test_r_export_audio.h
     source/test_r_export_audio.cpp
     include/test_r_system_plugin_dirs.h
@@ -127,6 +129,8 @@ add_executable(
     source/test_r_request_origin.cpp
     include/test_r_web_password.h
     source/test_r_web_password.cpp
+    include/test_r_erase_check.h
+    source/test_r_erase_check.cpp
     include/test_r_plugin_action_request.h
     source/test_r_plugin_action_request.cpp
     include/test_r_rtsp_auth.h

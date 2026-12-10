@@ -2709,6 +2709,20 @@ static void _emit_console_text(const std::string& text)
 }
 #endif
 
+// Lines for someone who started Revere from a terminal. On Linux the log goes to the system log, not to the screen,
+// and on Windows to a file; macOS's log is on stdout already. Under a service manager stderr isn't a terminal.
+static void _say_in_terminal(const std::string& text)
+{
+#if defined(IS_WINDOWS)
+    _emit_console_text(text + "\n");
+#elif defined(IS_LINUX)
+    if(isatty(STDERR_FILENO))
+        fprintf(stderr, "%s\n", text.c_str());
+#else
+    (void)text;
+#endif
+}
+
 // The renderer: Metal on macOS (software if it won't start); software first on Windows and Linux, as before (Direct3D
 // and OpenGL have misbehaved on some drivers, and OpenGL is a packaging problem for AppImage and Snap). REVERE_RENDERER=
 // accelerated opts in to the GPU renderer there; =software forces software everywhere. Which was chosen is logged.
@@ -2867,6 +2881,24 @@ int main(int argc, char** argv)
         return _install_keep_awake_rule();
 #endif
 
+    // A data directory that can't be made or written to: say which and why, and stop before anything is started in
+    // it. (Revere used to end in an uncaught exception and a core dump here.)
+    {
+        auto problem = revere::data_dir_problem();
+        if(!problem.empty())
+        {
+#ifdef IS_WINDOWS
+            if(r_args::check_argument(args, "--headless"))
+                _emit_console_text(problem + "\n");
+            else
+                MessageBoxW(NULL, r_string_utils::convert_multi_byte_string_to_wide_string(problem).c_str(), L"Revere", MB_OK | MB_ICONERROR);
+#else
+            fprintf(stderr, "%s\n", problem.c_str());
+#endif
+            return 1;
+        }
+    }
+
     // Tray companion for a Revere running elsewhere (usually the headless
     // service). Before the single-instance lock, which that Revere holds.
     if(r_args::check_argument(args, "--tray"))
@@ -2980,6 +3012,24 @@ int main(int argc, char** argv)
     R_LOG_INFO("Starting Revere: start_minimized = %s", maybe_start_minimized ? "true" : "false");
 
     r_raw_socket::socket_startup();
+
+    // Headless, the web UI and the local API are how Revere is used: started without them it would record with
+    // nothing able to reach it, and it used to say "Web UI: http://localhost:8088/" all the same. Stop instead, and a
+    // service manager tries again later. Before the stream keeper, whose web server takes the port. (The desktop app
+    // goes on without them.)
+    if(r_args::check_argument(args, "--headless"))
+    {
+        auto problem = revere::web_port_problem(revere::WEB_PORT);
+        if(!problem.empty())
+        {
+            R_LOG_ERROR("%s", problem.c_str());
+            _say_in_terminal(problem);
+            r_raw_socket::socket_cleanup();
+            r_logger::clear_log_callback();
+            r_logger::uninstall_logger();
+            return 1;
+        }
+    }
 
     _set_working_dir();
 
@@ -3126,6 +3176,14 @@ int main(int argc, char** argv)
         agent.start();
 
         R_LOG_INFO("Revere running headless. Web UI: http://localhost:8088/");
+#ifdef IS_LINUX
+        // Run by hand, nothing else would show: the log goes to the system log (to a file in a Snap or a Flatpak).
+        _say_in_terminal(std::string("Revere is running headless. Its web UI is on this machine: http://localhost:8088/\n") +
+                         ((getenv("SNAP") || getenv("FLATPAK_ID"))
+                              ? "Its log is in " + revere::sub_dir("logs") + "\n"
+                              : std::string("Its log goes to the system log (with systemd: journalctl -t revere -f)\n")) +
+                         "Ctrl+C stops it.");
+#endif
 
         // A plugin's action asked for from the web is run by one thread of our own, as the window's loop does
         // with a window: system_plugin_action is never called from the web's threads.
