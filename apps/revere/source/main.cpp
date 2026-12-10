@@ -101,6 +101,7 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "configure_state.h"
 #include "scope_end.h"
 #include "service_unit.h"
+#include "service_access.h"
 #include "rtsp_source_camera_config.h"
 
 #include "R_32x32.h"
@@ -2392,7 +2393,9 @@ void _set_window_icon(SDL_Window* window)
 #ifdef IS_LINUX
 #include <unistd.h>
 #include <pwd.h>
+#include <grp.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <cstdlib>
 #include <cstdio>
 
@@ -2482,6 +2485,92 @@ static void _uninstall_keep_awake_rule()
     }
 }
 
+// stat() of one place, for service_access.h.
+static revere::path_entry _stat_path(const std::string& path)
+{
+    revere::path_entry e;
+    struct stat st;
+    if(stat(path.c_str(), &st) != 0)
+        return e;
+    e.exists = true;
+    e.is_dir = S_ISDIR(st.st_mode);
+    e.mode = st.st_mode & 07777;
+    e.uid = st.st_uid;
+    e.gid = st.st_gid;
+    if(struct passwd* owner = getpwuid(st.st_uid))
+        e.owner = owner->pw_name;
+    return e;
+}
+
+// Asks the system itself whether `pw` may do `want` (R_OK | W_OK | X_OK) to `path`: a child takes on that user, its
+// group and its other groups, and calls access(). Mode bits, ACLs and security modules all have their say.
+static bool _user_may(uid_t uid, gid_t gid, const std::vector<gid_t>& groups, const std::string& path, int want)
+{
+    pid_t pid = fork();
+    if(pid < 0)
+        return true;    // can't ask: don't refuse on a guess
+    if(pid == 0)
+    {
+        if(setgroups(groups.size(), groups.data()) != 0 || setgid(gid) != 0 || setuid(uid) != 0)
+            _exit(2);
+        _exit(access(path.c_str(), want) == 0 ? 0 : 1);
+    }
+    int status = 0;
+    if(waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+        return true;
+    return WEXITSTATUS(status) != 1;
+}
+
+// Why the service user can't use the program, the data folder or the secret folder, or empty when it can. A folder
+// that isn't there yet is judged by the nearest one above it, where the service will make it. Copies what it needs
+// from `pw` first: getpwuid() in _stat_path reuses the record it points to.
+static std::string _service_access_refusal(const struct passwd* pw,
+                                           const std::string& exe_path,
+                                           const std::string& data_dir,
+                                           const std::string& secret_dir)
+{
+    revere::service_identity who;
+    who.name = pw->pw_name;
+    who.uid = pw->pw_uid;
+    who.gid = pw->pw_gid;
+
+    int ngroups = 64;
+    std::vector<gid_t> groups(ngroups);
+    if(getgrouplist(who.name.c_str(), who.gid, groups.data(), &ngroups) < 0)
+    {
+        groups.resize(ngroups);
+        if(getgrouplist(who.name.c_str(), who.gid, groups.data(), &ngroups) < 0)
+            ngroups = 0;
+    }
+    groups.resize(ngroups);
+    for(auto g : groups)
+        who.groups.push_back(g);
+
+    struct need { const char* what; std::string path; unsigned want; };
+    const unsigned rwx = revere::want_read | revere::want_write | revere::want_search;
+    const need needs[] = {
+        {"program", exe_path, revere::want_search},
+        {"data folder", data_dir, rwx},
+        {"secret folder", secret_dir, rwx},
+    };
+    for(const auto& n : needs)
+    {
+        std::string probe = n.path;
+        unsigned want = n.want;
+        while(!r_fs::file_exists(probe) && probe != "/")
+        {
+            auto slash = probe.find_last_of('/');
+            probe = (slash == 0 || slash == std::string::npos) ? std::string("/") : probe.substr(0, slash);
+            want = revere::want_write | revere::want_search;
+        }
+        if(_user_may(who.uid, who.gid, groups, probe, (int)want))
+            continue;
+        auto blocker = revere::service_access_blocker(n.path, n.want, who, _stat_path);
+        return revere::service_access_refusal(n.what, n.path, blocker, who.name);
+    }
+    return std::string();
+}
+
 static std::string _env(const char* name)
 {
     const char* v = getenv(name);
@@ -2539,10 +2628,14 @@ static int _install_systemd_service(const std::string& data_dir_arg, const std::
 
     // 2. Create + own the data dir (revere creates video/logs/config/db and the
     //    secret/ subdir inside it itself on first run).
+    bool made_data_dir = false;
     try
     {
         if(!r_fs::file_exists(data_dir))
+        {
             r_fs::mkdir_p(data_dir);
+            made_data_dir = true;
+        }
     }
     catch(const std::exception& e)
     {
@@ -2552,6 +2645,18 @@ static int _install_systemd_service(const std::string& data_dir_arg, const std::
     if(chown(data_dir.c_str(), pw->pw_uid, pw->pw_gid) != 0)
         fprintf(stderr, "Warning: could not chown %s to %s.\n", data_dir.c_str(), REVERE_SERVICE_USER);
     chmod(data_dir.c_str(), 0700);
+
+    // The service runs as that user: it must be able to run the program and get to its folders, or it would fail at
+    // every start (a folder in a home that's closed to others, say).
+    auto access_refusal = _service_access_refusal(pw, exe_path, data_dir, secret_dir);
+    if(!access_refusal.empty())
+    {
+        fprintf(stderr, "%s", access_refusal.c_str());
+        // The folder this made is no use to anyone: take it back (only if it's still empty).
+        if(made_data_dir)
+            rmdir(data_dir.c_str());
+        return 1;
+    }
 
     // 3. Write the unit with the running binary's absolute path baked in.
     try
