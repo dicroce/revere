@@ -14,6 +14,7 @@
 
 import { ref } from 'vue'
 import { eraseBody } from './utils/eraseBody.js'
+import { setPasswordBody } from './utils/firstPassword.js'
 
 const TOKEN_KEY = 'revere_token'
 
@@ -133,9 +134,7 @@ export async function logout() {
 export async function setSystemPassword(newPassword, currentPassword, setupCode) {
   const headers = { 'Content-Type': 'application/json' }
   if (token.value) headers['Authorization'] = `Bearer ${token.value}`
-  const body = { new_password: newPassword }
-  if (currentPassword) body.current_password = currentPassword
-  if (setupCode) body.setup_code = setupCode
+  const body = setPasswordBody(newPassword, currentPassword, setupCode)
 
   const res = await fetch('/set_password', {
     method: 'POST',

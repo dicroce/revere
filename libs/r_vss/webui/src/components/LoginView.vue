@@ -12,22 +12,25 @@
 
       <!-- first run: no local web password yet (stored as the system password) -->
       <template v-else-if="mode === 'create'">
+        <p v-if="elsewhere" class="sub">Welcome. Revere's first web password is set on the Revere computer itself: open Revere's web interface there, at <code>http://localhost:8088/</code>, and create it. Then sign in here with it.</p>
+        <template v-else>
         <p class="sub">Welcome. Create a local web password. Anyone opening Revere's web interface on this computer will need it.</p>
         <template v-if="setup.ask">
           <input
             type="text"
             v-model="setupCode"
             placeholder="Setup code"
-            autocomplete="off"
+            autocomplete="one-time-code"
             autocapitalize="characters"
             spellcheck="false"
+            aria-describedby="setup-code-hint"
             :disabled="busy"
           />
-          <p class="hint-plain">
+          <p id="setup-code-hint" class="hint-plain">
             The setup code is in
             <code v-if="setup.file">{{ setup.file }}</code>
             <template v-else>the file <code>setup_code</code> in Revere's data folder</template>
-            on this computer.
+            on this computer: open it in a text editor.
           </p>
         </template>
         <input
@@ -49,6 +52,7 @@
           {{ busy ? 'Creating…' : 'Create & sign in' }}
         </button>
         <p v-if="confirm && password !== confirm" class="hint">Passwords don’t match.</p>
+        </template>
       </template>
 
       <!-- normal: sign in -->
@@ -69,7 +73,7 @@
         <p v-if="appliance" class="managed">Managed in the Revere app</p>
       </template>
 
-      <p v-if="error" class="err">{{ error }}</p>
+      <p v-if="error" class="err" role="alert">{{ error }}</p>
     </div>
   </div>
 </template>
@@ -77,7 +81,8 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { login, setSystemPassword } from '../api.js'
-import { authMode, setupCodeAsk, CLAIM_URL } from '../utils/authMode.js'
+import { authMode, setupCodeAsk, CLAIM_URL, firstPasswordElsewhere } from '../utils/authMode.js'
+import { canCreatePassword, setupCodeToSend } from '../utils/firstPassword.js'
 
 const props = defineProps({
   // null = unknown/checking, true = password exists, false = first run
@@ -87,6 +92,8 @@ const props = defineProps({
   // First run (GET /auth_status): whether Revere asks for its setup code, and the file it is in.
   setupCodeAsked: { type: Boolean, default: false },
   setupCodeFile: { type: String, default: '' },
+  // GET /auth_status: whether this browser is on Revere's own computer (an older Revere doesn't say: true).
+  local: { type: Boolean, default: true },
 })
 
 const mode = computed(() => authMode({ password_set: props.passwordSet, appliance: props.appliance }))
@@ -105,8 +112,14 @@ const setup = computed(() => setupCodeAsk({
   setup_code_file: props.setupCodeFile,
 }))
 
-const canCreate = computed(() =>
-  password.value.length > 0 && password.value === confirm.value && (!setup.value.ask || setupCode.value.trim().length > 0))
+const elsewhere = computed(() => firstPasswordElsewhere({
+  password_set: props.passwordSet,
+  appliance: props.appliance,
+  local: props.local,
+}))
+
+const canCreate = computed(() => !elsewhere.value &&
+  canCreatePassword({ password: password.value, confirm: confirm.value, setupCode: setupCode.value, askCode: setup.value.ask }))
 
 async function doLogin() {
   if (!password.value || busy.value) return
@@ -128,7 +141,7 @@ async function doCreate() {
   busy.value = true
   error.value = ''
   try {
-    await setSystemPassword(password.value, undefined, setup.value.ask ? setupCode.value.trim() : undefined)
+    await setSystemPassword(password.value, undefined, setupCodeToSend(setup.value.ask, setupCode.value))
     // First-run convenience: sign straight in with the password just set.
     await login(password.value)
     emit('authenticated')

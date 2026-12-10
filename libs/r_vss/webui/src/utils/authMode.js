@@ -17,6 +17,13 @@ export function setupCodeAsk(status) {
   return { ask, file }
 }
 
+// Whether the first password has to be set on Revere's own computer: a normal install with none yet, seen from a
+// browser on another computer (local: false). Revere refuses it from there, so the form isn't shown. An older Revere
+// that doesn't say (no local) gets the form.
+export function firstPasswordElsewhere(status) {
+  return status?.password_set === false && status?.appliance !== true && status?.local === false
+}
+
 export function authMode(status) {
   const passwordSet = status?.password_set !== false
   const appliance = status?.appliance === true
