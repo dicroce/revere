@@ -7,6 +7,7 @@
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
 #include "r_vss/r_erase_check.h"
+#include "r_vss/r_export_name.h"
 #include "r_vss/r_request_origin.h"
 #include <cstdlib>
 #include "r_vss/r_storage_summary.h"
@@ -135,24 +136,6 @@ r_server_response mcp_err(const json& id, int code, const string& msg)
     resp.set_content_type("application/json");
     resp.set_body(json({{"jsonrpc","2.0"},{"id",id},{"error",{{"code",code},{"message",msg}}}}).dump());
     return resp;
-}
-
-// Reject export file names that could escape the exports directory or be used to
-// inject into the Content-Disposition header on download. Accept a bare file
-// name only: non-empty, bounded, no path separators, no drive/ADS colon, no
-// NUL/control chars, and not a bare "." / "..".
-bool is_safe_export_filename(const std::string& name)
-{
-    if(name.empty() || name.size() > 255)
-        return false;
-    if(name == "." || name == "..")
-        return false;
-    for(unsigned char c : name)
-    {
-        if(c == '/' || c == '\\' || c == ':' || c < 0x20 || c == 0x7f)
-            return false;
-    }
-    return true;
 }
 
 // Cap on exports that are queued or running at once. Each export streams and
