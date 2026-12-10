@@ -16,6 +16,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
 from datetime import timedelta
+from typing import Callable
+
+import psutil
 
 from revere_harness import clips as real_clips, growth, net, probe, sandbox
 from revere_harness.api import Api, ApiError, gaps, utcnow
@@ -40,6 +43,61 @@ ADD_WORKERS = 4          # cameras added at once; the recorder measures this man
 SLOW_ADD_SECONDS = 10.0  # a camera taking longer than this to add (counting one worker's share) is worth saying so
 SETTLE_SECONDS = 10.0     # after the last camera is removed, before the recorder is judged to be at rest
 MIN_CYCLES = 3           # growth is judged at the quiet moment after each cycle and needs three, however short the run
+# The files the recorder holds open for one camera's event pictures once it has them: the picture file and its index,
+# twice each, and the index's two journal files. 6 as measured, with a little room.
+PICTURE_STORE_FDS = 8.0
+
+
+def _open_files(pid: int) -> list[str]:
+    """The paths of the regular files a process holds open; none for a process that is gone or can't be read."""
+    try:
+        return [f.path for f in psutil.Process(pid).open_files()]
+    except (psutil.Error, OSError):
+        return []
+
+
+class _PictureStores:
+    """Notes when the recorder first opens each camera's event-picture file.
+
+    The file is made with the camera's recording, but the recorder opens it, for good, only when the camera's first
+    event picture is due: minutes into a run, at a moment the footage decides. That is a one-time rise in its open
+    files, not growth, so the growth check is told when it happened (growth.without_steps).
+    """
+
+    def __init__(self, open_files: Callable[[], list[str]], clock: Callable[[], float], interval: float = 1.0):
+        self._open_files = open_files
+        self._clock = clock
+        self._interval = interval
+        self._seen: dict[str, float] = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def look(self) -> None:
+        names = {pathlib.PurePath(path).name for path in self._open_files() if path.endswith(".pics")}
+        now = self._clock()
+        with self._lock:
+            for name in names:
+                self._seen.setdefault(name, now)
+
+    def steps(self) -> list[tuple[float, float]]:
+        """One (time on the given clock, open files allowed for it) for each file seen open so far."""
+        with self._lock:
+            return [(at, PICTURE_STORE_FDS) for at in sorted(self._seen.values())]
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.look()
+            self._stop.wait(self._interval)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(self._interval + 2.0)
 
 
 class _Rig:
@@ -60,6 +118,7 @@ class _Rig:
         self.settled_times: list[float] = []  # quiet moments of a scenario whose load rises and falls
         self.growth_min_seconds = 75.0
         self.lanes: LanePoller | None = None
+        self.picture_stores: _PictureStores | None = None
 
     @property
     def names(self) -> list[str]:
@@ -118,6 +177,9 @@ class _Rig:
             recorder.start()
             self.recorder = recorder
             self.ctx.sampler.watch("recorder", recorder.pid)
+            pid = recorder.pid
+            self.picture_stores = _PictureStores(lambda: _open_files(pid), self.ctx.sampler.elapsed)
+            self.picture_stores.start()
             self.api = Api(recorder.API, recorder.token())
 
     def add_all(self, retention_days: float = 0.1) -> None:
@@ -225,7 +287,8 @@ class _Rig:
                 rows = self.ctx.sampler.rows("recorder")
                 if self.load_ended is not None:
                     rows = [r for r in rows if r.get("time", 0) <= self.load_ended]
-                results = growth.analyse(rows, min_seconds=self.growth_min_seconds, since=self.load_started)
+                steps = {"fds": self.picture_stores.steps()} if self.picture_stores is not None else None
+                results = growth.analyse(rows, min_seconds=self.growth_min_seconds, since=self.load_started, steps=steps)
             if not results:
                 if self.settled_times:
                     self.run.skip(f"run too short to judge growth (needs at least 3 add/remove cycles, had {len(self.settled_times)})")
@@ -257,6 +320,8 @@ class _Rig:
     def stop_everything(self) -> None:
         if self.lanes is not None:
             self.lanes.stop()
+        if self.picture_stores is not None:
+            self.picture_stores.stop()
         if self.recorder is not None:
             try:
                 self.recorder.stop()

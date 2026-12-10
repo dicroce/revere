@@ -192,3 +192,65 @@ def test_a_steep_slope_over_a_small_rise_is_noise():
     assert result["last"] - result["first"] < result["min_rise"]
     assert not result["flagged"]
     assert [r["metric"] for r in growth.analyse_settled(rows, [10.0, 20.0, 30.0]) if r["flagged"]] == []
+
+
+def _stepped(seconds, step_at, rise, leak_per_minute=0.0, base=80.0):
+    """Open files that sit at `base`, rise by `rise` for good at `step_at`, and leak steadily besides."""
+    return make_rows(seconds, fds=lambda t: base + (rise if t >= step_at else 0.0) + leak_per_minute * t / 60.0)
+
+
+class TestKnownSteps:
+    def test_a_one_time_step_is_flagged_when_nothing_says_what_it_is(self):
+        results = by_metric(growth.analyse(_stepped(420, 315, 6.0), min_seconds=75))
+        assert results["fds"]["flagged"]
+
+    def test_a_known_step_is_not_growth(self):
+        results = by_metric(growth.analyse(_stepped(420, 315, 6.0), min_seconds=75, steps={"fds": [(315.0, 8.0)]}))
+        assert not results["fds"]["flagged"]
+        assert results["fds"]["per_minute"] == pytest.approx(0.0)
+        assert results["fds"]["set_aside"] == pytest.approx(6.0)
+        assert "6 set aside as one-time steps" in growth.describe("recorder", results["fds"])
+
+    def test_the_time_may_be_a_little_off_either_way(self):
+        for told in (313.0, 317.5):
+            rows, removed = growth.without_steps(_stepped(420, 315, 6.0), "fds", [(told, 8.0)])
+            assert removed == pytest.approx(6.0)
+            assert {row["fds"] for row in rows} == {80.0}
+
+    def test_a_leak_beside_the_step_is_still_flagged(self):
+        rows = _stepped(420, 315, 6.0, leak_per_minute=3.0)
+        results = by_metric(growth.analyse(rows, min_seconds=75, steps={"fds": [(315.0, 8.0)]}))
+        assert results["fds"]["flagged"]
+        assert results["fds"]["per_minute"] == pytest.approx(3.0, abs=0.3)
+
+    def test_only_the_allowance_is_set_aside(self):
+        # 40 files opened at the moment one store should have opened: 8 are the store's, the rest count.
+        results = by_metric(growth.analyse(_stepped(420, 315, 40.0), min_seconds=75, steps={"fds": [(315.0, 8.0)]}))
+        assert results["fds"]["set_aside"] == pytest.approx(8.0)
+        assert results["fds"]["flagged"]
+
+    def test_stores_that_open_together_are_each_set_aside(self):
+        rows = make_rows(420, fds=lambda t: 80.0 + (6.0 if t >= 315 else 0.0) + (6.0 if t >= 316 else 0.0))
+        out, removed = growth.without_steps(rows, "fds", [(315.0, 8.0), (316.0, 8.0)])
+        assert removed == pytest.approx(12.0)
+        assert {row["fds"] for row in out if row["time"] < 314 or row["time"] > 318} == {80.0}
+
+    def test_a_rise_at_another_time_is_not_set_aside(self):
+        rows, removed = growth.without_steps(_stepped(420, 315, 6.0), "fds", [(200.0, 8.0)])
+        assert removed == 0.0
+        assert rows == _stepped(420, 315, 6.0)
+
+    def test_a_step_too_near_the_end_to_measure_is_left_in(self):
+        rows, removed = growth.without_steps(_stepped(420, 419, 6.0), "fds", [(419.0, 8.0)])
+        assert removed == 0.0
+
+    def test_the_rows_given_are_not_changed_and_other_metrics_are_left_alone(self):
+        rows = _stepped(420, 315, 6.0)
+        out, _ = growth.without_steps(rows, "fds", [(315.0, 8.0)])
+        assert rows[-1]["fds"] == 86.0 and out[-1]["fds"] == 80.0
+        assert out[-1]["private_mb"] == rows[-1]["private_mb"] and out[-1]["threads"] == rows[-1]["threads"]
+
+    def test_no_steps_is_as_before(self):
+        rows = _stepped(420, 315, 6.0)
+        assert growth.analyse(rows, min_seconds=75, steps={"fds": []}) == growth.analyse(rows, min_seconds=75)
+        assert "set aside" not in growth.describe("recorder", by_metric(growth.analyse(rows, min_seconds=75))["fds"])
