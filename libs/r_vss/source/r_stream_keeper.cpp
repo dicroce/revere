@@ -2473,6 +2473,7 @@ void r_stream_keeper::_entry_point()
                             rc = it->second;
                         // A bounce follows a settings change: try TCP afresh
                         _rtsp_transports.erase(cmd.first.id);
+                        _login_watch.forget(cmd.first.id);
                     }
 
                     // Stop the recording context WITHOUT holding _streams_mutex
@@ -2791,6 +2792,12 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
             _recording_from_sub[camera.id] = from_sub;
             if(from_sub)
                 R_LOG_INFO("Camera %s records from its smaller stream", camera.id.c_str());
+            // Which logins the stream's address offers: asked on the watch's thread, never here.
+            {
+                auto opened = recording_camera(camera, sub_away);
+                if(!opened.rtsp_url.is_null())
+                    _login_watch.check(camera.id, opened.rtsp_url.value());
+            }
             // Its events: the camera's subscription, kept from before when it's the same camera with the same
             // settings (a reconnect); made and attached once the lock is let go (_settle_camera_events), since a
             // subscription replaced tells the context it was attached to, which may be one going away.
@@ -3029,6 +3036,8 @@ vector<shared_ptr<r_recording_context>> r_stream_keeper::_remove_recording_conte
         _failed_cameras.erase(camera.id);
         // Changed or gone: its subscription ends too (a changed one starts again with the new settings).
         _events_to_drop.push_back(camera.id);
+        // And what its stream's login offered: a changed one is asked again when it starts.
+        _login_watch.forget(camera.id);
 
         if(_streams.count(camera.id) > 0)
         {
@@ -3085,6 +3094,13 @@ vector<r_stream_status> r_stream_keeper::_fetch_stream_status() const
             s.rtsp_transport = c.second->rtsp_protocols();
             const bool set_udp = !s.camera.rtsp_transport.is_null() && s.camera.rtsp_transport.value() == "UDP";
             s.rtsp_transport_fallback = !set_udp && s.rtsp_transport == "UDP";
+            auto login = _login_watch.offer(c.first);
+            if(!login.is_null())
+            {
+                s.rtsp_login_known = true;
+                s.rtsp_login_schemes = login.value().schemes;
+                s.rtsp_login_in_the_clear = rtsp_login_in_the_clear(login.value());
+            }
             auto now_ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
             s.ingest_lag = c.second->ingest_lag();
             s.lag_reconnects_1h = _lag_reconnects.recent(c.first, now_ms);

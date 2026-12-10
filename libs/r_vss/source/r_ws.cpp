@@ -1034,9 +1034,16 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             json motion_tier = nullptr;
             json ingest_lag = nullptr;
             json recording_clock = nullptr;
+            json rtsp_login = nullptr;
             auto sit = status_by_id.find(c.id);
             if(sit != status_by_id.end())
             {
+                if(sit->second.rtsp_login_known)
+                    rtsp_login = {
+                        {"schemes", sit->second.rtsp_login_schemes},
+                        {"unencrypted", sit->second.rtsp_login_in_the_clear},
+                        {"message", sit->second.rtsp_login_in_the_clear ? string(rtsp_login_message()) : string()}
+                    };
                 receiving_video = sit->second.receiving_video;
                 sub_fresh = sit->second.sub_fresh;
                 sub_away = sit->second.sub_away;
@@ -1213,6 +1220,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"motion_tier", motion_tier},
                     // How far its frames reach us behind live; null while not recording.
                     {"ingest_lag", ingest_lag},
+                    // The logins its stream's address offered when it was last started (r_rtsp_login.h): schemes (lower
+                    // case), and unencrypted with a message when Basic is the best of them, so the password crosses
+                    // the network readable; null until the camera has answered.
+                    {"rtsp_login", rtsp_login},
                     // Its clock against ours, which the recording is corrected for (r_ts_discipline): drift_ms
                     // (negative: the camera's clock is fast), since_ms (when it started building up: the stream's
                     // start or the clock's last jump) and jumps; null while not recording.
