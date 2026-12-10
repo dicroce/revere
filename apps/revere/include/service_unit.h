@@ -2,6 +2,7 @@
 #define __revere_service_unit_h
 
 #include <string>
+#include <vector>
 
 // The text of the systemd unit `revere --install-service` writes, and what --uninstall-service reads back from it.
 // Strings only, so the rules can be tested anywhere; main.cpp does the writing.
@@ -20,7 +21,43 @@ std::string systemd_quote_program(const std::string& path);
 // directory sudo was run from, and the unit runs elsewhere.
 std::string absolute_service_path(const std::string& path, const std::string& working_dir);
 
-// The unit's text, or empty when one of the paths can't be put on its ExecStart= line.
+// Where the unit's program and its directories are, for the two sandbox options that only fit some places.
+struct service_places
+{
+    bool in_a_home {false};   // one is under /home, /root or /run/user, which ProtectHome= would hide from the service
+    bool in_tmp {false};      // one is under /tmp or /var/tmp, which PrivateTmp= would hide from the service
+};
+
+// Whether a path is a directory or inside it, compared as written with . and .. worked out. Absolute paths.
+bool service_path_under(const std::string& path, const std::string& dir);
+
+// Each path, and after it the same path with its symbolic links followed when that is a different one: /srv/video
+// may be a link into /home, and on some systems /home itself is a link.
+std::vector<std::string> service_paths_with_links_followed(const std::vector<std::string>& paths);
+
+// The places of these paths, as written and with links followed.
+service_places service_places_of(const std::vector<std::string>& paths);
+
+// The unit's text, or empty when one of the paths can't be put in it (a line break or another control character).
+//
+// The service decodes camera video and loads plugins, so the unit keeps it to what it needs: no privileges to gain,
+// the operating system's own directories read-only, no kernel settings. Home directories and the shared /tmp are
+// kept from it too, unless `places` says the program or one of its directories is there.
+// ProtectSystem= is "full", not "strict", so recordings can still be moved to another disk. Left out on purpose:
+// PrivateDevices= (hardware video decoding needs /dev/dri), ProtectClock= (it adds a device rule for the clock, which
+// a systemd that treats it as an allow-list would turn into "no other device"; the empty capability set already stops
+// clock changes), MemoryDenyWriteExecute= (GStreamer compiles code at run time) and IPAddressDeny= (cameras and the
+// cloud). For the same reason nothing here sets DeviceAllow= or DevicePolicy=.
+std::string service_unit_text(const std::string& exe_path,
+                              const std::string& data_dir,
+                              const std::string& secret_dir,
+                              const std::string& user,
+                              const service_places& places);
+
+// What --install-service says about the sandbox options it left out, one line each, or empty when it left none out.
+std::string service_sandbox_notes(const service_places& places);
+
+// The same, with the places worked out from the three paths.
 std::string service_unit_text(const std::string& exe_path,
                               const std::string& data_dir,
                               const std::string& secret_dir,

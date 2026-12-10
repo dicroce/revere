@@ -15,6 +15,11 @@ public:
       TEST(test_service_unit::test_the_appimage_and_the_snap_are_refused);
       TEST(test_service_unit::test_a_program_started_from_an_appimage_or_snap_terminal_isnt_refused);
       TEST(test_service_unit::test_a_path_is_one_word_for_a_shell);
+      TEST(test_service_unit::test_the_unit_keeps_the_service_to_what_it_needs);
+      TEST(test_service_unit::test_the_data_directory_stays_writable);
+      TEST(test_service_unit::test_a_path_under_a_directory);
+      TEST(test_service_unit::test_a_home_or_tmp_install_is_not_hidden_from_itself);
+      TEST(test_service_unit::test_a_link_into_a_home_counts);
     RTF_FIXTURE_END();
 
     virtual ~test_service_unit() throw() {}
@@ -33,4 +38,9 @@ public:
     void test_the_appimage_and_the_snap_are_refused();
     void test_a_program_started_from_an_appimage_or_snap_terminal_isnt_refused();
     void test_a_path_is_one_word_for_a_shell();
+    void test_the_unit_keeps_the_service_to_what_it_needs();
+    void test_the_data_directory_stays_writable();
+    void test_a_path_under_a_directory();
+    void test_a_home_or_tmp_install_is_not_hidden_from_itself();
+    void test_a_link_into_a_home_counts();
 };
