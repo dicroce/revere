@@ -23,6 +23,7 @@ public:
       TEST(test_r_websocket::test_websocket_client_wrapper);
       TEST(test_r_websocket::test_handshake_extra_headers);
       TEST(test_r_websocket::test_handshake_rejects_header_injection);
+      TEST(test_r_websocket::test_handshake_refusal_is_reported_as_sent);
     RTF_FIXTURE_END();
 
     virtual ~test_r_websocket() throw() {}
@@ -48,4 +49,5 @@ public:
     void test_websocket_client_wrapper();
     void test_handshake_extra_headers();
     void test_handshake_rejects_header_injection();
+    void test_handshake_refusal_is_reported_as_sent();
 };

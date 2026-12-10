@@ -2,6 +2,7 @@
 #define r_vss_r_erase_check_h
 
 #include "r_vss/r_ws_auth.h"
+#include "r_vss/r_agent_token.h"
 #include "r_utils/r_macro.h"
 #include "r_utils/r_nullable.h"
 #include <string>
@@ -41,8 +42,10 @@ R_API std::string caller_kind_words(const std::string& kind);
 // An appliance is run from the Revere app, and the app's requests reach the recorder through that agent, which also
 // sets the web password this way (r_appliance.h). So there the local token already stands for the owner, and it
 // removes a camera or resizes its recordings without a session or a typed password. Off an appliance this is never
-// true, and no other route takes it in a person's place.
-R_API bool from_the_appliance_agent(const r_ws_auth& auth, const r_utils::r_nullable<std::string>& token, bool appliance, const std::string& address);
+// true, and no other route takes it in a person's place. agent: the request's agent token (r_agent_token.h); where the
+// box has one set up, the local token stands for the agent only with it, or while local_token_enough.
+R_API bool from_the_appliance_agent(const r_ws_auth& auth, const r_utils::r_nullable<std::string>& token, bool appliance, const std::string& address,
+                                    agent_token agent, bool local_token_enough = AGENT_LOCAL_TOKEN_ENOUGH);
 
 enum class erase_check
 {

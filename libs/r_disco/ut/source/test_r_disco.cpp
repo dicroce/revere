@@ -4,6 +4,7 @@
 #include "r_disco/r_agent.h"
 #include "r_disco/r_devices.h"
 #include "r_utils/r_secure_store.h"
+#include "r_utils/r_test_key_dir.h"
 #include "r_disco/r_camera_move.h"
 #include <chrono>
 #include <map>
@@ -31,8 +32,8 @@ void test_r_disco::setup()
 
 void test_r_disco::teardown()
 {
-    // test_sql_in_a_camera_id's encryption key.
-    r_secure_store::set_key_dir(string());
+    // test_sql_in_a_camera_id's encryption key: back to the one every other test here uses.
+    r_test_key_dir::again();
     auto key = string(TEST_KEY_DIR) + PATH_SLASH + "encryption.key";
     if(r_fs::file_exists(key))
         r_fs::remove_file(key);
@@ -2157,12 +2158,12 @@ void test_r_disco::test_remembered_configs_are_limited()
     RTF_ASSERT(passed == 1 + n);
 
     // Under the limit nothing is forgotten: a camera that misses a pass isn't passed on again.
-    r_agent small("top_dir");
-    int small_passed = 0;
-    small.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ small_passed += (int)scs.size(); });
+    r_agent under_limit("top_dir");
+    int under_limit_passed = 0;
+    under_limit.set_stream_change_cb([&](const vector<pair<r_stream_config, string>>& scs){ under_limit_passed += (int)scs.size(); });
     auto other = discovered("other", "Back Door");
-    small.process_discovered({real, other});
-    small.process_discovered({other});
-    small.process_discovered({real, other});
-    RTF_ASSERT(small_passed == 2 && small.remembered_configs() == 2);
+    under_limit.process_discovered({real, other});
+    under_limit.process_discovered({other});
+    under_limit.process_discovered({real, other});
+    RTF_ASSERT(under_limit_passed == 2 && under_limit.remembered_configs() == 2);
 }

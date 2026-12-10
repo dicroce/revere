@@ -11,9 +11,11 @@ bool r_vss::from_a_person(const r_ws_auth& auth, const r_nullable<string>& token
     return !token.is_null() && !auth.is_local_token(token.value());
 }
 
-bool r_vss::from_the_appliance_agent(const r_ws_auth& auth, const r_nullable<string>& token, bool appliance, const string& address)
+bool r_vss::from_the_appliance_agent(const r_ws_auth& auth, const r_nullable<string>& token, bool appliance, const string& address,
+                                     agent_token agent, bool local_token_enough)
 {
-    return appliance && !token.is_null() && auth.is_local_token(token.value()) && r_local_api_token::is_loopback_host(address);
+    return appliance && !token.is_null() && auth.is_local_token(token.value()) && r_local_api_token::is_loopback_host(address) &&
+           agent_token_enough(agent, local_token_enough);
 }
 
 string r_vss::caller_kind(const r_ws_auth& auth, const r_nullable<string>& token, bool from_the_agent)

@@ -120,21 +120,40 @@ if [ ! -d "$DATA_DIR" ]; then
     exit 1
 fi
 
+# The folder's full path, so it means the same to the user the work below may run as.
+DATA_DIR="$(cd "$DATA_DIR" && pwd)"
+PLUGIN_DIR="$DATA_DIR/system_plugins"
+
+# Run with sudo for a service, the data folder belongs to the service's user, not to root. Everything written
+# into it is written as that user: the files are theirs from the start, and root never creates, changes or
+# follows anything inside a folder someone else controls.
+as_owner() { "$@"; }
+OWNER_UID="$(stat -c %u "$DATA_DIR")"
+OWNER_GID="$(stat -c %g "$DATA_DIR")"
+if [ "$(id -u)" -eq 0 ] && [ "$OWNER_UID" -ne 0 ]; then
+    if command -v setpriv >/dev/null 2>&1; then
+        as_owner() { setpriv --reuid="$OWNER_UID" --regid="$OWNER_GID" --clear-groups -- "$@"; }
+    elif command -v runuser >/dev/null 2>&1 && id -un "$OWNER_UID" >/dev/null 2>&1; then
+        OWNER_NAME="$(id -un "$OWNER_UID")"
+        as_owner() { runuser -u "$OWNER_NAME" -- "$@"; }
+    else
+        echo "Error: $DATA_DIR belongs to another user, and this system has neither setpriv nor runuser"
+        echo "to install as them. Run this installer as that user instead of with sudo."
+        exit 1
+    fi
+fi
+
 # Create plugin directory if needed
-mkdir -p "$PLUGIN_DIR"
+as_owner mkdir -p "$PLUGIN_DIR"
 
 # Extract payload (everything after __PAYLOAD__ marker)
 ARCHIVE_START=$(awk '/^__PAYLOAD__$/{print NR + 1; exit 0; }' "$0")
 
 echo "Installing plugin to: $PLUGIN_DIR/$PLUGIN_NAME"
 # An older install's manifest and signature describe its plugin, not this one.
-rm -f "$PLUGIN_DIR/$PLUGIN_NAME.json" "$PLUGIN_DIR/$PLUGIN_NAME.json.sig"
-tail -n +"$ARCHIVE_START" "$0" | tar -xzf - -C "$PLUGIN_DIR" --no-same-owner
-chmod 755 "$PLUGIN_DIR/$PLUGIN_NAME"
-# Installed as root into a service's data dir: give it to the service's user.
-for f in "$PLUGIN_DIR" "$PLUGIN_DIR/$PLUGIN_NAME" "$PLUGIN_DIR/$PLUGIN_NAME.json" "$PLUGIN_DIR/$PLUGIN_NAME.json.sig"; do
-    [ -e "$f" ] && chown --reference="$DATA_DIR" "$f" 2>/dev/null || true
-done
+as_owner rm -f "$PLUGIN_DIR/$PLUGIN_NAME.json" "$PLUGIN_DIR/$PLUGIN_NAME.json.sig"
+tail -n +"$ARCHIVE_START" "$0" | as_owner tar -xzf - -C "$PLUGIN_DIR" --no-same-owner
+as_owner chmod 755 "$PLUGIN_DIR/$PLUGIN_NAME"
 
 # A copy from an earlier installer, which the Snap can't load: say it can go.
 if [ "$SNAP_INSTALL" -eq 1 ] && [ -f "$DESKTOP_DATA_DIR/system_plugins/$PLUGIN_NAME" ]; then

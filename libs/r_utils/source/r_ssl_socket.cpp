@@ -350,7 +350,7 @@ void r_ssl_socket::start_tls()
         {
             _sok.close();
             std::string error_msg = "TLS handshake with " + _host + " timed out after " + std::to_string(_ioTimeOut) + " ms";
-            R_THROW((error_msg.c_str()));
+            R_THROW(("%s", error_msg.c_str()));   // the text, never the format: it has the host's name in it
         }
 
         if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE)
@@ -358,14 +358,14 @@ void r_ssl_socket::start_tls()
             char error_buf[100];
             mbedtls_strerror(ret, error_buf, sizeof(error_buf));
             std::string error_msg = std::string("mbedtls_ssl_handshake() failed: ") + error_buf + " (code: " + std::to_string(ret) + ")";
-            R_THROW((error_msg.c_str()));
+            R_THROW(("%s", error_msg.c_str()));
         }
 
         if (std::chrono::steady_clock::now() >= handshake_deadline)
         {
             _sok.close();
             std::string error_msg = "TLS handshake with " + _host + " timed out after " + std::to_string(_ioTimeOut) + " ms";
-            R_THROW((error_msg.c_str()));
+            R_THROW(("%s", error_msg.c_str()));
         }
     }
 

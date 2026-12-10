@@ -14,6 +14,7 @@ static const string LAN = "192.168.1.20";
 
 static r_nullable<string> _n(const string& v) { r_nullable<string> n; n.set_value(v); return n; }
 static const r_nullable<string> NONE;
+static const auto NO_AGENT = agent_token::not_set_up;
 
 void test_r_erase_check::test_only_a_person()
 {
@@ -39,18 +40,18 @@ void test_r_erase_check::test_appliance_agent()
     auth.set_local_token(LOCAL);
     auto session = auth.issue_session();
 
-    RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1"));
-    RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "::1"));
+    RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1", NO_AGENT));
+    RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "::1", NO_AGENT));
 
     // Not on an ordinary install, where the local token is only a plugin's.
-    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), false, "127.0.0.1"));
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), false, "127.0.0.1", NO_AGENT));
     // Not from another machine, even with the token.
-    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), true, LAN));
-    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), true, ""));
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), true, LAN, NO_AGENT));
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), true, "", NO_AGENT));
     // A person's session is a person, and no token or a wrong one is nobody.
-    RTF_ASSERT(!from_the_appliance_agent(auth, _n(session), true, "127.0.0.1"));
-    RTF_ASSERT(!from_the_appliance_agent(auth, NONE, true, "127.0.0.1"));
-    RTF_ASSERT(!from_the_appliance_agent(auth, _n(string(64, 'b')), true, "127.0.0.1"));
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(session), true, "127.0.0.1", NO_AGENT));
+    RTF_ASSERT(!from_the_appliance_agent(auth, NONE, true, "127.0.0.1", NO_AGENT));
+    RTF_ASSERT(!from_the_appliance_agent(auth, _n(string(64, 'b')), true, "127.0.0.1", NO_AGENT));
 
     // It is not a person: on an appliance too, the password check itself still refuses the local token.
     RTF_ASSERT(check_erase(auth, _n(LOCAL), "127.0.0.1", _n("hunter22"), _n("hunter22"), true) == erase_check::not_a_person);
@@ -67,14 +68,40 @@ void test_r_erase_check::test_caller_kind()
     RTF_ASSERT(caller_kind(auth, _n(session), false) == "person");
     RTF_ASSERT(caller_kind(auth, _n(session), true) == "person");
     // The local token: the agent when the route found it is (from_the_appliance_agent), a plugin otherwise.
-    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1")) == "agent");
-    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), false, "127.0.0.1")) == "plugin");
-    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), true, LAN)) == "plugin");
+    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1", agent_token::not_set_up)) == "agent");
+    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), false, "127.0.0.1", agent_token::not_set_up)) == "plugin");
+    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), true, LAN, agent_token::not_set_up)) == "plugin");
 
     RTF_ASSERT(caller_kind_words("person") == "a signed-in person");
     RTF_ASSERT(caller_kind_words("agent") == "the appliance's agent");
     RTF_ASSERT(caller_kind_words("plugin") == "a plugin or local helper");
     RTF_ASSERT(caller_kind_words("") == "a plugin or local helper");
+}
+
+// On a box whose agent has a token of its own (r_agent_token.h), the local token stands for the agent with it; without
+// it (none sent, or a wrong one) only while the local token alone is still enough, as it is for now.
+void test_r_erase_check::test_appliance_agent_token()
+{
+    r_ws_auth auth;
+    auth.set_local_token(LOCAL);
+    auto session = auth.issue_session();
+
+    RTF_ASSERT(AGENT_LOCAL_TOKEN_ENOUGH);
+    for(bool enough : {true, false})
+    {
+        RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1", agent_token::matches, enough));
+        RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1", agent_token::not_set_up, enough));
+        RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1", agent_token::not_sent, enough) == enough);
+        RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1", agent_token::wrong, enough) == enough);
+
+        // The agent token adds to the rest, and stands in for none of it.
+        RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), false, "127.0.0.1", agent_token::matches, enough));
+        RTF_ASSERT(!from_the_appliance_agent(auth, _n(LOCAL), true, LAN, agent_token::matches, enough));
+        RTF_ASSERT(!from_the_appliance_agent(auth, _n(session), true, "127.0.0.1", agent_token::matches, enough));
+        RTF_ASSERT(!from_the_appliance_agent(auth, NONE, true, "127.0.0.1", agent_token::matches, enough));
+    }
+    // By default, the local token alone is still enough.
+    RTF_ASSERT(from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1", agent_token::not_sent));
 }
 
 void test_r_erase_check::test_password_is_asked_again()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -46,16 +48,21 @@ class Api:
     def __init__(self, base_url: str, token: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
+        # A signed-in person's session and the web password it was opened with (sign_in), for what the local token
+        # may not do.
+        self.session: str | None = None
+        self.web_password: str | None = None
+        self._sign_in_lock = threading.Lock()
 
     def request(self, method: str, path: str, query: dict | None = None, body: dict | None = None,
-                timeout: float = 60.0) -> tuple[int, bytes]:
-        """Send HTTP request; returns (status, body bytes)."""
+                timeout: float = 60.0, token: str | None = None) -> tuple[int, bytes]:
+        """Send HTTP request; returns (status, body bytes). `token` replaces the local token for this request."""
         url = self.base_url + path
         if query:
             encoded = urllib.parse.urlencode(query)
             url += "?" + encoded
 
-        headers = {"Authorization": f"Bearer {self.token}"}
+        headers = {"Authorization": f"Bearer {token or self.token}"}
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
@@ -183,10 +190,32 @@ class Api:
             "profiles": profiles,
         }
 
+    def sign_in(self) -> str:
+        """Sign in as a person and return the session's token, once: later calls return the same one.
+
+        The local token is what a plugin holds, and the recorder lets it neither remove a camera nor delete
+        recordings: those take a person's session, and deleting takes the web password again with the request. A
+        throwaway recorder has no web password, so one is set here (the local token may, from this machine).
+        """
+        with self._sign_in_lock:
+            if self.session is None:
+                password = secrets.token_urlsafe(12)
+                self.post_json("/set_password", body={"new_password": password})
+                answer = self.post_json("/login", body={"password": password})
+                token = answer.get("token") if isinstance(answer, dict) else None
+                if not token:
+                    raise ApiError(0, "the recorder's /login answered without a token")
+                self.session, self.web_password = token, password
+            return self.session
+
     def remove_camera(self, camera_id: str, delete_files: bool = True) -> dict:
-        """POST /remove_camera."""
-        body = {"camera_id": camera_id, "delete_files": delete_files}
-        return self.post_json("/remove_camera", body=body)
+        """POST /remove_camera, as a signed-in person, with the web password for the files it deletes."""
+        session = self.sign_in()
+        body = {"camera_id": camera_id, "delete_files": delete_files, "password": self.web_password}
+        status, answer = self.request("POST", "/remove_camera", body=body, token=session)
+        if status != 200:
+            raise ApiError(status, answer.decode("utf-8", errors="replace"))
+        return json.loads(answer)
 
     def stop_camera(self, camera_id: str) -> dict:
         """POST /stop_camera: the camera stops recording until it is started, across restarts; its video is kept."""
