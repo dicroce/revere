@@ -19,8 +19,9 @@ public:
       TEST(test_service_unit::test_the_unit_keeps_the_service_to_what_it_needs);
       TEST(test_service_unit::test_the_data_directory_stays_writable);
       TEST(test_service_unit::test_a_path_under_a_directory);
-      TEST(test_service_unit::test_a_home_or_tmp_install_is_not_hidden_from_itself);
-      TEST(test_service_unit::test_a_link_into_a_home_counts);
+      TEST(test_service_unit::test_a_tmp_install_is_not_hidden_from_itself);
+      TEST(test_service_unit::test_a_link_into_tmp_counts);
+      TEST(test_service_unit::test_a_unit_never_hides_home_directories);
     RTF_FIXTURE_END();
 
     virtual ~test_service_unit() throw() {}
@@ -43,6 +44,7 @@ public:
     void test_the_unit_keeps_the_service_to_what_it_needs();
     void test_the_data_directory_stays_writable();
     void test_a_path_under_a_directory();
-    void test_a_home_or_tmp_install_is_not_hidden_from_itself();
-    void test_a_link_into_a_home_counts();
+    void test_a_tmp_install_is_not_hidden_from_itself();
+    void test_a_link_into_tmp_counts();
+    void test_a_unit_never_hides_home_directories();
 };

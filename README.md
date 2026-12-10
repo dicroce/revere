@@ -162,7 +162,24 @@ By default recordings, the database and the encryption key live under `/var/lib/
 sudo /usr/local/revere/revere --install-service --data-dir /mnt/storage/revere
 ```
 
-The service runs with systemd's sandbox options: it can't gain privileges, the operating system's own directories (`/usr`, `/etc`, `/boot`) are read-only to it, and home directories and the shared `/tmp` are hidden from it. If Revere or its data directory is in a home directory or in `/tmp`, that one option is left out, and the installer says so. To change an option, add a drop-in with `sudo systemctl edit revere`. A service installed by an older Revere keeps its unit as it was until you run `--install-service` again.
+The service runs with systemd's sandbox options: it can't gain privileges, the operating system's own directories (`/usr`, `/etc`, `/boot`) are read-only to it, and the shared `/tmp` is hidden from it. If Revere or its data directory is in `/tmp`, that one option is left out, and the installer says so.
+
+Recordings can go on any disk: one mounted under `/mnt` or `/media`, a network share (NFS or SMB) mounted there, `/srv`, or a folder in a home directory. The service runs as the `revere` user, so that user has to be allowed to write there. A home directory is usually closed to other users. To keep recordings in `/home/you/Videos/revere`, let `revere` through your home directory and into the folder:
+
+```bash
+sudo setfacl -m u:revere:x /home/you /home/you/Videos
+sudo setfacl -R -m u:revere:rwx,d:u:revere:rwx /home/you/Videos/revere
+```
+
+A disk the desktop mounted for you, under `/media/you`, is closed to other users the same way: `/media/you` lets only you through. Let `revere` through it too (and give `revere` the folder on the disk, as above):
+
+```bash
+sudo setfacl -m u:revere:x /media/you
+```
+
+The desktop can make `/media/you` again, which drops that permission, so for a disk that stays attached, mounting it under `/mnt` through `/etc/fstab` is the steadier choice.
+
+To change an option, add a drop-in with `sudo systemctl edit revere`. A service installed by an older Revere keeps its unit as it was until you run `--install-service` again.
 
 The AppImage and the Snap can't install the service: build from source (or use the arm64 `.deb`) and run `--install-service` from there.
 

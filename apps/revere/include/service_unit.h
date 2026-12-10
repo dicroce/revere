@@ -21,10 +21,11 @@ std::string systemd_quote_program(const std::string& path);
 // directory sudo was run from, and the unit runs elsewhere.
 std::string absolute_service_path(const std::string& path, const std::string& working_dir);
 
-// Where the unit's program and its directories are, for the two sandbox options that only fit some places.
+// Where the unit's program and its directories are, for the sandbox option that only fits some places. (Home
+// directories are never hidden from the service: recordings are often kept on a disk mounted in one, or in a folder
+// there.)
 struct service_places
 {
-    bool in_a_home {false};   // one is under /home, /root or /run/user, which ProtectHome= would hide from the service
     bool in_tmp {false};      // one is under /tmp or /var/tmp, which PrivateTmp= would hide from the service
 };
 
@@ -32,7 +33,7 @@ struct service_places
 bool service_path_under(const std::string& path, const std::string& dir);
 
 // Each path, and after it the same path with its symbolic links followed when that is a different one: /srv/video
-// may be a link into /home, and on some systems /home itself is a link.
+// may be a link into /tmp.
 std::vector<std::string> service_paths_with_links_followed(const std::vector<std::string>& paths);
 
 // The places of these paths, as written and with links followed.
