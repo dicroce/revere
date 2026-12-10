@@ -125,6 +125,8 @@ add_executable(
     source/test_r_request_origin.cpp
     include/test_r_web_password.h
     source/test_r_web_password.cpp
+    include/test_r_erase_check.h
+    source/test_r_erase_check.cpp
     include/test_r_plugin_action_request.h
     source/test_r_plugin_action_request.cpp
     include/test_r_rtsp_auth.h

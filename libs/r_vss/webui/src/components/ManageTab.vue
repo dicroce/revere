@@ -105,6 +105,10 @@
             <input type="checkbox" v-model="deleteFiles" :disabled="removeBusy" />
             <span>Delete storage files (.nts, .mdb, .mdnts, .db)</span>
           </label>
+          <label v-if="deleteFiles" class="erase-password">
+            <span>Web password, to delete the recordings</span>
+            <input ref="removePasswordField" v-model="removePassword" v-focus type="password" autocomplete="current-password" :disabled="removeBusy" @keyup.enter="confirmRemove" />
+          </label>
           <p v-if="removeBusy" class="muted">Removing… {{ deleteFiles ? '(deleting files)' : '' }}</p>
           <p v-if="removeError" class="err">{{ removeError }}</p>
         </div>
@@ -113,7 +117,7 @@
           <span class="spacer"></span>
           <button
             :class="deleteFiles ? 'danger-solid' : 'primary'"
-            :disabled="removeBusy"
+            :disabled="!canRemove"
             @click="confirmRemove"
           >{{ deleteFiles ? 'Remove & Delete Files' : 'Remove (Keep Files)' }}</button>
         </footer>
@@ -334,6 +338,7 @@ import PluginsSection from './PluginsSection.vue'
 import { doorbellChoice } from '../utils/cameraKind.js'
 import { pressSourceChoice, pressTestLines, pressTestVerdict, mailStatusLines, mailSetupRows, mailSetupAfterRead, newPasswordAfter, passwordShown, mailSetupError } from '../utils/doorbellSetup.js'
 import { unsaved } from '../utils/unsaved.js'
+import { removeReady } from '../utils/eraseBody.js'
 import { activeSection, sameTabs, isScrollKey } from '../utils/propsSections.js'
 
 const cameras = ref([])
@@ -350,8 +355,17 @@ const forgetting = ref(null)
 
 const removeTarget = ref(null)
 const deleteFiles = ref(false)
+const removePassword = ref('')
+const removePasswordField = ref(null)
 const removeBusy = ref(false)
 const removeError = ref('')
+const canRemove = computed(() => removeReady({ busy: removeBusy.value, deleteFiles: deleteFiles.value, password: removePassword.value }))
+// The password field takes the keyboard when it appears.
+const vFocus = { mounted: (el) => el.focus() }
+// Unticking "delete files" takes the password and its refusal off the screen.
+watch(deleteFiles, (deleting) => {
+  if (!deleting) { removePassword.value = ''; removeError.value = '' }
+})
 
 const propsTarget = ref(null)
 // The properties page's row of section links: one per section heading on the page, read from it (readPropsTabs), and
@@ -657,26 +671,32 @@ function askRemove(camera) {
   if (!authed.value) return
   removeTarget.value = camera
   deleteFiles.value = false
+  removePassword.value = ''
   removeError.value = ''
 }
 
 function cancelRemove() {
   if (removeBusy.value) return
   removeTarget.value = null
+  removePassword.value = ''
 }
 
 async function confirmRemove() {
+  if (!canRemove.value) return
   removeBusy.value = true
   removeError.value = ''
   try {
-    await removeCamera(removeTarget.value.id, deleteFiles.value)
+    await removeCamera(removeTarget.value.id, deleteFiles.value, removePassword.value)
     removeTarget.value = null
+    removePassword.value = ''
     await refresh()
   } catch (e) {
     removeError.value = e.message
   } finally {
     removeBusy.value = false
   }
+  // Refused: the field was off while the request was out, so it gets the keyboard back for another try.
+  if (removeError.value) nextTick(() => removePasswordField.value?.focus())
 }
 
 function askProperties(camera) {
@@ -924,6 +944,10 @@ button:disabled { cursor: default; opacity: 0.6; }
 .dialog header h3 { font-size: 1rem; font-weight: 600; }
 .dialog .body { padding: 1.1rem; display: flex; flex-direction: column; gap: 0.6rem; }
 .dialog .check { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; }
+.dialog .erase-password { display: flex; flex-direction: column; gap: 0.3rem; margin-top: 0.6rem; font-size: 0.85rem; color: #bbb; }
+.dialog .erase-password input {
+  background: #111; border: 1px solid #444; border-radius: 4px; color: #eee; padding: 0.4rem 0.5rem; font-size: 0.9rem;
+}
 .dialog .field { display: flex; align-items: center; gap: 0.6rem; }
 .dialog .field input {
   width: 90px;
