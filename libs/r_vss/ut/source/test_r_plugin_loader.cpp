@@ -77,6 +77,39 @@ void test_r_plugin_loader::test_choose_copy()
     RTF_ASSERT_EQUAL(choose_system_plugin_copy({}, false), -1);
 }
 
+// A box whose image put the plugin beside revere's binary (the first folder scanned) and which then had revere upgraded
+// by apt, so that copy was built for the old revere (wrong_version). Revere downloads the matching plugin into its data
+// folder (the last folder scanned). Whichever copy matches the running revere loads; a copy for another revere never does.
+void test_r_plugin_loader::test_choose_copy_after_a_revere_upgrade()
+{
+    using c = r_plugin_check;
+    for(bool require_signed : {true, false})
+    {
+        // After the upgrade, before the download: only the image's copy, for the old revere. Nothing loads; the plugin
+        // is skipped as one that needs an update (r_cloud_install, r_plugin_store::auto_update).
+        auto stale_only = vector<r_plugin_check_result>{_check(c::wrong_version)};
+        RTF_ASSERT_EQUAL(choose_system_plugin_copy(stale_only, true), -1);
+        r_skipped_system_plugin skipped;
+        skipped.check = stale_only[0];
+        RTF_ASSERT(skipped.needs_update());
+
+        // After the download: the data folder's copy matches, and loads over the image's stale one.
+        RTF_ASSERT_EQUAL(choose_system_plugin_copy({_check(c::wrong_version), _check(c::ok)}, require_signed), 1);
+
+        // A later image update brings a matching copy beside the binary, and the data folder's copy, downloaded for the
+        // revere before it, is now the stale one: the image's loads.
+        RTF_ASSERT_EQUAL(choose_system_plugin_copy({_check(c::ok), _check(c::wrong_version)}, require_signed), 0);
+
+        // A copy for this revere in both folders: the data folder's, the last scanned.
+        RTF_ASSERT_EQUAL(choose_system_plugin_copy({_check(c::ok), _check(c::ok)}, require_signed), 1);
+
+        // Both for another revere (a downgrade, or a download for a revere that has gone): neither loads on a release build.
+        RTF_ASSERT_EQUAL(choose_system_plugin_copy({_check(c::wrong_version), _check(c::wrong_version)}, true), -1);
+    }
+    // Unsigned builds keep the first copy as before.
+    RTF_ASSERT_EQUAL(choose_system_plugin_copy({_check(c::wrong_version), _check(c::wrong_version)}, false), 0);
+}
+
 void test_r_plugin_loader::test_needs_update()
 {
     r_skipped_system_plugin s;
