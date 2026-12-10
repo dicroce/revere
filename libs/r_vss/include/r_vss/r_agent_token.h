@@ -26,8 +26,10 @@ constexpr const char* AGENT_TOKEN_HASH_FILE = "/etc/revere-appliance/agent_local
 constexpr bool AGENT_LOCAL_TOKEN_ENOUGH = true;
 
 // The hash in the file at path, in lower case: 64 hex digits, with white space around them allowed. Empty when the
-// file isn't there, can't be read, or holds anything else: that counts as no agent token set up.
-R_API std::string read_agent_token_hash(const std::string& path);
+// file isn't there, can't be read, or holds anything else: that counts as no agent token set up. A file that is there
+// and can't be used is said in the log, at most once an hour, so a box whose check is off that way shows up; problem,
+// when given, is set to why (empty when the file is fine or isn't there at all).
+R_API std::string read_agent_token_hash(const std::string& path, std::string* problem = nullptr);
 
 enum class agent_token
 {

@@ -45,9 +45,25 @@ static string _write(const string& name, const string& contents)
 
 static r_nullable<string> _n(const string& v) { r_nullable<string> n; n.set_value(v); return n; }
 
+// The hash, and that the file wasn't taken for an unusable one.
+static string _read_fine(const string& path)
+{
+    string problem = "unset";
+    auto h = read_agent_token_hash(path, &problem);
+    return problem.empty() ? h : "problem: " + problem;
+}
+
+// No hash, for a file that's there and can't be used: why, which is also logged.
+static bool _unusable(const string& path)
+{
+    string problem;
+    return read_agent_token_hash(path, &problem).empty() && !problem.empty();
+}
+
 void test_r_agent_token::test_the_hash_file_is_read()
 {
     const string h(64, 'c');
+    RTF_ASSERT(_read_fine(_write("fine", h + "\n")) == h);
     RTF_ASSERT(read_agent_token_hash(_write("plain", h)) == h);
     RTF_ASSERT(read_agent_token_hash(_write("line", h + "\n")) == h);
     RTF_ASSERT(read_agent_token_hash(_write("crlf", "  " + h + "\r\n")) == h);
@@ -57,22 +73,27 @@ void test_r_agent_token::test_the_hash_file_is_read()
 
 void test_r_agent_token::test_a_hash_file_that_cant_be_used_is_none()
 {
-    RTF_ASSERT(read_agent_token_hash((_root / "not-there").string()).empty());
-    RTF_ASSERT(read_agent_token_hash(_write("empty", "")).empty());
-    RTF_ASSERT(read_agent_token_hash(_write("blank", " \n")).empty());
-    RTF_ASSERT(read_agent_token_hash(_write("short", string(63, 'c'))).empty());
-    RTF_ASSERT(read_agent_token_hash(_write("long", string(65, 'c'))).empty());
-    RTF_ASSERT(read_agent_token_hash(_write("not-hex", string(63, 'c') + "g")).empty());
-    RTF_ASSERT(read_agent_token_hash(_write("two", string(64, 'c') + "\n" + string(64, 'd'))).empty());
-    RTF_ASSERT(read_agent_token_hash(_write("big", string(64, 'c') + string(1000, ' '))).empty());
-    RTF_ASSERT(read_agent_token_hash(_root.string()).empty());
+    // Not there: nothing set up, and nothing wrong.
+    string problem = "unset";
+    RTF_ASSERT(read_agent_token_hash((_root / "not-there").string(), &problem).empty());
+    RTF_ASSERT(problem.empty());
+
+    // There, and not usable: none too, and said why.
+    RTF_ASSERT(_unusable(_write("empty", "")));
+    RTF_ASSERT(_unusable(_write("blank", " \n")));
+    RTF_ASSERT(_unusable(_write("short", string(63, 'c'))));
+    RTF_ASSERT(_unusable(_write("long", string(65, 'c'))));
+    RTF_ASSERT(_unusable(_write("not-hex", string(63, 'c') + "g")));
+    RTF_ASSERT(_unusable(_write("two", string(64, 'c') + "\n" + string(64, 'd'))));
+    RTF_ASSERT(_unusable(_write("big", string(64, 'c') + string(1000, ' '))));
+    RTF_ASSERT(_unusable(_root.string()));
 #ifndef IS_WINDOWS
     // One the recorder can't read (root reads it anyway: skip).
     if(geteuid() != 0)
     {
         auto locked = _write("locked", string(64, 'c'));
         fs::permissions(locked, fs::perms::none);
-        RTF_ASSERT(read_agent_token_hash(locked).empty());
+        RTF_ASSERT(_unusable(locked));
     }
 #endif
 }
