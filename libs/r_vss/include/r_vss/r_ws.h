@@ -149,8 +149,8 @@ public:
     R_API bool remote_access_active() const;
     R_API void set_remote_access(bool enabled);
 
-    // Appliance mode (r_vss/r_appliance.h): read from <top_dir>/appliance.json
-    // once, at startup.
+    // Appliance mode (r_vss/r_appliance.h: <top_dir>/appliance.json, or the
+    // image's marker): read once, at startup.
     R_API bool appliance() const;
 private:
     // Route table, registered on both the HTTP and HTTPS servers.
