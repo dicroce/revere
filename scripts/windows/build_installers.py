@@ -5,9 +5,10 @@ Must be run from x64 Native Tools Command Prompt for Visual Studio.
 
 Installs to a local staging directory (build/stage by default), so no admin
 rights are required. All paths are overridable via environment variables
-(REVERE_DIR, REVERE_CLOUD_DIR, REVERE_HOMEKIT_DIR, REVERE_INSTALL_DIR,
+(REVERE_DIR, REVERE_CLOUD_DIR, REVERE_HOMEKIT_DIR, REVERE_MQTT_DIR, REVERE_INSTALL_DIR,
 REVERE_RELEASES_DIR, INNO_COMPILER, VC_REDIST_PATH) for CI use. REVERE_HOMEKIT_DIR
-is optional: when it's set, the Apple Home plugin is built too.
+and REVERE_MQTT_DIR are optional: when one is set, that plugin (Apple Home, MQTT) is
+built too.
 
 Usage:
     python build_installers.py [options]
@@ -61,6 +62,8 @@ REVERE_DIR = Path(os.environ.get("REVERE_DIR", r"c:\dev\revere"))
 REVERE_CLOUD_DIR = Path(os.environ.get("REVERE_CLOUD_DIR", r"c:\dev\revere_cloud"))
 # The Apple Home plugin (revere_homekit), built only when this is set (the release CI sets it).
 REVERE_HOMEKIT_DIR = Path(os.environ["REVERE_HOMEKIT_DIR"]) if os.environ.get("REVERE_HOMEKIT_DIR") else None
+# The MQTT plugin (revere_mqtt), the same way.
+REVERE_MQTT_DIR = Path(os.environ["REVERE_MQTT_DIR"]) if os.environ.get("REVERE_MQTT_DIR") else None
 BUILD_DIR = REVERE_DIR / "build"
 # Install/staging directory. Defaults to a local staging dir inside the build tree
 # so packaging needs no admin rights and never touches Program Files. CMake lays
@@ -179,8 +182,9 @@ def clean_build_directory():
 
 
 def plugin_repos():
-    """The plugin repos built with revere: Revere Cloud, and Apple Home when REVERE_HOMEKIT_DIR is set."""
-    return [REVERE_CLOUD_DIR] + ([REVERE_HOMEKIT_DIR] if REVERE_HOMEKIT_DIR else [])
+    """The plugin repos built with revere: Revere Cloud, Apple Home when REVERE_HOMEKIT_DIR is set, and MQTT
+    when REVERE_MQTT_DIR is."""
+    return [REVERE_CLOUD_DIR] + [d for d in (REVERE_HOMEKIT_DIR, REVERE_MQTT_DIR) if d]
 
 
 def configure_cmake():
@@ -320,9 +324,9 @@ def verify_dependencies():
 # names them: its icon and the shared app icons the installer itself uses.
 VISION_EXTRA_FILES = {"v.ico", "v.png", "r.ico", "r.png"}
 
-# The opt-in plugins (Revere Cloud and Apple Home), their manifests and
+# The opt-in plugins (Revere Cloud, Apple Home and MQTT), their manifests and
 # signatures: never in the Revere installer (see write_component_lists).
-OPT_IN_PLUGIN_PREFIXES = ("revere_cloud_system_plugin", "revere_homekit_system_plugin")
+OPT_IN_PLUGIN_PREFIXES = ("revere_cloud_system_plugin", "revere_homekit_system_plugin", "revere_mqtt_system_plugin")
 
 
 def write_component_lists():
@@ -476,6 +480,9 @@ def check_prerequisites():
 
     if REVERE_HOMEKIT_DIR and not REVERE_HOMEKIT_DIR.exists():
         errors.append(f"Apple Home plugin directory not found: {REVERE_HOMEKIT_DIR}")
+
+    if REVERE_MQTT_DIR and not REVERE_MQTT_DIR.exists():
+        errors.append(f"MQTT plugin directory not found: {REVERE_MQTT_DIR}")
 
     if not INNO_COMPILER.exists():
         errors.append(f"Inno Setup compiler not found: {INNO_COMPILER}")

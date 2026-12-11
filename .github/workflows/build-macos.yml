@@ -74,6 +74,9 @@ jobs:
             extra_brew: 'nasm'     # FFmpeg's x86 assembly
     runs-on: ${{ matrix.runner }}
     env:
+      # MQTT (revere_mqtt) is built when REVERE_MQTT_TOKEN is set: read access to revere-video/revere_mqtt and
+      # revere-video/revere_plugin_core, both private. Without it, nothing of MQTT is built.
+      REVERE_MQTT: ${{ secrets.REVERE_MQTT_TOKEN != '' && 'on' || '' }}
       # Read by clang and by FFmpeg's configure: the oldest macOS the binaries run on.
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.min_macos }}
 
@@ -148,6 +151,49 @@ jobs:
           # Full history + tags: the plugin's version comes from git describe.
           fetch-depth: 0
           token: ${{ secrets.REVERE_HOMEKIT_TOKEN }}
+
+      # MQTT, version-locked to the tag like Apple Home, and held the same way while its entry in
+      # scripts/release/plugin_catalog_entries.json is: built as a check, nothing of it written out or released.
+      - name: Determine revere_mqtt ref
+        if: env.REVERE_MQTT == 'on'
+        id: mqttref
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REVERE_MQTT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if gh api "repos/revere-video/revere_mqtt/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              echo "ref=${tag}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::revere_mqtt is missing tag '${tag}'. Tag it too:"
+              echo "::error::(cd revere_mqtt && git tag ${tag} && git push origin ${tag})"
+              exit 1
+            fi
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout revere_mqtt
+        if: env.REVERE_MQTT == 'on'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: revere-video/revere_mqtt
+          ref: ${{ steps.mqttref.outputs.ref }}
+          path: revere_mqtt
+          # Full history + tags: the plugin's version comes from git describe.
+          fetch-depth: 0
+          token: ${{ secrets.REVERE_MQTT_TOKEN }}
+
+      # revere_mqtt pulls in revere_plugin_core at the commit it pins (FetchContent); the same token reads it.
+      # Removed again after the build.
+      - name: Let the build read revere_plugin_core
+        if: env.REVERE_MQTT == 'on'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REVERE_MQTT_TOKEN }}
+        run: git config --global url."https://x-access-token:${GH_TOKEN}@github.com/revere-video/revere_plugin_core".insteadOf "https://github.com/revere-video/revere_plugin_core"
 
       # The Intel build's pinned Homebrew (see the top of this file): brew and
       # homebrew-core at fixed commits, formulae read from the tap rather than the
@@ -243,7 +289,7 @@ jobs:
           set -euo pipefail
           cmake -S revere -B build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DEXTERNAL_PLUGIN_REPOS="${GITHUB_WORKSPACE}/revere_cloud;${GITHUB_WORKSPACE}/revere_homekit" \
+            -DEXTERNAL_PLUGIN_REPOS="${GITHUB_WORKSPACE}/revere_cloud;${GITHUB_WORKSPACE}/revere_homekit${REVERE_MQTT:+;${GITHUB_WORKSPACE}/revere_mqtt}" \
             -DREVERE_REQUIRE_SIGNED_PLUGINS="${REQUIRE_SIGNED_PLUGINS}" \
             -DCMAKE_INSTALL_PREFIX="${GITHUB_WORKSPACE}/macos-install" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${{ matrix.min_macos }}" \
@@ -252,6 +298,15 @@ jobs:
 
       - name: Build
         run: cmake --build build --parallel "$(sysctl -n hw.ncpu)"
+
+      # The token revere_plugin_core was read with goes once the build is done.
+      - name: Forget the revere_plugin_core token
+        if: always() && env.REVERE_MQTT == 'on'
+        shell: bash
+        run: |
+          git config --global --name-only --get-regexp '^url\..*revere_plugin_core.*\.insteadof$' | while read -r key; do
+            git config --global --unset-all "$key"
+          done
 
       - name: Install (.app bundles)
         run: |
@@ -517,7 +572,7 @@ jobs:
           }
           checked=0; bad=0
           plugins=()
-          for name in revere_cloud_system_plugin revere_homekit_system_plugin; do
+          for name in revere_cloud_system_plugin revere_homekit_system_plugin ${REVERE_MQTT:+revere_mqtt_system_plugin}; do
             f="$(find build -name "$name.dylib" -type f | head -1)"
             if [ -z "$f" ]; then echo "::error::$name.dylib not found"; exit 1; fi
             plugins+=( "$f" )
@@ -620,7 +675,7 @@ jobs:
       - name: Rewrite the plugins' deps to the app bundle libs
         run: |
           set -euo pipefail
-          for name in revere_cloud_system_plugin revere_homekit_system_plugin; do
+          for name in revere_cloud_system_plugin revere_homekit_system_plugin ${REVERE_MQTT:+revere_mqtt_system_plugin}; do
             plugin="$(find build -name "$name.dylib" -type f | head -1)"
             if [ -z "$plugin" ]; then echo "::error::$name.dylib not found"; exit 1; fi
             libdir="macos-install/Revere.app/Contents/libs"
@@ -698,6 +753,20 @@ jobs:
           python3 revere/scripts/release/write_plugin_manifest.py \
             --plugin "$plugin" --version "${version#v}" --platform macos --arch "${{ matrix.arch }}" \
             --asset-platform "${{ matrix.asset }}" --asset homekit --out cloud
+
+      # MQTT, in the same folder: while its catalog entry is held this writes nothing, but its manifest and its
+      # settings (setup.json, signed into the manifest) are still checked.
+      - name: Write the MQTT plugin's manifest
+        if: env.REVERE_MQTT == 'on'
+        shell: bash
+        run: |
+          set -euo pipefail
+          plugin="$(find build -name 'revere_mqtt_system_plugin.dylib' -type f | head -1)"
+          if [ -z "$plugin" ]; then echo "::error::MQTT plugin dylib not found"; exit 1; fi
+          version="$(git -C revere describe --tags --match 'v[0-9]*' --always)"
+          python3 revere/scripts/release/write_plugin_manifest.py \
+            --plugin "$plugin" --version "${version#v}" --platform macos --arch "${{ matrix.arch }}" --asset-platform "${{ matrix.asset }}" \
+            --asset mqtt --setup revere_mqtt/setup.json --out cloud
 
       # The catalog the Store lists plugins from (libs/r_vss/r_plugin_catalog.h): what this
       # platform's release ships, in the folder with the plugins. The sign job signs it too.
