@@ -158,7 +158,7 @@ void test_r_storage_folder::test_only_revere_service_counts_as_the_service()
 
     // A desktop session, an app under a compositor's user service, a user unit of the same name, and lookalikes.
     for(auto c : {"0::/user.slice/user-1000.slice/session-3.scope\n",
-                  "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-Hyprland-revere-1234.scope\n",
+                  "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-compositor-revere-1234.scope\n",
                   "0::/user.slice/user-1000.slice/user@1000.service/app.slice/revere.service\n",
                   "0::/system.slice/other-revere.service\n",
                   "0::/system.slice/revere.service/child\n",
