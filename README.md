@@ -171,13 +171,21 @@ sudo setfacl -m u:revere:x /home/you /home/you/Videos
 sudo setfacl -R -m u:revere:rwx,d:u:revere:rwx /home/you/Videos/revere
 ```
 
-A disk the desktop mounted for you, under `/media/you`, is closed to other users the same way: `/media/you` lets only you through. Let `revere` through it too (and give `revere` the folder on the disk, as above):
+A disk the desktop mounted for you, under `/media/you` (or `/run/media/you`, on some systems), is closed to other users the same way: that folder lets only you through. Let `revere` through it too (and give `revere` the folder on the disk, as above):
 
 ```bash
 sudo setfacl -m u:revere:x /media/you
 ```
 
 The desktop can make `/media/you` again, which drops that permission, so for a disk that stays attached, mounting it under `/mnt` through `/etc/fstab` is the steadier choice.
+
+A disk formatted FAT32, exFAT or NTFS, as most USB drives come, keeps no owners or ACLs of its own, so `setfacl` on a folder there fails. Mount it under `/mnt` through `/etc/fstab` with `revere` as its owner instead (`sudo blkid` shows the disk's UUID):
+
+```
+UUID=1234-ABCD  /mnt/recordings  exfat  uid=revere,gid=revere,umask=007,nofail  0  0
+```
+
+For FAT32 the type is `vfat`, with the same options. For NTFS it's `ntfs3`, with `uid=revere,gid=revere`.
 
 To change an option, add a drop-in with `sudo systemctl edit revere`. A service installed by an older Revere keeps its unit as it was until you run `--install-service` again.
 
