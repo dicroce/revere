@@ -3830,6 +3830,19 @@ int main(int argc, char** argv)
     };
     // The camera's properties, edited in its pane (see camera_properties_pane.h) while main_window_state.properties_open.
     revere::camera_properties_session properties_session;
+    // The Reboot section's view of the camera's reboot state, read every 2 s while the pane shows. Asks the camera nothing.
+    std::chrono::steady_clock::time_point reboot_view_read;
+    auto read_reboot_view = [&](const std::string& camera_id){
+        reboot_view_read = std::chrono::steady_clock::now();
+        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        return revere::reboot_view_of(streamKeeper.camera_reboot_state(camera_id), now_ms);
+    };
+    // A change to a camera's auto-reboot, as POST /reboot takes it.
+    auto reboot_request = [&](const std::string& body){
+        auto reply = streamKeeper.camera_reboot_request(body);
+        if(reply.status != 200)
+            R_LOG_ERROR("Auto-reboot not changed: %s", reply.body.dump().c_str());
+    };
     // Leaves the properties without saving: what they were opened from is gone.
     auto close_properties = [&](){
         ui_state.do_motion_detection = false;
@@ -3846,6 +3859,8 @@ int main(int argc, char** argv)
             close_properties();
             return;
         }
+        if(std::chrono::steady_clock::now() - reboot_view_read >= std::chrono::seconds(2))
+            properties_session.reboot = read_reboot_view(camera_id.value());
         // The Doorbell section's view of its presses and email setup, read every 2 s while it shows; its login once.
         auto read_door_view = [&](bool now){
             if(!ui_state.is_doorbell)
@@ -4140,11 +4155,38 @@ int main(int argc, char** argv)
             press_test,
             new_password
         );
+        // Resume: auto-reboot off and on again, which ends a pause.
+        if(properties_session.resume_reboot)
+        {
+            properties_session.resume_reboot = false;
+            nlohmann::json off = {{"camera_id", camera_id.value()}, {"action", "set_auto"}, {"auto", false}};
+            nlohmann::json on = {{"camera_id", camera_id.value()}, {"action", "set_auto"}, {"auto", true}};
+            reboot_request(off.dump());
+            reboot_request(on.dump());
+            properties_session.reboot = read_reboot_view(camera_id.value());
+        }
         if(result == revere::camera_properties_result::cancel)
             close_properties();
         else if(result == revere::camera_properties_result::save)
         {
             auto camera_id = ui_state.selected_camera_id();
+            // Auto-reboot is saved apart from the camera: it doesn't restart its stream, so it alone closes the pane here.
+            if(properties_session.reboot_dirty())
+                reboot_request(revere::auto_reboot_body(camera_id.value(), properties_session.auto_reboot_now, properties_session.reboot_after,
+                                                        properties_session.reboot_after_text));
+            {
+                bool streams_changed_now;
+                {
+                    std::lock_guard<std::mutex> g(streams.m);
+                    streams_changed_now = streams.changed;
+                }
+                if(!properties_session.dirty(ui_state.is_doorbell, ui_state.do_motion_detection, ui_state.do_motion_pruning && ui_state.do_motion_detection,
+                                             ui_state.motion_tier, ui_state.rtsp_transport, ui_state.record_from, streams_changed_now, ui_state.press_source))
+                {
+                    close_properties();
+                    return;
+                }
+            }
             auto camera = devices.get_camera_by_id(camera_id.value()).value();
 
             string initial_md_file_name;
@@ -4290,6 +4332,7 @@ int main(int argc, char** argv)
         }
         properties_session.begin(camera.id, ui_state.is_doorbell, ui_state.do_motion_detection, ui_state.do_motion_pruning && ui_state.do_motion_detection,
                                  ui_state.min_continuous_recording_hours, ui_state.motion_tier, ui_state.rtsp_transport, ui_state.record_from, ui_state.press_source);
+        properties_session.begin_reboot(read_reboot_view(camera.id));
         main_window_state.properties_open = true;
     };
     // Selecting something else while the properties have unsaved changes asks first.
@@ -4306,7 +4349,8 @@ int main(int argc, char** argv)
             streams_changed = as.streams.changed;
         }
         if(!properties_session.dirty(ui_state.is_doorbell, ui_state.do_motion_detection, ui_state.do_motion_pruning && ui_state.do_motion_detection,
-                                     ui_state.motion_tier, ui_state.rtsp_transport, ui_state.record_from, streams_changed, ui_state.press_source))
+                                     ui_state.motion_tier, ui_state.rtsp_transport, ui_state.record_from, streams_changed, ui_state.press_source) &&
+           !properties_session.reboot_dirty())
         {
             close_properties();
             go();

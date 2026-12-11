@@ -36,7 +36,12 @@ void r_camera_reboots::set_auto(const string& camera_id, r_nullable<bool> settin
     auto& c = _cameras[camera_id];
     c.setting = setting;
     if(setting.is_null() || !setting.value())
+    {
+        // A pause ends, and the reboots so far no longer count toward the next one.
         c.paused = false;
+        if(!c.history.empty())
+            c.streak_from_ms = c.history.back().at_ms + 1;
+    }
     _save();
 }
 
@@ -89,6 +94,20 @@ int r_camera_reboots::_without_video(const camera& c) const
     int n = 0;
     for(auto r = c.history.rbegin(); r != c.history.rend() && r->video_back_ms.is_null(); ++r)
         ++n;
+    return n;
+}
+
+int r_camera_reboots::auto_without_video_in_a_row(const string& camera_id) const
+{
+    lock_guard<mutex> g(_m);
+    auto found = _cameras.find(camera_id);
+    if(found == _cameras.end())
+        return 0;
+    auto& c = found->second;
+    int n = 0;
+    for(auto r = c.history.rbegin(); r != c.history.rend() && r->video_back_ms.is_null() && r->at_ms >= c.streak_from_ms; ++r)
+        if(r->trigger == "auto")
+            ++n;
     return n;
 }
 
@@ -251,6 +270,8 @@ void r_camera_reboots::_load()
                     c.after_min.set_value(m);
             }
             c.paused = jc.contains("paused") && jc["paused"].is_boolean() && jc["paused"].get<bool>();
+            if(jc.contains("streak_from_ms") && jc["streak_from_ms"].is_number_integer())
+                c.streak_from_ms = jc["streak_from_ms"].get<int64_t>();
             if(jc.contains("history") && jc["history"].is_array())
             {
                 for(auto& jr : jc["history"])
@@ -288,6 +309,7 @@ void r_camera_reboots::_save() const
         jc["auto"] = c.setting.is_null() ? json(nullptr) : json(c.setting.value());
         jc["after_min"] = c.after_min.is_null() ? json(nullptr) : json(c.after_min.value());
         jc["paused"] = c.paused;
+        jc["streak_from_ms"] = c.streak_from_ms;
         json h = json::array();
         for(auto& r : c.history)
             h.push_back({{"at_ms", r.at_ms}, {"trigger", r.trigger}, {"result", r.result}, {"message", r.message},

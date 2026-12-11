@@ -9,8 +9,9 @@
 // bottom, at the column's right. Its text is the detail pane's, not the dialogs' larger default.
 //
 // Sections: Recording (where the recording lives and the two storage operations), Detection (motion, what finds it,
-// pruning), Streams and connection (the smaller stream, TCP or UDP, the camera's clock) and Doorbell (whether the
-// device is one, how it reports a press, what to type in a Reolink doorbell's app, and its press test).
+// pruning), Streams and connection (the smaller stream, TCP or UDP, the camera's clock), Doorbell (whether the
+// device is one, how it reports a press, what to type in a Reolink doorbell's app, and its press test) and Reboot
+// (auto-reboot, kept in session: see camera_properties_session).
 // Another section is one more `section(...)` call below, and gets its tab (the row of links above the sections, which
 // scroll to a section and mark the one in view); room is left in Recording for "Record from".
 
@@ -96,7 +97,8 @@ camera_properties_result camera_properties_pane(
     // Pruning needs motion detection.
     if(!do_motion_detection)
         do_motion_pruning = false;
-    const bool dirty = session.dirty(is_doorbell, do_motion_detection, do_motion_pruning, motion_tier, rtsp_transport, record_from, streams_changed, press_source);
+    const bool dirty = session.dirty(is_doorbell, do_motion_detection, do_motion_pruning, motion_tier, rtsp_transport, record_from, streams_changed, press_source) ||
+                       session.reboot_dirty();
 
     // The row of tabs, one per section, above the sections and so fixed while they scroll: a click scrolls to that
     // section and marks it until the user scrolls, and the one in view is marked. The sections report where they start as they're drawn (properties_nav),
@@ -492,11 +494,58 @@ camera_properties_result camera_properties_pane(
                 d.body("The test checks the saved choice. Save first to test the other one.");
         };
 
+        // Auto-reboot: saved with the rest, though apart from the camera (it doesn't restart its stream).
+        auto reboot = [&](dialog_frame& d) {
+            ImGui::BeginDisabled(!session.reboot.allowed && !session.auto_reboot_now);
+            d.toggle("##auto_reboot", "Reboot the camera when its video stops",
+                "When this camera sends no video for the time below but still answers on the network, Revere restarts it with its saved "
+                "login. At most once every 30 minutes, and less often while reboots don't help. Off unless you turn it on.",
+                &session.auto_reboot_now);
+            ImGui::EndDisabled();
+
+            ImGui::BeginDisabled(!session.auto_reboot_now);
+            d.gap(2.0f);
+            {
+                const float label_w = ImGui::CalcTextSize("After").x;
+                const float field_w = 60.0f;
+                const float unit_w = ImGui::CalcTextSize("minutes without video").x;
+                const bool one_line = fits_beside(d.width(), field_w + 8.0f + unit_w, label_w);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(text_secondary, "After");
+                ImGui::PopStyleVar();
+                if(one_line)
+                    ImGui::SameLine(0.0f, 16.0f);
+                d.input("##reboot_after", session.reboot_after_text, sizeof(session.reboot_after_text), ImGuiInputTextFlags_CharsDecimal, field_w);
+                ImGui::SameLine();
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(text_secondary, "minutes without video");
+                ImGui::PopStyleVar();
+            }
+            ImGui::EndDisabled();
+            if(session.tried && session.auto_reboot_now && !session.reboot_after_ok())
+                d.error("Enter a whole number of minutes, from 5 to 60.");
+
+            if(!session.reboot.status.empty())
+            {
+                divider(d);
+                if(session.reboot.paused)
+                {
+                    if(action(d, nullptr, "Resume", session.reboot.status))
+                        session.resume_reboot = true;
+                }
+                else
+                    d.body(session.reboot.status, session.reboot.warn ? status_warning_text : text_secondary);
+            }
+        };
+
         ImGui::Dummy(ImVec2(0.0f, 4.0f));
         section("Recording", recording);
         section("Detection", detection);
         section("Streams and connection", connection);
         section("Doorbell", doorbell);
+        section("Reboot", reboot);
     }
     ImGui::PopFont();
     session.nav.end_frame();
@@ -515,8 +564,8 @@ camera_properties_result camera_properties_pane(
         else if(a == 1)
         {
             session.tried = true;
-            // The hours only apply with pruning on; leave a bad value alone otherwise.
-            if(session.hours_ok() || !do_motion_pruning)
+            // The hours only apply with pruning on; leave a bad value alone otherwise. The minutes only with auto-reboot on.
+            if((session.hours_ok() || !do_motion_pruning) && (session.reboot_after_ok() || !session.auto_reboot_now))
             {
                 if(session.hours_ok())
                     min_continuous_retention_hours = session.hours_text;

@@ -202,6 +202,17 @@ export async function ptz(cameraId, cmd) {
   return res.json()
 }
 
+// A camera's reboot (POST /reboot): `body` is { camera_id, action: 'get'|'reboot'|'set_auto', auto?, after_min? }.
+// Resolves with the camera's reboot state as /cameras has it.
+export async function cameraReboot(body) {
+  const res = await apiFetch('/reboot', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  return res.json()
+}
+
 // Convenience wrappers over ptz().
 export const ptzMove = (cameraId, pan, tilt, zoom = 0, timeout = '') =>
   ptz(cameraId, { action: 'move', pan, tilt, zoom, timeout })

@@ -295,6 +295,10 @@ public:
     // would go through that same local API, as the audio policy does.
     R_API bool pressure_enabled() const { return _pressure_enabled; }
     R_API void set_pressure_enabled(bool enabled);
+    // A camera's reboot state as /cameras has it, asking the camera nothing; and a POST /reboot body run as the route
+    // runs it (r_reboot_keeper::request). For the desktop's camera properties: set_auto asks the camera nothing either.
+    R_API nlohmann::json camera_reboot_state(const std::string& camera_id) const;
+    R_API reboot_reply camera_reboot_request(const std::string& body);
     // False when a camera's teardown was still stuck at the bound and was left
     // running (r_teardown_queue::finish): the caller should exit without
     // freeing anything more.

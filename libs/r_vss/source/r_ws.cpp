@@ -333,6 +333,13 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
                 out[s.camera.id] = s.receiving_video;
             return out;
         };
+        deps.failed_streams = [this]() {
+            set<string> out;
+            for(auto& s : _stream_keeper.fetch_stream_status())
+                if(s.failed)
+                    out.insert(s.camera.id);
+            return out;
+        };
         deps.now_ms = []() {
             return (int64_t)chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
         };

@@ -314,9 +314,30 @@
             </div>
           </template>
         </div>
+
+        <h4 class="section">Reboot</h4>
+        <div class="props-section">
+          <label class="check option" :class="{ off: !rebootAllowed }">
+            <input type="checkbox" v-model="propsAutoReboot" :disabled="propsBusy || (!rebootAllowed && !propsAutoReboot)" />
+            <span>
+              <span class="title">Reboot the camera when its video stops</span>
+              <span class="desc">When this camera sends no video for the time below but still answers on the network, Revere restarts it with its saved login. At most once every 30 minutes, and less often while reboots don't help. Off unless you turn it on.</span>
+            </span>
+          </label>
+          <label class="field indent" :class="{ off: !propsAutoReboot }">
+            <span>After</span>
+            <input type="number" :min="AFTER_MIN_LOWEST" :max="AFTER_MIN_HIGHEST" step="1" v-model.number="propsRebootAfter" :disabled="propsBusy || !propsAutoReboot" />
+            <span>minutes without video</span>
+          </label>
+          <p v-if="propsAutoReboot && !afterMinOk(propsRebootAfter)" class="err">Enter a whole number of minutes, from {{ AFTER_MIN_LOWEST }} to {{ AFTER_MIN_HIGHEST }}.</p>
+          <div v-if="rebootStatus" class="action-row">
+            <p :class="rebootStatus.warn ? 'warn' : 'blurb'">{{ rebootStatus.text }}</p>
+            <button v-if="rebootPaused" class="ghost small" :disabled="propsBusy || rebootResuming" @click="resumeAutoReboot">Resume</button>
+          </div>
+        </div>
       </div>
 
-      <p v-if="propsBusy" class="muted">Saving… (restarting camera)</p>
+      <p v-if="propsBusy" class="muted">{{ cameraDirty ? 'Saving… (restarting camera)' : 'Saving…' }}</p>
       <p v-if="propsError" class="err">{{ propsError }}</p>
 
       <footer class="props-foot">
@@ -329,7 +350,7 @@
         <template v-else>
           <span class="spacer"></span>
           <button class="ghost" :disabled="propsBusy" @click="cancelProps">Cancel</button>
-          <button class="primary" :disabled="propsBusy || !propsDirty || (propsPrune && !hoursOk)" @click="confirmProps">Save</button>
+          <button class="primary" :disabled="propsBusy || !propsDirty || (propsPrune && !hoursOk) || (propsAutoReboot && !afterMinOk(propsRebootAfter))" @click="confirmProps">Save</button>
         </template>
       </footer>
     </section>
@@ -363,7 +384,7 @@ import { ref, computed, watch, nextTick, onMounted, onUpdated, onUnmounted } fro
 import {
   isAuthed, getCameras, getDiscoveryStatus,
   removeCamera, stopCamera, startCamera, updateCameraProperties, forgetCamera, addRtspCamera,
-  getDoorbellPresses, getDoorbellMailSetup, startDoorbellPressTest, newDoorbellMailLogin,
+  getDoorbellPresses, getDoorbellMailSetup, startDoorbellPressTest, newDoorbellMailLogin, cameraReboot,
 } from '../api.js'
 import KeepAwakeSection from './KeepAwakeSection.vue'
 import RecordWizard from './RecordWizard.vue'
@@ -376,6 +397,7 @@ import { unsaved } from '../utils/unsaved.js'
 import { removeReady } from '../utils/eraseBody.js'
 import { STOP_NOTES, recordingDot, stoppedLine } from '../utils/cameraStop.js'
 import { activeSection, sameTabs, isScrollKey } from '../utils/propsSections.js'
+import { AFTER_MIN_LOWEST, AFTER_MIN_HIGHEST, afterMinOk, autoRebootChoice, autoRebootAllowed, autoRebootStatus, autoRebootBody } from '../utils/cameraReboot.js'
 
 const cameras = ref([])
 const error = ref(null)
@@ -485,6 +507,9 @@ const propsMotion = ref(true)
 const propsPrune = ref(false)
 const propsHours = ref(24)
 const propsTier = ref('auto')
+const propsAutoReboot = ref(false)
+const propsRebootAfter = ref(10)
+const rebootResuming = ref(false)
 // What the camera had when the pane opened, so Save waits for a change and leaving asks about one.
 const propsBase = ref(null)
 const confirmingDiscard = ref(false)
@@ -519,7 +544,14 @@ const tierChoices = [
   { value: '2', title: 'Camera', description: "The camera's motion and its person, vehicle and animal events. Uses the least CPU." },
   { value: '3', title: 'Camera motion, Revere objects', description: "The camera's motion events; Revere finds the objects in them." },
 ]
-const propsDirty = computed(() => {
+// The camera's own settings changed (saving them restarts its stream), or its auto-reboot did (which doesn't).
+const rebootDirty = computed(() => {
+  const b = propsBase.value
+  if (!propsTarget.value || !b) return false
+  return propsAutoReboot.value !== b.autoReboot || (propsAutoReboot.value && propsRebootAfter.value !== b.rebootAfter)
+})
+const propsDirty = computed(() => cameraDirty.value || rebootDirty.value)
+const cameraDirty = computed(() => {
   const b = propsBase.value
   if (!propsTarget.value || !b) return false
   return propsDoorbell.value !== b.doorbell || propsMotion.value !== b.motion || propsPrune.value !== b.prune || propsTier.value !== b.tier ||
@@ -621,6 +653,32 @@ const tierStatus = computed(() => {
   return `Using ${tierNames[mt.tier]}: ${mt.reason}.`
 })
 
+// The camera's reboot state as /cameras last said (refreshed every 5 s), for the line under the switch.
+const liveReboot = computed(() => {
+  if (!propsTarget.value) return null
+  return cameras.value.find((c) => c.id === propsTarget.value.id)?.reboot ?? propsTarget.value.reboot ?? null
+})
+const rebootAllowed = computed(() => autoRebootAllowed(liveReboot.value))
+const rebootStatus = computed(() => autoRebootStatus(liveReboot.value, nowMs.value))
+const rebootPaused = computed(() => !!liveReboot.value?.auto?.paused)
+
+// A pause ends when auto-reboot is turned off and on again: Resume does both, keeping its minutes.
+async function resumeAutoReboot() {
+  const id = propsTarget.value?.id
+  if (!id) return
+  rebootResuming.value = true
+  propsError.value = ''
+  try {
+    await cameraReboot({ camera_id: id, action: 'set_auto', auto: false })
+    await cameraReboot({ camera_id: id, action: 'set_auto', auto: true })
+    await refresh()
+  } catch (e) {
+    propsError.value = e.message
+  } finally {
+    rebootResuming.value = false
+  }
+}
+
 const hoursOk = computed(() => Number.isInteger(propsHours.value) && propsHours.value >= 1 && propsHours.value <= 999999)
 
 // Pruning keeps only motion, so it needs motion detection (as on the desktop).
@@ -642,6 +700,7 @@ const discoveryWarning = ref('')
 async function refresh() {
   try {
     cameras.value = await getCameras()
+    nowMs.value = Date.now()
     error.value = null
   } catch (e) {
     error.value = `Could not reach Revere: ${e.message}`
@@ -793,6 +852,9 @@ function askProperties(camera) {
   propsPrune.value = !!camera.do_motion_pruning
   propsHours.value = camera.min_continuous_recording_hours ?? 24
   propsTier.value = camera.motion_tier_setting || 'auto'
+  const reboot = autoRebootChoice(camera.reboot)
+  propsAutoReboot.value = reboot.on
+  propsRebootAfter.value = reboot.afterMin
   // Pruning needs motion detection, as the watch below enforces.
   propsBase.value = {
     doorbell: propsDoorbell.value,
@@ -801,6 +863,8 @@ function askProperties(camera) {
     hours: propsHours.value,
     tier: propsTier.value,
     pressSource: propsPressSource.value,
+    autoReboot: propsAutoReboot.value,
+    rebootAfter: propsRebootAfter.value,
   }
   confirmingDiscard.value = false
   propsError.value = ''
@@ -849,7 +913,12 @@ async function confirmProps() {
   propsBusy.value = true
   propsError.value = ''
   try {
-    await updateCameraProperties(propsTarget.value.id, {
+    if (rebootDirty.value) {
+      const b = propsBase.value
+      await cameraReboot(autoRebootBody(propsTarget.value.id, { on: b.autoReboot, afterMin: b.rebootAfter },
+        { on: propsAutoReboot.value, afterMin: propsRebootAfter.value }))
+    }
+    if (cameraDirty.value) await updateCameraProperties(propsTarget.value.id, {
       do_motion_detection: propsMotion.value,
       do_motion_pruning: propsPrune.value,
       min_continuous_recording_hours: hoursOk.value ? propsHours.value : (propsTarget.value.min_continuous_recording_hours ?? 24),
