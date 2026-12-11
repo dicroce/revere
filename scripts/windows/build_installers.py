@@ -560,12 +560,13 @@ def main():
         compile_inno_setup(
             "RevereSetup.iss", REVERE_DIR, "Revere",
             defines={"StagingDir": STAGING_DIR, "VCRedistPath": VC_REDIST,
-                     "ComponentsInclude": write_component_lists()},
+                     "ComponentsInclude": write_component_lists(),
+                     "MyAppVersion": version},
         )
         if not args.no_cloud_installer:
             compile_inno_setup(
                 "RevereCloudSetup.iss", REVERE_CLOUD_DIR, "RevereCloud",
-                defines={"StagingDir": STAGING_DIR},
+                defines={"StagingDir": STAGING_DIR, "MyAppVersion": version},
             )
 
         # Rename installers with version

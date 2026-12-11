@@ -2,7 +2,12 @@
 ; SEE THE DOCUMENTATION FOR DETAILS ON CREATING INNO SETUP SCRIPT FILES!
 
 #define MyAppName "Revere"
-#define MyAppVersion "1.0"
+; MyAppVersion: the version shown in Windows' installed apps and kept in the uninstall
+; entry. scripts/windows/build_installers.py passes the release version (or the commit
+; for an untagged build) with /DMyAppVersion=...; "dev" means it was built without it.
+#ifndef MyAppVersion
+  #define MyAppVersion "dev"
+#endif
 #define MyAppExeName "revere.exe"
 
 ; StagingDir: the staged Revere tree (the 'revere' subdir of the CMake install
