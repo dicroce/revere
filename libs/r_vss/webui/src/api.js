@@ -373,6 +373,25 @@ export async function getRevereCloudInstall() {
 
 // Starts the install. acceptTermsVersion: the terms version the user just agreed
 // to, or null when they agreed to the current one before.
+// Exploratory self-update (r_vss/r_self_updater.h): {"enabled": false} unless revere runs with REVERE_SELF_UPDATE=1.
+export async function getSelfUpdate() {
+  const res = await apiFetch('/self_update')
+  return res.json()
+}
+
+async function postSelfUpdate(path, body) {
+  const res = await apiFetch(`/self_update/${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  })
+  return res.json()
+}
+export const checkSelfUpdate = () => postSelfUpdate('check')
+export const installSelfUpdate = (version) => postSelfUpdate('install', { version })
+export const skipSelfUpdate = (version) => postSelfUpdate('skip', { version })
+export const restartSelfUpdate = () => postSelfUpdate('restart')
+
 export async function startRevereCloudInstall(acceptTermsVersion) {
   const res = await apiFetch('/revere_cloud_install', {
     method: 'POST',

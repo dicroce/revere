@@ -20,6 +20,8 @@
 #include "r_utils/r_std_utils.h"
 #include "r_utils/r_functional.h"
 #include "r_vss/r_build_info.h"
+#include "r_vss/r_plugin_manifest.h"
+#include "r_vss/r_self_updater.h"
 #include "r_vss/r_plugin_installer.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_file.h"
@@ -287,6 +289,26 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
     // A Revere Cloud built for an older revere wasn't loaded: see whether this
     // release has its update, so the UIs can offer it if it doesn't update by itself.
     _cloud_install.check_for_update();
+
+    // Exploratory: whether a new version of Revere is out, checked now in the background and once a day after.
+    if(self_update_enabled())
+    {
+        r_self_updater::deps d;
+        d.fetch = [](const std::string& url, size_t max_bytes) { return http_get(url, max_bytes); };
+        d.feed = release_feed();
+        d.keys = release_feed_keys();
+        d.running = revere_version();
+        d.kind = detect_install_kind(install_facts());
+        d.platform = plugin_platform();
+        d.arch = plugin_arch();
+        auto appimage = getenv("APPIMAGE");
+        if(d.kind == r_install_kind::appimage && appimage)
+            d.appimage = appimage;
+        d.state_dir = top_dir;
+        _self_updater = std::make_unique<r_self_updater>(d);
+        R_LOG_INFO("Self-update: on; this Revere is installed as %s", install_kind_name(d.kind));
+        _self_updater->check();
+    }
 }
 
 r_stream_keeper::~r_stream_keeper() noexcept

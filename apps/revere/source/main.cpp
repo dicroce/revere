@@ -55,6 +55,7 @@
 #include "r_disco/r_devices.h"
 #include "r_disco/r_camera.h"
 #include "r_vss/r_stream_keeper.h"
+#include "r_vss/r_self_updater.h"
 #include "r_vss/r_disk_benchmark.h"
 #include "r_vss/r_build_info.h"
 #include "r_vss/r_storage_ops.h"
@@ -3039,6 +3040,33 @@ int main(int argc, char** argv)
         return 0;
     }
 
+    // Exploratory self-update (r_vss/r_self_updater.h): an AppImage that was just updated starts on trial. If the new
+    // version already started once and never showed it runs, the previous one is put back and started instead. A
+    // minute up, or a clean quit, ends the trial.
+    std::string update_trial_appimage;
+    if(r_vss::self_update_enabled() && getenv("APPIMAGE"))
+    {
+        std::string detail;
+        if(r_vss::update_trial_on_start(getenv("APPIMAGE"), detail))
+        {
+            fprintf(stderr, "%s\n", detail.c_str());
+            // Headless, under a service manager: exiting is the restart, into the file that's back.
+            std::string why;
+            if(r_utils::r_restart::restart(r_args::check_argument(args, "--headless"), {}, why))
+                return 0;
+            fprintf(stderr, "Revere couldn't restart itself: %s\n", why.c_str());
+        }
+        else if(!detail.empty())
+        {
+            fprintf(stderr, "%s\n", detail.c_str());
+            update_trial_appimage = getenv("APPIMAGE");
+            std::thread([update_trial_appimage]() {
+                std::this_thread::sleep_for(std::chrono::minutes(1));
+                r_vss::update_trial_ok(update_trial_appimage, r_vss::revere_version());
+            }).detach();
+        }
+    }
+
     auto maybe_quit = r_args::check_argument(args, "--quit");
 
     // Path overrides must be applied before anything resolves top_dir() or the
@@ -3418,6 +3446,8 @@ int main(int argc, char** argv)
         R_LOG_INFO("Discovery agent stopped");
         // devices.stop() runs from its destructor after streamKeeper is gone, and GStreamer is shut down after both
         // (last_steps).
+        if(!update_trial_appimage.empty())
+            r_vss::update_trial_ok(update_trial_appimage, r_vss::revere_version());
         stopped_cleanly = true;
         return 0;
     }
@@ -4445,6 +4475,9 @@ int main(int argc, char** argv)
     // Whether this run asked to update Revere Cloud, and when the loop last looked.
     bool cloud_update_asked = false;
     auto cloud_update_checked_at = chrono::steady_clock::now();
+    // Exploratory self-update: the version last told of, and when the loop last looked.
+    std::string self_update_told;
+    auto self_update_looked_at = chrono::steady_clock::now();
 
     // Main loop
     while(!close_requested)
@@ -4938,6 +4971,24 @@ int main(int argc, char** argv)
                 cloud_update_asked = true;   // nothing to ask this run
         }
 
+        // Exploratory self-update (r_vss/r_self_updater.h): a new version of Revere is out. Told once per version, as a
+        // toast; installing it is the web UI's.
+        if(auto updater = streamKeeper.self_updater();
+           updater && chrono::steady_clock::now() - self_update_looked_at >= chrono::seconds(1))
+        {
+            self_update_looked_at = chrono::steady_clock::now();
+            updater->check_if_due();
+            auto u = updater->status();
+            if(u.check.state == r_vss::r_update_state::available && u.check.version != self_update_told)
+            {
+                self_update_told = u.check.version;
+                main_window_state.show_toast(
+                    "Revere " + u.check.version + " is out. " +
+                    (u.check.can_install ? std::string("Install it from the web UI's banner.") : u.check.manual),
+                    "self_update", 30.0);
+            }
+        }
+
         camera_setup_wizard();
 
         ImGui::PopFont();
@@ -5016,6 +5067,8 @@ int main(int argc, char** argv)
 
     // 3. The workers are destroyed as main() returns, and then the last steps run: GStreamer shut down, the log
     // closed, the process lock released (last_steps, above).
+    if(!update_trial_appimage.empty())
+        r_vss::update_trial_ok(update_trial_appimage, r_vss::revere_version());
     stopped_cleanly = true;
     return 0;
 }
