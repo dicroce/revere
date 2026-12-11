@@ -66,6 +66,7 @@ struct r_store_status
     std::string unavailable_detail;
     std::string release_version;      // the release the catalog came from, when ready
     std::string dev_warning;          // a dev build installs from a release, for testing; empty for a release build
+    std::string feed_notice;          // plugins come from another feed than GitHub's releases (REVERE_RELEASE_FEED_URL); else empty
     bool can_install_build {false};   // a release build, or a dev build with a release version
     bool restart_needed {false};      // a removal is pending: it takes effect at the next start
     // Updated by itself at start (auto_update()), for the page to say once: "Revere Cloud, from release v0.0.44".
@@ -97,6 +98,7 @@ public:
         bool release_build {false};
         std::string revere_version;
         std::string dev_base_version;   // a dev build's release_base_version(); empty for a release build
+        std::string feed;               // release_feed().downloads when it isn't GitHub's; empty for GitHub's
         std::function<r_catalog_fetch_result()> fetch_catalog;   // fetch_plugin_catalog
         std::function<r_plugin_install_result(const r_catalog_entry&, const std::string& release_version, const std::string& dir)> install;   // install_catalog_plugin
         std::function<bool(const std::string& path, std::string& why)> load;      // r_system_plugin_host::load_and_start

@@ -18,6 +18,10 @@ public:
       TEST(test_r_plugin_catalog::test_install_second_plugin);
       TEST(test_r_plugin_catalog::test_install_link_throws);
       TEST(test_r_plugin_catalog::test_terms);
+      TEST(test_r_plugin_catalog::test_release_feed);
+      TEST(test_r_plugin_catalog::test_release_feed_keys);
+      TEST(test_r_plugin_catalog::test_fetch_signed_asset);
+      TEST(test_r_plugin_catalog::test_from_another_feed);
     RTF_FIXTURE_END();
 
     virtual ~test_r_plugin_catalog() throw() {}
@@ -26,6 +30,10 @@ public:
     virtual void teardown();
 
     void test_parse();
+    void test_release_feed();
+    void test_release_feed_keys();
+    void test_fetch_signed_asset();
+    void test_from_another_feed();
     void test_parse_generated();
     void test_parse_rejects();
     void test_check_signature();

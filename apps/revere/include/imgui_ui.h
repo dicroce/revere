@@ -905,6 +905,8 @@ void plugin_store_modal(
         paragraph("Add-ons for this Revere, installed from the signed list for this version.", &r_ui_utils::theme::text_secondary);
         ImGui::Spacing();
 
+        if(!s.feed_notice.empty())
+            paragraph(s.feed_notice, &r_ui_utils::theme::status_warning_text);
         if(!s.dev_warning.empty())
             paragraph(s.dev_warning, &r_ui_utils::theme::status_warning_text);
         for(const auto& updated : s.auto_updated)

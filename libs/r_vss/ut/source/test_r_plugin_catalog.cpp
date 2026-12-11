@@ -2,6 +2,7 @@
 #include "plugin_catalog_fixture.h"
 #include "plugin_manifest_fixture.h"
 #include "r_vss/r_plugin_catalog.h"
+#include "r_vss/r_release_feed.h"
 #include "r_utils/r_exception.h"
 #include <chrono>
 #include <filesystem>
@@ -536,4 +537,119 @@ void test_r_plugin_catalog::test_terms()
     RTF_ASSERT(!nowhere.accept("revere_cloud", 2, why));
     RTF_ASSERT(!why.empty());
     RTF_ASSERT(nowhere.needs_acceptance(cloud));
+}
+
+void test_r_plugin_catalog::test_release_feed()
+{
+    // Unset, empty or not a URL: GitHub's, as before.
+    for(const char* v : {(const char*)nullptr, "", "not a url", "ftp://example.com/feed"})
+    {
+        auto f = release_feed_from(v);
+        RTF_ASSERT(f.github);
+        RTF_ASSERT(f.downloads == "https://github.com/dicroce/revere/releases/download/");
+        RTF_ASSERT(f.releases == REVERE_RELEASES_API_URL);
+    }
+    RTF_ASSERT(release_asset_url(github_release_feed(), "0.0.41", "a.dll") == BASE + "a.dll");
+
+    // Another feed, laid out like GitHub's, with or without a trailing slash.
+    for(const char* v : {"https://example.com/feed", "https://example.com/feed/"})
+    {
+        auto f = release_feed_from(v);
+        RTF_ASSERT(!f.github);
+        RTF_ASSERT(f.downloads == "https://example.com/feed/");
+        RTF_ASSERT(f.releases == "https://example.com/feed/releases");
+        RTF_ASSERT(release_asset_url(f, "0.0.41", "a.dll") == "https://example.com/feed/v0.0.41/a.dll");
+    }
+    RTF_ASSERT(release_feed_at("http://127.0.0.1:8787/feed").downloads == "http://127.0.0.1:8787/feed/");
+}
+
+void test_r_plugin_catalog::test_release_feed_keys()
+{
+    fs::create_directories(s_dir);
+    auto key_file = (s_dir / "test_key.pem").string();
+    { ofstream(key_file) << plugin_fixture::TEST_KEY; }
+    auto not_a_key = (s_dir / "not_a_key.pem").string();
+    { ofstream(not_a_key) << "hello"; }
+    const vector<string> release = {CATALOG_KEY};
+
+    // No test key: the release keys.
+    RTF_ASSERT(release_feed_keys(release, nullptr, false) == release);
+    RTF_ASSERT(release_feed_keys(release, "", false) == release);
+    // A dev build trusts the test key too.
+    auto dev = release_feed_keys(release, key_file.c_str(), false);
+    RTF_ASSERT(dev.size() == 2 && dev[0] == CATALOG_KEY && dev[1] == plugin_fixture::TEST_KEY);
+    // A build that requires signed plugins never does.
+    RTF_ASSERT(release_feed_keys(release, key_file.c_str(), true) == release);
+    // A file that holds no key, or isn't there: nothing added.
+    RTF_ASSERT(release_feed_keys(release, not_a_key.c_str(), false) == release);
+    RTF_ASSERT(release_feed_keys(release, (s_dir / "missing.pem").string().c_str(), false) == release);
+}
+
+void test_r_plugin_catalog::test_fetch_signed_asset()
+{
+    fake_server server;
+    auto ok = fetch_signed_asset(server.fetch(), CATALOG_URL, 256 * 1024, {plugin_fixture::TEST_KEY, CATALOG_KEY});
+    RTF_ASSERT(ok.ok());
+    RTF_ASSERT(ok.text == CATALOG);
+    RTF_ASSERT(server.fetched == vector<string>({CATALOG_URL, CATALOG_URL + ".sig"}));
+
+    // Signed, but by a key that isn't trusted: nothing given.
+    auto untrusted = fetch_signed_asset(server.fetch(), CATALOG_URL, 256 * 1024, {plugin_fixture::TEST_KEY});
+    RTF_ASSERT(untrusted.status == r_plugin_install::check_failed);
+    RTF_ASSERT(untrusted.text.empty());
+
+    // Changed after it was signed.
+    server.bodies[CATALOG_URL] = _replace(CATALOG, "\"0.0.41\"", "\"0.0.42\"");
+    RTF_ASSERT(fetch_signed_asset(server.fetch(), CATALOG_URL, 256 * 1024, {CATALOG_KEY}).status == r_plugin_install::check_failed);
+
+    // Not there; there with no signature; no network.
+    RTF_ASSERT(fetch_signed_asset(server.fetch(), BASE + "nothing.json", 1024, {CATALOG_KEY}).status == r_plugin_install::not_available);
+    server.bodies.erase(CATALOG_URL + ".sig");
+    RTF_ASSERT(fetch_signed_asset(server.fetch(), CATALOG_URL, 256 * 1024, {CATALOG_KEY}).status == r_plugin_install::download_failed);
+    server.offline = true;
+    RTF_ASSERT(fetch_signed_asset(server.fetch(), CATALOG_URL, 256 * 1024, {CATALOG_KEY}).status == r_plugin_install::download_failed);
+}
+
+void test_r_plugin_catalog::test_from_another_feed()
+{
+    // The same release, served by another feed: everything comes from it, and is checked the same.
+    auto feed = release_feed_at("https://example.com/feed");
+    const string FEED_BASE = "https://example.com/feed/v0.0.41/";
+    fake_server github;
+    fake_server server;
+    server.bodies.clear();
+    for(const auto& [url, body] : github.bodies)
+        server.bodies[FEED_BASE + url.substr(BASE.size())] = body;
+    server.bodies[feed.releases] =
+        "[{\"tag_name\":\"v0.0.41\",\"assets\":[{\"name\":\"revere-v0.0.41-windows-plugins.json\"},"
+        "{\"name\":\"revere-v0.0.41-windows-plugins.json.sig\"}]}]";
+
+    // A release build: its own release's catalog, from the feed.
+    auto r = fetch_plugin_catalog("0.0.41", server.fetch(), _keys(), "windows", "x86_64", feed);
+    RTF_ASSERT(r.ok());
+    RTF_ASSERT(server.fetched[0] == FEED_BASE + "revere-v0.0.41-windows-plugins.json");
+
+    // A dev build: the feed's list of releases, then its catalog.
+    server.fetched.clear();
+    auto dev = fetch_plugin_catalog("0.0.42-dirty", server.fetch(), _keys(), "windows", "x86_64", feed);
+    RTF_ASSERT(dev.ok());
+    RTF_ASSERT(dev.release_version == "0.0.41");
+    RTF_ASSERT(server.fetched[0] == feed.releases);
+
+    // An install, from the feed.
+    server.fetched.clear();
+    auto installed = install_catalog_plugin(*r.catalog.find("second"), "0.0.41", s_dir.string(), server.fetch(), _keys(),
+                                            "windows", "x86_64", feed);
+    RTF_ASSERT(installed.ok());
+    RTF_ASSERT(_read(installed.path) == SECOND_BYTES);
+    for(const auto& url : server.fetched)
+        RTF_ASSERT(url.rfind(FEED_BASE, 0) == 0);
+
+    // A feed's catalog signed by a key that isn't trusted is refused, as GitHub's would be.
+    auto untrusted = fetch_plugin_catalog("0.0.41", server.fetch(), {plugin_fixture::TEST_KEY}, "windows", "x86_64", feed);
+    RTF_ASSERT(untrusted.status == r_plugin_install::check_failed);
+
+    // Revere Cloud's own install route follows the feed too.
+    auto cloud = revere_cloud_release_assets("0.0.41", "windows", "x86_64", feed);
+    RTF_ASSERT(cloud.plugin_url == FEED_BASE + "revere-v0.0.41-windows-cloud-plugin.dll");
 }

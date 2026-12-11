@@ -6,6 +6,7 @@ public:
     RTF_FIXTURE(test_r_plugin_store);
       TEST(test_r_plugin_store::test_nothing_before_open);
       TEST(test_r_plugin_store::test_states);
+      TEST(test_r_plugin_store::test_feed_notice);
       TEST(test_r_plugin_store::test_unavailable_and_retry);
       TEST(test_r_plugin_store::test_other_release_refused);
       TEST(test_r_plugin_store::test_install_terms);
@@ -37,6 +38,7 @@ public:
 
     void test_nothing_before_open();
     void test_states();
+    void test_feed_notice();
     void test_unavailable_and_retry();
     void test_other_release_refused();
     void test_install_terms();

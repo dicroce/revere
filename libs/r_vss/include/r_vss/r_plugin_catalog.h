@@ -99,16 +99,17 @@ R_API r_plugin_check_result check_plugin_catalog(const std::string& catalog_json
                                                  const std::string& arch,
                                                  r_plugin_catalog& catalog);
 
-// A release's catalog and its signature, for platform and arch:
-// https://github.com/dicroce/revere/releases/download/v<version>/revere-v<version>-<platform>-plugins.json
-// (plugin_url is empty).
+// A release's catalog and its signature in feed, for platform and arch (plugin_url is empty):
+// <feed downloads>v<version>/revere-v<version>-<platform>-plugins.json, and .sig
 R_API r_plugin_release_assets catalog_release_assets(const std::string& revere_version,
                                                      const std::string& platform,
-                                                     const std::string& arch);
+                                                     const std::string& arch,
+                                                     const r_release_feed& feed = release_feed());
 
-// The assets a plugin entry installs from, in release version's downloads. Throws
+// The assets a plugin entry installs from, in release version's downloads in feed. Throws
 // r_invalid_argument_exception for a link entry.
-R_API r_plugin_release_assets catalog_entry_assets(const std::string& release_version, const r_catalog_entry& entry);
+R_API r_plugin_release_assets catalog_entry_assets(const std::string& release_version, const r_catalog_entry& entry,
+                                                   const r_release_feed& feed = release_feed());
 
 // The newest release at or below base_version that has this platform's catalog and its
 // signature, for a dev build; empty if none has. (choose_plugin_release() for the catalog.)
@@ -127,17 +128,18 @@ struct r_catalog_fetch_result
     bool ok() const { return status == r_plugin_install::ok; }
 };
 
-// Fetches the catalog of the release a build of revere_version offers plugins from,
+// Fetches the catalog of the release a build of revere_version offers plugins from, in feed,
 // and checks it: a release build's own release; a dev build's, the newest at or below its
-// base version that has one (fetching REVERE_RELEASES_API_URL first). The catalog must be
+// base version that has one (fetching feed's list of releases first). The catalog must be
 // for exactly that release. not_available if there's none (a 404, or no such release).
 R_API r_catalog_fetch_result fetch_plugin_catalog(const std::string& revere_version,
                                                   const r_plugin_fetch& fetch,
                                                   const std::vector<std::string>& trusted_keys,
                                                   const std::string& platform,
-                                                  const std::string& arch);
+                                                  const std::string& arch,
+                                                  const r_release_feed& feed = release_feed());
 
-// The same for this build, from GitHub, with a short timeout.
+// The same for this build, from release_feed() with release_feed_keys(), with a short timeout.
 R_API r_catalog_fetch_result fetch_plugin_catalog();
 
 // Installs a plugin entry from release_version (a catalog's revere_version) into dir,
@@ -150,9 +152,10 @@ R_API r_plugin_install_result install_catalog_plugin(const r_catalog_entry& entr
                                                      const r_plugin_fetch& fetch,
                                                      const std::vector<std::string>& trusted_keys,
                                                      const std::string& platform,
-                                                     const std::string& arch);
+                                                     const std::string& arch,
+                                                     const r_release_feed& feed = release_feed());
 
-// The same for this build, from GitHub.
+// The same for this build, from release_feed() with release_feed_keys().
 R_API r_plugin_install_result install_catalog_plugin(const r_catalog_entry& entry,
                                                      const std::string& release_version,
                                                      const std::string& dir);

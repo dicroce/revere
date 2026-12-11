@@ -5511,6 +5511,7 @@ static json _plugin_store_json(r_stream_keeper& keeper)
         {"unavailable_detail", s.unavailable_detail},
         {"release_version", s.release_version},
         {"dev_warning", s.dev_warning},
+        {"feed_notice", s.feed_notice},
         {"can_install_build", s.can_install_build},
         {"restart_needed", s.restart_needed},
         {"can_restart", keeper.can_restart()},

@@ -321,6 +321,26 @@ void test_r_plugin_store::test_other_release_refused()
     RTF_ASSERT(!dev_store.status().dev_warning.empty());
 }
 
+void test_r_plugin_store::test_feed_notice()
+{
+    // GitHub's releases: nothing to say.
+    world w;
+    _standard(w);
+    r_plugin_store store(w.make(true));
+    RTF_ASSERT(store.status().feed_notice.empty());
+    RTF_ASSERT(_open(store).feed_notice.empty());
+
+    // Another feed: said before the catalog is in, and after, in a release build too.
+    auto d = w.make(true);
+    d.feed = "https://example.com/feed/";
+    r_plugin_store other(d);
+    RTF_ASSERT(other.status().feed_notice.find("https://example.com/feed/") != string::npos);
+    auto s = _open(other);
+    RTF_ASSERT(s.load == r_store_load::ready);
+    RTF_ASSERT(s.feed_notice.find("REVERE_RELEASE_FEED_URL") != string::npos);
+    RTF_ASSERT(s.dev_warning.empty());
+}
+
 void test_r_plugin_store::test_install_terms()
 {
     world w;
