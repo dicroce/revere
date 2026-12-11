@@ -322,6 +322,8 @@ r_store_status r_plugin_store::status() const
             : "Dev build (" + _deps.revere_version + "): a plugin was installed from release v" + _installed_release +
               ", for testing. It may not match this build.";
     }
+    if(!_deps.feed.empty())
+        s.feed_notice = "Plugins come from " + _deps.feed + " (REVERE_RELEASE_FEED_URL), not Revere's own releases.";
     if(_load != r_store_load::ready)
         return s;
 

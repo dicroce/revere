@@ -1,5 +1,6 @@
 
 #include "r_vss/r_plugin_manifest.h"
+#include "r_vss/r_release_feed.h"
 #include "r_utils/r_platform.h"
 #include "r_vss/r_build_info.h"
 #include "r_vss/r_system_plugin.h"
@@ -308,7 +309,9 @@ r_plugin_check_result r_vss::check_system_plugin(const string& plugin_path,
 
 r_plugin_check_result r_vss::check_system_plugin(const string& plugin_path)
 {
-    return check_system_plugin(plugin_path, revere_version(), trusted_plugin_keys(), plugin_platform(), plugin_arch());
+    // The release keys, and a dev build's test key if it has one (release_feed_keys()): what was installed from a feed
+    // checks out against the keys it was installed with.
+    return check_system_plugin(plugin_path, revere_version(), release_feed_keys(), plugin_platform(), plugin_arch());
 }
 
 string r_vss::plugin_api_name(uint32_t api_version)

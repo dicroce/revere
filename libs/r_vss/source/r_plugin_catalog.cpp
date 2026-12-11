@@ -22,7 +22,6 @@ constexpr size_t MAX_CATALOG_BYTES = 256 * 1024;
 constexpr size_t MAX_SIGNATURE_BYTES = 1024;
 constexpr size_t MAX_RELEASES_BYTES = 16 * 1024 * 1024;
 constexpr uint64_t CATALOG_FETCH_TIMEOUT_MS = 15000;
-constexpr const char* RELEASE_DOWNLOADS = "https://github.com/dicroce/revere/releases/download/v";
 
 r_plugin_check_result _check(r_plugin_check status, const string& detail = string())
 {
@@ -271,24 +270,25 @@ r_plugin_check_result r_vss::check_plugin_catalog(const string& catalog_json,
     return _check(r_plugin_check::ok);
 }
 
-r_plugin_release_assets r_vss::catalog_release_assets(const string& revere_version, const string& platform, const string& arch)
+r_plugin_release_assets r_vss::catalog_release_assets(const string& revere_version, const string& platform, const string& arch,
+                                                     const r_release_feed& feed)
 {
     auto name = "revere-v" + revere_version + "-" + plugin_asset_platform(platform, arch) + "-plugins.json";
     r_plugin_release_assets a;
-    a.manifest_url = RELEASE_DOWNLOADS + revere_version + "/" + name;
+    a.manifest_url = release_asset_url(feed, revere_version, name);
     a.signature_url = a.manifest_url + ".sig";
     return a;
 }
 
-r_plugin_release_assets r_vss::catalog_entry_assets(const string& release_version, const r_catalog_entry& entry)
+r_plugin_release_assets r_vss::catalog_entry_assets(const string& release_version, const r_catalog_entry& entry,
+                                                   const r_release_feed& feed)
 {
     if(entry.type != r_catalog_entry_type::plugin)
         R_STHROW(r_invalid_argument_exception, ("Catalog entry \"%s\" isn't a plugin.", entry.id.c_str()));
-    auto base = string(RELEASE_DOWNLOADS) + release_version + "/";
     r_plugin_release_assets a;
-    a.plugin_url = base + entry.plugin;
-    a.manifest_url = base + entry.manifest;
-    a.signature_url = base + entry.signature;
+    a.plugin_url = release_asset_url(feed, release_version, entry.plugin);
+    a.manifest_url = release_asset_url(feed, release_version, entry.manifest);
+    a.signature_url = release_asset_url(feed, release_version, entry.signature);
     return a;
 }
 
@@ -321,7 +321,8 @@ r_catalog_fetch_result r_vss::fetch_plugin_catalog(const string& revere_version,
                                                    const r_plugin_fetch& fetch,
                                                    const vector<string>& trusted_keys,
                                                    const string& platform,
-                                                   const string& arch)
+                                                   const string& arch,
+                                                   const r_release_feed& feed)
 {
     auto base = release_base_version(revere_version);
     if(base.empty())
@@ -334,7 +335,7 @@ r_catalog_fetch_result r_vss::fetch_plugin_catalog(const string& revere_version,
         vector<r_published_release> releases;
         try
         {
-            auto body = fetch(REVERE_RELEASES_API_URL, MAX_RELEASES_BYTES);
+            auto body = fetch(feed.releases, MAX_RELEASES_BYTES);
             releases = parse_published_releases(string(body.begin(), body.end()));
         }
         catch(const exception& e)
@@ -347,7 +348,7 @@ r_catalog_fetch_result r_vss::fetch_plugin_catalog(const string& revere_version,
                                  "no release at or below v" + base + " has a plugin catalog for " + platform + " " + arch);
     }
 
-    auto assets = catalog_release_assets(release, platform, arch);
+    auto assets = catalog_release_assets(release, platform, arch, feed);
     vector<uint8_t> catalog_bytes, signature_bytes;
     try
     {
@@ -387,7 +388,7 @@ r_catalog_fetch_result r_vss::fetch_plugin_catalog()
 {
     auto r = fetch_plugin_catalog(revere_version(),
                                   [](const string& url, size_t max_bytes) { return http_get(url, max_bytes, CATALOG_FETCH_TIMEOUT_MS); },
-                                  trusted_plugin_keys(),
+                                  release_feed_keys(),
                                   plugin_platform(),
                                   plugin_arch());
     if(r.ok())
@@ -403,10 +404,11 @@ r_plugin_install_result r_vss::install_catalog_plugin(const r_catalog_entry& ent
                                                       const r_plugin_fetch& fetch,
                                                       const vector<string>& trusted_keys,
                                                       const string& platform,
-                                                      const string& arch)
+                                                      const string& arch,
+                                                      const r_release_feed& feed)
 {
     // The plugin's manifest must be for exactly the release its catalog is.
-    auto r = install_system_plugin(catalog_entry_assets(release_version, entry), dir, entry.file, fetch,
+    auto r = install_system_plugin(catalog_entry_assets(release_version, entry, feed), dir, entry.file, fetch,
                                    release_version, trusted_keys, platform, arch);
     if(r.ok())
         r.release_version = release_version;
@@ -419,7 +421,7 @@ r_plugin_install_result r_vss::install_catalog_plugin(const r_catalog_entry& ent
 {
     auto r = install_catalog_plugin(entry, release_version, dir,
                                     [](const string& url, size_t max_bytes) { return http_get(url, max_bytes); },
-                                    trusted_plugin_keys(), plugin_platform(), plugin_arch());
+                                    release_feed_keys(), plugin_platform(), plugin_arch());
     if(r.ok())
         R_LOG_INFO("Installed plugin %s (%s), from release v%s", entry.id.c_str(), r.path.c_str(), r.release_version.c_str());
     else

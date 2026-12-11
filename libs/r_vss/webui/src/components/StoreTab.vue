@@ -15,6 +15,7 @@
     <div v-if="restarting" class="note warning" role="status">{{ restartText(restartElapsed) }}</div>
     <div v-else-if="store && store.restart_needed" class="note warning">{{ restartNote(store.can_restart) }}</div>
 
+    <p v-if="store && store.feed_notice" class="note warning">{{ store.feed_notice }}</p>
     <p v-if="store && store.dev_warning" class="muted">{{ store.dev_warning }}</p>
 
     <!-- loading: a skeleton, not a blank page -->

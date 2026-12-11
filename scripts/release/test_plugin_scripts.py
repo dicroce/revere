@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for write_plugin_manifest.py and write_plugin_catalog.py: python3 -m unittest scripts/release/test_plugin_scripts.py"""
+"""Tests for write_plugin_manifest.py, write_plugin_catalog.py and make_test_feed.py:
+python3 -m unittest scripts/release/test_plugin_scripts.py"""
 
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -11,6 +13,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 MANIFEST = os.path.join(HERE, "write_plugin_manifest.py")
 CATALOG = os.path.join(HERE, "write_plugin_catalog.py")
+TEST_FEED = os.path.join(HERE, "make_test_feed.py")
 
 
 def run(script, *args):
@@ -345,6 +348,60 @@ class PluginScripts(unittest.TestCase):
         good = run(*args, "--setup", self.setup_file(self.SETUP, "good.json"))
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertFalse(os.path.exists(self.out) and os.listdir(self.out))
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class TestFeed(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = self.tmp.name
+        self.plugins = os.path.join(t, "system_plugins")
+        os.makedirs(self.plugins)
+        for name in ("revere_cloud_system_plugin.so", "revere_mqtt_system_plugin.so"):
+            with open(os.path.join(self.plugins, name), "wb") as f:
+                f.write(b"plugin " + name.encode())
+        self.key = os.path.join(t, "key.pem")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", self.key], check=True)
+        self.setup_json = os.path.join(t, "setup.json")
+        with open(self.setup_json, "w") as f:
+            json.dump({"setup_api": "1.0", "setup": {"settings": [{"id": "broker", "scope": "plugin", "type": "text", "name": "Broker"}]}}, f)
+        self.feed = os.path.join(t, "feed")
+
+    def make(self, *extra):
+        return run(TEST_FEED, "--plugins-dir", self.plugins, "--key", self.key, "--out", self.feed, "--platform", "linux",
+                   "--arch", "x86_64", "--asset-platform", "linux", "--version", "0.0.41", *extra)
+
+    def verify(self, path):
+        return subprocess.run(["openssl", "dgst", "-sha256", "-verify", os.path.join(self.feed, "test_key.pub.pem"),
+                               "-signature", path + ".sig", path], capture_output=True).returncode == 0
+
+    def test_a_feed_of_what_was_built_held_or_not_signed_with_the_test_key(self):
+        r = self.make("--setup", "mqtt=" + self.setup_json)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rel = os.path.join(self.feed, "v0.0.41")
+        with open(os.path.join(rel, "revere-v0.0.41-linux-plugins.json")) as f:
+            catalog = json.load(f)
+        self.assertEqual(sorted(e["id"] for e in catalog["plugins"] if e["type"] == "plugin"), ["revere_cloud", "revere_mqtt"])
+        with open(os.path.join(rel, "revere-v0.0.41-linux-mqtt-plugin.so.json")) as f:
+            self.assertEqual(json.load(f)["setup"]["settings"][0]["id"], "broker")
+        signed = [n for n in os.listdir(rel) if n.endswith(".json")]
+        self.assertEqual(len(signed), 3)
+        for n in signed:
+            self.assertTrue(self.verify(os.path.join(rel, n)), n)
+        with open(os.path.join(self.feed, "releases")) as f:
+            releases = json.load(f)
+        self.assertEqual(releases[0]["tag_name"], "v0.0.41")
+        self.assertEqual(sorted(a["name"] for a in releases[0]["assets"]), sorted(os.listdir(rel)))
+
+    def test_only_what_was_built_and_nothing_is_an_error(self):
+        os.remove(os.path.join(self.plugins, "revere_mqtt_system_plugin.so"))
+        r = self.make()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("revere_mqtt: not built", r.stdout)
+        os.remove(os.path.join(self.plugins, "revere_cloud_system_plugin.so"))
+        self.assertNotEqual(self.make().returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

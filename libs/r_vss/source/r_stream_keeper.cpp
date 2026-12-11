@@ -130,6 +130,8 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         d.revere_version = revere_version();
         if(!d.release_build)
             d.dev_base_version = release_base_version(revere_version());
+        if(!release_feed().github)
+            d.feed = release_feed().downloads;
         d.other_install_running = [this]() { return _cloud_install.status().state == r_cloud_state::installing; };
         d.fetch_catalog = []() { return fetch_plugin_catalog(); };
         d.install = [](const r_catalog_entry& entry, const std::string& release, const std::string& dir) {
