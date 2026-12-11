@@ -12,7 +12,7 @@
 
       <!-- first run: no local web password yet (stored as the system password) -->
       <template v-else-if="mode === 'create'">
-        <p v-if="elsewhere" class="sub">Welcome. Revere's first web password is set on the Revere computer itself: open Revere's web interface there, at <code>http://localhost:8088/</code>, and create it. Then sign in here with it.</p>
+        <p v-if="elsewhere" class="sub">Welcome. Revere's first web password is set on the Revere computer itself: open Revere's web interface there, at <code>http://localhost:8088/</code>, and create it. Then reload this page and sign in.</p>
         <template v-else>
         <p class="sub">Welcome. Create a local web password. Anyone opening Revere's web interface on this computer will need it.</p>
         <template v-if="setup.ask">
