@@ -409,3 +409,76 @@ void test_camera_properties_state::test_a_clicked_tab_stays_marked_until_the_use
     n.reset();
     RTF_ASSERT(n.pinned == -1 && n.jump == -1);
 }
+
+namespace
+{
+nlohmann::json reboot_state(const string& support, const string& reason, bool on, int after_min, bool paused)
+{
+    return {{"support", support}, {"reason", reason},
+            {"auto", {{"setting", on ? nlohmann::json(true) : nlohmann::json(nullptr)}, {"on", on}, {"after_min", after_min}, {"paused", paused}}},
+            {"last", nullptr}, {"wait_s", 0}};
+}
+}
+
+// What the Reboot section shows, from /cameras' reboot object.
+void test_camera_properties_state::test_the_reboot_view()
+{
+    const int64_t now = 1000000000;
+    // None (an older state): off, and can't be turned on.
+    auto v = reboot_view_of(nlohmann::json(), now);
+    RTF_ASSERT(!v.on && !v.allowed && v.status.empty() && v.after_min == 10);
+
+    v = reboot_view_of(reboot_state("supported", "admin", true, 15, false), now);
+    RTF_ASSERT(v.on && v.allowed && v.after_min == 15 && v.status.empty());
+    // Not checked yet: it can be turned on (the recorder checks before each reboot).
+    RTF_ASSERT(reboot_view_of(reboot_state("unknown", "not_checked", false, 10, false), now).allowed);
+
+    // Why it can't be on.
+    v = reboot_view_of(reboot_state("not_supported", "no_onvif", false, 10, false), now);
+    RTF_ASSERT(!v.allowed && v.status.find("ONVIF discovery") != string::npos);
+    RTF_ASSERT(reboot_view_of(reboot_state("not_supported", "no_credentials", false, 10, false), now).status.find("no login") != string::npos);
+    RTF_ASSERT(reboot_view_of(reboot_state("not_supported", "refused", false, 10, false), now).status == "This camera doesn't let Revere's login reboot it.");
+
+    // A pause comes first, as a warning.
+    auto paused = reboot_state("supported", "admin", true, 10, true);
+    paused["last"] = {{"at_ms", now - 3600000}, {"trigger", "auto"}, {"result", "rebooted"}, {"video_back_ms", nullptr}};
+    v = reboot_view_of(paused, now);
+    RTF_ASSERT(v.paused && v.warn && v.status.rfind("Paused", 0) == 0);
+
+    // Then the last reboot.
+    auto last = reboot_state("supported", "admin", true, 10, false);
+    last["last"] = {{"at_ms", now - 5 * 60000}, {"trigger", "auto"}, {"result", "rebooted"}, {"video_back_ms", 42000}};
+    RTF_ASSERT_EQUAL(reboot_view_of(last, now).status, string("Revere rebooted it 5 minutes ago, and its video was back 42 s later."));
+    last["last"] = {{"at_ms", now - 3 * 3600000}, {"trigger", "manual"}, {"result", "no_answer"}, {"video_back_ms", nullptr}};
+    RTF_ASSERT_EQUAL(reboot_view_of(last, now).status, string("It was rebooted 3 hours ago."));
+}
+
+// Auto-reboot is its own change, the minutes only while it's on, and what's sent says only what changed.
+void test_camera_properties_state::test_auto_reboot_is_saved_apart()
+{
+    camera_properties_session s;
+    s.begin("cam", false, true, true, "24", "auto", "TCP", "main");
+    s.begin_reboot(reboot_view_of(reboot_state("supported", "admin", false, 10, false), 0));
+    RTF_ASSERT(!s.reboot_dirty());
+    // The camera's own settings don't see it.
+    s.auto_reboot_now = true;
+    RTF_ASSERT(s.reboot_dirty());
+    RTF_ASSERT(!s.dirty(false, true, true, "auto", "TCP", "main", false));
+    s.auto_reboot_now = false;
+    std::snprintf(s.reboot_after_text, sizeof(s.reboot_after_text), "20");
+    RTF_ASSERT(!s.reboot_dirty());   // the minutes count only while it's on
+    s.auto_reboot_now = true;
+    RTF_ASSERT(s.reboot_dirty() && s.reboot_after_ok());
+
+    for(auto t : {"5", "10", "60"})
+        RTF_ASSERT(reboot_after_text_ok(t));
+    for(auto t : {"", "4", "61", "100", "1x", "-5"})
+        RTF_ASSERT(!reboot_after_text_ok(t));
+
+    auto body = nlohmann::json::parse(auto_reboot_body("cam", true, 10, "10"));
+    RTF_ASSERT(body == (nlohmann::json{{"camera_id", "cam"}, {"action", "set_auto"}, {"auto", true}}));
+    body = nlohmann::json::parse(auto_reboot_body("cam", true, 10, "20"));
+    RTF_ASSERT(body["after_min"] == 20);
+    body = nlohmann::json::parse(auto_reboot_body("cam", false, 10, "20"));
+    RTF_ASSERT(!body.contains("after_min") && body["auto"] == false);
+}

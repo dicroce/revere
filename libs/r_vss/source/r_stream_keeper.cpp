@@ -369,6 +369,16 @@ string r_stream_keeper::pressure_json() const
     return _pressure->json(chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+nlohmann::json r_stream_keeper::camera_reboot_state(const string& camera_id) const
+{
+    return _ws.reboot_keeper().state(camera_id);
+}
+
+reboot_reply r_stream_keeper::camera_reboot_request(const string& body)
+{
+    return _ws.reboot_keeper().request(body);
+}
+
 void r_stream_keeper::set_pressure_enabled(bool enabled)
 {
     std::lock_guard<std::mutex> g(_pressure_switch_lock);

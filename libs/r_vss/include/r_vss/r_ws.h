@@ -153,6 +153,9 @@ public:
     // Appliance mode (r_vss/r_appliance.h: <top_dir>/appliance.json, or the
     // image's marker): read once, at startup.
     R_API bool appliance() const;
+    // Camera reboots (POST /reboot and the reboot objects in /cameras), for the desktop's camera properties.
+    R_API r_reboot_keeper& reboot_keeper() { return *_reboot_keeper; }
+    R_API const r_reboot_keeper& reboot_keeper() const { return *_reboot_keeper; }
 private:
     // Route table, registered on both the HTTP and HTTPS servers.
     template<class SOK_T>

@@ -12,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,7 +20,14 @@
 // Rebooting cameras: POST /reboot, each camera's reboot state for /cameras, and the work behind them (r_camera_reboots.h
 // for what is kept). A camera is rebooted only with its stored login, only if the camera hasn't refused that login the
 // right, and only once per r_camera_reboots' wait. In the background, one camera at a time, it finds out which cameras'
-// logins may reboot them, and notes when video comes back after a reboot.
+// logins may reboot them, notes when video comes back after a reboot, and reboots a stuck camera that has auto-reboot on.
+//
+// Stuck: the camera is recording (added and assigned), its stream has had no video for the camera's after_min (from 5
+// minutes, so the stream keeper has already tried it again several times, r_restart_backoff.h), with the same stream
+// settings throughout and counted from this keeper's start (so never in Revere's first minutes), and its ONVIF device
+// service answers an authenticated call now. A camera that's off or unreachable isn't stuck: a reboot couldn't reach it.
+// After AUTO_REBOOT_PAUSE_AFTER auto-reboots in a row that video didn't come back after, auto-reboot pauses for the
+// camera, with a warning, until someone turns it off and on again or a reboot brings the video back.
 
 namespace r_vss
 {
@@ -33,6 +41,8 @@ struct r_reboot_keeper_deps
     std::function<r_onvif::reboot_check(const r_disco::r_camera&)> check;     // r_agent::check_reboot_support
     std::function<r_onvif::reboot_result(const r_disco::r_camera&)> reboot;   // r_agent::reboot_camera
     std::function<std::map<std::string, bool>()> receiving_video;              // by camera id (r_stream_status)
+    // Cameras whose recording couldn't be set up at all (r_stream_status::failed): a reboot wouldn't help. Optional.
+    std::function<std::set<std::string>()> failed_streams;
     std::function<int64_t()> now_ms;
 };
 
@@ -81,8 +91,9 @@ public:
     // The camera's state as kept, asking the camera nothing (for /cameras).
     R_API nlohmann::json state(const std::string& camera_id) const;
 
-    // One background pass: notes video back after reboots, asks one camera whose support is due, and forgets removed
-    // cameras. The thread runs it every REBOOT_KEEPER_PASS_MS; tests call it.
+    // One background pass: notes video back after reboots, reboots a stuck camera with auto-reboot on (at most one a
+    // pass), asks one camera whose support is due, and forgets removed cameras. The thread runs it every
+    // REBOOT_KEEPER_PASS_MS; tests call it. One pass at a time.
     R_API void pass();
 
 private:
@@ -96,6 +107,16 @@ private:
     std::mutex _seen_m;
     std::map<std::string, bool> _seen_down;    // since the camera's last reboot: its stream was seen without video
     size_t _next_check {0};                    // where the background checks go on from
+
+    // A camera with auto-reboot on, while its stream has no video (pass() only).
+    struct stuck
+    {
+        int64_t since {0};       // no video since then, with these settings
+        std::string config;      // its stream_config_hash
+        int64_t next_try {0};    // its ONVIF service didn't answer, or the reboot failed: not before then
+    };
+    std::map<std::string, stuck> _stuck;
+    void _auto_reboots(const std::vector<r_disco::r_camera>& cameras, std::map<std::string, bool>& receiving, bool fetched, int64_t now);
 
     std::mutex _run_m;
     std::condition_variable _run_cv;

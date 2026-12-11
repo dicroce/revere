@@ -249,6 +249,7 @@ struct fakes
     map<string, r_disco::r_camera> cameras;
     set<string> held;
     map<string, bool> receiving;
+    set<string> failed;
     r_onvif::reboot_check check_answer {r_onvif::reboot_support::supported, "admin"};
     r_onvif::reboot_result reboot_answer;
     int checks {0};
@@ -295,6 +296,7 @@ struct fakes
         d.check = [this](const r_disco::r_camera&) { ++checks; return check_answer; };
         d.reboot = [this](const r_disco::r_camera&) { ++reboots; return reboot_answer; };
         d.receiving_video = [this]() { ++status_reads; return receiving; };
+        d.failed_streams = [this]() { return failed; };
         d.now_ms = [this]() { return now; };
         return d;
     }
@@ -554,4 +556,144 @@ void test_r_camera_reboots::test_the_background_asks_one_camera_at_a_time()
     f.cameras.clear();
     keeper.pass();
     RTF_ASSERT(kept.auto_on("b"));
+}
+
+namespace
+{
+// Passes every 5 s for `ms`, as the keeper's thread would.
+void _passes(fakes& f, r_reboot_keeper& keeper, int64_t ms)
+{
+    for(int64_t done = 0; done < ms; done += REBOOT_KEEPER_PASS_MS)
+    {
+        f.now += REBOOT_KEEPER_PASS_MS;
+        keeper.pass();
+    }
+}
+const int64_t MINUTE = 60 * 1000;
+}
+
+void test_r_camera_reboots::test_a_stuck_camera_is_rebooted_only_with_auto_on()
+{
+    fakes f;
+    f.add("cam");
+    f.receiving["cam"] = false;
+    r_camera_reboots kept(_path());
+    r_reboot_keeper keeper(kept, f.deps());
+
+    // Off, as it starts: a camera without video for an hour is left alone.
+    _passes(f, keeper, 60 * MINUTE);
+    RTF_ASSERT(f.reboots == 0);
+
+    // On: rebooted once it has had no video for its 10 minutes, counted from when the keeper saw it so.
+    kept.set_auto("cam", r_nullable<bool>(true));
+    _passes(f, keeper, 9 * MINUTE);
+    RTF_ASSERT(f.reboots == 0);
+    _passes(f, keeper, 2 * MINUTE);
+    RTF_ASSERT(f.reboots == 1);
+    RTF_ASSERT(kept.last("cam").value().trigger == "auto");
+
+    // Video back: nothing more, however long.
+    f.receiving["cam"] = true;
+    _passes(f, keeper, 2 * 60 * MINUTE);
+    RTF_ASSERT(f.reboots == 1);
+    RTF_ASSERT(!kept.last("cam").value().video_back_ms.is_null());
+
+    // Not in the stream keeper's list (between its tries) is no video too. The wait (30 minutes) is long over.
+    f.receiving.erase("cam");
+    _passes(f, keeper, 11 * MINUTE);
+    RTF_ASSERT(f.reboots == 2);
+}
+
+void test_r_camera_reboots::test_a_camera_is_stuck_only_while_nothing_else_explains_it()
+{
+    fakes f;
+    f.add("cam");
+    f.receiving["cam"] = false;
+    r_camera_reboots kept(_path());
+    kept.set_auto("cam", r_nullable<bool>(true));
+    kept.set_after_min("cam", r_nullable<int>(5));
+    r_reboot_keeper keeper(kept, f.deps());
+
+    // Its settings changed (a new stream URL, say): the 5 minutes start again.
+    _passes(f, keeper, 4 * MINUTE);
+    f.cameras["cam"].stream_config_hash = "new";
+    _passes(f, keeper, 4 * MINUTE);
+    RTF_ASSERT(f.reboots == 0);
+
+    // A recording that couldn't be set up at all: a reboot wouldn't help.
+    f.failed.insert("cam");
+    _passes(f, keeper, 10 * MINUTE);
+    RTF_ASSERT(f.reboots == 0);
+    f.failed.clear();
+
+    // A different device answers at its address: no login is sent there.
+    f.held.insert("cam");
+    _passes(f, keeper, 10 * MINUTE);
+    RTF_ASSERT(f.reboots == 0);
+    f.held.clear();
+
+    // Its ONVIF service doesn't answer now: off or out of reach, not stuck. Asked again 10 minutes later.
+    f.check_answer = {r_onvif::reboot_support::unknown, "no_answer"};
+    int checks = f.checks;
+    _passes(f, keeper, 9 * MINUTE);
+    RTF_ASSERT(f.reboots == 0);
+    RTF_ASSERT(f.checks == checks + 1);
+    f.check_answer = {r_onvif::reboot_support::supported, "admin"};
+    _passes(f, keeper, 2 * MINUTE);
+    RTF_ASSERT(f.reboots == 1);
+
+    // A camera with no login can't be rebooted, and isn't asked.
+    f.add("plain", true, false);
+    f.receiving["plain"] = false;
+    kept.set_auto("plain", r_nullable<bool>(true));
+    _passes(f, keeper, 20 * MINUTE);
+    RTF_ASSERT(kept.last("plain").is_null());
+}
+
+void test_r_camera_reboots::test_auto_reboot_pauses_after_three_without_video()
+{
+    fakes f;
+    f.add("cam");
+    f.receiving["cam"] = false;
+    r_camera_reboots kept(_path());
+    kept.set_auto("cam", r_nullable<bool>(true));
+    r_reboot_keeper keeper(kept, f.deps());
+
+    // 10 minutes, then the waits: 30 minutes, 1 hour, 2 hours, each with no video after.
+    _passes(f, keeper, 11 * MINUTE);
+    RTF_ASSERT(f.reboots == 1);
+    _passes(f, keeper, 31 * MINUTE);
+    RTF_ASSERT(f.reboots == 2);
+    _passes(f, keeper, 61 * MINUTE);
+    RTF_ASSERT(f.reboots == 3);
+    RTF_ASSERT(!kept.paused("cam"));
+    // The fourth isn't sent: paused, and /cameras says so.
+    _passes(f, keeper, 3 * 60 * MINUTE);
+    RTF_ASSERT(f.reboots == 3);
+    RTF_ASSERT(kept.paused("cam"));
+    RTF_ASSERT(keeper.state("cam")["auto"]["paused"] == true);
+    RTF_ASSERT(keeper.state("cam")["auto"]["on"] == true);   // still on, so the app shows paused, not off
+    RTF_ASSERT(keeper.state("cam")["auto"]["setting"] == true);
+    _passes(f, keeper, 24 * 60 * MINUTE);
+    RTF_ASSERT(f.reboots == 3);
+
+    // Turned off and on: it tries again, the count started over (rather than pausing again at once).
+    kept.set_auto("cam", r_nullable<bool>(false));
+    kept.set_auto("cam", r_nullable<bool>(true));
+    RTF_ASSERT(!kept.paused("cam"));
+    RTF_ASSERT(kept.auto_without_video_in_a_row("cam") == 0);
+    RTF_ASSERT(kept.without_video_in_a_row("cam") == 3);   // the wait still counts them all
+    _passes(f, keeper, 11 * MINUTE);
+    RTF_ASSERT(f.reboots == 4);
+    RTF_ASSERT(!kept.paused("cam"));
+
+    // Manual reboots don't count toward the pause; kept over a restart.
+    camera_reboot_record manual;
+    manual.at_ms = f.now;
+    manual.trigger = "manual";
+    manual.result = "rebooted";
+    kept.record("cam", manual);
+    RTF_ASSERT(kept.auto_without_video_in_a_row("cam") == 1);
+    r_camera_reboots again(_path());
+    RTF_ASSERT(again.auto_without_video_in_a_row("cam") == 1);
 }

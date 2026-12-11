@@ -2,6 +2,7 @@
 #define __revere_camera_properties_state_h
 
 #include "r_disco/r_substream.h"
+#include "r_utils/3rdparty/json/json.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -120,6 +121,93 @@ private:
 
 // What a camera's properties looked like when the pane opened, so the pane knows whether anything changed (Save is
 // off until it has) and whether leaving would lose something.
+// A camera's auto-reboot as the Reboot section shows it, from the `reboot` object /cameras gives each camera
+// (r_vss::r_camera_reboots::state): whether it can be turned on, and the line under it.
+struct camera_reboot_view
+{
+    bool on {false};
+    int after_min {10};
+    // Not for a camera known not to let Revere reboot it; one not checked yet can (it's checked before each reboot).
+    bool allowed {false};
+    bool paused {false};
+    std::string status;    // why it can't be on, the pause, or the last reboot; "" for none
+    bool warn {false};
+};
+
+inline std::string reboot_ago(int64_t ms)
+{
+    const int64_t m = std::max<int64_t>(0, ms / 60000);
+    if(m < 1)
+        return "just now";
+    if(m < 60)
+        return m == 1 ? std::string("1 minute ago") : std::to_string(m) + " minutes ago";
+    const int64_t h = m / 60;
+    if(h < 48)
+        return h == 1 ? std::string("1 hour ago") : std::to_string(h) + " hours ago";
+    return std::to_string(h / 24) + " days ago";
+}
+
+// `reboot` as /cameras has it (null for none: an older state, or a camera the keeper doesn't know yet); now_ms for how
+// long ago the last reboot was.
+inline camera_reboot_view reboot_view_of(const nlohmann::json& reboot, int64_t now_ms)
+{
+    camera_reboot_view v;
+    if(!reboot.is_object())
+        return v;
+    const auto support = reboot.value("support", std::string());
+    const auto reason = reboot.value("reason", std::string());
+    if(reboot.contains("auto") && reboot["auto"].is_object())
+    {
+        const auto& a = reboot["auto"];
+        v.on = a.value("on", false);
+        if(a.contains("after_min") && a["after_min"].is_number_integer())
+            v.after_min = a["after_min"].get<int>();
+        v.paused = a.value("paused", false);
+    }
+    v.allowed = support != "not_supported";
+    if(support == "not_supported")
+    {
+        v.status = reason == "no_onvif" ? "Revere can't reboot this camera: it wasn't found by ONVIF discovery."
+                 : reason == "no_credentials" ? "Revere can't reboot this camera: it has no login for it."
+                 : "This camera doesn't let Revere's login reboot it.";
+        return v;
+    }
+    if(v.paused)
+    {
+        v.status = "Paused: the camera's last 3 reboots didn't bring its video back. Check the camera, then resume.";
+        v.warn = true;
+        return v;
+    }
+    if(reboot.contains("last") && reboot["last"].is_object() && reboot["last"].contains("at_ms") && reboot["last"]["at_ms"].is_number_integer())
+    {
+        const auto& last = reboot["last"];
+        v.status = std::string(last.value("trigger", std::string()) == "auto" ? "Revere rebooted it " : "It was rebooted ") +
+                   reboot_ago(now_ms - last["at_ms"].get<int64_t>());
+        if(last.contains("video_back_ms") && last["video_back_ms"].is_number_integer())
+            v.status += ", and its video was back " + std::to_string(std::max<int64_t>(1, (last["video_back_ms"].get<int64_t>() + 500) / 1000)) + " s later";
+        v.status += ".";
+    }
+    return v;
+}
+
+// The minutes field: a whole number of minutes, 5 to 60 (r_vss AUTO_REBOOT_MIN_AFTER_MIN to AUTO_REBOOT_MAX_AFTER_MIN).
+inline bool reboot_after_text_ok(const std::string& t)
+{
+    if(t.empty() || t.size() > 2 || !std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isdigit(c); }))
+        return false;
+    const int m = std::stoi(t);
+    return m >= 5 && m <= 60;
+}
+
+// POST /reboot's body for a change: after_min only when it changed and auto-reboot is on.
+inline std::string auto_reboot_body(const std::string& camera_id, bool on, int after_before, const std::string& after_text)
+{
+    nlohmann::json body = {{"camera_id", camera_id}, {"action", "set_auto"}, {"auto", on}};
+    if(on && reboot_after_text_ok(after_text) && std::stoi(after_text) != after_before)
+        body["after_min"] = std::stoi(after_text);
+    return body.dump();
+}
+
 struct camera_properties_session
 {
     std::string camera_id;
@@ -137,6 +225,14 @@ struct camera_properties_session
     char hours_text[16] {0};
     // Save was tried: show what's wrong with the hours.
     bool tried {false};
+    // Auto-reboot: as it was when the pane opened, and as it's set now; `reboot` is the camera's state, refreshed while
+    // the pane shows (it's never an unsaved change). Resume pressed: the app turns auto-reboot off and on (a pause ends).
+    bool auto_reboot {false};
+    bool auto_reboot_now {false};
+    int reboot_after {10};
+    char reboot_after_text[8] {0};
+    camera_reboot_view reboot;
+    bool resume_reboot {false};
     // The section tabs and the scroll.
     properties_nav nav;
 
@@ -164,7 +260,25 @@ struct camera_properties_session
         return !h.empty() && h.size() <= 6 && std::all_of(h.begin(), h.end(), [](unsigned char c) { return std::isdigit(c); }) && std::stol(h) >= 1;
     }
 
-    // Anything differs from when the pane opened. The hours only count while pruning is on, and the press source while
+    // The Reboot section from the camera's state, as the pane opens.
+    void begin_reboot(const camera_reboot_view& v)
+    {
+        reboot = v;
+        auto_reboot = auto_reboot_now = v.on;
+        reboot_after = v.after_min;
+        std::snprintf(reboot_after_text, sizeof(reboot_after_text), "%d", v.after_min);
+        resume_reboot = false;
+    }
+
+    bool reboot_after_ok() const { return reboot_after_text_ok(reboot_after_text); }
+
+    // Auto-reboot changed: saved apart from the camera, as it doesn't restart its stream. The minutes only count while on.
+    bool reboot_dirty() const
+    {
+        return auto_reboot_now != auto_reboot || (auto_reboot_now && std::string(reboot_after_text) != std::to_string(reboot_after));
+    }
+
+    // Anything differs from when the pane opened (auto-reboot apart: reboot_dirty). The hours only count while pruning is on, and the press source while
     // it's a doorbell (they aren't saved otherwise).
     bool dirty(bool doorbell_now, bool motion_now, bool prune_now, const std::string& tier_now, const std::string& transport_now,
                const std::string& record_from_now, bool streams_changed, const std::string& press_source_now = "onvif") const

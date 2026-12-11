@@ -13,6 +13,9 @@ public:
       TEST(test_r_camera_reboots::test_a_reboot_needs_the_right_and_counts_toward_the_wait);
       TEST(test_r_camera_reboots::test_video_back_after_a_reboot_is_noticed);
       TEST(test_r_camera_reboots::test_the_background_asks_one_camera_at_a_time);
+      TEST(test_r_camera_reboots::test_a_stuck_camera_is_rebooted_only_with_auto_on);
+      TEST(test_r_camera_reboots::test_a_camera_is_stuck_only_while_nothing_else_explains_it);
+      TEST(test_r_camera_reboots::test_auto_reboot_pauses_after_three_without_video);
     RTF_FIXTURE_END();
 
     virtual ~test_r_camera_reboots() throw() {}
@@ -29,4 +32,7 @@ public:
     void test_a_reboot_needs_the_right_and_counts_toward_the_wait();
     void test_video_back_after_a_reboot_is_noticed();
     void test_the_background_asks_one_camera_at_a_time();
+    void test_a_stuck_camera_is_rebooted_only_with_auto_on();
+    void test_a_camera_is_stuck_only_while_nothing_else_explains_it();
+    void test_auto_reboot_pauses_after_three_without_video();
 };

@@ -1,5 +1,6 @@
 #include "r_vss/r_reboot_keeper.h"
 #include "r_utils/r_logger.h"
+#include <algorithm>
 #include <set>
 
 using namespace r_vss;
@@ -253,6 +254,72 @@ reboot_reply r_reboot_keeper::request(const string& body)
     return r;
 }
 
+void r_reboot_keeper::_auto_reboots(const vector<r_disco::r_camera>& cameras, map<string, bool>& receiving, bool fetched, int64_t now)
+{
+    vector<const r_disco::r_camera*> on;
+    for(auto& c : cameras)
+        if(_store.auto_on(c.id) && !_store.paused(c.id))
+            on.push_back(&c);
+    for(auto it = _stuck.begin(); it != _stuck.end();)
+        it = find_if(on.begin(), on.end(), [&](auto* c) { return c->id == it->first; }) == on.end() ? _stuck.erase(it) : next(it);
+    if(on.empty())
+        return;
+    if(!fetched)
+        receiving = _deps.receiving_video();
+    auto failed = _deps.failed_streams ? _deps.failed_streams() : set<string>();
+
+    bool rebooted = false;
+    for(auto* cp : on)
+    {
+        auto& c = *cp;
+        auto found = receiving.find(c.id);
+        // Not in the list: between the stream keeper's tries, so no video either.
+        if((found != receiving.end() && found->second) || failed.count(c.id))
+        {
+            _stuck.erase(c.id);
+            continue;
+        }
+        auto& s = _stuck[c.id];
+        if(s.since == 0 || s.config != c.stream_config_hash)
+        {
+            s = stuck();
+            s.since = now;
+            s.config = c.stream_config_hash;
+            continue;
+        }
+        auto after_ms = (int64_t)_store.after_min(c.id) * 60 * 1000;
+        if(rebooted || now - s.since < after_ms || now < s.next_try)
+            continue;
+        if(c.ipv4.is_null() || c.xaddrs.is_null() || !_has_login(c) || _deps.address_held(c.id) || _store.wait_ms(c.id, now) > 0)
+            continue;
+        if(_store.auto_without_video_in_a_row(c.id) >= AUTO_REBOOT_PAUSE_AFTER)
+        {
+            _store.pause(c.id);
+            R_LOG_WARNING("Camera %s: auto-reboot paused: its last %d reboots didn't bring its video back. Check the camera, then turn "
+                          "auto-reboot off and on again to have Revere try again.", _name(c).c_str(), AUTO_REBOOT_PAUSE_AFTER);
+            continue;
+        }
+        // Its ONVIF service has to answer an authenticated call now. A camera that doesn't is off or out of reach, not stuck.
+        auto key = r_camera_reboots::login_key(c.rtsp_username, c.rtsp_password);
+        auto check = _deps.check(c);
+        _store.set_support(c.id, {r_onvif::reboot_support_name(check.support), check.reason}, key, now);
+        auto minutes = (long long)((now - s.since) / 60000);
+        if(check.support != r_onvif::reboot_support::supported)
+        {
+            s.next_try = now + REBOOT_UNKNOWN_RECHECK_MS;
+            R_LOG_INFO("Camera %s: no video for %lld minutes, but it can't be rebooted now (%s, %s)", _name(c).c_str(), minutes,
+                       r_onvif::reboot_support_name(check.support), check.reason.c_str());
+            continue;
+        }
+        R_LOG_WARNING("Camera %s: no video for %lld minutes, so Revere is rebooting it (auto-reboot is on)", _name(c).c_str(), minutes);
+        rebooted = true;
+        auto r = reboot(c, "auto");
+        s.since = now;
+        if(r.status != 200)
+            s.next_try = now + REBOOT_UNKNOWN_RECHECK_MS;
+    }
+}
+
 void r_reboot_keeper::pass()
 {
     auto cameras = _deps.cameras();
@@ -266,7 +333,8 @@ void r_reboot_keeper::pass()
         if(!last.is_null() && last.value().video_back_ms.is_null() && now - last.value().at_ms <= REBOOT_VIDEO_WATCH_MS)
             watching.push_back({c, last.value()});
     }
-    auto receiving = watching.empty() ? map<string, bool>() : _deps.receiving_video();
+    bool fetched = !watching.empty();
+    auto receiving = fetched ? _deps.receiving_video() : map<string, bool>();
     for(auto& [c, rec] : watching)
     {
         r_nullable<camera_reboot_record> last;
@@ -287,6 +355,8 @@ void r_reboot_keeper::pass()
         if(back && _store.video_back(c.id, now))
             R_LOG_INFO("Camera %s: video back %lld s after its %s reboot", _name(c).c_str(), (long long)((now - last.value().at_ms) / 1000), last.value().trigger.c_str());
     }
+
+    _auto_reboots(cameras, receiving, fetched, now);
 
     // Cameras that can't be rebooted anyway (no ONVIF address, no stored login) are settled without asking anything;
     // then one camera whose support is due is asked, going round them in turn.

@@ -79,8 +79,8 @@ public:
     // The stuck window in minutes: null for the default. False, and nothing changes, outside 5 to 60.
     R_API bool set_after_min(const std::string& camera_id, r_utils::r_nullable<int> after_min);
     R_API int after_min(const std::string& camera_id) const;
-    // Auto-reboot held back after AUTO_REBOOT_PAUSE_AFTER reboots in a row without video. Cleared by video coming back,
-    // or by the preference being set to anything but on.
+    // Auto-reboot held back after AUTO_REBOOT_PAUSE_AFTER auto-reboots in a row without video. Cleared by video coming
+    // back after a reboot (a manual one too), or by the preference being set to anything but on.
     R_API void pause(const std::string& camera_id);
     R_API bool paused(const std::string& camera_id) const;
 
@@ -93,6 +93,9 @@ public:
     R_API r_utils::r_nullable<camera_reboot_record> last(const std::string& camera_id) const;
     // How many of the camera's latest reboots video hasn't come back after.
     R_API int without_video_in_a_row(const std::string& camera_id) const;
+    // The same, counting only auto-reboots, and only those since auto-reboot was last set to anything but on (so a
+    // pause cleared that way starts the count again): what pauses auto-reboot at AUTO_REBOOT_PAUSE_AFTER.
+    R_API int auto_without_video_in_a_row(const std::string& camera_id) const;
 
     // The camera's support as last found, for the login it was found with. support() is null when it's due to be
     // asked: never asked, unknown for REBOOT_UNKNOWN_RECHECK_MS, or asked with another login. known_support() is what
@@ -113,6 +116,7 @@ private:
         r_utils::r_nullable<bool> setting;
         r_utils::r_nullable<int> after_min;
         bool paused {false};
+        int64_t streak_from_ms {0};                  // auto_without_video_in_a_row counts reboots from here on
         std::vector<camera_reboot_record> history;   // oldest first
     };
     struct support_seen

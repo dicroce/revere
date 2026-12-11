@@ -24,6 +24,8 @@ public:
       TEST(test_camera_properties_state::test_the_section_in_view);
       TEST(test_camera_properties_state::test_a_tab_scrolls_to_its_section);
       TEST(test_camera_properties_state::test_a_clicked_tab_stays_marked_until_the_user_scrolls);
+      TEST(test_camera_properties_state::test_the_reboot_view);
+      TEST(test_camera_properties_state::test_auto_reboot_is_saved_apart);
     RTF_FIXTURE_END();
 
     virtual ~test_camera_properties_state() throw() {}
@@ -51,4 +53,6 @@ public:
     void test_the_section_in_view();
     void test_a_tab_scrolls_to_its_section();
     void test_a_clicked_tab_stays_marked_until_the_user_scrolls();
+    void test_the_reboot_view();
+    void test_auto_reboot_is_saved_apart();
 };
