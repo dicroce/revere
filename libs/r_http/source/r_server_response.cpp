@@ -282,6 +282,15 @@ string r_server_response::_get_status_message(status_code sc) const
     case response_reset_content:
         return string("Reset Content");
 
+    case response_multiple_choices:
+        return string("Multiple Choices");
+
+    case response_moved:
+        return string("Moved Permanently");
+
+    case response_found:
+        return string("Found");
+
     case response_not_modified:
         return string("Not Modified");
 
@@ -297,6 +306,9 @@ string r_server_response::_get_status_message(status_code sc) const
     case response_not_found:
         return string("Not Found");
 
+    case response_method_not_allowed:
+        return string("Method Not Allowed");
+
     case response_request_timeout:
         return string("Request Timeout");
 
@@ -309,17 +321,29 @@ string r_server_response::_get_status_message(status_code sc) const
     case response_conflict:
         return string("Conflict");
 
+    case response_gone:
+        return string("Gone");
+
+    case response_length_required:
+        return string("Length Required");
+
     case response_internal_server_error:
         return string("Internal Server Error");
 
     case response_not_implemented:
         return string("Not Implemented");
 
+    case response_bad_gateway:
+        return string("Bad Gateway");
+
     case response_service_unavailable:
         return string("Service Unavailable");
 
     case response_insufficient_storage:
         return string("Insufficient Storage");
+
+    case response_http_version_not_supported:
+        return string("HTTP Version Not Supported");
 
     default:
         break;

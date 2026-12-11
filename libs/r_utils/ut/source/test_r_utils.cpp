@@ -1325,20 +1325,20 @@ void test_r_utils::test_ssl_socket_reused_object_handshakes_again()
 void test_r_utils::test_ssl_socket_reused_object_refuses_a_bad_certificate_after_a_good_one()
 {
     one_shot_tls_server bad;
-    bad.serve_silently();
 
     r_ssl_socket client(true);
     client.set_io_timeout(3000);
     try { client.connect("www.google.com", 443); }
     catch(const std::exception&)
     {
+        // Nothing is waiting on the bad server yet: it only accepts once the good one has answered.
         fprintf(stderr, "[ssl_socket] no network: the reuse after a good server was not checked\n");
-        bad.worker.join();
         return;
     }
     RTF_ASSERT(client.valid());
     client.close();
 
+    bad.serve_silently();
     bool threw = false;
     try { client.connect("127.0.0.1", bad.port); }
     catch(const std::exception&) { threw = true; }
