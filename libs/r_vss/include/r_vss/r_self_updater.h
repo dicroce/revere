@@ -33,6 +33,8 @@ struct r_self_update_status
     bool installing {false};
     std::string install_error;     // why the last install failed; cleared by the next
     bool restart_needed {false};   // a new version is in place; a restart starts it
+    std::string rolled_back;          // a version that was installed and didn't start properly: not offered again
+    std::string rolled_back_detail;   // what to tell the person about it
 };
 
 class r_self_updater
@@ -90,7 +92,8 @@ private:
 //
 // When Revere starts: update_trial_on_start() returns false when there's no trial, or the new version's first start.
 // If the trial file says it already started once and never confirmed (it crashed, or hung and was killed), it puts the
-// previous version back, removes the trial and returns true: the caller restarts into it.
+// previous version back, removes the trial, notes the version in <appimage>.rolled_back (r_self_updater then tells the
+// person, and doesn't offer it again) and returns true: the caller restarts into it.
 // Once the new version has run a while: update_trial_ok() removes the trial. <appimage>.previous stays, for going back
 // by hand.
 R_API std::string begin_update_trial(const std::string& appimage, const std::string& from_version, const std::string& to_version);

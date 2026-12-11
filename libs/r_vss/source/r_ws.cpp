@@ -5654,7 +5654,9 @@ static json _self_update_json(r_stream_keeper& keeper)
         {"installing", s.installing},
         {"install_error", s.install_error},
         {"restart_needed", s.restart_needed},
-        {"can_restart", keeper.can_restart()}
+        {"can_restart", keeper.can_restart()},
+        {"rolled_back", s.rolled_back},
+        {"rolled_back_detail", s.rolled_back_detail}
     };
 }
 

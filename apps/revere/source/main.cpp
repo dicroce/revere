@@ -3050,8 +3050,9 @@ int main(int argc, char** argv)
         if(r_vss::update_trial_on_start(getenv("APPIMAGE"), detail))
         {
             fprintf(stderr, "%s\n", detail.c_str());
+            // Headless, under a service manager: exiting is the restart, into the file that's back.
             std::string why;
-            if(r_utils::r_restart::restart(false, {}, why))
+            if(r_utils::r_restart::restart(r_args::check_argument(args, "--headless"), {}, why))
                 return 0;
             fprintf(stderr, "Revere couldn't restart itself: %s\n", why.c_str());
         }

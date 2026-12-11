@@ -54,6 +54,20 @@ test('installing, a failed install, and a restart to finish', () => {
   assert.match(service.text, /from its service/)
 })
 
+test('a rollback is told once, then a newer offer shows', () => {
+  const u = { ...base, version: '0.0.61', rolled_back: '0.0.60', rolled_back_detail: "Revere 0.0.60 didn't start properly, so 0.0.58 is back." }
+  const b = selfUpdateBanner(u)
+  assert.equal(b.tone, 'danger')
+  assert.equal(b.text, "Revere 0.0.60 didn't start properly, so 0.0.58 is back.")
+  assert.deepEqual(ids(b), ['later'])
+  assert.equal(b.dismissKey, 'rolled_back:0.0.60')
+  const next = selfUpdateBanner(u, 'rolled_back:0.0.60')
+  assert.equal(next.text, 'Revere 0.0.61 is out.')
+  assert.equal(next.dismissKey, '0.0.61')
+  // Nothing newer: nothing after the notice.
+  assert.equal(selfUpdateBanner({ ...u, state: 'up_to_date', version: '' }, 'rolled_back:0.0.60'), null)
+})
+
 test('looks again quickly while busy, otherwise once a minute', () => {
   assert.equal(selfUpdatePollMs({ enabled: false }), 0)
   assert.equal(selfUpdatePollMs(base), 60000)

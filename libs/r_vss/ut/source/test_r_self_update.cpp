@@ -553,10 +553,24 @@ void test_r_self_update::test_update_trial()
     RTF_ASSERT(!filesystem::exists(appimage + ".trial"));
     RTF_ASSERT(!filesystem::exists(appimage + ".previous"));
 
+    // The updater tells of it, and doesn't offer that version again.
+    {
+        fake_feed f;
+        auto d = updater_deps(f, dir);
+        RTF_ASSERT(d.appimage == appimage);
+        r_self_updater u(d);
+        RTF_ASSERT(u.status().rolled_back == "0.0.60");
+        RTF_ASSERT(u.status().rolled_back_detail.find("0.0.58 is back") != string::npos);
+        u.check();
+        u.wait_idle();
+        RTF_ASSERT(u.status().check.state == r_update_state::up_to_date);
+    }
+
     // The new version starts and confirms: it stays, and the previous file is kept for going back by hand.
     write(appimage, "new");
     write(appimage + ".previous", "old");
     RTF_ASSERT(begin_update_trial(appimage, "0.0.58", "0.0.60").empty());
+    RTF_ASSERT(!filesystem::exists(appimage + ".rolled_back"));   // a new attempt
     RTF_ASSERT(!update_trial_on_start(appimage, detail));
     update_trial_ok(appimage);
     RTF_ASSERT(!filesystem::exists(appimage + ".trial"));

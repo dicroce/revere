@@ -47,7 +47,7 @@ async function poll() {
 async function act(id) {
   actionError.value = ''
   if (id === 'later') {
-    dismissed.value = update.value?.version || ''
+    dismissed.value = banner.value?.dismissKey || ''
     try { sessionStorage.setItem(DISMISS_KEY, dismissed.value) } catch { /* private mode */ }
     return
   }

@@ -57,6 +57,16 @@ r_self_updater::r_self_updater(const deps& d) :
     _status.kind = d.kind;
     _status.running = d.running;
     _status.skipped = _read_text(_skip_path(d.state_dir));
+    if(!d.appimage.empty())
+    {
+        auto j = json::parse(_read_text(d.appimage + ".rolled_back"), nullptr, false);
+        if(j.is_object() && j.contains("version") && j["version"].is_string())
+        {
+            _status.rolled_back = j["version"].get<string>();
+            auto back_to = (j.contains("back_to") && j["back_to"].is_string()) ? j["back_to"].get<string>() : string("the previous version");
+            _status.rolled_back_detail = "Revere " + _status.rolled_back + " didn't start properly, so " + back_to + " is back.";
+        }
+    }
 }
 
 r_self_updater::~r_self_updater()
@@ -111,7 +121,8 @@ void r_self_updater::_run_check()
     string skipped;
     {
         lock_guard<mutex> g(_lock);
-        skipped = _status.skipped;
+        // A version that rolled back isn't offered again; a newer one is.
+        skipped = _status.rolled_back.empty() ? _status.skipped : _status.rolled_back;
     }
     r_update_check c;
     try
@@ -249,6 +260,8 @@ string r_vss::begin_update_trial(const string& appimage, const string& from_vers
     try
     {
         _write_text(_trial_path(appimage), json{{"from", from_version}, {"to", to_version}, {"starts", 0}}.dump());
+        if(r_fs::file_exists(appimage + ".rolled_back"))
+            r_fs::remove_file(appimage + ".rolled_back");   // a new attempt
         return string();
     }
     catch(const std::exception& e)
@@ -291,6 +304,11 @@ bool r_vss::update_trial_on_start(const string& appimage, string& detail)
         detail = "Version " + to + " didn't start properly, and " + from + " couldn't be put back: " + err;
         return false;
     }
+    try
+    {
+        _write_text(appimage + ".rolled_back", json{{"version", to}, {"back_to", from}}.dump());
+    }
+    catch(const std::exception&) {}
     detail = "Version " + to + " didn't start properly, so " + from + " is back.";
     return true;
 }
