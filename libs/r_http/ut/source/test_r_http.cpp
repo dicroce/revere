@@ -1937,6 +1937,53 @@ void test_r_http::test_web_server_loopback_not_limited()
 // An answer with nothing in it (no pictures in a span, an empty list) is an empty body, by any of the three ways to set
 // one. Setting it by size and pointer used to take the address of an empty vector's first byte, which a standard library
 // built with its checks on ends the recorder for.
+namespace
+{
+
+// Keeps what is sent, for a response's bytes without a network.
+class captured_socket : public r_socket_base
+{
+public:
+    void connect(const string&, int) override {}
+    void close() override {}
+    bool valid() const override { return true; }
+    int send(const void* buf, size_t len) override { sent.append((const char*)buf, len); return (int)len; }
+    int recv(void*, size_t) override { return 0; }
+    bool wait_till_recv_wont_block(uint64_t&) const override { return true; }
+    bool wait_till_send_wont_block(uint64_t&) const override { return true; }
+    bool peer_closed() const override { return false; }
+    string get_peer_ip() const override { return "127.0.0.1"; }
+    string sent;
+};
+
+}
+
+void test_r_http::test_server_response_every_status_code()
+{
+    // Each status r_status_codes.h defines is written with its reason phrase. One without threw "Unknown status
+    // code.", and the connection closed with no answer: a 410 for a used pairing code, a 502 for a camera that
+    // didn't carry out a PTZ command.
+    const status_code codes[] = {
+        response_continue, response_switching_protocols, response_ok, response_created, response_accepted,
+        response_no_content, response_reset_content, response_multiple_choices, response_moved, response_found,
+        response_not_modified, response_bad_request, response_unauthorized, response_forbidden, response_not_found,
+        response_method_not_allowed, response_request_timeout, response_conflict, response_gone,
+        response_length_required, response_payload_too_large, response_too_many_requests,
+        response_internal_server_error, response_not_implemented, response_bad_gateway, response_service_unavailable,
+        response_http_version_not_supported, response_insufficient_storage};
+    for(auto code : codes)
+    {
+        captured_socket socket;
+        r_server_response response;
+        response.set_status_code(code);
+        response.write_response(socket);
+        const auto status_line = socket.sent.substr(0, socket.sent.find("\r\n"));
+        const auto prefix = "HTTP/1.1 " + to_string((int)code) + " ";
+        RTF_ASSERT(status_line.rfind(prefix, 0) == 0);
+        RTF_ASSERT(status_line.size() > prefix.size());
+    }
+}
+
 void test_r_http::test_server_response_empty_body()
 {
     r_server_response by_bytes;
