@@ -153,7 +153,6 @@ revere::service_places revere::service_places_of(const vector<string>& paths)
         return false;
     };
     service_places places;
-    places.in_a_home = under_one_of({"/home", "/root", "/run/user"});
     places.in_tmp = under_one_of({"/tmp", "/var/tmp"});
     return places;
 }
@@ -191,8 +190,8 @@ string revere::service_unit_text(const string& exe_path, const string& data_dir,
         "AmbientCapabilities=\n"
         "ProtectSystem=full\n"
         "ReadWritePaths=" + data_rw + " " + secret_rw + "\n" +
-        (places.in_a_home ? string("# ProtectHome= is left out: the program or its data is in a home directory.\n")
-                          : string("ProtectHome=yes\n")) +
+        "# Home directories stay visible (no ProtectHome=): recordings are often kept on a disk mounted in one, or in\n"
+        "# a folder there, which the service user may be given access to.\n" +
         (places.in_tmp ? string("# PrivateTmp= is left out: the program or its data is in /tmp or /var/tmp.\n")
                        : string("PrivateTmp=yes\n")) +
         "ProtectKernelTunables=yes\n"
@@ -213,8 +212,6 @@ string revere::service_unit_text(const string& exe_path, const string& data_dir,
 string revere::service_sandbox_notes(const service_places& places)
 {
     string notes;
-    if(places.in_a_home)
-        notes += "Note: Revere or its data is in a home directory, so the service is not kept out of home directories.\n";
     if(places.in_tmp)
         notes += "Note: Revere or its data is in /tmp or /var/tmp, so the service shares the system's temporary files.\n";
     return notes;
