@@ -12,8 +12,8 @@ namespace r_vss
 // which this finds out by making one there and removing it. A path with no folder at it, a file, and a folder Revere
 // may not write in all get the same answer, so the answer doesn't tell which paths exist on the machine.
 //
-// When Revere runs as a service (how_revere_sees_homes()), a path in a home folder that it can't use gets a line more,
-// saying why and what to do. It goes by the path typed and how Revere runs, so it tells nothing more.
+// When Revere runs as a service (how_revere_sees_homes()), a path in a home folder, or on a disk the desktop mounted for
+// a person, that it can't use gets a line more, saying why and what to do. It goes by the path typed and how Revere runs, so it tells nothing more.
 enum class service_homes
 {
     not_a_service,
@@ -25,8 +25,17 @@ R_API std::string storage_folder_problem(const std::string& dir, service_homes h
 // Whether dir is in a home folder: /home, /root or /run/user, or one of them.
 R_API bool in_a_home_folder(const std::string& dir);
 
-// How Revere sees home folders: not_a_service unless systemd runs it (INVOCATION_ID is set); then hidden when its
-// /home is empty or can't be read, as ProtectHome=yes leaves it, and visible otherwise.
+// For dir on a disk the desktop mounted for a person (/media/<user>/<disk>/... or /run/media/<user>/<disk>/..., where
+// <user> is a user of this machine), the person's folder that the disk is in (/media/<user>), which the desktop lets
+// only that person through; "" otherwise (and on Windows).
+R_API std::string desktop_mounts_folder(const std::string& dir);
+
+// Whether /proc/self/cgroup's text puts the process in the system service --install-service makes (revere.service).
+// A desktop Revere started by a user service (a compositor, say) has INVOCATION_ID too, but not this cgroup.
+R_API bool cgroup_is_revere_service(const std::string& proc_self_cgroup);
+
+// How Revere sees home folders: not_a_service unless it runs as revere.service (cgroup_is_revere_service()); then
+// hidden when its /home is empty or can't be read, as ProtectHome=yes leaves it, and visible otherwise.
 R_API service_homes how_revere_sees_homes();
 
 }
