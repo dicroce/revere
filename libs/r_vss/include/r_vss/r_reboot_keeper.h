@@ -22,7 +22,7 @@
 // right, and only once per r_camera_reboots' wait. In the background, one camera at a time, it finds out which cameras'
 // logins may reboot them, notes when video comes back after a reboot, and reboots a stuck camera that has auto-reboot on.
 //
-// Stuck: the camera is recording (added and assigned), its stream has had no video for the camera's after_min (from 5
+// Stuck: the camera is recording (added and assigned, and not stopped by someone), its stream has had no video for the camera's after_min (from 5
 // minutes, so the stream keeper has already tried it again several times, r_restart_backoff.h), with the same stream
 // settings throughout and counted from this keeper's start (so never in Revere's first minutes), and its ONVIF device
 // service answers an authenticated call now. A camera that's off or unreachable isn't stuck: a reboot couldn't reach it.

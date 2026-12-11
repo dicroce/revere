@@ -256,9 +256,11 @@ reboot_reply r_reboot_keeper::request(const string& body)
 
 void r_reboot_keeper::_auto_reboots(const vector<r_disco::r_camera>& cameras, map<string, bool>& receiving, bool fetched, int64_t now)
 {
+    // A stopped camera has no video because someone stopped it: it isn't stuck, and its time without video starts over
+    // when it's started again.
     vector<const r_disco::r_camera*> on;
     for(auto& c : cameras)
-        if(_store.auto_on(c.id) && !_store.paused(c.id))
+        if(!c.stopped && _store.auto_on(c.id) && !_store.paused(c.id))
             on.push_back(&c);
     for(auto it = _stuck.begin(); it != _stuck.end();)
         it = find_if(on.begin(), on.end(), [&](auto* c) { return c->id == it->first; }) == on.end() ? _stuck.erase(it) : next(it);

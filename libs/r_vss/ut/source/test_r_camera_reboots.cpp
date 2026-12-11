@@ -642,6 +642,17 @@ void test_r_camera_reboots::test_a_camera_is_stuck_only_while_nothing_else_expla
     _passes(f, keeper, 2 * MINUTE);
     RTF_ASSERT(f.reboots == 1);
 
+    // Stopped by someone: no video, but not stuck, however long it stays stopped (the 30-minute wait is long over).
+    f.cameras["cam"].stopped = true;
+    _passes(f, keeper, 60 * MINUTE);
+    RTF_ASSERT(f.reboots == 1);
+    // Started again: its 5 minutes start then.
+    f.cameras["cam"].stopped = false;
+    _passes(f, keeper, 4 * MINUTE);
+    RTF_ASSERT(f.reboots == 1);
+    _passes(f, keeper, 2 * MINUTE);
+    RTF_ASSERT(f.reboots == 2);
+
     // A camera with no login can't be rebooted, and isn't asked.
     f.add("plain", true, false);
     f.receiving["plain"] = false;
