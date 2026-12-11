@@ -89,9 +89,10 @@ void _make_appliance()
     r_fs::write_file((const uint8_t*)contents.data(), contents.size(), r_appliance::path(s_top));
 }
 
-json _auth_status(box& b, const string& peer)
+// extra: more header lines, each ending in \r\n (a proxy's, say).
+json _auth_status(box& b, const string& peer, const string& extra = string())
 {
-    fake_socket sok(peer, "GET /auth_status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    fake_socket sok(peer, "GET /auth_status HTTP/1.1\r\nHost: localhost\r\n" + extra + "\r\n");
     r_server_request request;
     request.read_request(sok);
     auto response = b.password->get_auth_status(sok, request);
@@ -100,7 +101,7 @@ json _auth_status(box& b, const string& peer)
 
 // The HTTP status /set_password answers: 200, or the status of what it throws.
 int _set_password(box& b, const string& peer, const string& new_password, const string& token = string(), const string& current = string(),
-                  const string& setup_code = string())
+                  const string& setup_code = string(), const string& extra = string())
 {
     json body;
     body["new_password"] = new_password;
@@ -113,6 +114,7 @@ int _set_password(box& b, const string& peer, const string& new_password, const 
     string raw = "POST /set_password HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n";
     if(!token.empty())
         raw += "Authorization: Bearer " + token + "\r\n";
+    raw += extra;
     raw += "Content-Length: " + to_string(text.size()) + "\r\n\r\n" + text;
 
     fake_socket sok(peer, raw);
@@ -407,4 +409,54 @@ void test_r_web_password::test_post_never_reads_the_cookie()
     RTF_ASSERT(!token_of("GET", cookie).is_null() && token_of("GET", cookie).value() == "tok");   // a read may use it
     auto bearer = token_of("POST", "Authorization: Bearer abc\r\n" + cookie);
     RTF_ASSERT(!bearer.is_null() && bearer.value() == "abc");
+}
+
+void test_r_web_password::test_a_proxied_request_isnt_from_this_machine()
+{
+    // From loopback with none of a proxy's headers: this machine. From elsewhere, never.
+    RTF_ASSERT(r_web_password::from_this_machine(LOOPBACK, {}));
+    RTF_ASSERT(r_web_password::from_this_machine("::1", {{"host", "localhost"}, {"user-agent", "Mozilla/5.0"}, {"x-forwarded", "x"}}));
+    RTF_ASSERT(!r_web_password::from_this_machine(LAN, {}));
+    RTF_ASSERT(!r_web_password::from_this_machine("", {}));
+    // Any one of them, whatever it says (even nothing), in any case.
+    for(auto h : {"forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via", "X-Forwarded-For", "VIA"})
+    {
+        RTF_ASSERT(!r_web_password::from_this_machine(LOOPBACK, {{h, "127.0.0.1"}}));
+        RTF_ASSERT(!r_web_password::from_this_machine(LOOPBACK, {{h, ""}}));
+        RTF_ASSERT(!r_web_password::from_this_machine(LAN, {{h, "127.0.0.1"}}));
+    }
+
+    // GET /auth_status through a proxy on this machine: not local, and no setup code file.
+    box b;
+    RTF_ASSERT(b.password->prepare_setup_code());
+    auto direct = _auth_status(b, LOOPBACK);
+    RTF_ASSERT(direct["local"] == true);
+    RTF_ASSERT(direct.contains("setup_code_file"));
+    for(auto line : {"X-Forwarded-For: 203.0.113.9\r\n", "Forwarded: for=203.0.113.9\r\n", "X-Real-IP: 203.0.113.9\r\n",
+                     "Via: 1.1 proxy\r\n", "X-Forwarded-Proto: https\r\n"})
+    {
+        auto proxied = _auth_status(b, LOOPBACK, line);
+        RTF_ASSERT(proxied["local"] == false);
+        RTF_ASSERT(proxied["setup_code"] == true);
+        RTF_ASSERT(!proxied.contains("setup_code_file"));
+    }
+
+    // POST /set_password through it: the first password isn't set, with the code, a wrong one or the local token,
+    // and a wrong code there is neither told where the file is nor counted.
+    auto code = _code_on_disk(b);
+    const string via = "X-Forwarded-For: 203.0.113.9\r\n";
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), string(), code, via) == 403);
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", LOCAL_TOKEN, string(), string(), via) == 403);
+    for(int i = 0; i < r_ws_auth::MAX_FAILED_LOGINS + 1; ++i)
+        RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), string(), "AAAA-AAAA-AAAA", via) == 403);
+    RTF_ASSERT(!b.auth.locked_out(LOOPBACK));
+    RTF_ASSERT(!b.password->password_set());
+
+    // Straight from this machine it still is.
+    RTF_ASSERT(_set_password(b, LOOPBACK, "first", string(), string(), code) == 200);
+    RTF_ASSERT(_is(b, "first"));
+
+    // A change once it's set goes by the password, as from anywhere, proxy or not.
+    RTF_ASSERT(_set_password(b, LOOPBACK, "second", string(), "first", string(), via) == 200);
+    RTF_ASSERT(_is(b, "second"));
 }
