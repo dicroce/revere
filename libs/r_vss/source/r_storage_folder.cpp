@@ -24,7 +24,8 @@ string r_vss::storage_folder_problem(const string& dir)
         return "Enter the full path of a folder on the machine Revere runs on.";
 
     auto normal = fs::path(dir).lexically_normal();
-    if(_in(normal, "/tmp") || _in(normal, "/var/tmp"))
+    // macOS's /tmp and /var/tmp are links to /private/tmp and /private/var/tmp.
+    if(_in(normal, "/tmp") || _in(normal, "/var/tmp") || _in(normal, "/private/tmp") || _in(normal, "/private/var/tmp"))
         return "Revere can't keep recordings in " + dir + ": what's in /tmp and /var/tmp gets deleted. Choose a folder elsewhere, such as one under /srv or /mnt.";
 
     // A name nothing else uses, so the check never touches a file that was there.
