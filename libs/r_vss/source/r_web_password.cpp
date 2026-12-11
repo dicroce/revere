@@ -8,6 +8,7 @@
 #include "r_utils/r_file.h"
 #include "r_utils/r_local_api_token.h"
 #include "r_utils/r_logger.h"
+#include "r_utils/r_string_utils.h"
 #include "r_utils/r_ssl_server_socket.h"
 #include "r_utils/3rdparty/json/json.h"
 
@@ -65,6 +66,8 @@ void r_web_password::store(const string& password)
     auto tmp = _path() + ".tmp";
     r_fs::write_file(reinterpret_cast<const uint8_t*>(enc.data()), enc.size(), tmp);
     r_fs::atomic_rename_file(tmp, _path());
+    // Its job is done.
+    _remove_setup_code();
 }
 
 void r_web_password::clear()
@@ -72,6 +75,91 @@ void r_web_password::clear()
     auto path = _path();
     if(r_fs::file_exists(path))
         r_fs::remove_file(path);
+    prepare_setup_code();
+}
+
+string r_web_password::setup_code_path() const
+{
+    return _top_dir + PATH_SLASH + "setup_code";
+}
+
+string r_web_password::generate_setup_code()
+{
+    // 32 symbols: 256 is a multiple of 32, so each random byte picks one evenly.
+    static const char* alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    auto hex = r_ws_auth::generate_token();
+    string code;
+    for(size_t i = 0; i < 12; ++i)
+    {
+        auto byte = (unsigned)stoul(hex.substr(i * 2, 2), nullptr, 16);
+        if(i > 0 && i % 4 == 0)
+            code.push_back('-');
+        code.push_back(alphabet[byte & 31]);
+    }
+    return code;
+}
+
+bool r_web_password::setup_code_matches(const string& typed, const string& stored)
+{
+    auto want = r_appliance::normalize_password(stored);
+    if(want.empty())
+        return false;
+    return r_ws_auth::constant_time_equal(r_appliance::normalize_password(typed), want);
+}
+
+r_nullable<string> r_web_password::_read_setup_code() const
+{
+    r_nullable<string> out;
+    try
+    {
+        auto path = setup_code_path();
+        if(!r_fs::file_exists(path))
+            return out;
+        auto bytes = r_fs::read_file(path);
+        auto code = r_string_utils::strip(string(bytes.begin(), bytes.end()));
+        if(r_appliance::normalize_password(code).size() == 12)
+            out.set_value(code);
+    }
+    catch(...) {}
+    return out;
+}
+
+void r_web_password::_remove_setup_code()
+{
+    try
+    {
+        auto path = setup_code_path();
+        if(r_fs::file_exists(path))
+            r_fs::remove_file(path);
+    }
+    catch(const exception& ex)
+    {
+        R_LOG_WARNING("r_web_password: couldn't remove %s: %s", setup_code_path().c_str(), ex.what());
+    }
+}
+
+bool r_web_password::prepare_setup_code()
+{
+    if(_appliance || password_set())
+    {
+        _remove_setup_code();
+        return false;
+    }
+    if(!_read_setup_code().is_null())
+        return true;
+    try
+    {
+        auto code = generate_setup_code() + "\n";
+        r_fs::atomic_write_private_file(reinterpret_cast<const uint8_t*>(code.data()), code.size(), setup_code_path());
+        // Where, never what: the log can be read by more people than the file.
+        R_LOG_INFO("r_web_password: no local web password yet. The web UI's first-run screen asks for the setup code in %s", setup_code_path().c_str());
+        return true;
+    }
+    catch(const exception& ex)
+    {
+        R_LOG_ERROR("r_web_password: couldn't write the first-run setup code to %s: %s. Set the first web password in the desktop app.", setup_code_path().c_str(), ex.what());
+        return false;
+    }
 }
 
 r_nullable<string> r_web_password::request_token(const r_server_request& request)
@@ -105,7 +193,16 @@ r_server_response r_web_password::get_auth_status(r_socket_base& conn, const r_s
     // "login" screen. Only leaks whether a system password has been
     // configured, whether this is an appliance, and whether the caller is on
     // this machine (which it knows already).
-    auto j = r_appliance::auth_status(password_set(), _appliance, r_local_api_token::is_loopback_host(peer_ip(conn)));
+    bool local = r_local_api_token::is_loopback_host(peer_ip(conn));
+    auto j = r_appliance::auth_status(password_set(), _appliance, local);
+    if(!_appliance && !password_set())
+    {
+        j["setup_code"] = true;
+        // Where to find it is for this machine only: it's where the person
+        // setting up can read it, and nobody else needs the data folder's path.
+        if(local)
+            j["setup_code_file"] = setup_code_path();
+    }
 
     r_server_response response;
     response.set_content_type("text/json");
@@ -150,6 +247,25 @@ r_server_response r_web_password::post_set_password(r_socket_base& conn, const r
         }
         else if(!token.is_null() && _auth.valid(token.value()))
             auth = r_appliance::set_password_auth::session_token;
+        else if(!password_set_now && !_appliance && r_local_api_token::is_loopback_host(address) &&
+                req.contains("setup_code") && req["setup_code"].is_string())
+        {
+            // From this machine only: another one is refused below whatever it sends, and learns nothing from a guess.
+            // Counts toward the same per-address lockout as /login, so it can't be guessed around it.
+            if(_auth.locked_out(address))
+                R_STHROW(r_http_401_exception, ("Too many failed attempts; try again later."));
+            auto stored = _read_setup_code();
+            if(!stored.is_null() && setup_code_matches(req["setup_code"].get<string>(), stored.value()))
+            {
+                _auth.record_success(address);
+                auth = r_appliance::set_password_auth::setup_code;
+            }
+            else
+            {
+                _auth.record_failure(address);
+                R_STHROW(r_http_401_exception, ("That setup code isn't right. It's in %s on this computer.", setup_code_path().c_str()));
+            }
+        }
         else if(password_set_now && !_appliance)
         {
             if(_auth.locked_out(address))
@@ -177,6 +293,9 @@ r_server_response r_web_password::post_set_password(r_socket_base& conn, const r
                 R_STHROW(r_http_401_exception, ("Provide a valid token or current_password to change the local web password."));
             case r_appliance::set_password_verdict::cloud_managed:
                 R_STHROW(r_http_403_exception, ("This Revere box's local password is managed in the Revere app."));
+            case r_appliance::set_password_verdict::setup_code:
+                prepare_setup_code();
+                R_STHROW(r_http_403_exception, ("Enter the setup code. It's in %s on this computer.", setup_code_path().c_str()));
         }
 
         store(new_password);

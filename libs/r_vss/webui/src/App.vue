@@ -5,6 +5,9 @@
     v-else-if="!authed"
     :password-set="passwordSet"
     :appliance="appliance"
+    :setup-code-asked="setupCodeAsked"
+    :setup-code-file="setupCodeFile"
+    :local="localBrowser"
     @authenticated="onAuthenticated"
   />
 
@@ -89,6 +92,10 @@ import { unsaved, leaveOrAsk } from './utils/unsaved.js'
 const authChecked = ref(false)
 const passwordSet = ref(true)
 const appliance = ref(false)
+const setupCodeAsked = ref(false)
+const setupCodeFile = ref('')
+// Whether this browser is on Revere's own computer (GET /auth_status; an older Revere doesn't say).
+const localBrowser = ref(true)
 const authed = computed(() => isAuthed())
 
 const tab = ref('manage')
@@ -201,6 +208,9 @@ onMounted(async () => {
     const status = await getAuthStatus()
     passwordSet.value = !!status.password_set
     appliance.value = status.appliance === true
+    setupCodeAsked.value = status.setup_code === true
+    setupCodeFile.value = typeof status.setup_code_file === 'string' ? status.setup_code_file : ''
+    localBrowser.value = status.local !== false
   } catch {
     passwordSet.value = true
   }

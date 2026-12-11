@@ -14,6 +14,7 @@
 
 import { ref } from 'vue'
 import { eraseBody } from './utils/eraseBody.js'
+import { setPasswordBody } from './utils/firstPassword.js'
 
 const TOKEN_KEY = 'revere_token'
 
@@ -129,17 +130,23 @@ export async function logout() {
 // Set or change the system password. On first run (no password set) this needs
 // no auth; to change an existing password supply the current one (or be logged
 // in, in which case the bearer token authorizes the change).
-export async function setSystemPassword(newPassword, currentPassword) {
+// The first password needs the setup code Revere wrote to a file on its machine.
+export async function setSystemPassword(newPassword, currentPassword, setupCode) {
   const headers = { 'Content-Type': 'application/json' }
   if (token.value) headers['Authorization'] = `Bearer ${token.value}`
-  const body = { new_password: newPassword }
-  if (currentPassword) body.current_password = currentPassword
+  const body = setPasswordBody(newPassword, currentPassword, setupCode)
 
   const res = await fetch('/set_password', {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
   })
+  if (!res.ok) {
+    // Revere says why (a wrong or missing setup code, another machine, too many tries).
+    let why = ''
+    try { const b = await res.clone().json(); if (b && b.error) why = b.error } catch {}
+    if (why) throw new Error(why)
+  }
   if (res.status === 403) {
     throw new Error('The first password has to be set on the Revere machine itself (open the web UI there, or use the desktop app).')
   }
