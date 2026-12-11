@@ -220,6 +220,64 @@ r_onvif::onvif_video_flip r_onvif_provider::imaging_control(
     }
 }
 
+r_onvif::reboot_check r_onvif_provider::check_reboot_support(
+    const string& ipv4,
+    const string& xaddrs,
+    r_nullable<string> username,
+    r_nullable<string> password,
+    r_nullable<int> onvif_port,
+    r_nullable<string> onvif_protocol
+)
+{
+    r_onvif::reboot_check unknown;
+    try
+    {
+        auto ep = r_onvif::find_device_service(ipv4, xaddrs, onvif_port, onvif_protocol);
+        if(ep.is_null())
+        {
+            unknown.reason = "no_answer";
+            return unknown;
+        }
+        r_onvif::r_onvif_cam cam(ep.value().host, ep.value().port, ep.value().protocol, ep.value().uri, username, password);
+        return cam.check_reboot_support();
+    }
+    catch(const std::exception& ex)
+    {
+        R_LOG_INFO("Camera at %s: whether it can be rebooted wasn't found out: %s", ipv4.c_str(), ex.what());
+        unknown.reason = "error";
+        return unknown;
+    }
+}
+
+r_onvif::reboot_result r_onvif_provider::reboot_camera(
+    const string& ipv4,
+    const string& xaddrs,
+    r_nullable<string> username,
+    r_nullable<string> password,
+    r_nullable<int> onvif_port,
+    r_nullable<string> onvif_protocol
+)
+{
+    r_onvif::reboot_result not_sent;
+    try
+    {
+        auto ep = r_onvif::find_device_service(ipv4, xaddrs, onvif_port, onvif_protocol);
+        if(ep.is_null())
+        {
+            not_sent.check.reason = "no_answer";
+            return not_sent;
+        }
+        r_onvif::r_onvif_cam cam(ep.value().host, ep.value().port, ep.value().protocol, ep.value().uri, username, password);
+        return cam.system_reboot();
+    }
+    catch(const std::exception& ex)
+    {
+        R_LOG_ERROR("Camera at %s: not rebooted: %s", ipv4.c_str(), ex.what());
+        not_sent.check.reason = "error";
+        return not_sent;
+    }
+}
+
 r_onvif::onvif_time_sync r_onvif_provider::sync_camera_time(
     const string& ipv4,
     const string& xaddrs,
