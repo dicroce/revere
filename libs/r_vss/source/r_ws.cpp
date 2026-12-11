@@ -2,6 +2,7 @@
 #include "r_vss/r_substream_recorder.h"
 #include "r_disco/r_substream.h"
 #include "r_vss/r_ws.h"
+#include "r_vss/r_self_updater.h"
 #include "r_vss/r_plugin_action_request.h"
 #include "r_vss/r_plugin_setup_request.h"
 #include "r_vss/r_ts_discipline.h"
@@ -265,6 +266,11 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_POST, "/plugin_store/remove", &r_ws::_post_plugin_store_remove);
     route(METHOD_POST, "/plugin_store/undo", &r_ws::_post_plugin_store_undo);
     route(METHOD_POST, "/plugin_store/restart", &r_ws::_post_plugin_store_restart);
+    route(METHOD_GET, "/self_update", &r_ws::_get_self_update);
+    route(METHOD_POST, "/self_update/check", &r_ws::_post_self_update_check);
+    route(METHOD_POST, "/self_update/install", &r_ws::_post_self_update_install);
+    route(METHOD_POST, "/self_update/skip", &r_ws::_post_self_update_skip);
+    route(METHOD_POST, "/self_update/restart", &r_ws::_post_self_update_restart);
     route(METHOD_GET, "/keep_awake", &r_ws::_get_keep_awake);
     route(METHOD_POST, "/keep_awake", &r_ws::_post_keep_awake);
 
@@ -5622,6 +5628,110 @@ r_http::r_server_response r_ws::_post_plugin_store_restart(r_utils::r_socket_bas
     if(!_stream_keeper.plugin_store().status().restart_needed)
         return _json_error(response_bad_request, "Nothing is waiting for a restart.");
     R_LOG_INFO("Plugins: a restart was asked for from the web UI");
+    _stream_keeper.request_restart();
+    return _json_reply(json{{"restarting", true}}, response_accepted);
+}
+
+static json _self_update_json(r_stream_keeper& keeper)
+{
+    auto u = keeper.self_updater();
+    if(!u)
+        return json{{"enabled", false}};
+    auto s = u->status();
+    return json{
+        {"enabled", true},
+        {"kind", install_kind_name(s.kind)},
+        {"running", s.running},
+        {"state", update_state_name(s.check.state)},
+        {"version", s.check.version},
+        {"notes_url", s.check.notes_url},
+        {"can_install", s.check.can_install},
+        {"manual", s.check.manual},
+        {"detail", s.check.detail},
+        {"checking", s.checking},
+        {"checked_at_ms", s.checked_at_ms},
+        {"skipped", s.skipped},
+        {"installing", s.installing},
+        {"install_error", s.install_error},
+        {"restart_needed", s.restart_needed},
+        {"can_restart", keeper.can_restart()}
+    };
+}
+
+// {"version": "0.0.60"}; for a skip, "" offers everything again.
+static bool _self_update_version(const r_http::r_server_request& request, string& version)
+{
+    auto body = request.get_body_as_string();
+    auto req = body.empty() ? json::object() : json::parse(body, nullptr, false);
+    if(!req.is_object() || !req.contains("version") || !req["version"].is_string())
+        return false;
+    version = req["version"].get<string>();
+    return true;
+}
+
+r_http::r_server_response r_ws::_get_self_update(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    // Looking is what keeps a headless Revere's daily check going.
+    if(auto u = _stream_keeper.self_updater())
+        u->check_if_due();
+    return _json_reply(_self_update_json(_stream_keeper));
+}
+
+r_http::r_server_response r_ws::_post_self_update_check(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    auto u = _stream_keeper.self_updater();
+    if(!u)
+        return _json_error(response_not_found, "Revere doesn't check for its own updates here.");
+    u->check();
+    return _json_reply(_self_update_json(_stream_keeper), response_accepted);
+}
+
+r_http::r_server_response r_ws::_post_self_update_install(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person updates Revere.");
+    auto u = _stream_keeper.self_updater();
+    if(!u)
+        return _json_error(response_not_found, "Revere doesn't check for its own updates here.");
+    string version, why;
+    if(!_self_update_version(request, version) || version.empty())
+        return _json_error(response_bad_request, "Expected {\"version\": \"...\"}.");
+    if(!u->install(version, why))
+        return _json_error(response_bad_request, why);
+    R_LOG_INFO("Self-update: installing version %s, asked for from the web UI", version.c_str());
+    return _json_reply(_self_update_json(_stream_keeper), response_accepted);
+}
+
+r_http::r_server_response r_ws::_post_self_update_skip(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person chooses which updates to skip.");
+    auto u = _stream_keeper.self_updater();
+    if(!u)
+        return _json_error(response_not_found, "Revere doesn't check for its own updates here.");
+    string version, why;
+    if(!_self_update_version(request, version))
+        return _json_error(response_bad_request, "Expected {\"version\": \"...\"}.");
+    if(!u->skip(version, why))
+        return _json_error(response_bad_request, why);
+    return _json_reply(_self_update_json(_stream_keeper));
+}
+
+r_http::r_server_response r_ws::_post_self_update_restart(r_utils::r_socket_base&, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+    if(!from_a_person(_auth, _request_token(request)))
+        return _json_error(response_forbidden, "Only a signed-in person restarts Revere.");
+    auto u = _stream_keeper.self_updater();
+    if(!u || !u->status().restart_needed)
+        return _json_error(response_bad_request, "No new version is waiting for a restart.");
+    if(!_stream_keeper.can_restart())
+        return _json_error(response_bad_request, "This Revere can't restart itself: restart it from its service.");
+    R_LOG_INFO("Self-update: a restart into the new version was asked for from the web UI");
     _stream_keeper.request_restart();
     return _json_reply(json{{"restarting", true}}, response_accepted);
 }

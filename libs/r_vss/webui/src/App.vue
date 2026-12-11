@@ -70,6 +70,7 @@
 
   <!-- Asks to update a Revere Cloud built for an older Revere, over any view. -->
   <CloudUpdatePrompt v-if="authChecked && authed" />
+  <SelfUpdateBanner v-if="authChecked && authed" />
 </template>
 
 <script setup>
@@ -84,6 +85,7 @@ import ManageTab from './components/ManageTab.vue'
 import TimelineView from './components/TimelineView.vue'
 import LoginView from './components/LoginView.vue'
 import CloudUpdatePrompt from './components/CloudUpdatePrompt.vue'
+import SelfUpdateBanner from './components/SelfUpdateBanner.vue'
 import { unsaved, leaveOrAsk } from './utils/unsaved.js'
 
 const authChecked = ref(false)

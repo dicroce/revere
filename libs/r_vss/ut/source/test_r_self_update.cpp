@@ -70,7 +70,7 @@ struct fake_feed
         files[feed.releases] = bytes(RELEASES);
         serve_manifest("linux", MANIFEST, MANIFEST_SIG_HEX);
     }
-    string manifest_url(const string& platform) const { return release_asset_url(feed, "0.0.60", update_manifest_name("0.0.60", platform)); }
+    string manifest_url(const string& platform) const { return release_asset_url(feed, "0.0.60", update_manifest_name("0.0.60", platform, "x86_64")); }
     void serve_manifest(const string& platform, const string& text, const string& sig_hex)
     {
         files[manifest_url(platform)] = bytes(text);
@@ -191,7 +191,8 @@ void test_r_self_update::test_parse_manifest()
     RTF_ASSERT(update_asset_for(m, r_install_kind::appimage) == &m.assets[0]);
     RTF_ASSERT(update_asset_for(m, r_install_kind::deb) == nullptr);
     RTF_ASSERT(update_asset_for(m, r_install_kind::service) == nullptr);
-    RTF_ASSERT(update_manifest_name("0.0.60", "linux") == "revere-v0.0.60-linux-update.json");
+    RTF_ASSERT(update_manifest_name("0.0.60", "linux", "x86_64") == "revere-v0.0.60-linux-x86_64-update.json");
+    RTF_ASSERT(update_manifest_name("0.0.60", "linux", "arm64") == "revere-v0.0.60-linux-arm64-update.json");
 }
 
 void test_r_self_update::test_parse_manifest_rejects()

@@ -4,7 +4,8 @@
 // Exploratory: Revere telling the person a new version is out, and installing it on their OK. Off unless
 // REVERE_SELF_UPDATE=1. Built on r_release_feed.h: the same feed, keys and fetch as the plugin store.
 //
-// Each release publishes revere-v<ver>-<platform>-update.json and its .sig beside its installers:
+// Each release publishes revere-v<ver>-<platform>-<arch>-update.json and its .sig beside its installers
+// (scripts/release/write_update_manifest.py):
 //   {"format":1,"version":"0.0.60","platform":"linux","arch":"x86_64","min_from_version":"0.0.50",
 //    "notes_url":"https://...","held":false,
 //    "assets":[{"kind":"appimage","file":"revere-v0.0.60-linux-x86_64.AppImage","size":123,"sha256":"<hex>"}]}
@@ -71,7 +72,8 @@ struct r_update_manifest
     std::vector<r_update_asset> assets;
 };
 
-R_API std::string update_manifest_name(const std::string& version, const std::string& platform);
+// revere-v<version>-<platform>-<arch>-update.json: one per build a release ships (linux x86_64 and arm64 are two).
+R_API std::string update_manifest_name(const std::string& version, const std::string& platform, const std::string& arch);
 
 // Parses an update manifest and checks it is for this release, platform and arch. Returns "" when it's good, or why
 // it isn't. Only ever called on text whose signature has been checked.

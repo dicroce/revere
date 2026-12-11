@@ -302,6 +302,13 @@ private:
     r_http::r_server_response _post_plugin_store_remove(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_plugin_store_undo(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_plugin_store_restart(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    // Exploratory (r_self_updater.h): GET reads the update offer; POST checks now, installs or skips the version on
+    // offer, or restarts into the version installed. {"enabled": false} unless REVERE_SELF_UPDATE=1.
+    r_http::r_server_response _get_self_update(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_self_update_check(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_self_update_install(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_self_update_skip(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_self_update_restart(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _get_keep_awake(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_keep_awake(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 

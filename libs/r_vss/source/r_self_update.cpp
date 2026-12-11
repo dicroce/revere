@@ -100,9 +100,9 @@ bool r_vss::installs_itself(r_install_kind kind)
     return kind == r_install_kind::appimage;
 }
 
-string r_vss::update_manifest_name(const string& version, const string& platform)
+string r_vss::update_manifest_name(const string& version, const string& platform, const string& arch)
 {
-    return "revere-v" + version + "-" + platform + "-update.json";
+    return "revere-v" + version + "-" + platform + "-" + arch + "-update.json";
 }
 
 static bool _hex64(const string& s)
@@ -277,7 +277,7 @@ r_update_check r_vss::check_for_update(const r_release_fetch& fetch,
         return c;
     }
 
-    auto signed_manifest = fetch_signed_asset(fetch, release_asset_url(feed, newest, update_manifest_name(newest, platform)), MAX_MANIFEST_BYTES, keys);
+    auto signed_manifest = fetch_signed_asset(fetch, release_asset_url(feed, newest, update_manifest_name(newest, platform, arch)), MAX_MANIFEST_BYTES, keys);
     c.version = newest;
     if(signed_manifest.status == r_plugin_install::not_available)
     {

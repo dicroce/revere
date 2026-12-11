@@ -84,6 +84,8 @@ class r_audio_decoder;
 namespace r_vss
 {
 
+class r_self_updater;   // r_vss/r_self_updater.h
+
 // The audio half of create_restream_opus_launch_string, without its appsrc or
 // payloader's name and pt: the camera's audio decoded and encoded to Opus, then
 // RTP-payloaded. Empty for an encoding it doesn't decode, or when GStreamer is
@@ -525,6 +527,10 @@ public:
     R_API bool can_restart() const { return _can_restart; }
     R_API bool take_restart_request() { return _restart_requested.exchange(false); }
 
+    // Exploratory: telling the person a new version of Revere is out, and installing an AppImage's (r_self_updater.h).
+    // Null unless REVERE_SELF_UPDATE=1.
+    R_API r_self_updater* self_updater() { return _self_updater.get(); }
+
     // "Keep this computer awake": the setting, the OS request and power events.
     R_API r_keep_awake& keep_awake() { return _keep_awake; }
 
@@ -721,6 +727,7 @@ private:
     r_system_plugin_host _system_plugin_host;
     r_cloud_install _cloud_install;   // after _system_plugin_host, which it loads into: destroyed first
     r_plugin_store _plugin_store;     // the same: it loads into _system_plugin_host
+    std::unique_ptr<r_self_updater> _self_updater;
     std::atomic<bool> _restart_requested {false};
     std::atomic<bool> _can_restart {false};
     r_keep_awake _keep_awake;
