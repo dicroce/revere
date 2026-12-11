@@ -1,9 +1,13 @@
 #include "test_r_storage_folder.h"
 #include "r_vss/r_storage_folder.h"
+#include <algorithm>
+#include <vector>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #ifndef IS_WINDOWS
 #include <pwd.h>
@@ -18,9 +22,39 @@ REGISTER_TEST_FIXTURE(test_r_storage_folder);
 
 static fs::path _root;
 
+static bool _in_a_temp_folder(const fs::path& p)
+{
+    auto normal = p.lexically_normal();
+    for(auto top : {"/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"})
+    {
+        auto t = fs::path(top);
+        auto m = std::mismatch(t.begin(), t.end(), normal.begin(), normal.end());
+        if(m.first == t.end())
+            return true;
+    }
+    return false;
+}
+
+// Where the tests make their folders: not in a temp folder, which the check refuses (test_a_temp_folder_is_refused).
+// The current folder, or else the test program's own folder.
+static fs::path _place_outside_temp_folders()
+{
+    vector<fs::path> places{fs::current_path()};
+    std::error_code ec;
+    auto exe = fs::read_symlink("/proc/self/exe", ec);
+    if(!ec)
+        places.push_back(exe.parent_path());
+    for(auto& p : places)
+        if(!_in_a_temp_folder(p))
+            return p;
+    const char* why = "test_r_storage_folder needs a folder outside /tmp and /var/tmp: run it from one";
+    fprintf(stderr, "%s\n", why);
+    throw runtime_error(why);
+}
+
 void test_r_storage_folder::setup()
 {
-    _root = fs::temp_directory_path() / ("r_storage_folder_ut_" + to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    _root = _place_outside_temp_folders() / ("r_storage_folder_ut_" + to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::remove_all(_root);
     fs::create_directories(_root);
 }
@@ -45,6 +79,21 @@ static string _answer_without(const fs::path& dir)
     if(at != string::npos)
         answer.erase(at, dir.string().size());
     return answer;
+}
+
+void test_r_storage_folder::test_a_temp_folder_is_refused()
+{
+    // By its path, before anything is made there: the same answer whether it exists or not.
+    const string deleted = "gets deleted";
+    for(auto p : {"/tmp", "/tmp/", "/tmp/recordings", "/var/tmp/recordings", "/srv/../tmp/recordings",
+                  "/private/tmp/recordings", "/private/var/tmp/recordings"})
+        RTF_ASSERT(storage_folder_problem(p).find(deleted) != string::npos);
+
+    // Only those two: a name that starts the same, or a tmp folder elsewhere, gets the usual check.
+    for(auto p : {"/tmpfiles/recordings", "/srv/tmp/recordings", "/var/tmpx/recordings", "/private/tmpx/recordings",
+                  "/private/srv/recordings"})
+        RTF_ASSERT(storage_folder_problem(p).find(deleted) == string::npos);
+    RTF_ASSERT(storage_folder_problem(_root.string()).empty());
 }
 
 void test_r_storage_folder::test_a_folder_revere_can_write_in_is_taken()
