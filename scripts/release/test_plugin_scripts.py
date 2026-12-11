@@ -132,6 +132,27 @@ class PluginScripts(unittest.TestCase):
         self.assertEqual([e["id"] for e in c["plugins"]], ["revere_cloud"])
         self.assertNotIn("homekit", json.dumps(c))
 
+    def test_catalog_holds_mqtt_back(self):
+        # MQTT is built and checked with every release, and held out of the catalog like Apple Home.
+        self.plugin("revere_cloud_system_plugin.so", "cloud")
+        self.plugin("revere_mqtt_system_plugin.so", "mqtt")
+        r = self.catalog()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("revere_mqtt: held", r.stdout)
+        _, c = self.read()
+        self.assertEqual([e["id"] for e in c["plugins"]], ["revere_cloud"])
+        self.assertNotIn("mqtt", json.dumps(c))
+
+    def test_catalog_lists_mqtt_once_it_ships(self):
+        self.plugin("revere_cloud_system_plugin.so", "cloud")
+        self.plugin("revere_mqtt_system_plugin.so", "mqtt")
+        self.assertEqual(self.catalog("--entries", self.entries_without_held()).returncode, 0)
+        _, c = self.read()
+        mqtt = next(e for e in c["plugins"] if e["id"] == "revere_mqtt")
+        self.assertEqual(mqtt["file"], "revere_mqtt_system_plugin.so")
+        self.assertEqual(mqtt["plugin"], "revere-v0.0.41-linux-mqtt-plugin.so")
+        self.assertEqual(mqtt["data"], ["revere_mqtt"])
+
     def test_a_held_plugin_is_still_checked(self):
         self.plugin("revere_cloud_system_plugin.so", "cloud")
         self.plugin("renamed_system_plugin.so", "homekit")
