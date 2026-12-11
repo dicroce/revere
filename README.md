@@ -203,7 +203,8 @@ Run `revere --help` to see all command line options.
 
 A reverse proxy (nginx, Caddy and the like) can serve the web UI under a name of its own, such as `https://cameras.example.com/`.
 
-- **Set the system password before you put the proxy in place.** Revere takes the first password only from its own machine, and a proxy on that machine passes everyone's requests on as its own.
+- **Set the system password before you put the proxy in place.** Revere takes the first password only from someone at its own machine, and a proxy on that machine passes everyone's requests on from there.
+- **Have the proxy say it's one.** Revere tells a request a proxy passed on by a header the proxy adds, such as `X-Forwarded-For`. Most proxies add one; nginx adds none unless told to, so put `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` in its `location`. Through a proxy that adds none, the first password still needs the setup code from Revere's machine.
 - **On the same machine as Revere** (the simpler setup): point the proxy at `http://localhost:8088/`.
 - **On another machine:** turn on remote access (above) and point the proxy at `https://your-server:8443/`. The proxy has to trust Revere's own certificate.
 

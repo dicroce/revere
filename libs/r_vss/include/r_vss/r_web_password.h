@@ -58,11 +58,12 @@ public:
     // Whether a typed code is the stored one, ignoring case, hyphens and spaces.
     R_API static bool setup_code_matches(const std::string& typed, const std::string& stored);
 
-    // Whether a request is from someone at this machine: it comes from loopback, and no proxy passed it on. A reverse
-    // proxy on this machine reaches Revere from loopback too, for whoever reached the proxy, but adds Forwarded,
-    // X-Forwarded-For (or -Host, -Proto), X-Real-IP or Via; a browser here, the desktop app, plugins, Vision and the
-    // agent send none of them. The headers are only looked for, never trusted to name anyone. headers is
-    // r_server_request::get_headers(), whose names are lower case (any case is taken).
+    // Whether a request is from someone at this machine: it comes from loopback, and no proxy said it passed it on. A
+    // reverse proxy on this machine reaches Revere from loopback too, for whoever reached the proxy. Most proxies add
+    // Forwarded, X-Forwarded-For (or -Host, -Proto), X-Real-IP or Via; nginx adds none unless configured to (the README
+    // says how). A browser here, the desktop app, plugins, Vision and the agent send none of them. Through a proxy that
+    // adds none, the first password still needs the setup code. The headers are only looked for, never trusted to name
+    // anyone. headers is r_server_request::get_headers(), whose names are lower case (any case is taken).
     R_API static bool from_this_machine(const std::string& peer_ip, const std::map<std::string, std::string>& headers);
 
     // GET /auth_status: {password_set, appliance, local}, and on a normal
