@@ -10,6 +10,9 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#ifndef IS_WINDOWS
+#include <unistd.h>
+#endif
 #include <vector>
 
 using namespace r_vss;
@@ -475,6 +478,27 @@ void test_r_self_update::test_updater_refuses_bad_download()
     why.clear();
     RTF_ASSERT(!svc.install("0.0.60", why));
     RTF_ASSERT(why.find("apt") != string::npos);
+
+#ifndef IS_WINDOWS
+    // An AppImage in a folder Revere can't write (root's /opt, say): told what to do instead of offered the install.
+    if(geteuid() != 0)
+    {
+        fake_feed h;
+        auto dir3 = temp_dir("updater_readonly");
+        auto d3 = updater_deps(h, dir3);
+        d3.state_dir.clear();
+        write(d3.appimage, "old appimage bytes");
+        filesystem::permissions(dir3, filesystem::perms::owner_read | filesystem::perms::owner_exec);
+        r_self_updater ro(d3);
+        ro.check();
+        ro.wait_idle();
+        filesystem::permissions(dir3, filesystem::perms::owner_all);
+        RTF_ASSERT(ro.status().check.state == r_update_state::available);
+        RTF_ASSERT(!ro.status().check.can_install);
+        RTF_ASSERT(ro.status().check.manual.find("can't replace its AppImage") != string::npos);
+        filesystem::remove_all(dir3);
+    }
+#endif
     filesystem::remove_all(dir);
     filesystem::remove_all(dir2);
 }
@@ -572,10 +596,20 @@ void test_r_self_update::test_update_trial()
     RTF_ASSERT(begin_update_trial(appimage, "0.0.58", "0.0.60").empty());
     RTF_ASSERT(!filesystem::exists(appimage + ".rolled_back"));   // a new attempt
     RTF_ASSERT(!update_trial_on_start(appimage, detail));
-    update_trial_ok(appimage);
+    update_trial_ok(appimage, "0.0.58");   // not this version's trial: it stays
+    RTF_ASSERT(filesystem::exists(appimage + ".trial"));
+    update_trial_ok(appimage, "0.0.60-dirty");
     RTF_ASSERT(!filesystem::exists(appimage + ".trial"));
     RTF_ASSERT(!update_trial_on_start(appimage, detail));
     RTF_ASSERT(read(appimage) == "new");
     RTF_ASSERT(read(appimage + ".previous") == "old");
+
+    // An install while a version is on trial writes the next version's trial; the running one ending its own (its
+    // minute up, or the clean quit that restarts into the next) leaves that one alone.
+    RTF_ASSERT(begin_update_trial(appimage, "0.0.58", "0.0.60").empty());
+    RTF_ASSERT(!update_trial_on_start(appimage, detail));
+    RTF_ASSERT(begin_update_trial(appimage, "0.0.60", "0.0.61").empty());
+    update_trial_ok(appimage, "0.0.60");
+    RTF_ASSERT(read(appimage + ".trial").find("0.0.61") != string::npos);
     filesystem::remove_all(dir);
 }

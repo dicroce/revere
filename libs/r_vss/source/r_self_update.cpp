@@ -369,6 +369,19 @@ string r_vss::swap_appimage(const string& appimage, const string& fresh)
     auto previous = appimage + ".previous";
     if(chmod(fresh.c_str(), 0755) != 0)
         return "couldn't make the new AppImage runnable";
+    // The current file is kept as .previous by a second link to it, and the new one renamed over it: the path always
+    // names one or the other, never nothing.
+    unlink(previous.c_str());
+    if(link(appimage.c_str(), previous.c_str()) == 0)
+    {
+        if(rename(fresh.c_str(), appimage.c_str()) != 0)
+        {
+            unlink(previous.c_str());   // the current file is still in place: nothing half done
+            return "couldn't move the new AppImage into place";
+        }
+        return string();
+    }
+    // A filesystem without hard links (FAT, exFAT): two renames, with a moment between them when the path is empty.
     if(rename(appimage.c_str(), previous.c_str()) != 0)
         return "couldn't move the current AppImage aside";
     if(rename(fresh.c_str(), appimage.c_str()) != 0)

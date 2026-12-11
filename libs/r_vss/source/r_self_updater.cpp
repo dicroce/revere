@@ -6,6 +6,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#ifndef IS_WINDOWS
+#include <unistd.h>
+#endif
 
 using namespace r_vss;
 using namespace r_utils;
@@ -21,6 +24,23 @@ bool r_vss::self_update_enabled()
         return v && strcmp(v, "1") == 0;
     }();
     return enabled;
+}
+
+static string _parent(const string& path)
+{
+    auto slash = path.find_last_of('/');
+    return slash == string::npos ? string(".") : (slash == 0 ? string("/") : path.substr(0, slash));
+}
+
+static bool _folder_writable(const string& appimage)
+{
+    if(appimage.empty())
+        return false;
+#ifdef IS_WINDOWS
+    return true;
+#else
+    return access(_parent(appimage).c_str(), W_OK) == 0;
+#endif
 }
 
 static string _skip_path(const string& state_dir)
@@ -133,6 +153,13 @@ void r_self_updater::_run_check()
     {
         c.state = r_update_state::failed;
         c.detail = e.what();
+    }
+    // Installing replaces the AppImage, beside which the download is written: its folder must be writable.
+    if(c.can_install && !_folder_writable(_d.appimage))
+    {
+        c.can_install = false;
+        c.manual = "Revere can't replace its AppImage" + (_d.appimage.empty() ? string() : " in " + _parent(_d.appimage)) +
+                   ": download the new one from the release page.";
     }
     if(c.state == r_update_state::failed)
         R_LOG_INFO("Self-update: couldn't check for a new version: %s", c.detail.c_str());
@@ -313,16 +340,20 @@ bool r_vss::update_trial_on_start(const string& appimage, string& detail)
     return true;
 }
 
-void r_vss::update_trial_ok(const string& appimage)
+void r_vss::update_trial_ok(const string& appimage, const string& running_version)
 {
     auto path = _trial_path(appimage);
+    auto t = json::parse(_read_text(path), nullptr, false);
+    if(!t.is_object() || !t.contains("to") || !t["to"].is_string())
+        return;
+    auto to = t["to"].get<string>();
+    // Only this version's trial: one for the next version was written by an install while this one ran.
+    if(to != running_version && to != release_base_version(running_version))
+        return;
     try
     {
-        if(r_fs::file_exists(path))
-        {
-            r_fs::remove_file(path);
-            R_LOG_INFO("Self-update: the new version runs; its trial is over");
-        }
+        r_fs::remove_file(path);
+        R_LOG_INFO("Self-update: version %s runs; its trial is over", to.c_str());
     }
     catch(const std::exception&) {}
 }

@@ -94,11 +94,16 @@ private:
 // If the trial file says it already started once and never confirmed (it crashed, or hung and was killed), it puts the
 // previous version back, removes the trial, notes the version in <appimage>.rolled_back (r_self_updater then tells the
 // person, and doesn't offer it again) and returns true: the caller restarts into it.
-// Once the new version has run a while: update_trial_ok() removes the trial. <appimage>.previous stays, for going back
-// by hand.
+// Once the new version has run a while, or quits cleanly: update_trial_ok() removes the trial, only if it's for
+// running_version. A trial for another version is the next update's, written while this one ran, and stays.
+// <appimage>.previous stays, for going back by hand.
+//
+// What a trial can't catch: a build that never reaches main() (a library missing from the AppImage, a runtime that
+// won't mount it) never counts its start, so it is never rolled back; the service manager restarts it as it is. The
+// signed size and hash rule out a damaged download, not a broken build.
 R_API std::string begin_update_trial(const std::string& appimage, const std::string& from_version, const std::string& to_version);
 R_API bool update_trial_on_start(const std::string& appimage, std::string& detail);
-R_API void update_trial_ok(const std::string& appimage);
+R_API void update_trial_ok(const std::string& appimage, const std::string& running_version);
 
 }
 

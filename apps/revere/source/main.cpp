@@ -3062,7 +3062,7 @@ int main(int argc, char** argv)
             update_trial_appimage = getenv("APPIMAGE");
             std::thread([update_trial_appimage]() {
                 std::this_thread::sleep_for(std::chrono::minutes(1));
-                r_vss::update_trial_ok(update_trial_appimage);
+                r_vss::update_trial_ok(update_trial_appimage, r_vss::revere_version());
             }).detach();
         }
     }
@@ -3447,7 +3447,7 @@ int main(int argc, char** argv)
         // devices.stop() runs from its destructor after streamKeeper is gone, and GStreamer is shut down after both
         // (last_steps).
         if(!update_trial_appimage.empty())
-            r_vss::update_trial_ok(update_trial_appimage);
+            r_vss::update_trial_ok(update_trial_appimage, r_vss::revere_version());
         stopped_cleanly = true;
         return 0;
     }
@@ -5068,7 +5068,7 @@ int main(int argc, char** argv)
     // 3. The workers are destroyed as main() returns, and then the last steps run: GStreamer shut down, the log
     // closed, the process lock released (last_steps, above).
     if(!update_trial_appimage.empty())
-        r_vss::update_trial_ok(update_trial_appimage);
+        r_vss::update_trial_ok(update_trial_appimage, r_vss::revere_version());
     stopped_cleanly = true;
     return 0;
 }
