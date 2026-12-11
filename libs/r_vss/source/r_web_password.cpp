@@ -186,14 +186,29 @@ bool r_web_password::is_tls(r_socket_base& conn)
     return dynamic_cast<r_ssl_server_socket*>(&conn) != nullptr;
 }
 
-r_server_response r_web_password::get_auth_status(r_socket_base& conn, const r_server_request&)
+bool r_web_password::from_this_machine(const string& peer_ip, const map<string, string>& headers)
+{
+    if(!r_local_api_token::is_loopback_host(peer_ip))
+        return false;
+    static const char* const PROXY_HEADERS[] = {"forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"};
+    for(auto& h : headers)
+    {
+        auto name = r_string_utils::to_lower(h.first);
+        for(auto p : PROXY_HEADERS)
+            if(name == p)
+                return false;
+    }
+    return true;
+}
+
+r_server_response r_web_password::get_auth_status(r_socket_base& conn, const r_server_request& request)
 {
     // Unauthenticated on purpose: lets the web UI decide between a first-run
     // "create password" screen, an appliance's "not set up yet" page and a
     // "login" screen. Only leaks whether a system password has been
     // configured, whether this is an appliance, and whether the caller is on
-    // this machine (which it knows already).
-    bool local = r_local_api_token::is_loopback_host(peer_ip(conn));
+    // this machine (which it knows already). A request through a proxy isn't.
+    bool local = from_this_machine(peer_ip(conn), request.get_headers());
     auto j = r_appliance::auth_status(password_set(), _appliance, local);
     if(!_appliance && !password_set())
     {
@@ -213,6 +228,8 @@ r_server_response r_web_password::get_auth_status(r_socket_base& conn, const r_s
 r_server_response r_web_password::post_set_password(r_socket_base& conn, const r_server_request& request)
 {
     auto address = peer_ip(conn);
+    // The first password is for someone at this machine, not whoever reached a proxy on it.
+    const bool here = from_this_machine(address, request.get_headers());
     try
     {
         auto req = json::parse(request.get_body_as_string());
@@ -247,7 +264,7 @@ r_server_response r_web_password::post_set_password(r_socket_base& conn, const r
         }
         else if(!token.is_null() && _auth.valid(token.value()))
             auth = r_appliance::set_password_auth::session_token;
-        else if(!password_set_now && !_appliance && r_local_api_token::is_loopback_host(address) &&
+        else if(!password_set_now && !_appliance && here &&
                 req.contains("setup_code") && req["setup_code"].is_string())
         {
             // From this machine only: another one is refused below whatever it sends, and learns nothing from a guess.
@@ -283,7 +300,7 @@ r_server_response r_web_password::post_set_password(r_socket_base& conn, const r
             }
         }
 
-        switch(r_appliance::check_set_password(_appliance, password_set_now, r_local_api_token::is_loopback_host(address), auth))
+        switch(r_appliance::check_set_password(_appliance, password_set_now, here, auth))
         {
             case r_appliance::set_password_verdict::allow:
                 break;

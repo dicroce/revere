@@ -15,6 +15,7 @@ public:
       TEST(test_r_web_password::test_appliance_bootstrap_needs_local_token);
       TEST(test_r_web_password::test_appliance_change_needs_local_token);
       TEST(test_r_web_password::test_post_never_reads_the_cookie);
+      TEST(test_r_web_password::test_a_proxied_request_isnt_from_this_machine);
     RTF_FIXTURE_END();
 
     virtual ~test_r_web_password() throw() {}
@@ -33,4 +34,5 @@ public:
     void test_appliance_bootstrap_needs_local_token();
     void test_appliance_change_needs_local_token();
     void test_post_never_reads_the_cookie();
+    void test_a_proxied_request_isnt_from_this_machine();
 };

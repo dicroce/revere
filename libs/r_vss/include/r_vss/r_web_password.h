@@ -8,6 +8,7 @@
 #include "r_utils/r_macro.h"
 #include "r_utils/r_nullable.h"
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -57,9 +58,16 @@ public:
     // Whether a typed code is the stored one, ignoring case, hyphens and spaces.
     R_API static bool setup_code_matches(const std::string& typed, const std::string& stored);
 
+    // Whether a request is from someone at this machine: it comes from loopback, and no proxy passed it on. A reverse
+    // proxy on this machine reaches Revere from loopback too, for whoever reached the proxy, but adds Forwarded,
+    // X-Forwarded-For (or -Host, -Proto), X-Real-IP or Via; a browser here, the desktop app, plugins, Vision and the
+    // agent send none of them. The headers are only looked for, never trusted to name anyone. headers is
+    // r_server_request::get_headers(), whose names are lower case (any case is taken).
+    R_API static bool from_this_machine(const std::string& peer_ip, const std::map<std::string, std::string>& headers);
+
     // GET /auth_status: {password_set, appliance, local}, and on a normal
     // install with no password, setup_code: true (the first-run screen asks for
-    // it) and, to a caller on this machine, setup_code_file.
+    // it) and, to a caller on this machine (from_this_machine()), setup_code_file.
     R_API r_http::r_server_response get_auth_status(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     // POST /set_password {new_password, current_password?}: the rule is
     // r_appliance::check_set_password. On success every session is revoked.
