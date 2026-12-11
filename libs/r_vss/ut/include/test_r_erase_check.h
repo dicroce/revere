@@ -6,6 +6,7 @@ public:
     RTF_FIXTURE(test_r_erase_check);
       TEST(test_r_erase_check::test_only_a_person);
       TEST(test_r_erase_check::test_appliance_agent);
+      TEST(test_r_erase_check::test_caller_kind);
       TEST(test_r_erase_check::test_appliance_agent_token);
       TEST(test_r_erase_check::test_password_is_asked_again);
       TEST(test_r_erase_check::test_wrong_passwords_lock_the_address_out);
@@ -20,6 +21,7 @@ public:
 
     void test_only_a_person();
     void test_appliance_agent();
+    void test_caller_kind();
     void test_appliance_agent_token();
     void test_password_is_asked_again();
     void test_wrong_passwords_lock_the_address_out();

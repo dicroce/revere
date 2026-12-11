@@ -445,6 +445,11 @@ void test_r_best_frames::test_a_frames_kinds_are_its_finds_groups_at_their_sures
     RTF_ASSERT(nearly(kinds["vehicle"], (double)0.5f));
     RTF_ASSERT(frame_kinds({found(T0, 64, 64, 0.9f, "bowl")}).empty());
     RTF_ASSERT(frame_kinds({}).empty());
+    // A train, an airplane or a boat is no kind worth a frame; the detector's "motorbike" is a vehicle.
+    RTF_ASSERT(frame_kinds({found(T0, 64, 64, 0.9f, "train"), found(T0, 64, 64, 0.9f, "airplane"), found(T0, 64, 64, 0.9f, "boat")}).empty());
+    auto bike = frame_kinds({found(T0, 64, 64, 0.9f, "train"), found(T0, 64, 64, 0.6f, "motorbike")});
+    RTF_ASSERT_EQUAL(bike.size(), 1u);
+    RTF_ASSERT(nearly(bike["vehicle"], (double)0.6f));
 }
 
 namespace

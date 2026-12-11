@@ -34,6 +34,30 @@ class _CamState:
         self.motion_from: datetime | None = None
 
 
+class _StopCheck:
+    """cam1's recorded video before its stop, and the checks that it is all still there."""
+
+    def __init__(self) -> None:
+        self.before: list[tuple[datetime, datetime]] = []
+        self.stopped_at: datetime | None = None
+        self.ok = False
+
+    def check_kept(self, run: Run, now: list[tuple[datetime, datetime]], when: str) -> None:
+        run.check(bool(now), f"cam1's video is gone {when}")
+        if not now or not self.before:
+            return
+        # The oldest video is where it was: nothing was deleted.
+        moved = abs((now[0][0] - self.before[0][0]).total_seconds())
+        run.check(moved < 1.0, f"cam1's oldest video moved by {moved:.1f} s {when}")
+        # Everything recorded before the stop is still covered, and nothing was recorded after it.
+        before_s = sum((e - s).total_seconds() for s, e in self.before)
+        now_s = sum((e - s).total_seconds() for s, e in now)
+        run.check(now_s >= before_s - 1.0, f"cam1 has {now_s:.1f} s of video {when}, {before_s:.1f} s before the stop")
+        if self.stopped_at is not None:
+            late = (now[-1][1] - self.stopped_at).total_seconds()
+            run.check(late <= 5.0, f"cam1 recorded until {late:.1f} s after the stop {when}")
+
+
 def _need_started(run: Run, name: str, cameras_state: dict[str, _CamState]) -> None:
     if not run.recorder_started:
         run.skip("recorder did not start")
@@ -471,7 +495,76 @@ def run(run: Run, ctx: object) -> None:
                                   "recording began, although an event exists inside the window")
                 run.skip("the recorder returns no events for a window starting before the recording; reported as a finding")
 
-        # 12. Remove cam5
+        # 12. Stop and start cam1: its video is kept, and the stop survives a restart.
+        stop_check = _StopCheck()
+
+        def recorded(camera_id: str) -> list[tuple[datetime, datetime]]:
+            return api.contents(camera_id, utcnow() - timedelta(hours=2), utcnow() + timedelta(minutes=1))
+
+        def wait_camera(name: str, ok, timeout: float, what: str) -> dict:
+            deadline = time.monotonic() + timeout
+            while True:
+                c = api.camera(name) or {}
+                if ok(c):
+                    return c
+                if time.monotonic() > deadline:
+                    run.check(False, f"{name}: {what} not seen within {timeout:.0f} s (last: stopped={c.get('stopped')}, "
+                                     f"receiving_video={c.get('receiving_video')})")
+                time.sleep(0.5)
+
+        with run.step("stopping a camera ends its recording and keeps its video"):
+            _need_recording(run, "cam1", cameras_state)
+            cam1_id = cameras_state["cam1"].camera_id
+            stop_check.before = recorded(cam1_id)
+            run.check(bool(stop_check.before), "cam1 has no recorded video to keep")
+            answer = api.stop_camera(cam1_id)
+            run.check(answer.get("stopped") is True, f"/stop_camera answered {answer}")
+            stop_check.stopped_at = utcnow()
+            c1 = wait_camera("cam1", lambda c: c.get("stopped") is True and not c.get("receiving_video"), 15.0, "stopped and not receiving")
+            # Who asked and when are kept with the stop: the harness holds the local token, as a plugin does.
+            run.check(c1.get("stopped_by") == "plugin", f"cam1's stopped_by is {c1.get('stopped_by')!r}, expected 'plugin'")
+            at_s = (c1.get("stopped_at_ms") or 0) / 1000.0
+            run.check(abs(at_s - stop_check.stopped_at.timestamp()) < 30, f"cam1's stopped_at_ms {c1.get('stopped_at_ms')} is not about now")
+            # Long enough for a recording that hadn't stopped to show more video.
+            time.sleep(10)
+            after = recorded(cam1_id)
+            stop_check.ok = True
+            stop_check.check_kept(run, after, "after the stop")
+
+        with run.step("a stopped camera stays stopped across a restart"):
+            if not stop_check.ok:
+                run.skip("cam1 was not stopped")
+            ret = recorder.restart()
+            run.check(ret == 0, f"the recorder's exit code was {ret}")
+            ctx.sampler.watch("recorder", recorder.pid)
+            api = Api(recorder.API, recorder.token())
+            api_for_shots[:] = [api]
+            # The other cameras start again; cam1 must not.
+            wait_camera("cam3", lambda c: bool(c.get("receiving_video")), 30.0, "recording again after the restart")
+            time.sleep(5)
+            c1 = api.camera("cam1") or {}
+            run.check(c1.get("stopped") is True, f"cam1 after the restart: stopped={c1.get('stopped')}")
+            run.check(not c1.get("receiving_video"), "cam1 is receiving video after the restart")
+            stop_check.check_kept(run, recorded(cameras_state["cam1"].camera_id), "after the restart")
+
+        with run.step("a started camera records again and its old video is still there"):
+            if not stop_check.ok:
+                run.skip("cam1 was not stopped")
+            cam1_id = cameras_state["cam1"].camera_id
+            answer = api.start_camera(cam1_id)
+            run.check(answer.get("stopped") is False, f"/start_camera answered {answer}")
+            started_at = utcnow()
+            c1 = wait_camera("cam1", lambda c: c.get("stopped") is False and bool(c.get("receiving_video")), 30.0, "recording again")
+            run.check(not c1.get("stopped_by") and not c1.get("stopped_at_ms"), f"cam1 still says who stopped it: {c1.get('stopped_by')!r}")
+            time.sleep(10)
+            after = recorded(cam1_id)
+            run.check(bool(after) and after[-1][1] > started_at + timedelta(seconds=3),
+                      f"no new video since the start at {started_at.isoformat()}: {after[-1:] if after else after}")
+            first_before = stop_check.before[0][0]
+            run.check(bool(after) and abs((after[0][0] - first_before).total_seconds()) < 1.0,
+                      f"the oldest video moved: {first_before.isoformat()} before, {after[0][0].isoformat() if after else None} now")
+
+        # 13. Remove cam5
         cam5_strip: list[Path] = []
         with run.step("removing a camera stops its recording"):
             _need_recording(run, "cam5", cameras_state)
@@ -503,7 +596,7 @@ def run(run: Run, ctx: object) -> None:
                 left = [p for p in cam5_strip if p.exists()]
             run.check(not left, f"left behind: {[p.name for p in left]}")
 
-        # 13. Stop recorder
+        # 14. Stop recorder
         with run.step("recorder stops cleanly"):
             ret = recorder.stop()
             run.check(ret == 0, f"Recorder exit code: {ret}")

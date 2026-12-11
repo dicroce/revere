@@ -7,9 +7,11 @@
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
 #include "r_vss/r_erase_check.h"
+#include "r_vss/r_export_name.h"
 #include "r_vss/r_request_origin.h"
 #include <cstdlib>
 #include "r_vss/r_storage_summary.h"
+#include "r_vss/r_video_range.h"
 #include "r_vss/r_ws_client_errors.h"
 #include "r_vss/r_fmp4_window.h"
 #include "r_vss/r_fmp4_reply.h"
@@ -38,6 +40,7 @@
 #include "r_utils/r_qr_code.h"
 #include "r_utils/3rdparty/json/json.h"
 #include "r_disco/r_camera.h"
+#include "r_disco/r_url_login.h"
 #include "r_disco/providers/r_onvif_provider.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
@@ -135,24 +138,6 @@ r_server_response mcp_err(const json& id, int code, const string& msg)
     return resp;
 }
 
-// Reject export file names that could escape the exports directory or be used to
-// inject into the Content-Disposition header on download. Accept a bare file
-// name only: non-empty, bounded, no path separators, no drive/ADS colon, no
-// NUL/control chars, and not a bare "." / "..".
-bool is_safe_export_filename(const std::string& name)
-{
-    if(name.empty() || name.size() > 255)
-        return false;
-    if(name == "." || name == "..")
-        return false;
-    for(unsigned char c : name)
-    {
-        if(c == '/' || c == '\\' || c == ':' || c < 0x20 || c == 0x7f)
-            return false;
-    }
-    return true;
-}
-
 // Cap on exports that are queued or running at once. Each export streams and
 // (optionally) re-encodes footage to a file on disk, so an unbounded number of
 // enqueued jobs is a CPU/disk exhaustion vector.
@@ -245,6 +230,9 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_GET, "/measure_result", &r_ws::_get_measure_result);
     route(METHOD_POST, "/configure_camera", &r_ws::_post_configure_camera);
     route(METHOD_POST, "/remove_camera", &r_ws::_post_remove_camera);
+    // Stop or start an added camera's recording; its recordings stay (r_camera::stopped).
+    route(METHOD_POST, "/stop_camera", &r_ws::_post_stop_camera);
+    route(METHOD_POST, "/start_camera", &r_ws::_post_start_camera);
     route(METHOD_POST, "/update_camera_properties", &r_ws::_post_update_camera_properties);
     route(METHOD_POST, "/camera_substream", &r_ws::_post_camera_substream);
     route(METHOD_POST, "/forget_camera", &r_ws::_post_forget_camera);
@@ -1032,9 +1020,16 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             json motion_tier = nullptr;
             json ingest_lag = nullptr;
             json recording_clock = nullptr;
+            json rtsp_login = nullptr;
             auto sit = status_by_id.find(c.id);
             if(sit != status_by_id.end())
             {
+                if(sit->second.rtsp_login_known)
+                    rtsp_login = {
+                        {"schemes", sit->second.rtsp_login_schemes},
+                        {"unencrypted", sit->second.rtsp_login_in_the_clear},
+                        {"message", sit->second.rtsp_login_in_the_clear ? string(rtsp_login_message()) : string()}
+                    };
                 receiving_video = sit->second.receiving_video;
                 sub_fresh = sit->second.sub_fresh;
                 sub_away = sit->second.sub_away;
@@ -1130,10 +1125,18 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"manufacturer", (c.manufacturer.is_null())?"":c.manufacturer.value()},
                     {"model", (c.model.is_null())?"":c.model.value()},
                     {"firmware_version", (c.firmware_version.is_null())?"":c.firmware_version.value()},
-                    {"rtsp_url", (c.rtsp_url.is_null())?"":c.rtsp_url.value()},
+                    // Never with a login in it: that's kept with the camera's credentials.
+                    {"rtsp_url", (c.rtsp_url.is_null())?"":r_disco::split_url_login(c.rtsp_url.value()).url},
                     {"video_codec", (c.video_codec.is_null())?"":c.video_codec.value()},
                     {"audio_codec", (c.audio_codec.is_null())?"":c.audio_codec.value()},
                     {"state", c.state},
+                    // Stopped (POST /stop_camera): not recording, on purpose, until started again. By whom
+                    // ("person", "agent" or "plugin", r_erase_check.h caller_kind; "desktop", the recorder's own
+                    // window) and when (ms since the epoch);
+                    // "" and 0 while it isn't stopped.
+                    {"stopped", c.stopped},
+                    {"stopped_by", c.stopped_by},
+                    {"stopped_at_ms", c.stopped_at_ms},
                     {"do_motion_detection", do_motion_detection},
                     {"do_motion_pruning", (c.do_motion_pruning.is_null())?false:c.do_motion_pruning.value()},
                     {"min_continuous_recording_hours", (c.min_continuous_recording_hours.is_null())?24:c.min_continuous_recording_hours.value()},
@@ -1210,6 +1213,10 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"motion_tier", motion_tier},
                     // How far its frames reach us behind live; null while not recording.
                     {"ingest_lag", ingest_lag},
+                    // The logins its stream's address offered when it was last started (r_rtsp_login.h): schemes (lower
+                    // case), and unencrypted with a message when Basic is the best of them, so the password crosses
+                    // the network readable; null until the camera has answered.
+                    {"rtsp_login", rtsp_login},
                     // Its clock against ours, which the recording is corrected for (r_ts_discipline): drift_ms
                     // (negative: the camera's clock is fast), since_ms (when it started building up: the stream's
                     // start or the clock's last jump) and jumps; null while not recording.
@@ -2086,12 +2093,19 @@ r_http::r_server_response r_ws::_get_video(r_utils::r_socket_base&, const r_http
         // rather than nothing (r_storage_file_reader::query). Anything else is as before.
         auto newest_gop = args.find("newest_gop") != args.end() && args["newest_gop"] == "1";
 
+        auto start = request_time(args["start_time"], "start_time");
+        auto end = request_time(args["end_time"], "end_time");
+
+        // The answer is built whole in memory, so one request covers a short stretch (r_video_range.h).
+        if(video_range_too_long(start, end))
+            R_STHROW(r_http_400_exception, ("One /video request can cover %d seconds at most: ask for a longer range in pieces.", (int)VIDEO_RANGE_MAX.count()));
+
         auto qr_buffer = query_get_video(
             _top_dir,
             _devices,
             args["camera_id"],
-            request_time(args["start_time"], "start_time"),
-            request_time(args["end_time"], "end_time"),
+            start,
+            end,
             substream,
             newest_gop
         );
@@ -4500,6 +4514,55 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn
     R_STHROW(r_http_500_exception, ("Failed to remove camera."));
 }
 
+r_http::r_server_response r_ws::_post_stop_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
+{
+    return _set_camera_stopped(conn, request, true);
+}
+
+r_http::r_server_response r_ws::_post_start_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
+{
+    return _set_camera_stopped(conn, request, false);
+}
+
+// POST {"camera_id"}: stops or starts an added camera's recording, across restarts. Nothing it recorded is deleted.
+// Answers {"camera_id", "stopped"}; 404 when there is no added camera with that id. Unlike the other routes that stop
+// a camera recording, the local token may call it too, so the cloud plugin can carry a stop asked for in the app
+// (r_erase_check.h says why); who asked is logged, and kept with the stop for /cameras to show.
+r_http::r_server_response r_ws::_set_camera_stopped(r_utils::r_socket_base& conn, const r_http::r_server_request& request, bool stopped)
+{
+    _require_auth(request);
+
+    try
+    {
+        auto req = request_json(request.get_body_as_string());
+        if(!req.contains("camera_id") || !req["camera_id"].is_string() || req["camera_id"].get<string>().empty())
+            R_STHROW(r_http_400_exception, ("Missing camera_id."));
+        auto camera_id = req["camera_id"].get<string>();
+
+        const auto token = _request_token(request);
+        const auto by = caller_kind(_auth, token, _from_the_agent(conn, request, stopped ? "/stop_camera" : "/start_camera"));
+        if(!_devices.set_camera_stopped(camera_id, stopped, by))
+            R_STHROW(r_http::r_http_404_exception, ("Unknown camera id: %s", request_value_shown(camera_id).c_str()));
+
+        R_LOG_INFO("Camera %s %s by %s", camera_id.c_str(), stopped ? "stopped" : "started", caller_kind_words(by).c_str());
+
+        json j;
+        j["camera_id"] = camera_id;
+        j["stopped"] = stopped;
+
+        r_server_response response;
+        response.set_content_type("text/json");
+        response.set_body(j.dump());
+        return response;
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+    R_STHROW(r_http_500_exception, ("Failed to %s camera.", stopped ? "stop" : "start"));
+}
+
 r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
@@ -5058,7 +5121,7 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn,
 
         // A folder on the machine Revere runs on, which the web UI can't browse, and that Revere can write in (one
         // answer for every folder it can't use, so the answer doesn't say which exist).
-        auto folder_problem = storage_folder_problem(new_dir);
+        auto folder_problem = storage_folder_problem(new_dir, how_revere_sees_homes());
         if(!folder_problem.empty())
             return _json_error(response_bad_request, folder_problem);
         std::error_code ec;

@@ -65,6 +65,8 @@ add_executable(
     source/test_r_ptz_session.cpp
     include/test_r_rtsp_transport.h
     source/test_r_rtsp_transport.cpp
+    include/test_r_rtsp_login.h
+    source/test_r_rtsp_login.cpp
     include/test_r_restart_backoff.h
     source/test_r_restart_backoff.cpp
     include/test_r_playback_restream.h
@@ -135,6 +137,10 @@ add_executable(
     source/test_r_agent_token.cpp
     include/test_r_plugin_action_request.h
     source/test_r_plugin_action_request.cpp
+    include/test_r_export_name.h
+    source/test_r_export_name.cpp
+    include/test_r_video_range.h
+    source/test_r_video_range.cpp
     include/test_r_rtsp_address.h
     source/test_r_rtsp_address.cpp
     include/test_r_rtsp_auth.h

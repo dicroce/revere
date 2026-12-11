@@ -37,7 +37,8 @@ enum r_devices_cmd_type
     GET_ASSIGNED_CAMERAS_REMOVED = 8,
     GET_CREDENTIALS_BY_ID = 9,
     GET_TALK_CAPABILITIES = 10,
-    SET_TALK_CAPABILITY = 11
+    SET_TALK_CAPABILITY = 11,
+    SET_CAMERA_STOPPED = 12
 };
 
 struct r_devices_cmd
@@ -47,6 +48,8 @@ struct r_devices_cmd
     std::vector<r_camera> cameras;
     std::string id;
     r_camera_talk talk;
+    bool stopped {false};
+    std::string stopped_by;
 };
 
 struct r_devices_cmd_result
@@ -105,6 +108,11 @@ public:
     R_API std::map<std::string, r_camera_talk> get_talk_capabilities();
     R_API void set_talk_capability(const std::string& camera_id, const r_camera_talk& talk);
 
+    // Stops or starts an added camera (r_camera::stopped), saying who asked (r_camera::stopped_by): false when there
+    // is no added camera with that id. The stream keeper ends a stopped camera's recording within a second or two,
+    // and doesn't start it again until it is started.
+    R_API bool set_camera_stopped(const std::string& camera_id, bool stopped, const std::string& by);
+
     // In-memory per-camera alerts. Used by r_agent to flag a camera that needs
     // user attention (e.g. the camera was reconfigured in a way that the
     // background re-interrogation can't safely auto-apply). Not persisted —
@@ -137,6 +145,7 @@ private:
     // The worker thread's connection to cameras.db, opened if conn_slot is empty.
     const r_db::r_sqlite_conn& _held_db(std::unique_ptr<r_db::r_sqlite_conn>& conn_slot) const;
     void _upgrade_db(const r_db::r_sqlite_conn& conn) const;
+    void _move_url_logins(const r_db::r_sqlite_conn& conn) const;
     std::set<std::string> _camera_columns(const r_db::r_sqlite_conn& conn) const;
     void _log_failed_write(std::exception_ptr e);
 
@@ -158,6 +167,7 @@ private:
     r_devices_cmd_result _get_assigned_cameras_removed(const r_db::r_sqlite_conn& conn, const std::vector<r_camera>& cameras) const;
     r_devices_cmd_result _get_credentials(const r_db::r_sqlite_conn& conn, const std::string& id);
     r_devices_cmd_result _get_talk_capabilities(const r_db::r_sqlite_conn& conn) const;
+    r_devices_cmd_result _set_camera_stopped(const r_db::r_sqlite_conn& conn, const std::string& id, bool stopped, const std::string& by) const;
     r_devices_cmd_result _set_talk_capability(const r_db::r_sqlite_conn& conn, const std::string& id, const r_camera_talk& talk) const;
 
     // Credential encryption helpers

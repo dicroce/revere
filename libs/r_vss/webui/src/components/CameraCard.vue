@@ -13,7 +13,8 @@
       <!-- Live video (passthrough fMP4 over MSE), pixel-aligned over the poster
            and revealed once it has a frame. Muted; clicks go to the card. -->
       <video ref="videoEl" class="live" :class="{ revealed }" muted playsinline></video>
-      <div v-if="snapError && !revealed" class="no-snapshot">No image available</div>
+      <div v-if="camera.stopped" class="no-snapshot">Stopped</div>
+      <div v-else-if="snapError && !revealed" class="no-snapshot">No image available</div>
     </div>
     <div class="info">
       <span class="name">{{ camera.friendly_name || camera.camera_name }}</span>
@@ -45,7 +46,8 @@ const { revealed, failed: liveFailed, start: startLive, stop: stopLive } =
   useLiveMse(videoEl, () => props.camera.id, { passthrough: true })
 let onScreen = false
 function syncLive() {
-  const want = onScreen && document.visibilityState === 'visible' && !liveFailed.value
+  // A stopped camera isn't recording, so there is no live video to show.
+  const want = onScreen && document.visibilityState === 'visible' && !liveFailed.value && !props.camera.stopped
   if (want) startLive()
   else stopLive()
 }
@@ -95,6 +97,8 @@ function refresh() {
 // When live video drops (tile scrolled away, stream failed), bring the poster
 // back up to date right away instead of waiting for the next tick.
 watch(revealed, (on) => { if (!on) refresh() })
+// Stopped or started from the config tab: live video ends or starts with it.
+watch(() => props.camera.stopped, () => syncLive())
 
 let intervalId = null
 let timeoutId  = null

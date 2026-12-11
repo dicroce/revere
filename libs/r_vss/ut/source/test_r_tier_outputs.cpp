@@ -35,6 +35,39 @@ void test_r_tier_outputs::test_camera_report_keeps_the_cameras_word()
     RTF_ASSERT_EQUAL(detection_group("animal"), string("animal"));
     RTF_ASSERT_EQUAL(detection_group("vehicle"), string("vehicle"));
     RTF_ASSERT(reported_class("animal") && reported_class("vehicle") && reported_class("person"));
+
+    // What the pass reports: people, the vehicles a home camera sees (a motorcycle under either of the detector's
+    // names) and animals, whichever way the switch is.
+    for(bool keep : {true, false})
+    {
+        for(auto c : {"person", "car", "truck", "bus", "bicycle", "motorcycle", "motorbike", "dog", "cat", "bird"})
+            RTF_ASSERT(reported_class(c, keep));
+        for(auto c : {"bowl", "toilet", "frisbee", "traffic light", ""})
+            RTF_ASSERT(!reported_class(c, keep));
+    }
+
+    // A train, an airplane or a boat: never a vehicle, and in the record only while the switch keeps them. Both
+    // ways of finding objects ask the same switch: the pass (reported_class) and the YOLO plugin (recorded_class).
+    for(auto c : {"train", "airplane", "aeroplane", "boat"})
+    {
+        RTF_ASSERT(unlikely_class(c));
+        RTF_ASSERT(detection_group(c) != "vehicle");
+        RTF_ASSERT(reported_class(c, true));
+        RTF_ASSERT(!reported_class(c, false));
+        RTF_ASSERT(recorded_class(c, true));
+        RTF_ASSERT(!recorded_class(c, false));
+        // As built.
+        RTF_ASSERT_EQUAL(reported_class(c), RECORD_UNLIKELY_CLASSES);
+        RTF_ASSERT_EQUAL(recorded_class(c), RECORD_UNLIKELY_CLASSES);
+    }
+    // The plugin's record keeps every other class either way: the switch is only for those.
+    for(auto c : {"person", "car", "motorbike", "dog", "bowl", "toilet", "frisbee"})
+    {
+        RTF_ASSERT(!unlikely_class(c));
+        RTF_ASSERT(recorded_class(c, true) && recorded_class(c, false));
+    }
+    // They are kept as built: leaving them out is a decision still to make.
+    RTF_ASSERT(RECORD_UNLIKELY_CLASSES);
 }
 
 void test_r_tier_outputs::test_camera_report_has_no_box()

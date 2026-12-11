@@ -62,6 +62,10 @@ struct r_websocket_frame
     R_API std::string get_payload_as_string() const;
 };
 
+// The longest payload a received frame may declare. A frame's length field goes up to 2^63, and the payload is
+// read into memory, so a length is refused before anything is set aside for it. Far above anything Revere is sent.
+static const uint64_t WS_MAX_RECEIVED_PAYLOAD = 64ull * 1024 * 1024;
+
 // Frame parsing and building functions
 
 // Parse a WebSocket frame from socket data

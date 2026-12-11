@@ -30,10 +30,25 @@ R_API std::string camera_report_class(const std::string& what);
 // and no confidence (both 0).
 R_API r_detection camera_report(const std::string& camera_id, const std::string& class_name, int64_t ts);
 
+// The detector's train, airplane and boat (and "aeroplane", its older name). A home camera doesn't see them, and the
+// detector's "train" is nearly always something else that fills the frame. They are never counted as vehicles
+// (detection_group); whether they stay in a camera's record is RECORD_UNLIKELY_CLASSES.
+R_API bool unlikely_class(const std::string& class_name);
+
+// The one switch for those classes: true keeps them in a camera's record as they have been, false leaves them out.
+// Both ways of finding objects follow it: the YOLO plugin's record of a motion (recorded_class) and the detection
+// pass's (reported_class).
+inline constexpr bool RECORD_UNLIKELY_CLASSES = true;
+
+// Whether a detection of class_name goes in the record: every class, less the unlikely ones when they are left out.
+// The YOLO plugin asks this of each detection of a motion.
+R_API bool recorded_class(const std::string& class_name, bool record_unlikely = RECORD_UNLIKELY_CLASSES);
+
 // Whether a YOLO class is one consumers act on (a person, a vehicle or an
 // animal). The pass reports only these: without motion regions to filter by,
-// YOLO's other classes (a "bowl" in a porch) are mostly noise.
-R_API bool reported_class(const std::string& class_name);
+// YOLO's other classes (a "bowl" in a porch) are mostly noise. An unlikely class is reported while
+// record_unlikely keeps it.
+R_API bool reported_class(const std::string& class_name, bool record_unlikely = RECORD_UNLIKELY_CLASSES);
 
 // The analytics JSON the YOLO plugin writes (boxes normalised from 640x640),
 // with "source" naming where it came from ("camera" or "detection_pass"). A

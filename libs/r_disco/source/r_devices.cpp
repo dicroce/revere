@@ -1,5 +1,6 @@
 
 #include "r_disco/r_devices.h"
+#include "r_disco/r_url_login.h"
 #include "r_disco/r_record_file.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_string_utils.h"
@@ -175,6 +176,24 @@ void r_devices::set_talk_capability(const string& camera_id, const r_camera_talk
     catch(const std::exception& e)
     {
         R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
+    }
+}
+
+bool r_devices::set_camera_stopped(const string& camera_id, bool stopped, const string& by)
+{
+    try
+    {
+        r_devices_cmd cmd;
+        cmd.type = SET_CAMERA_STOPPED;
+        cmd.id = camera_id;
+        cmd.stopped = stopped;
+        cmd.stopped_by = by;
+        return !_db_work_q.post(cmd).get().cameras.empty();
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
+        return false;
     }
 }
 
@@ -496,6 +515,13 @@ void r_devices::_entry_point()
                     auto& conn = _held_db(held);
                     cmd.second.set_value(_get_talk_capabilities(conn));
                 }
+                else if(cmd.first.type == SET_CAMERA_STOPPED)
+                {
+                    auto& conn = _held_db(held);
+                    auto written = _set_camera_stopped(conn, cmd.first.id, cmd.first.stopped, cmd.first.stopped_by);
+                    _checkpoint(conn, "PASSIVE");
+                    cmd.second.set_value(written);
+                }
                 else if(cmd.first.type == SET_TALK_CAPABILITY)
                 {
                     auto& conn = _held_db(held);
@@ -688,10 +714,14 @@ const camera_column CAMERA_COLUMNS[] = {
     // A doorbell's press source (r_camera::press_source); null on existing rows: onvif.
     {13, "press_source", "TEXT"},
     // Which stream the camera records from (r_camera::record_from); null on existing rows, which record from main.
-    {14, "record_from", "TEXT"}
+    {14, "record_from", "TEXT"},
+    // Stopped (r_camera::stopped), by whom and when; existing cameras read as running.
+    {15, "stopped", "INTEGER DEFAULT 0"},
+    {15, "stopped_by", "TEXT"},
+    {15, "stopped_at_ms", "INTEGER"}
 };
 
-const int CAMERA_DB_VERSION = 14;
+const int CAMERA_DB_VERSION = 15;
 
 // Smaller streams are each camera's own choice. Before that, a switch for the whole computer (saved in
 // config/substreams.json, off unless turned on) kept every camera's choice from taking effect while off. The step that
@@ -760,6 +790,57 @@ void r_devices::_upgrade_db(const r_sqlite_conn& conn) const
         }
         if(current_version < CAMERA_DB_VERSION)
             _set_db_version(conn, CAMERA_DB_VERSION);
+    });
+
+    _move_url_logins(conn);
+}
+
+// Cameras saved with a login in a URL, by a build before logins were kept apart (or after going back to one): each
+// login moves to the camera's credentials as a save would move it. At every start, since it finds nothing once
+// done. The credentials are read as every read does (r_devices::_create_camera), and written only when the URL's login
+// replaces them: one that couldn't be decrypted (read back as its stored text) is never encrypted again.
+void r_devices::_move_url_logins(const r_sqlite_conn& conn) const
+{
+    r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
+        auto rows = conn.exec("SELECT * FROM cameras WHERE rtsp_url LIKE '%@%' OR sub_rtsp_url LIKE '%@%';");
+        for(auto& row : rows)
+        {
+            string id = row.at("id").value();
+            try
+            {
+                auto c = _create_camera(row);
+                auto before = c;
+                if(!move_url_login(c))
+                    continue;
+                auto same = [](const r_nullable<string>& a, const r_nullable<string>& b){
+                    return a.is_null() == b.is_null() && (a.is_null() || a.value() == b.value());
+                };
+                bool replaced = !same(c.rtsp_username, before.rtsp_username) || !same(c.rtsp_password, before.rtsp_password);
+
+                auto stmt = conn.prepare(replaced ?
+                    "UPDATE cameras SET rtsp_url = ?, sub_rtsp_url = ?, rtsp_username = ?, rtsp_password = ? WHERE id = ?;" :
+                    "UPDATE cameras SET rtsp_url = ?, sub_rtsp_url = ? WHERE id = ?;");
+                int i = 1;
+                auto text = [&](const r_nullable<string>& v){
+                    if(v.is_null()) stmt.bind_null(i++);
+                    else stmt.bind(i++, v.value());
+                };
+                text(c.rtsp_url);
+                text(c.sub_rtsp_url);
+                if(replaced)
+                {
+                    text(c.rtsp_username.is_null() ? c.rtsp_username : r_nullable<string>(_encrypt_credential(c.rtsp_username.value())));
+                    text(c.rtsp_password.is_null() ? c.rtsp_password : r_nullable<string>(_encrypt_credential(c.rtsp_password.value())));
+                }
+                stmt.bind(i++, c.id);
+                stmt.exec_no_result();
+                R_LOG_INFO("Camera %s: the login in its URL is now kept with its credentials.", id.c_str());
+            }
+            catch(const exception& ex)
+            {
+                R_LOG_WARNING("Camera %s: couldn't move the login out of its URL: %s", id.c_str(), ex.what());
+            }
+        }
     });
 }
 
@@ -926,7 +1007,20 @@ void r_devices::_insert_or_update_device(const r_db::r_sqlite_conn& conn, const 
     cols.add("onvif_port", stream_config.port);
     cols.add("onvif_protocol", stream_config.protocol);
     cols.add("address", stream_config.address);
-    cols.add("rtsp_url", stream_config.rtsp_url);
+    // A login in the URL the camera gave goes with the camera's credentials, unless it has its own already.
+    r_nullable<string> rtsp_url = stream_config.rtsp_url;
+    if(!rtsp_url.is_null())
+    {
+        auto split = split_url_login(rtsp_url.value());
+        rtsp_url.set_value(split.url);
+        bool has_own = !existing.empty() && !existing.front().at("rtsp_username").is_null() && !existing.front().at("rtsp_username").value().empty();
+        if(split.had_login && !split.username.empty() && !has_own)
+        {
+            cols.add("rtsp_username", r_nullable<string>(_encrypt_credential(split.username)));
+            cols.add("rtsp_password", r_nullable<string>(_encrypt_credential(split.password)));
+        }
+    }
+    cols.add("rtsp_url", rtsp_url);
     cols.add("video_codec", stream_config.video_codec);
     cols.add("video_codec_parameters", stream_config.video_codec_parameters);
     cols.add("video_timebase", stream_config.video_timebase);
@@ -1039,6 +1133,14 @@ r_camera r_devices::_create_camera(const map<string, r_nullable<string>>& row) c
         camera.rtsp_transport = row.at("rtsp_transport").value();
     if(row.count("mac") && !row.at("mac").is_null())
         camera.mac = row.at("mac").value();
+    camera.stopped = row.count("stopped") && !row.at("stopped").is_null() && s_to_int(row.at("stopped").value()) != 0;
+    if(camera.stopped)
+    {
+        if(row.count("stopped_by") && !row.at("stopped_by").is_null())
+            camera.stopped_by = row.at("stopped_by").value();
+        if(row.count("stopped_at_ms") && !row.at("stopped_at_ms").is_null())
+            camera.stopped_at_ms = s_to_int64(row.at("stopped_at_ms").value());
+    }
 
     auto text = [&](const char* col, r_nullable<string>& out){
         if(row.count(col) && !row.at(col).is_null())
@@ -1116,8 +1218,12 @@ r_devices_cmd_result r_devices::_get_assigned_cameras(const r_sqlite_conn& conn)
     return result;
 }
 
-r_devices_cmd_result r_devices::_save_camera(const r_sqlite_conn& conn, const r_camera& camera) const
+r_devices_cmd_result r_devices::_save_camera(const r_sqlite_conn& conn, const r_camera& to_save) const
 {
+    // A login in a URL is kept with the camera's credentials, encrypted, not in the URL.
+    r_camera camera = to_save;
+    move_url_login(camera);
+
     r_stream_config sc;
     sc.id = camera.id;
     sc.camera_name = camera.camera_name;
@@ -1207,9 +1313,26 @@ r_devices_cmd_result r_devices::_save_camera(const r_sqlite_conn& conn, const r_
     cols.add("stream_config_hash", hash);
 
     r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
+        // REPLACE writes the whole row: a stop is carried over from the stored row, never taken from the copy being
+        // saved (r_camera::stopped), while the camera stays added. Removed (or added again), it is not stopped.
+        auto kept = conn.prepare("SELECT state, stopped, stopped_by, stopped_at_ms FROM cameras WHERE id = ?;");
+        kept.bind(1, camera.id);
+        auto kept_rows = kept.exec();
+        auto field = [&](const char* col) { return kept_rows.front().at(col); };
+        const bool keep_stop = !kept_rows.empty() && camera.state == "assigned" &&
+                               !field("state").is_null() && field("state").value() == "assigned" &&
+                               !field("stopped").is_null() && s_to_int(field("stopped").value()) != 0;
         auto stmt = conn.prepare("REPLACE INTO cameras(" + cols.names() + "last_update_time) VALUES(" + cols.placeholders() + "unixepoch());");
         cols.bind(stmt, 1);
         stmt.exec_no_result();
+        if(keep_stop)
+        {
+            auto keep = conn.prepare("UPDATE cameras SET stopped = 1, stopped_by = ?, stopped_at_ms = ? WHERE id = ?;");
+            if(field("stopped_by").is_null()) keep.bind_null(1); else keep.bind(1, field("stopped_by").value());
+            if(field("stopped_at_ms").is_null()) keep.bind_null(2); else keep.bind(2, s_to_int64(field("stopped_at_ms").value()));
+            keep.bind(3, camera.id);
+            keep.exec_no_result();
+        }
         _save_substream(conn, camera);
     });
 
@@ -1290,6 +1413,34 @@ r_devices_cmd_result r_devices::_get_talk_capabilities(const r_sqlite_conn& conn
         t.rate = rate.empty() ? 0 : s_to_int(rate);
         result.talk[get("camera_id")] = t;
     }
+    return result;
+}
+
+// The camera as it is now, in result.cameras, when it is an added one; nothing otherwise.
+r_devices_cmd_result r_devices::_set_camera_stopped(const r_sqlite_conn& conn, const string& id, bool stopped, const string& by) const
+{
+    r_devices_cmd_result result;
+    r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
+        auto stmt = conn.prepare("UPDATE cameras SET stopped = ?, stopped_by = ?, stopped_at_ms = ? WHERE id = ? AND state = 'assigned';");
+        stmt.bind(1, stopped ? 1 : 0);
+        if(stopped)
+        {
+            stmt.bind(2, by);
+            stmt.bind(3, (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        }
+        else
+        {
+            stmt.bind_null(2);
+            stmt.bind_null(3);
+        }
+        stmt.bind(4, id);
+        stmt.exec_no_result();
+        auto select = conn.prepare("SELECT * FROM cameras WHERE id = ? AND state = 'assigned';");
+        select.bind(1, id);
+        auto rows = select.exec();
+        if(!rows.empty())
+            result.cameras.push_back(_create_camera(rows.front()));
+    });
     return result;
 }
 

@@ -21,6 +21,7 @@
 #include "r_vss/r_tier_controller.h"
 #include "r_vss/r_tier_outputs.h"
 #include "r_vss/r_rtsp_transport.h"
+#include "r_vss/r_rtsp_login.h"
 #include "r_vss/r_restart_backoff.h"
 #include "r_vss/r_lag_watchdog.h"
 #include "r_vss/r_pressure.h"
@@ -166,6 +167,12 @@ struct r_stream_status
     // that's UDP standing in for a TCP setting the camera refused.
     std::string rtsp_transport;
     bool rtsp_transport_fallback {false};
+
+    // Which logins the camera's RTSP server offered when its stream was last started (r_rtsp_login.h); known only
+    // once it has answered. In the clear: Basic is the best it offers, so the password crosses the network readable.
+    bool rtsp_login_known {false};
+    std::vector<std::string> rtsp_login_schemes;
+    bool rtsp_login_in_the_clear {false};
 
     // How far its frames reach us behind live (see r_lag_watchdog), its lag
     // reconnects in the last hour, and whether that flags it as more than its
@@ -640,6 +647,8 @@ private:
     std::set<std::string> _record_file_clash_logged;
     // Per camera, kept across reconnects; protected by _streams_mutex
     std::map<std::string, r_rtsp_transport> _rtsp_transports;
+    // Asks each camera which logins its stream offers, on its own thread (r_rtsp_login.h).
+    r_rtsp_login_watch _login_watch;
     // Per camera: how soon a stream that died may start again (r_restart_backoff).
     std::map<std::string, r_restart_backoff> _restart_backoffs;
     // Each camera's analytics writer, kept across its stream's reconnects so a reconnect doesn't take a fresh block of
@@ -771,6 +780,7 @@ private:
     r_sub_record_governor _sub_record_governor;
     std::vector<r_disco::r_camera> _cameras_on_the_wrong_stream();
     std::vector<r_disco::r_camera> _cameras_held_for_address(const std::vector<r_disco::r_camera>& running);
+    std::vector<r_disco::r_camera> _cameras_stopped(const std::vector<r_disco::r_camera>& running);
     void _camera_class_output(const std::string& camera_id, const r_cameras::r_camera_transition& t, int64_t now_ms);
     // A doorbell's press (a visitor event going active on a camera whose kind is "doorbell"): a ring, unless it's
     // within r_doorbell_rings::DEBOUNCE_MS of the last. Stored in the camera's metadata and handed to plugins.
