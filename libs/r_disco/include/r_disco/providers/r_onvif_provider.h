@@ -129,6 +129,28 @@ public:
         r_utils::r_nullable<std::string> onvif_protocol = r_utils::r_nullable<std::string>()
     );
 
+    // Whether the camera's stored login may reboot it (r_onvif_cam::check_reboot_support), without rebooting it. Doesn't
+    // throw: no ONVIF device service answering is unknown (no_answer), as is anything else that goes wrong (error).
+    R_API r_onvif::reboot_check check_reboot_support(
+        const std::string& ipv4,
+        const std::string& xaddrs,
+        r_utils::r_nullable<std::string> username,
+        r_utils::r_nullable<std::string> password,
+        r_utils::r_nullable<int> onvif_port = r_utils::r_nullable<int>(),
+        r_utils::r_nullable<std::string> onvif_protocol = r_utils::r_nullable<std::string>()
+    );
+
+    // Reboots the camera with its stored login (r_onvif_cam::system_reboot), sent once. Doesn't throw: no ONVIF device
+    // service answering is nothing sent (unknown, no_answer), and an error before it went out is nothing sent (error).
+    R_API r_onvif::reboot_result reboot_camera(
+        const std::string& ipv4,
+        const std::string& xaddrs,
+        r_utils::r_nullable<std::string> username,
+        r_utils::r_nullable<std::string> password,
+        r_utils::r_nullable<int> onvif_port = r_utils::r_nullable<int>(),
+        r_utils::r_nullable<std::string> onvif_protocol = r_utils::r_nullable<std::string>()
+    );
+
     // Set the camera's clock to this computer's (r_onvif_cam::sync_system_date_and_time) and return how far off it
     // was and is. Each call opens the camera afresh. Throws r_ptz_error: "unreachable" (no ONVIF device service
     // answers), "not_authorized" (the camera refused the account: changing the time usually needs an admin), or

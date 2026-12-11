@@ -26,6 +26,7 @@
 #include "r_utils/r_secure_store.h"
 #include "r_utils/r_credential_crypto.h"
 #include "r_vss/r_measure_slots.h"
+#include "r_vss/r_reboot_keeper.h"
 #include <vector>
 #include <chrono>
 #include <map>
@@ -238,6 +239,7 @@ private:
 
     r_http::r_server_response _post_ptz(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _post_imaging(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
+    r_http::r_server_response _post_reboot(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
     r_http::r_server_response _get_ptz_view_frame(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
 
     r_http::r_server_response _get_measure_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
@@ -434,6 +436,9 @@ private:
     r_ws_auth _auth;
     // The local web password and its routes (/auth_status, /set_password).
     r_web_password _password;
+    // Rebooting cameras (POST /reboot, each camera's "reboot" in /cameras): what's kept, and the keeper that acts on it.
+    std::unique_ptr<r_camera_reboots> _reboots;
+    std::unique_ptr<r_reboot_keeper> _reboot_keeper;
     // The names this machine answers to, for _check_request_origin. Set once, before the servers start.
     std::vector<std::string> _own_names;
     // REVERE_ALLOWED_ORIGINS: a proxy's own origins, for _check_request_origin.

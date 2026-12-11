@@ -224,6 +224,7 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_GET, "/camera_profiles", &r_ws::_get_camera_profiles);
     route(METHOD_POST, "/ptz", &r_ws::_post_ptz);
     route(METHOD_POST, "/imaging", &r_ws::_post_imaging);
+    route(METHOD_POST, "/reboot", &r_ws::_post_reboot);
     route(METHOD_GET, "/ptz_view/frame", &r_ws::_get_ptz_view_frame);
     route(METHOD_GET, "/measure_camera", &r_ws::_get_measure_camera);
     route(METHOD_GET, "/measure_progress", &r_ws::_get_measure_progress);
@@ -311,6 +312,32 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     if(_password.appliance())
         R_LOG_INFO("r_ws: appliance mode: the local web password is managed by the Revere app");
     _recorder_id = r_recorder_id::get_or_create(top_dir);
+
+    {
+        const auto config_dir = top_dir + PATH_SLASH + "config";
+        try { r_fs::mkdir_p(config_dir); } catch(const std::exception& ex) { R_LOG_WARNING("r_ws: couldn't make %s: %s", config_dir.c_str(), ex.what()); }
+        _reboots = make_unique<r_camera_reboots>(config_dir + PATH_SLASH + "camera_reboots.json");
+        r_reboot_keeper_deps deps;
+        deps.cameras = [this]() { return _devices.get_assigned_cameras(); };
+        deps.camera_by_id = [this](const string& id) { return _devices.get_camera_by_id(id); };
+        deps.address_held = [this](const string& id) { return !_devices.get_address_check(id).is_null(); };
+        deps.check = [this](const r_disco::r_camera& c) {
+            return _agent.check_reboot_support(c.ipv4.value(), c.xaddrs.value(), c.rtsp_username, c.rtsp_password, c.onvif_port, c.onvif_protocol);
+        };
+        deps.reboot = [this](const r_disco::r_camera& c) {
+            return _agent.reboot_camera(c.ipv4.value(), c.xaddrs.value(), c.rtsp_username, c.rtsp_password, c.onvif_port, c.onvif_protocol);
+        };
+        deps.receiving_video = [this]() {
+            map<string, bool> out;
+            for(auto& s : _stream_keeper.fetch_stream_status())
+                out[s.camera.id] = s.receiving_video;
+            return out;
+        };
+        deps.now_ms = []() {
+            return (int64_t)chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
+        };
+        _reboot_keeper = make_unique<r_reboot_keeper>(*_reboots, std::move(deps));
+    }
     if(_recorder_id.empty())
         R_LOG_WARNING("r_ws: couldn't keep a recorder id in %s; /version reports none", top_dir.c_str());
     _add_routes(_http);
@@ -393,6 +420,8 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     _measure_running = true;
     for(size_t i = 0; i < MEASURE_WORKERS; ++i)
         _measure_ths.emplace_back(&r_ws::_measure_entry_point, this);
+
+    _reboot_keeper->start();
 }
 
 r_ws::~r_ws()
@@ -402,6 +431,9 @@ r_ws::~r_ws()
 
 void r_ws::stop()
 {
+    // First: its pass reads the stream keeper and asks cameras.
+    if(_reboot_keeper)
+        _reboot_keeper->stop();
     if(_export_running.exchange(false))
     {
         _export_q.wake();
@@ -1137,6 +1169,9 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"stopped", c.stopped},
                     {"stopped_by", c.stopped_by},
                     {"stopped_at_ms", c.stopped_at_ms},
+                    // Rebooting it (r_camera_reboots.h): whether its login may, the auto-reboot preference, its last
+                    // reboot and the wait before the next. What's kept; the camera isn't asked.
+                    {"reboot", _reboot_keeper->state(c.id)},
                     {"do_motion_detection", do_motion_detection},
                     {"do_motion_pruning", (c.do_motion_pruning.is_null())?false:c.do_motion_pruning.value()},
                     {"min_continuous_recording_hours", (c.min_continuous_recording_hours.is_null())?24:c.min_continuous_recording_hours.value()},
@@ -3846,6 +3881,28 @@ r_http::r_server_response r_ws::_get_camera_profiles(r_utils::r_socket_base&, co
         R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
     }
     R_STHROW(r_http_500_exception, ("Failed to get camera profiles."));
+}
+
+// POST /reboot {camera_id, action: "get" | "reboot" | "set_auto", auto?, after_min?}: r_reboot_keeper::request. Like
+// /imaging, the local token may call it, so the cloud plugin can carry a reboot asked for in the app; who asked is logged.
+r_http::r_server_response r_ws::_post_reboot(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
+{
+    _require_auth(request);
+
+    auto body = request.get_body_as_string();
+    auto req = json::parse(body, nullptr, false);
+    if(req.is_object() && req.value("action", json("get")) != json("get"))
+    {
+        const auto token = _request_token(request);
+        const auto by = caller_kind(_auth, token, _from_the_agent(conn, request, "/reboot"));
+        R_LOG_INFO("Camera reboot %s asked for by %s", req.value("action", json("")).dump().c_str(), caller_kind_words(by).c_str());
+    }
+
+    auto reply = _reboot_keeper->request(body);
+    r_server_response response((status_code)reply.status);
+    response.set_content_type("text/json");
+    response.set_body(reply.body.dump());
+    return response;
 }
 
 r_http::r_server_response r_ws::_post_imaging(r_utils::r_socket_base&, const r_http::r_server_request& request)

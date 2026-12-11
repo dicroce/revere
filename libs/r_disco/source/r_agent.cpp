@@ -214,6 +214,31 @@ r_onvif::onvif_video_flip r_agent::imaging_control(
     return _onvif_provider->imaging_control(ipv4, xaddrs, username, password, cmd, onvif_port, onvif_protocol);
 }
 
+r_onvif::reboot_check r_agent::check_reboot_support(
+    const string& ipv4,
+    const string& xaddrs,
+    r_nullable<string> username,
+    r_nullable<string> password,
+    r_nullable<int> onvif_port,
+    r_nullable<string> onvif_protocol
+)
+{
+    // Not under _interrogation_mutex, as imaging_control isn't.
+    return _onvif_provider->check_reboot_support(ipv4, xaddrs, username, password, onvif_port, onvif_protocol);
+}
+
+r_onvif::reboot_result r_agent::reboot_camera(
+    const string& ipv4,
+    const string& xaddrs,
+    r_nullable<string> username,
+    r_nullable<string> password,
+    r_nullable<int> onvif_port,
+    r_nullable<string> onvif_protocol
+)
+{
+    return _onvif_provider->reboot_camera(ipv4, xaddrs, username, password, onvif_port, onvif_protocol);
+}
+
 r_onvif::onvif_time_sync r_agent::sync_camera_time(
     const string& ipv4,
     const string& xaddrs,
