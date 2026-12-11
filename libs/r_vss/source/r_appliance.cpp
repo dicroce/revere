@@ -62,24 +62,28 @@ json r_appliance::auth_status(bool password_set, bool appliance, bool local)
 
 r_appliance::set_password_verdict r_appliance::check_set_password(bool appliance, bool password_set, bool caller_loopback, set_password_auth auth)
 {
-    // Bootstrap: the first password needs no credentials, but only from this
-    // machine. Otherwise anyone who could reach the HTTPS port of an
-    // unconfigured install could claim it. An appliance also wants the local
-    // token, which its agent holds: no other process or loopback request can
-    // claim an unclaimed box first.
+    // Bootstrap: the first password only from this machine, or anyone who
+    // could reach the HTTPS port of an unconfigured install could claim it. And
+    // not from just any program or page on it: a normal install wants the setup
+    // code it wrote to a file only its owner can read (or the local token), an
+    // appliance the local token, which its agent holds.
     if(!password_set)
     {
         if(!caller_loopback)
             return set_password_verdict::loopback_only;
-        if(appliance && auth != set_password_auth::local_token)
-            return set_password_verdict::cloud_managed;
-        return set_password_verdict::allow;
+        if(appliance)
+            return auth == set_password_auth::local_token ? set_password_verdict::allow : set_password_verdict::cloud_managed;
+        if(auth == set_password_auth::local_token || auth == set_password_auth::setup_code)
+            return set_password_verdict::allow;
+        return set_password_verdict::setup_code;
     }
 
     if(appliance)
         return auth == set_password_auth::local_token ? set_password_verdict::allow : set_password_verdict::cloud_managed;
 
-    return auth == set_password_auth::none ? set_password_verdict::unauthorized : set_password_verdict::allow;
+    // The setup code is for the first password only.
+    bool ok = auth == set_password_auth::current_password || auth == set_password_auth::session_token || auth == set_password_auth::local_token;
+    return ok ? set_password_verdict::allow : set_password_verdict::unauthorized;
 }
 
 string r_appliance::normalize_password(const string& password)

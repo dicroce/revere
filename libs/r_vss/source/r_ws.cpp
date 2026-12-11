@@ -360,6 +360,9 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     try { _password.set_master_key(r_secure_store().get_master_key()); }
     catch(const exception& ex) { R_LOG_WARNING("r_ws: secure store unavailable, auth disabled: %s", ex.what()); }
 
+    // No password yet: the code the web UI's first-run screen asks for.
+    _password.prepare_setup_code();
+
     // TLS identity for the HTTPS listener: a self-signed certificate persisted
     // under <top_dir>/tls so its fingerprint stays stable for clients that pin
     // it. If this fails only the plain-HTTP listener comes up.
