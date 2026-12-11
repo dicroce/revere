@@ -18,6 +18,24 @@ bool r_vss::from_the_appliance_agent(const r_ws_auth& auth, const r_nullable<str
            agent_token_enough(agent, local_token_enough);
 }
 
+string r_vss::caller_kind(const r_ws_auth& auth, const r_nullable<string>& token, bool from_the_agent)
+{
+    if(from_a_person(auth, token))
+        return "person";
+    if(from_the_agent)
+        return "agent";
+    return "plugin";
+}
+
+string r_vss::caller_kind_words(const string& kind)
+{
+    if(kind == "person")
+        return "a signed-in person";
+    if(kind == "agent")
+        return "the appliance's agent";
+    return "a plugin or local helper";
+}
+
 erase_check r_vss::check_erase(r_ws_auth& auth, const r_nullable<string>& token, const string& address, const r_nullable<string>& typed,
                                const r_nullable<string>& stored, bool appliance, r_ws_auth::clock::time_point now)
 {

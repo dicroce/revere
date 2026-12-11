@@ -88,6 +88,23 @@ void test_r_camera_stats::test_count_detections()
     RTF_ASSERT_EQUAL(detection_group("bus"), string("vehicle"));
     RTF_ASSERT_EQUAL(detection_group("cat"), string("animal"));
     RTF_ASSERT_EQUAL(detection_group("umbrella"), string("umbrella"));
+    RTF_ASSERT_EQUAL(detection_group("person"), string("person"));
+    // The vehicles a home camera sees, under either name the detector gives a motorcycle.
+    for(auto v : {"car", "truck", "bus", "bicycle", "motorcycle", "motorbike"})
+        RTF_ASSERT_EQUAL(detection_group(v), string("vehicle"));
+    // Not a train, an airplane or a boat: each is counted as itself, never as a vehicle.
+    for(auto v : {"train", "airplane", "aeroplane", "boat"})
+        RTF_ASSERT_EQUAL(detection_group(v), string(v));
+    auto trains = count_detections({
+        _entry(R"({"analytics": {"detections": [{"class_name": "train"}]}})"),
+        _entry(R"({"analytics": {"detections": [{"class_name": "train"}, {"class_name": "boat"}]}})"),
+        _entry(R"({"analytics": {"detections": [{"class_name": "motorbike"}]}})"),
+    });
+    RTF_ASSERT_EQUAL(trains.size(), (size_t)3);
+    RTF_ASSERT_EQUAL(trains[0].first, string("train"));
+    RTF_ASSERT_EQUAL(trains[0].second, 2);
+    for(const auto& t : trains)
+        RTF_ASSERT(t.first != "vehicle" || t.second == 1);
 }
 
 void test_r_camera_stats::test_covered_time()

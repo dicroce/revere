@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import importlib.util
 import os
 import pathlib
 import platform
@@ -38,6 +39,25 @@ SUITES = {
 }
 
 
+def file_suite(suite: str) -> pathlib.Path | None:
+    """A suite kept outside the harness, beside the code it tests (such as a plugin's), when suite names its file: a
+    .py file with run(run, ctx), as the suites here have. None for the suites here."""
+    return pathlib.Path(suite).resolve() if suite.endswith(".py") else None
+
+
+def load_file_suite(path: pathlib.Path) -> Callable:
+    """The run(run, ctx) of a suite file."""
+    spec = importlib.util.spec_from_file_location(f"revere_harness_suite_{path.stem}", path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"{path} can't be loaded as a suite")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    run = getattr(module, "run", None)
+    if not callable(run):
+        raise ValueError(f"{path} has no run(run, ctx)")
+    return run
+
+
 @dataclass
 class Context:
     revere_dir: pathlib.Path
@@ -53,8 +73,9 @@ class Context:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="run.sh", description="End-to-end test harness for the recorder.")
-    parser.add_argument("suite", choices=sorted(SUITES) + ["full", "web"],
-                        help='a suite, "full" for every suite in turn, or "web" for the local control page')
+    parser.add_argument("suite", metavar="suite",
+                        help=f'a suite ({", ".join(sorted(SUITES))}), "full" for every suite in turn, "web" for the '
+                             'local control page, or the path of a suite file (.py) kept outside the harness')
     parser.add_argument("--revere-dir", default=None, help="folder holding the revere binary and its libraries")
     parser.add_argument("--out", default=None, help="output folder for this run")
     parser.add_argument("--keep", action="store_true",
@@ -72,18 +93,30 @@ def main(argv: list[str] | None = None) -> int:
         return web.serve(HARNESS_DIR, out_base(), port=args.port, bind=args.bind,
                          revere_dir=pathlib.Path(args.revere_dir).resolve() if args.revere_dir else None)
 
+    suite_file = file_suite(args.suite)
+    if suite_file is None and args.suite not in SUITES and args.suite != "full":
+        parser.error(f"unknown suite {args.suite!r}: choose from {', '.join(sorted(SUITES) + ['full', 'web'])}, or give a suite file (.py)")
+    if suite_file is not None:
+        if not suite_file.is_file():
+            print(f"error: no suite file at {suite_file}", file=sys.stderr)
+            return 2
+        # The sandboxed run gets the whole path, whatever folder it starts in.
+        args.suite = str(suite_file)
+
     try:
-        params = catalog.validate(args.suite, catalog.parse_param_args(args.param))
+        # A suite file's parameters aren't in the catalog: they reach it as given, as text, and it checks them itself.
+        pairs = catalog.parse_param_args(args.param)
+        params = pairs if suite_file is not None else catalog.validate(args.suite, pairs)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if not sandbox.in_sandbox():
+    if not sandbox.in_sandbox() and suite_file is None:
         for caution in catalog.warnings(args.suite, params):
             print(f"warning: {caution}", file=sys.stderr)
 
     revere_dir = resolve_revere_dir(args.revere_dir)
-    out_dir = resolve_out_dir(args.out, args.suite)
+    out_dir = resolve_out_dir(args.out, suite_file.stem if suite_file is not None else args.suite)
     if args.suite == "full":
         # Not sandboxed itself: each part it starts enters its own.
         if sandbox.in_sandbox():
@@ -145,7 +178,9 @@ def run_host(revere_dir: pathlib.Path, out_dir: pathlib.Path, args: argparse.Nam
     return code
 
 
-def run_sandboxed(revere_dir: pathlib.Path, out_dir: pathlib.Path, suite_name: str, params: dict, keep: bool) -> int:
+def run_sandboxed(revere_dir: pathlib.Path, out_dir: pathlib.Path, suite: str, params: dict, keep: bool) -> int:
+    suite_file = file_suite(suite)
+    suite_name = suite_file.stem if suite_file is not None else suite
     try:
         # /sys still shows the host's interfaces until isolate() mounts this namespace's own.
         sandbox.guard(check_network=False)
@@ -200,6 +235,8 @@ def run_sandboxed(revere_dir: pathlib.Path, out_dir: pathlib.Path, suite_name: s
         "keep": keep,
         "params": params,
     }
+    if suite_file is not None:
+        meta["suite_file"] = str(suite_file)
     run = Run(suite_name, reporter)
     ctx = Context(revere_dir=revere_dir, out_dir=out_dir, reporter=reporter, sampler=sampler,
                   keep=keep, params=params, snap=snap, snap_jpeg=snap_jpeg)
@@ -208,7 +245,7 @@ def run_sandboxed(revere_dir: pathlib.Path, out_dir: pathlib.Path, suite_name: s
         reporter.run_started(suite_name, out_dir)
         sampler.start()
         try:
-            SUITES[suite_name](run, ctx)
+            (load_file_suite(suite_file) if suite_file is not None else SUITES[suite_name])(run, ctx)
         except KeyboardInterrupt:
             # The suites stop their own processes in their finally blocks.
             interrupted = True

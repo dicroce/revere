@@ -16,7 +16,11 @@ import time
 
 ENV_FLAG = "REVERE_HARNESS_IN_SANDBOX"
 
-HIDDEN_DIRS = ["/run/dbus", "/run/user", "/tmp/.X11-unix", "/run/systemd/journal"]
+# The last three are the host's name lookup daemons (systemd-resolved, nscd, Avahi's mDNS). Their sockets would answer
+# a name lookup with the host's real answer, which the network namespace does not stop; with them hidden, a name
+# resolves only from the files a run sees (its hosts file).
+HIDDEN_DIRS = ["/run/dbus", "/run/user", "/tmp/.X11-unix", "/run/systemd/journal",
+               "/run/systemd/resolve", "/run/nscd", "/run/avahi-daemon"]
 SCRUBBED_ENV = ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_ID", "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK", "PULSE_SERVER", "PIPEWIRE_RUNTIME_DIR", "SSH_AUTH_SOCK"]
 
 
@@ -284,3 +288,14 @@ def bring_up_loopback() -> None:
         )
     except subprocess.CalledProcessError as e:
         raise SandboxError(f"failed to bring up loopback: {e}")
+
+
+def bind_over(path: str | os.PathLike, source: str | os.PathLike) -> None:
+    """Binds source over path for this run's processes only (the sandbox's own mount namespace): a suite gives its run
+    its own hosts file or CA bundle this way. Refused outside the sandbox."""
+    if not in_sandbox():
+        raise SandboxError("bind_over is only for use inside the sandbox")
+    try:
+        subprocess.run(["mount", "--bind", str(source), str(path)], check=True)
+    except subprocess.CalledProcessError as e:
+        raise SandboxError(f"failed to bind {source} over {path}: {e}")

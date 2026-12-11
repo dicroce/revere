@@ -7,6 +7,7 @@
 #include "r_vss/r_ts_discipline.h"
 #include "r_vss/r_appliance.h"
 #include "r_vss/r_erase_check.h"
+#include "r_vss/r_export_name.h"
 #include "r_vss/r_request_origin.h"
 #include <cstdlib>
 #include "r_vss/r_storage_summary.h"
@@ -137,24 +138,6 @@ r_server_response mcp_err(const json& id, int code, const string& msg)
     return resp;
 }
 
-// Reject export file names that could escape the exports directory or be used to
-// inject into the Content-Disposition header on download. Accept a bare file
-// name only: non-empty, bounded, no path separators, no drive/ADS colon, no
-// NUL/control chars, and not a bare "." / "..".
-bool is_safe_export_filename(const std::string& name)
-{
-    if(name.empty() || name.size() > 255)
-        return false;
-    if(name == "." || name == "..")
-        return false;
-    for(unsigned char c : name)
-    {
-        if(c == '/' || c == '\\' || c == ':' || c < 0x20 || c == 0x7f)
-            return false;
-    }
-    return true;
-}
-
 // Cap on exports that are queued or running at once. Each export streams and
 // (optionally) re-encodes footage to a file on disk, so an unbounded number of
 // enqueued jobs is a CPU/disk exhaustion vector.
@@ -247,6 +230,9 @@ void r_ws::_add_routes(r_http::r_web_server<SOK_T>& server)
     route(METHOD_GET, "/measure_result", &r_ws::_get_measure_result);
     route(METHOD_POST, "/configure_camera", &r_ws::_post_configure_camera);
     route(METHOD_POST, "/remove_camera", &r_ws::_post_remove_camera);
+    // Stop or start an added camera's recording; its recordings stay (r_camera::stopped).
+    route(METHOD_POST, "/stop_camera", &r_ws::_post_stop_camera);
+    route(METHOD_POST, "/start_camera", &r_ws::_post_start_camera);
     route(METHOD_POST, "/update_camera_properties", &r_ws::_post_update_camera_properties);
     route(METHOD_POST, "/camera_substream", &r_ws::_post_camera_substream);
     route(METHOD_POST, "/forget_camera", &r_ws::_post_forget_camera);
@@ -1147,6 +1133,13 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"video_codec", (c.video_codec.is_null())?"":c.video_codec.value()},
                     {"audio_codec", (c.audio_codec.is_null())?"":c.audio_codec.value()},
                     {"state", c.state},
+                    // Stopped (POST /stop_camera): not recording, on purpose, until started again. By whom
+                    // ("person", "agent" or "plugin", r_erase_check.h caller_kind; "desktop", the recorder's own
+                    // window) and when (ms since the epoch);
+                    // "" and 0 while it isn't stopped.
+                    {"stopped", c.stopped},
+                    {"stopped_by", c.stopped_by},
+                    {"stopped_at_ms", c.stopped_at_ms},
                     {"do_motion_detection", do_motion_detection},
                     {"do_motion_pruning", (c.do_motion_pruning.is_null())?false:c.do_motion_pruning.value()},
                     {"min_continuous_recording_hours", (c.min_continuous_recording_hours.is_null())?24:c.min_continuous_recording_hours.value()},
@@ -4522,6 +4515,55 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn
         R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
     }
     R_STHROW(r_http_500_exception, ("Failed to remove camera."));
+}
+
+r_http::r_server_response r_ws::_post_stop_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
+{
+    return _set_camera_stopped(conn, request, true);
+}
+
+r_http::r_server_response r_ws::_post_start_camera(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
+{
+    return _set_camera_stopped(conn, request, false);
+}
+
+// POST {"camera_id"}: stops or starts an added camera's recording, across restarts. Nothing it recorded is deleted.
+// Answers {"camera_id", "stopped"}; 404 when there is no added camera with that id. Unlike the other routes that stop
+// a camera recording, the local token may call it too, so the cloud plugin can carry a stop asked for in the app
+// (r_erase_check.h says why); who asked is logged, and kept with the stop for /cameras to show.
+r_http::r_server_response r_ws::_set_camera_stopped(r_utils::r_socket_base& conn, const r_http::r_server_request& request, bool stopped)
+{
+    _require_auth(request);
+
+    try
+    {
+        auto req = request_json(request.get_body_as_string());
+        if(!req.contains("camera_id") || !req["camera_id"].is_string() || req["camera_id"].get<string>().empty())
+            R_STHROW(r_http_400_exception, ("Missing camera_id."));
+        auto camera_id = req["camera_id"].get<string>();
+
+        const auto token = _request_token(request);
+        const auto by = caller_kind(_auth, token, _from_the_agent(conn, request, stopped ? "/stop_camera" : "/start_camera"));
+        if(!_devices.set_camera_stopped(camera_id, stopped, by))
+            R_STHROW(r_http::r_http_404_exception, ("Unknown camera id: %s", request_value_shown(camera_id).c_str()));
+
+        R_LOG_INFO("Camera %s %s by %s", camera_id.c_str(), stopped ? "stopped" : "started", caller_kind_words(by).c_str());
+
+        json j;
+        j["camera_id"] = camera_id;
+        j["stopped"] = stopped;
+
+        r_server_response response;
+        response.set_content_type("text/json");
+        response.set_body(j.dump());
+        return response;
+    }
+    R_WS_PASS_CLIENT_ERRORS
+    catch(const std::exception& ex)
+    {
+        R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
+    }
+    R_STHROW(r_http_500_exception, ("Failed to %s camera.", stopped ? "stop" : "start"));
 }
 
 r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket_base&, const r_http::r_server_request& request)

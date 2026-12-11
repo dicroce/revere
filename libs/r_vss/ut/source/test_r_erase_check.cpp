@@ -57,6 +57,27 @@ void test_r_erase_check::test_appliance_agent()
     RTF_ASSERT(check_erase(auth, _n(LOCAL), "127.0.0.1", _n("hunter22"), _n("hunter22"), true) == erase_check::not_a_person);
 }
 
+// Who asked, kept with a stop and logged (/stop_camera takes the local token too).
+void test_r_erase_check::test_caller_kind()
+{
+    r_ws_auth auth;
+    auth.set_local_token(LOCAL);
+    auto session = auth.issue_session();
+
+    // A person's session is a person, whatever the route made of the agent.
+    RTF_ASSERT(caller_kind(auth, _n(session), false) == "person");
+    RTF_ASSERT(caller_kind(auth, _n(session), true) == "person");
+    // The local token: the agent when the route found it is (from_the_appliance_agent), a plugin otherwise.
+    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), true, "127.0.0.1", agent_token::not_set_up)) == "agent");
+    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), false, "127.0.0.1", agent_token::not_set_up)) == "plugin");
+    RTF_ASSERT(caller_kind(auth, _n(LOCAL), from_the_appliance_agent(auth, _n(LOCAL), true, LAN, agent_token::not_set_up)) == "plugin");
+
+    RTF_ASSERT(caller_kind_words("person") == "a signed-in person");
+    RTF_ASSERT(caller_kind_words("agent") == "the appliance's agent");
+    RTF_ASSERT(caller_kind_words("plugin") == "a plugin or local helper");
+    RTF_ASSERT(caller_kind_words("") == "a plugin or local helper");
+}
+
 // On a box whose agent has a token of its own (r_agent_token.h), the local token stands for the agent with it; without
 // it (none sent, or a wrong one) only while the local token alone is still enough, as it is for now.
 void test_r_erase_check::test_appliance_agent_token()

@@ -780,6 +780,7 @@ private:
     r_sub_record_governor _sub_record_governor;
     std::vector<r_disco::r_camera> _cameras_on_the_wrong_stream();
     std::vector<r_disco::r_camera> _cameras_held_for_address(const std::vector<r_disco::r_camera>& running);
+    std::vector<r_disco::r_camera> _cameras_stopped(const std::vector<r_disco::r_camera>& running);
     void _camera_class_output(const std::string& camera_id, const r_cameras::r_camera_transition& t, int64_t now_ms);
     // A doorbell's press (a visitor event going active on a camera whose kind is "doorbell"): a ring, unless it's
     // within r_doorbell_rings::DEBOUNCE_MS of the last. Stored in the camera's metadata and handed to plugins.

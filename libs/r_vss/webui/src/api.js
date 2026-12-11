@@ -232,6 +232,26 @@ export async function removeCamera(cameraId, deleteFiles, password) {
   return res.json()
 }
 
+// Stops recording an added camera, until it is started again (across restarts). Nothing it recorded is deleted.
+export async function stopCamera(cameraId) {
+  const res = await apiFetch('/stop_camera', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ camera_id: cameraId }),
+  })
+  return res.json()
+}
+
+// Starts a stopped camera recording again.
+export async function startCamera(cameraId) {
+  const res = await apiFetch('/start_camera', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ camera_id: cameraId }),
+  })
+  return res.json()
+}
+
 // Updates a recording camera's settings (motion detection, motion pruning,
 // minimum continuous retention hours). The server bounces the camera so the
 // change applies live.

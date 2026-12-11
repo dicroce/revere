@@ -1,6 +1,7 @@
 
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_vss/r_camera_stats.h"
+#include "r_vss/r_early_alerts.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_string_utils.h"
@@ -303,16 +304,11 @@ array<int, 24> r_vss::motion_hour_buckets(const vector<motion_event_info>& event
 
 string r_vss::detection_group(const string& class_name)
 {
-    // The groups r_ui_utils::theme::detection_class_color colours alike.
-    static const set<string> vehicles {"bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat"};
-    static const set<string> animals {"bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe"};
-    if(class_name == "person")
-        return "person";
-    if(vehicles.count(class_name))
-        return "vehicle";
-    if(animals.count(class_name))
-        return "animal";
-    return class_name;
+    // The groups alerts use (alert_group_of), so a count, a best frame and an alert agree on what a vehicle is: a
+    // car, truck, bus, motorcycle or bicycle. A train, an airplane or a boat is not one. A home camera doesn't see
+    // them, and the detector's "train" is nearly always something else filling the frame.
+    auto group = alert_group_of(class_name);
+    return group.empty() ? class_name : group;
 }
 
 vector<pair<string, int>> r_vss::count_detections(const vector<r_storage::r_metadata_entry>& entries)
