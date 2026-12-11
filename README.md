@@ -199,6 +199,33 @@ You can also run headless manually, without installing a service, by pointing `-
 
 Run `revere --help` to see all command line options.
 
+#### Behind a reverse proxy
+
+A reverse proxy (nginx, Caddy and the like) can serve the web UI under a name of its own, such as `https://cameras.example.com/`.
+
+- **Set the system password before you put the proxy in place.** Revere takes the first password only from its own machine, and a proxy on that machine passes everyone's requests on as its own.
+- **On the same machine as Revere** (the simpler setup): point the proxy at `http://localhost:8088/`.
+- **On another machine:** turn on remote access (above) and point the proxy at `https://your-server:8443/`. The proxy has to trust Revere's own certificate.
+
+Revere answers only to names it knows as its own, and takes changes made from a page only from its own address. So tell it the proxy's:
+
+- If the proxy passes the browser's host name on (nginx: `proxy_set_header Host $host;`), list that name in `REVERE_ALLOWED_HOSTS`.
+- If the proxy changes the host name or port, list the address browsers use in `REVERE_ALLOWED_ORIGINS`, such as `https://cameras.example.com`.
+
+Both take several values, separated by commas or spaces. For the service, add them with `sudo systemctl edit revere`, then restart:
+
+```ini
+[Service]
+Environment=REVERE_ALLOWED_HOSTS=cameras.example.com
+Environment=REVERE_ALLOWED_ORIGINS=https://cameras.example.com
+```
+
+Revere sees every user of a proxy as the proxy's one address.
+
+- **Failed sign-ins** are counted per address. Too many wrong passwords through the proxy pause sign-in for all its users for a while.
+- **Requests from a proxy on another machine** share that address's limits: 8 worked on at once (more wait their turn) and 32 connections open, past which Revere answers "503 busy" until one closes. A household won't notice. Several people watching many cameras at once through one proxy may see live views load more slowly.
+- **A proxy on the same machine** isn't held to these limits.
+
 ### Adding Your First Camera
 
 ONVIF-discoverable cameras on your LAN appear in the Discovered list. Click Record next to a camera and follow the instructions: Revere streams briefly from the camera to measure its bitrate, then lets you pick a storage file size (with retention estimates) for that stream. During setup you'll be asked whether to enable motion detection for the camera — say yes if you want motion events in the timeline bar (in Vision and the web UI). YOLOX object detection only runs on frames containing motion, so it requires motion detection too.
