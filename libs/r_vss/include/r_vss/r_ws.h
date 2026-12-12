@@ -146,6 +146,12 @@ public:
     // machines; off, it binds loopback only. Stored in <top_dir>/web_settings.json
     // and applied when Revere starts (configured = the stored choice, active =
     // what this run's listener is doing).
+    // False when the loopback HTTP port (8088) could not be had at construction,
+    // which nearly always means another Revere holds it. Nothing local can reach
+    // this one then, and it published no local token, so the token the other
+    // one's clients read is left alone. The app refuses to run in that state.
+    R_API bool local_api_listening() const { return _http_bound; }
+
     R_API bool remote_access_configured() const;
     R_API bool remote_access_active() const;
     R_API void set_remote_access(bool enabled);
@@ -361,6 +367,7 @@ private:
     r_http::r_web_server<r_utils::r_ssl_server_socket> _https;
     std::shared_ptr<r_utils::r_ssl_server_config> _tls;
     bool _remote_access_active {false};
+    bool _http_bound {false};
     // This recorder's id (r_utils/r_recorder_id.h), read or made once at start; empty if it couldn't be kept.
     std::string _recorder_id;
     // Sessions are shared so a /transcode keeps its own alive while finalize or
