@@ -95,12 +95,20 @@ end;
 // came only from an earlier Revere installer, which bundled it. Revere Cloud is
 // opt-in, so that copy is removed ([InstallDelete]). An in-app install goes to
 // the user's data folder, not here, and isn't touched.
+//
+// The entry's name ends in two closing braces: RevereCloudSetup.iss writes its
+// AppId as {{2CC64416-...}}, and Inno Setup takes "{{" as one opening brace
+// but "}}" as two closing ones. Looking only for the one-brace name never
+// found it, so every Revere install removed the user's cloud plugin. Both
+// names are looked for, in case that installer's AppId is ever corrected.
 function CloudInstalledByUser: Boolean;
 var
-  Key: String;
+  Key, KeyAsWritten: String;
 begin
   Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{2CC64416-8464-4EB0-849D-67662A8BB5C0}_is1';
-  Result := RegKeyExists(HKLM64, Key) or RegKeyExists(HKLM32, Key) or RegKeyExists(HKCU, Key);
+  KeyAsWritten := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{2CC64416-8464-4EB0-849D-67662A8BB5C0}}_is1';
+  Result := RegKeyExists(HKLM64, KeyAsWritten) or RegKeyExists(HKLM32, KeyAsWritten) or RegKeyExists(HKCU, KeyAsWritten)
+         or RegKeyExists(HKLM64, Key) or RegKeyExists(HKLM32, Key) or RegKeyExists(HKCU, Key);
 end;
 
 // The firewall rules for the local-network ports that Revere's plugins listen on: TCP and UDP 51830-51929, from
