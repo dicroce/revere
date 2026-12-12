@@ -38,7 +38,10 @@ STORM_STREAM = 65.0
 APP_WAIT_S = 6.0
 PLUGIN_FLOOR_S = 10.0
 REQUEST_CAP_S = 20.0
-DISK_MB = 96
+# The disk_full test disk: room for at least one camera, never all of them. The recorder asks for the camera's whole
+# recording file and its picture files up front: 113 to 163 MB a camera at the defaults (measured Dec 2026). 96 MB fit
+# none, so nothing was left to check that the cameras that fit keep recording.
+DISK_MB = 320
 ADD_WORKERS = 4          # cameras added at once; the recorder measures this many in parallel
 SLOW_ADD_SECONDS = 10.0  # a camera taking longer than this to add (counting one worker's share) is worth saying so
 SETTLE_SECONDS = 10.0     # after the last camera is removed, before the recorder is judged to be at rest
@@ -611,6 +614,10 @@ def _disk_full(rig: _Rig) -> None:
         ctx.reporter.note(f"data directory: {usage.used // 2**20} MB used of {usage.total // 2**20} MB")
         if all(exc is None for _, exc in outcomes):
             ctx.reporter.note("every camera fit on the disk")
+        # With none fitting, the last step would have nothing to check: the test disk is too small for this recorder.
+        run.check(any(exc is None for _, exc in outcomes),
+                  f"no camera fit on the {DISK_MB} MB test disk, so recording on a nearly full disk can't be checked; "
+                  "raise DISK_MB")
     with run.step("the recorder refuses cleanly when the disk is full"):
         rig.need_recorder()
         refused = [(name, exc) for name, exc in outcomes if exc is not None]
