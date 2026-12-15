@@ -30,6 +30,22 @@
       "data": [
         "homekit"
       ]
+    },
+    {
+      "id": "revere_mqtt",
+      "type": "plugin",
+      "name": "MQTT",
+      "description": "Send your cameras' detections, motion and doorbell rings to an MQTT broker, for Home Assistant, Node-RED or any home automation that speaks MQTT.",
+      "source": "closed",
+      "beta": true,
+      "held": true,
+      "terms_url": "https://revere.video/terms",
+      "terms_version": 1,
+      "asset": "mqtt",
+      "file": "revere_mqtt_system_plugin",
+      "data": [
+        "revere_mqtt"
+      ]
     }
   ]
 }
