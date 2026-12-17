@@ -930,7 +930,8 @@ void yolox_motion_plugin::_early_alerts_for(const std::string& camera_id, const 
     std::vector<r_vss::r_early_alerts::r_seen> same_frame;
     for (const auto& d : detections)
         same_frame.push_back({get_class_name(d.class_id), {d.x1, d.y1, d.x2, d.y2}});
-    for (const auto& d : detections) {
+    for (size_t at = 0; at < detections.size(); ++at) {
+        const auto& d = detections[at];
         const char* class_name = get_class_name(d.class_id);
         auto decision = _early.consider(camera_id, class_name, d.score, {d.x1, d.y1, d.x2, d.y2}, d.timestamp, &same_frame);
         switch (decision.verdict) {
@@ -970,6 +971,25 @@ void yolox_motion_plugin::_early_alerts_for(const std::string& camera_id, const 
         det.x2         = d.x2;
         det.y2         = d.y2;
         _host->emit_detection(det);
+
+        // A person: the others in the frame go out with it, so the alert's frame shows how many people there are
+        // (r_early_alerts::frame_people). They are sent early as far as the event's end is concerned already.
+        if (r_vss::alert_group_of(class_name) == "person") {
+            std::vector<r_vss::r_early_alerts::r_scored> frame;
+            for (const auto& o : detections)
+                frame.push_back({get_class_name(o.class_id), {o.x1, o.y1, o.x2, o.y2}, o.score});
+            for (size_t i : _early.frame_people(camera_id, d.timestamp, frame, at)) {
+                const auto& o = detections[i];
+                if (o.timestamp != d.timestamp) continue;
+                r_vss::r_detection other;
+                other.camera_id  = camera_id;
+                other.ts         = o.timestamp;
+                other.class_name = get_class_name(o.class_id);
+                other.confidence = o.score;
+                other.x1 = o.x1; other.y1 = o.y1; other.x2 = o.x2; other.y2 = o.y2;
+                _host->emit_detection(other);
+            }
+        }
     }
 }
 

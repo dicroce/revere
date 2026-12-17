@@ -234,6 +234,19 @@ public:
                                       const std::vector<r_seen>& same_frame) const;
     // Whether a detection (class at ts) went out early this event.
     R_API bool sent_early(const std::string& camera_id, const std::string& class_name, int64_t ts) const;
+    // A person in a look, for frame_people().
+    struct r_scored
+    {
+        std::string class_name;
+        r_box box;
+        float confidence {0};
+    };
+    // The other people in the frame a person just went out early from (consider() gave early_sent for frame[sent] at
+    // ts): each person at MIN_CONFIDENCE or more that isn't on an anchor, by index into frame. They go out with it, so
+    // whoever counts the people in an alert's frame sees them all before the alert leaves. sent_early() already
+    // covers them (by class and time), so the event's end never sends them; without this they would not be sent at
+    // all. Persons only, and only for a frame whose person went out early this event; nothing is recorded.
+    R_API std::vector<size_t> frame_people(const std::string& camera_id, int64_t ts, const std::vector<r_scored>& frame, size_t sent) const;
     // Whether a vehicle at box (at ts) sits on one of the camera's learnt anchors: a parked car seen in an event
     // that was about something else. The event's record leaves such a detection out, so it doesn't colour a
     // raccoon's event as a vehicle's. Vehicles only: animals and persons come and go, and an animal anchor is a

@@ -356,6 +356,27 @@ bool r_early_alerts::is_parked_vehicle(const string& camera_id, const string& cl
     return false;
 }
 
+vector<size_t> r_early_alerts::frame_people(const string& camera_id, int64_t ts, const vector<r_scored>& frame, size_t sent) const
+{
+    vector<size_t> out;
+    if(sent >= frame.size() || frame[sent].class_name != "person")
+        return out;
+    lock_guard<mutex> g(_mtx);
+    auto it = _events.find(camera_id);
+    if(it == _events.end() || it->second.sent.count({string("person"), ts}) == 0)
+        return out;
+    for(size_t i = 0; i < frame.size(); ++i)
+    {
+        const auto& d = frame[i];
+        if(i == sent || d.class_name != "person" || d.confidence < MIN_CONFIDENCE)
+            continue;
+        if(_anchored_locked(camera_id, d.class_name, d.box, ts).verdict == early_anchored)
+            continue;
+        out.push_back(i);
+    }
+    return out;
+}
+
 bool r_early_alerts::sent_early(const string& camera_id, const string& class_name, int64_t ts) const
 {
     lock_guard<mutex> g(_mtx);

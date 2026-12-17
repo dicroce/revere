@@ -24,6 +24,7 @@ public:
       TEST(test_r_early_alerts::test_parked_vehicle_missed_in_the_start_frame);
       TEST(test_r_early_alerts::test_vehicle_behind_a_mover);
       TEST(test_r_early_alerts::test_passing_vehicle_over_a_parked_one);
+      TEST(test_r_early_alerts::test_frame_people_go_out_together);
     RTF_FIXTURE_END();
 
     virtual ~test_r_early_alerts() throw() {}
@@ -51,4 +52,5 @@ public:
     void test_parked_vehicle_missed_in_the_start_frame();
     void test_vehicle_behind_a_mover();
     void test_passing_vehicle_over_a_parked_one();
+    void test_frame_people_go_out_together();
 };
