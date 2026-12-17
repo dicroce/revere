@@ -84,6 +84,18 @@ size_t r_person_tracker::in_view(const string& camera_id) const
     return it == _cameras.end() ? 0 : it->second.in_view;
 }
 
+bool r_person_tracker::tracking(const string& camera_id, int64_t ts) const
+{
+    lock_guard<mutex> g(_mtx);
+    auto it = _cameras.find(camera_id);
+    if (it == _cameras.end())
+        return false;
+    for (const auto& t : it->second.tracks)
+        if (ts - t.last_seen <= LOST_AFTER_MS)
+            return true;
+    return false;
+}
+
 size_t r_person_tracker::people_seen(const string& camera_id) const
 {
     lock_guard<mutex> g(_mtx);

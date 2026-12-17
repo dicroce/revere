@@ -105,7 +105,7 @@ private:
     std::map<std::string, std::vector<Detection>> _camera_start_frame_detections;
     std::map<std::string, std::vector<Detection>> _camera_end_frame_detections;
     r_vss::r_early_alerts _early;
-    // Person tracking (REVERE_YOLOX_TRACK_PEOPLE=1, off by default): while anyone is in view the camera is looked at
+    // Person tracking (REVERE_YOLOX_TRACK_PEOPLE=1, off by default): while anyone may still be matched it is looked at
     // every TRACK_LOOK_MS, not every SLOW_LOOK_MS once its early alert has gone, and each look's people are matched to
     // the last look's (r_vss::r_person_tracker) for a person id and a running count.
     bool _track_people {false};

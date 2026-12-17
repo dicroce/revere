@@ -32,6 +32,9 @@ public:
     R_API std::vector<int> update(const std::string& camera_id, int64_t ts, const std::vector<r_box>& persons);
     // People in the camera's last look.
     R_API size_t in_view(const std::string& camera_id) const;
+    // Whether the camera has anyone it may still match at ts: a track seen within LOST_AFTER_MS. Looks must keep
+    // coming while it does, or someone missed for one look would be someone new by the next.
+    R_API bool tracking(const std::string& camera_id, int64_t ts) const;
     // Different people the camera's event has seen (ids handed out since it started).
     R_API size_t people_seen(const std::string& camera_id) const;
     // The most people in any one look this event.

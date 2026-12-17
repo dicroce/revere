@@ -89,3 +89,22 @@ void test_r_person_tracker::test_event_start_and_continue()
     RTF_ASSERT_EQUAL(t.people_seen("d"), (size_t)2);
     RTF_ASSERT_EQUAL(t.people_seen("c"), (size_t)0);
 }
+
+void test_r_person_tracker::test_tracking_holds_through_a_missed_look()
+{
+    T t;
+    t.event_started("c");
+    RTF_ASSERT(!t.tracking("c", T0));
+    int a = t.update("c", T0, {person(100, 200)})[0];
+    RTF_ASSERT(t.tracking("c", T0 + 500));
+    // A look that misses them: nobody in view, but they may still be matched, so the looks keep coming.
+    t.update("c", T0 + 1000, {});
+    RTF_ASSERT_EQUAL(t.in_view("c"), (size_t)0);
+    RTF_ASSERT(t.tracking("c", T0 + 2000));
+    RTF_ASSERT_EQUAL(t.update("c", T0 + 2000, {person(110, 200)})[0], a);
+    // Unseen past LOST_AFTER_MS: no longer tracking, and the camera can go back to slow looks.
+    t.update("c", T0 + 3000, {});
+    RTF_ASSERT(t.tracking("c", T0 + 2000 + T::LOST_AFTER_MS));
+    RTF_ASSERT(!t.tracking("c", T0 + 2000 + T::LOST_AFTER_MS + 1));
+    RTF_ASSERT_EQUAL(t.people_seen("c"), (size_t)1);
+}

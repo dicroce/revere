@@ -193,8 +193,9 @@ void yolox_motion_plugin::post_motion_event(r_vss::r_motion_event evt, const std
     if (evt == r_vss::motion_event_update) {
         // UPDATE frames: buffer them, and queue periodic frames: every second
         // until the event has sent an early alert, then every 5 seconds.
-        // Tracking people: about once a second while anyone is in view, so the next look can still match them.
-        const int64_t LONG_EVENT_INTERVAL_MS = (_track_people && _tracker.in_view(camera_id) > 0)
+        // Tracking people: about once a second while anyone may still be matched (seen within LOST_AFTER_MS), so a
+        // look that misses someone is followed soon enough by one that finds them again.
+        const int64_t LONG_EVENT_INTERVAL_MS = (_track_people && _tracker.tracking(camera_id, ts))
             ? TRACK_LOOK_MS : _early.look_interval_ms(camera_id);
         bool should_queue_periodic = false;
 

@@ -9,6 +9,7 @@ public:
       TEST(test_r_person_tracker::test_someone_new_and_someone_gone);
       TEST(test_r_person_tracker::test_a_step_too_far_is_someone_else);
       TEST(test_r_person_tracker::test_event_start_and_continue);
+      TEST(test_r_person_tracker::test_tracking_holds_through_a_missed_look);
     RTF_FIXTURE_END();
 
     virtual ~test_r_person_tracker() throw() {}
@@ -21,4 +22,5 @@ public:
     void test_someone_new_and_someone_gone();
     void test_a_step_too_far_is_someone_else();
     void test_event_start_and_continue();
+    void test_tracking_holds_through_a_missed_look();
 };
