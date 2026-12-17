@@ -92,6 +92,11 @@ R_API const char* get_system_plugin_version();
 // Returns: A detail string, empty if no details available
 R_API const char* system_plugin_get_status_message(r_system_plugin_handle plugin);
 
+// Defined when an early person detection is posted together with the other people in its frame (r_early_alerts
+// frame_people): a plugin can count the people in an alert's frame from the detections it has been given, before it
+// sends the alert. Earlier revere posted only the first.
+#define R_SYSTEM_PLUGIN_EARLY_FRAME_WHOLE 1
+
 // Optional: Receive a detection event emitted by a motion plugin
 // Implement this if your system plugin wants to consume detection events.
 // Boxes are in 640x640 letterbox space. A class the camera reported itself

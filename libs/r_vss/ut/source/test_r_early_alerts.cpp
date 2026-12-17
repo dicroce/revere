@@ -858,3 +858,33 @@ void test_r_early_alerts::test_passing_vehicle_over_a_parked_one()
     RTF_ASSERT_EQUAL((int)e.anchored("c", "car", shift(PARKED, 4, 2), T0 + MIN, &frame).verdict, (int)E::early_anchored);
 }
 
+
+void test_r_early_alerts::test_frame_people_go_out_together()
+{
+    // Two people walk up together, a third stands where people stand all day (an anchor), a fourth is too faint, and
+    // there is a dog: the first person goes out early, and the second with it; not the anchored, faint one or the dog.
+    E e;
+    auto step = box(260, 160, 60, 170);
+    _event(e, T0, {{"person", step}}, {{"person", shift(step, 10, 4)}});
+    _event(e, T0 + 40 * MIN, {{"person", step}}, {{"person", shift(step, 4, 8)}});
+    _event(e, T0 + 80 * MIN, {{"person", step}}, {{"person", shift(step, 4, 8)}});
+    const int64_t at = T0 + 90 * MIN;
+    const vector<E::r_scored> frame = {
+        {"person", LEAVES, 0.9f}, {"person", box(120, 100, 50, 160), 0.8f}, {"person", step, 0.95f},
+        {"person", box(500, 100, 40, 120), 0.4f}, {"dog", box(200, 300, 60, 40), 0.9f},
+    };
+    e.event_started("c");
+    // Before anything went out early, nobody goes with it.
+    RTF_ASSERT(e.frame_people("c", at, frame, 0).empty());
+    RTF_ASSERT_EQUAL((int)e.consider("c", "person", 0.9f, LEAVES, at).verdict, (int)E::early_sent);
+    auto with = e.frame_people("c", at, frame, 0);
+    RTF_ASSERT_EQUAL(with.size(), (size_t)1);
+    RTF_ASSERT_EQUAL(with[0], (size_t)1);
+    // They count as sent early, so the event's end doesn't send them again.
+    RTF_ASSERT(e.sent_early("c", "person", at));
+    // Another frame of the event (a later time) went out with nobody: it isn't the alert's.
+    RTF_ASSERT(e.frame_people("c", at + 5000, frame, 0).empty());
+    // A dog that went out early brings no people, nor does a bad index.
+    RTF_ASSERT(e.frame_people("c", at, frame, 4).empty());
+    RTF_ASSERT(e.frame_people("c", at, frame, 9).empty());
+}
