@@ -68,6 +68,9 @@ yolox_motion_plugin::yolox_motion_plugin(r_vss::r_motion_event_plugin_host* host
       _initialized(false),
       _running(false)
 {
+    _track_people = r_std_utils::get_env("REVERE_YOLOX_TRACK_PEOPLE") == "1";
+    if (_track_people)
+        R_LOG_INFO("yolox_motion_plugin: tracking people, a look every %lldms while anyone is in view (REVERE_YOLOX_TRACK_PEOPLE)", (long long)TRACK_LOOK_MS);
     try {
         auto working_directory = r_fs::working_directory();
 
@@ -190,7 +193,10 @@ void yolox_motion_plugin::post_motion_event(r_vss::r_motion_event evt, const std
     if (evt == r_vss::motion_event_update) {
         // UPDATE frames: buffer them, and queue periodic frames: every second
         // until the event has sent an early alert, then every 5 seconds.
-        const int64_t LONG_EVENT_INTERVAL_MS = _early.look_interval_ms(camera_id);
+        // Tracking people: about once a second while anyone may still be matched (seen within LOST_AFTER_MS), so a
+        // look that misses someone is followed soon enough by one that finds them again.
+        const int64_t LONG_EVENT_INTERVAL_MS = (_track_people && _tracker.tracking(camera_id, ts))
+            ? TRACK_LOOK_MS : _early.look_interval_ms(camera_id);
         bool should_queue_periodic = false;
 
         {
@@ -290,6 +296,8 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
             // Record motion start time
             _camera_motion_start_time[msg.camera_id] = msg.ts;
             _early.event_started(msg.camera_id, continues);
+            if (_track_people)
+                _tracker.event_started(msg.camera_id, continues);
             _camera_timing[msg.camera_id] = r_vss::r_event_timing();
             _camera_timing[msg.camera_id].confirmed_at = msg.handed_at;
 
@@ -383,6 +391,9 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
             }
 
             // Analyze all detections for this motion sequence and log results
+            if (_track_people)
+                R_LOG_INFO("yolox_motion_plugin: %s people: %zu seen this event, %zu at most at once, %zu in view at its end",
+                           msg.camera_id.c_str(), _tracker.people_seen(msg.camera_id), _tracker.most_at_once(msg.camera_id), _tracker.in_view(msg.camera_id));
             _analyze_and_log_detections(msg.camera_id, msg.ts);
 
             // Static anchors, from the frames that started the chain and ended this event: held until the next event
@@ -912,6 +923,19 @@ void yolox_motion_plugin::_analyze_and_log_detections(const std::string& camera_
 
 void yolox_motion_plugin::_note_look(const std::string& camera_id, int64_t ts, const std::vector<Detection>& whole_frame)
 {
+    if (_track_people) {
+        std::vector<r_vss::r_box> people;
+        for (const auto& d : whole_frame)
+        {
+            const char* name = get_class_name(d.class_id);
+            const r_vss::r_box box {d.x1, d.y1, d.x2, d.y2};
+            // Not one on an anchor (a statue, a poster YOLO takes for someone): it would keep the camera on fast looks.
+            if (r_vss::alert_group_of(name) == "person" && d.score >= r_vss::r_early_alerts::MIN_CONFIDENCE &&
+                _early.anchored(camera_id, name, box, ts).verdict != r_vss::r_early_alerts::early_anchored)
+                people.push_back(box);
+        }
+        _tracker.update(camera_id, ts, people);
+    }
     auto& looks = _camera_chain_looks[camera_id];
     if (looks.size() >= (size_t)r_vss::r_early_alerts::MAX_LOOKS)
         return;
