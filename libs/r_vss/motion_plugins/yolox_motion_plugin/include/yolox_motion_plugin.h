@@ -5,6 +5,7 @@
 #include "r_utils/r_macro.h"
 #include "r_utils/r_blocking_q.h"
 #include "r_vss/r_early_alerts.h"
+#include "r_vss/r_person_tracker.h"
 #include "r_vss/r_event_timing.h"
 #include "r_vss/r_event_split.h"
 #include <set>
@@ -104,6 +105,12 @@ private:
     std::map<std::string, std::vector<Detection>> _camera_start_frame_detections;
     std::map<std::string, std::vector<Detection>> _camera_end_frame_detections;
     r_vss::r_early_alerts _early;
+    // Person tracking (REVERE_YOLOX_TRACK_PEOPLE=1, off by default): while anyone is in view the camera is looked at
+    // every TRACK_LOOK_MS, not every SLOW_LOOK_MS once its early alert has gone, and each look's people are matched to
+    // the last look's (r_vss::r_person_tracker) for a person id and a running count.
+    bool _track_people {false};
+    r_vss::r_person_tracker _tracker;
+    static constexpr int64_t TRACK_LOOK_MS = 1000;
     std::map<std::string, r_vss::r_event_timing> _camera_timing; // Wall-clock stage times per camera's current event
 
     void _entry_point();
