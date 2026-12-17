@@ -736,6 +736,8 @@ bool r_stream_keeper::stop()
     R_LOG_INFO("Motion event plugins stopped");
 
     _running = false;
+    // The keeper thread waits up to 2 s for a command between passes: wake it, so the join below doesn't wait that out.
+    _cmd_q.wake();
 
     R_LOG_INFO("Quitting main loop...");
     g_main_loop_quit(_loop);
