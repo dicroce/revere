@@ -3265,6 +3265,23 @@ int main(int argc, char** argv)
     revere::scope_end keeper_freed(stopped_cleanly, []() { R_LOG_INFO("Stream keeper freed; freeing devices..."); });
     r_vss::r_stream_keeper streamKeeper(devices, agent, r_fs::platform_path(top_dir));
     revere::scope_end freeing_keeper(stopped_cleanly, []() { R_LOG_INFO("Freeing the stream keeper..."); });
+
+    // The web API's port is taken, nearly always by another Revere the
+    // single-instance check didn't see. Nothing can reach this one, and two
+    // recorders on one set of files is worse than none: leave. Nothing is
+    // started yet, so this is a clean stop.
+    if(!streamKeeper.local_api_listening())
+    {
+        R_LOG_ERROR("Could not listen on the web API port; another Revere is probably running. Exiting.");
+#ifdef IS_WINDOWS
+        if(!r_args::check_argument(args, "--headless"))
+            MessageBoxW(NULL, L"Revere could not open its local port (8088). Another copy of Revere is probably already running.", L"Revere", MB_OK | MB_ICONERROR);
+#else
+        fprintf(stderr, "Revere could not open its local port (8088). Another copy of Revere is probably already running.\n");
+#endif
+        stopped_cleanly = true;
+        return 1;
+    }
     streamKeeper.set_system_plugin_api_result_cb([&cfg_state](const std::string& name, const std::string& json) {
         if(name == "camera_answers")
         {
