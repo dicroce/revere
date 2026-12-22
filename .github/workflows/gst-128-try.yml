@@ -1,0 +1,177 @@
+name: GStreamer 1.28.10 try (temporary)
+
+# TEMPORARY branch workflow. Packages the official GStreamer 1.28.10 MSVC bundle
+# and builds revere + runs GStreamer-exercising unit tests against it, to prepare
+# a refreshed Windows dependency bundle. Runs only on a push to this branch.
+# No secrets, no release, short artifact retention. Delete the branch when done.
+on:
+  push:
+    branches: [ci/gst-128-try]
+
+permissions:
+  contents: read
+
+env:
+  GST_VERSION: 1.28.10
+  GST_URL: https://gstreamer.freedesktop.org/data/pkg/windows/1.28.10/msvc/gstreamer-1.0-msvc-x86_64-1.28.10.exe
+  GST_SHA256: 7c43ad886d746267f818e84aeaddafca1f7d41099a35ef0762b7bef181d3df11
+  DEPS_REPO: dicroce/revere-deps
+  DEPS_VERSION: windows-deps-v2
+  # Build these test programs and run these tests against the new GStreamer.
+  TESTS: 'r_pipeline_ut r_av_ut r_vss_ut:test_r_storage_ops ut:test_r_utils'
+
+jobs:
+  gst128:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: revere
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout revere-deps (manifest only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.DEPS_REPO }}
+          path: revere-deps
+          persist-credentials: false
+
+      - name: Download & verify the GStreamer installer
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $exe = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
+          Write-Host "Downloading $env:GST_URL"
+          Invoke-WebRequest -Uri $env:GST_URL -OutFile $exe
+          $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:GST_SHA256.ToLower()) {
+            throw "installer sha256 mismatch: got $got expected $env:GST_SHA256"
+          }
+          Write-Host "installer sha256 OK: $got"
+          # Best-effort signature note (not a gate): record the detached sig exists.
+          try {
+            Invoke-WebRequest -Uri "$($env:GST_URL).asc" -OutFile "$exe.asc"
+            Write-Host "detached signature downloaded ($((Get-Item "$exe.asc").Length) bytes); gpg verify needs GStreamer's key, logged only."
+          } catch { Write-Host "no .asc fetched: $($_.Exception.Message)" }
+
+      - name: Silent install GStreamer
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
+          function Find-GstTop {
+            Get-ChildItem 'C:\gstreamer' -Recurse -Directory -ErrorAction SilentlyContinue |
+              Where-Object {
+                (Test-Path (Join-Path $_.FullName 'bin\gst-launch-1.0.exe')) -and
+                (Test-Path (Join-Path $_.FullName 'include\gstreamer-1.0'))
+              } | Select-Object -First 1 -ExpandProperty FullName
+          }
+          $attempts = @(
+            @('/install','/quiet','/norestart'),  # WiX Burn bundle
+            @('/S'),                                # NSIS
+            @('/quiet','/norestart'),
+            @('/VERYSILENT','/NORESTART')           # Inno
+          )
+          $top = $null
+          foreach ($a in $attempts) {
+            Write-Host "trying installer args: $($a -join ' ')"
+            $p = Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru -ErrorAction SilentlyContinue
+            Write-Host "  exit code: $($p.ExitCode)"
+            Start-Sleep -Seconds 5
+            $top = Find-GstTop
+            if ($top) { Write-Host "installed at $top"; break }
+          }
+          if (-not $top) {
+            Write-Host "could not locate the installed tree; dumping C:\gstreamer:"
+            Get-ChildItem 'C:\gstreamer' -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
+            throw "GStreamer install dir not found after all attempts"
+          }
+          Add-Content $env:GITHUB_ENV "GST_TOP_DIR=$top"
+
+      - name: Package the GStreamer tree (flat zip) + hash
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = Join-Path $PWD 'gstreamer-win64.zip'
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Write-Host "zipping $env:GST_TOP_DIR (flat, no base dir)..."
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $env:GST_TOP_DIR, $zip,
+            [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          $sha  = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $zip).Length
+          $info = "gstreamer-win64.zip`nversion=$env:GST_VERSION`nsize=$size`nsha256=$sha`nsource=$env:GST_URL`ninstaller_sha256=$env:GST_SHA256"
+          Write-Host $info
+          Set-Content -Path (Join-Path $PWD 'zip-info.txt') -Value $info
+
+      - name: Upload the packaged bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gstreamer-win64
+          path: |
+            gstreamer-win64.zip
+            zip-info.txt
+          retention-days: 2
+
+      - name: Download & verify the other deps (opencv, ffmpeg, ncnn)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $manifest = Get-Content revere-deps/manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.deps_version -ne $env:DEPS_VERSION) {
+            throw "manifest deps_version '$($manifest.deps_version)' != expected '$env:DEPS_VERSION'."
+          }
+          foreach ($p in $manifest.deps.PSObject.Properties) {
+            if ($p.Name -eq 'gstreamer') { continue }  # use the freshly installed 1.28.10
+            $zip = Join-Path $env:RUNNER_TEMP $p.Value.file
+            Invoke-WebRequest -Uri $p.Value.url -OutFile $zip
+            $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($sha -ne $p.Value.sha256.ToLower()) { throw "sha256 mismatch for $($p.Name): got $sha" }
+            Expand-Archive -Path $zip -DestinationPath (Join-Path deps $p.Name) -Force
+            Remove-Item $zip -Force
+          }
+          $root = Join-Path $PWD deps
+          Add-Content $env:GITHUB_ENV "OPENCV_TOP_DIR=$root\opencv"
+          Add-Content $env:GITHUB_ENV "FFMPEG_TOP_DIR=$root\ffmpeg"
+          Add-Content $env:GITHUB_ENV "NCNN_TOP_DIR=$root\ncnn"
+          # DLL search path for the test exes: the non-gstreamer deps, then GStreamer 1.28.10.
+          Get-ChildItem deps -Recurse -Directory -Filter bin |
+            Where-Object { Get-ChildItem $_.FullName -Filter *.dll -ErrorAction SilentlyContinue } |
+            ForEach-Object { Add-Content $env:GITHUB_PATH $_.FullName }
+          Add-Content $env:GITHUB_PATH (Join-Path $env:GST_TOP_DIR 'bin')
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build the test programs
+        shell: pwsh
+        run: |
+          cmake -S revere -B build
+          if ($LASTEXITCODE) { exit 1 }
+          $programs = -split $env:TESTS | ForEach-Object { ($_ -split ':')[0] } | Select-Object -Unique
+          Write-Host "building: $programs"
+          cmake --build build --config Release --parallel --target $programs
+          exit $LASTEXITCODE
+
+      - name: Run the tests against GStreamer 1.28.10
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($t in -split $env:TESTS) {
+            $program, $fixture = $t -split ':', 2
+            Write-Host "::group::$t"
+            Push-Location build\bin\Release
+            if ($fixture) { & ".\$program.exe" $fixture } else { & ".\$program.exe" }
+            $code = $LASTEXITCODE
+            Pop-Location
+            Write-Host "::endgroup::"
+            Write-Host "$t : exit code $code"
+            if ($code -ne 0) { $failed += $t }
+          }
+          if ($failed) { Write-Host "::error::Failed: $($failed -join ', ')"; exit 1 }
+          Write-Host "All tests passed against GStreamer $env:GST_VERSION"
