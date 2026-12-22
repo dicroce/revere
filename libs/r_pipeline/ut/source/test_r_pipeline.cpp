@@ -42,6 +42,31 @@ void test_r_pipeline::teardown()
 {
 }
 
+void test_r_pipeline::test_plugin_path_splits_at_the_platforms_separator()
+{
+    // Windows: ';', and the ':' after a drive stays in its path (a split at ':' gave "C" and "\revere\...").
+    auto windows = gst_search_path_dirs("C:\\revere\\gstreamer_plugins;D:\\more plugins;;", ';');
+    RTF_ASSERT(windows.size() == 2);
+    RTF_ASSERT(windows[0] == "C:\\revere\\gstreamer_plugins");
+    RTF_ASSERT(windows[1] == "D:\\more plugins");
+
+    // Elsewhere: ':'.
+    auto posix = gst_search_path_dirs("/opt/revere/gstreamer_plugins::/usr/lib/gstreamer-1.0:", ':');
+    RTF_ASSERT(posix.size() == 2);
+    RTF_ASSERT(posix[0] == "/opt/revere/gstreamer_plugins");
+    RTF_ASSERT(posix[1] == "/usr/lib/gstreamer-1.0");
+
+    RTF_ASSERT(gst_search_path_dirs("", ':').empty());
+    RTF_ASSERT(gst_search_path_dirs("/one", ':') == vector<string>{"/one"});
+
+    // gstreamer_init splits at GLib's separator, which is ';' on Windows.
+#ifdef IS_WINDOWS
+    RTF_ASSERT(G_SEARCHPATH_SEPARATOR == ';');
+#else
+    RTF_ASSERT(G_SEARCHPATH_SEPARATOR == ':');
+#endif
+}
+
 void test_r_pipeline::test_stream_info_get_video_codec_framerate()
 {
     // As build_video_codec_params writes it.

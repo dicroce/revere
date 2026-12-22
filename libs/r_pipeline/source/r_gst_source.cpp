@@ -39,11 +39,11 @@ void r_pipeline::gstreamer_init()
         if(gst_plugin_path)
         {
             R_LOG_INFO("Loading plugins from GST_PLUGIN_PATH: %s", gst_plugin_path);
-            // GST_PLUGIN_PATH can contain multiple paths separated by ':'
-            auto paths = r_string_utils::split(gst_plugin_path, ":");
-            for(const auto& path : paths)
+            // GST_PLUGIN_PATH can hold several folders, separated as GLib separates them: ';' on Windows (where a
+            // ':' follows the drive), ':' elsewhere.
+            for(const auto& path : gst_search_path_dirs(gst_plugin_path, G_SEARCHPATH_SEPARATOR))
             {
-                if(!path.empty() && r_fs::is_dir(path))
+                if(r_fs::is_dir(path))
                     gst_registry_scan_path(registry, path.c_str());
             }
         }
@@ -52,6 +52,22 @@ void r_pipeline::gstreamer_init()
             R_LOG_INFO("No plugins found in: %s (and GST_PLUGIN_PATH not set)", wd_plugins.c_str());
         }
     }
+}
+
+vector<string> r_pipeline::gst_search_path_dirs(const string& path, char separator)
+{
+    vector<string> dirs;
+    size_t start = 0;
+    while(start < path.size())
+    {
+        auto end = path.find(separator, start);
+        if(end == string::npos)
+            end = path.size();
+        if(end > start)
+            dirs.push_back(path.substr(start, end - start));
+        start = end + 1;
+    }
+    return dirs;
 }
 
 void r_pipeline::gstreamer_deinit()

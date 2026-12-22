@@ -60,6 +60,10 @@ R_API void rtsp_set_teardown_timeout(GstElement* rtspsrc);
 R_API void rtsp_set_jitterbuffer_latency(GstElement* rtspsrc);
 
 R_API void gstreamer_init();
+
+// The folders in a search path such as GST_PLUGIN_PATH, split at `separator`, with empty entries left out.
+// gstreamer_init splits at G_SEARCHPATH_SEPARATOR: ';' on Windows, whose paths hold a ':' after the drive, else ':'.
+R_API std::vector<std::string> gst_search_path_dirs(const std::string& path, char separator);
 R_API void gstreamer_deinit();
 
 typedef std::function<void()> r_ready_cb;
