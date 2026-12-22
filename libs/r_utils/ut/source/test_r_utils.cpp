@@ -1168,17 +1168,46 @@ void test_r_utils::test_ssl_socket_accepts_verify_result()
     RTF_ASSERT(!r_ssl_socket::accepts_verify_result(MBEDTLS_X509_BADCERT_NOT_TRUSTED, std::function<bool()>()));
 }
 
+namespace
+{
+
+// How a connection with authentication on ended: taken; refused for its certificate, with the connection closed; or
+// never made (no network, the site down, a timeout), which says nothing about certificates. `error` gets the reason.
+// Both ways a certificate is refused say so: the handshake's "X509 - Certificate verification failed", and the check
+// after it (Windows) "Certificate verification failed".
+enum class tls_outcome { accepted, certificate_refused, not_connected };
+
+tls_outcome tls_connect_with_auth(const string& host, int port, string& error)
+{
+    r_ssl_socket sock(true);
+    try
+    {
+        sock.connect(host, port);
+    }
+    catch(const std::exception& e)
+    {
+        error = e.what();
+        const bool certificate = error.find("erification failed") != string::npos;
+        // The reason only: what() goes on with the stack trace.
+        error = error.substr(0, error.find('\n'));
+        if(!certificate)
+            return tls_outcome::not_connected;
+        return sock.valid() ? tls_outcome::accepted : tls_outcome::certificate_refused;
+    }
+    return tls_outcome::accepted;
+}
+
+}
+
 // Bad certificates stay refused with authentication on, however the roots are looked up: expired, the wrong name,
-// self-signed, and a root nobody trusts (badssl.com), and a local server with its own self-signed certificate. A refusal
-// closes the connection. (The badssl.com ones need the network: the run says so and checks only the local one without it.)
+// self-signed, and a root nobody trusts (badssl.com, end to end), and a local server with its own self-signed
+// certificate. A refusal closes the connection. A bad certificate taken always fails the test; a site that can't be
+// reached is skipped, with the reason, once the others are checked.
 void test_r_utils::test_ssl_socket_still_refuses_bad_certificates()
 {
     auto refused = [](const char* host, int port) {
-        r_ssl_socket sock(true);
-        bool threw = false;
-        try { sock.connect(host, port); }
-        catch(const std::exception&) { threw = true; }
-        return threw && !sock.valid();
+        string error;
+        return tls_connect_with_auth(host, port, error) == tls_outcome::certificate_refused;
     };
 
     // A local server with a self-signed certificate: not trusted by anything, a certificate for 127.0.0.1.
@@ -1212,20 +1241,18 @@ void test_r_utils::test_ssl_socket_still_refuses_bad_certificates()
         RTF_ASSERT(local_refused);
     }
 
-    // The network: a good site reachable first, or these say nothing.
+    // The network, end to end: each bad certificate refused for its certificate. One taken fails at once.
+    string unreached;
+    for(auto host : {"expired.badssl.com", "wrong.host.badssl.com", "self-signed.badssl.com", "untrusted-root.badssl.com"})
     {
-        r_ssl_socket good(true);
-        try { good.connect("www.google.com", 443); }
-        catch(const std::exception&)
-        {
-            fprintf(stderr, "[ssl_socket] no network: the badssl.com refusals were not checked\n");
-            return;
-        }
+        string error;
+        auto outcome = tls_connect_with_auth(host, 443, error);
+        RTF_ASSERT(outcome != tls_outcome::accepted);
+        if(outcome == tls_outcome::not_connected)
+            unreached += string(unreached.empty() ? "" : "; ") + host + ": " + error;
     }
-    RTF_ASSERT(refused("expired.badssl.com", 443));
-    RTF_ASSERT(refused("wrong.host.badssl.com", 443));
-    RTF_ASSERT(refused("self-signed.badssl.com", 443));
-    RTF_ASSERT(refused("untrusted-root.badssl.com", 443));
+    if(!unreached.empty())
+        RTF_SKIP("the local check passed, but these couldn't be reached, so their refusal wasn't checked: " + unreached);
 }
 
 namespace
@@ -1445,62 +1472,57 @@ void test_r_utils::test_ssl_socket_handshake_times_out_against_a_trickling_serve
     RTF_ASSERT(elapsed < 3500);
 }
 
+// With authentication on, a certificate nothing trusts is refused and a good one is taken; with it off, the untrusted
+// one is taken too. The untrusted one is a local server's self-signed certificate: it shows "untrusted" is refused, not
+// why else one could be (expiry and the wrong name are checked end to end in test_ssl_socket_still_refuses_bad_certificates,
+// and their verdicts in test_ssl_socket_accepts_verify_result). The good one is a live site: if it can't be reached, the
+// test is skipped with the reason, after the local checks.
 void test_r_utils::test_ssl_socket_certificate_validation()
 {
-    // Test that certificate validation works correctly
-    
-    // Test 1: Valid certificate should work with auth enabled
+    // Untrusted, authentication on: refused for its certificate, and the connection closed.
     {
-        r_utils::r_ssl_socket sock(true); // enable_auth = true
-        RTF_ASSERT_NO_THROW(sock.connect("www.google.com", 443));
-        RTF_ASSERT(sock.valid());
-        sock.close();
+        one_shot_tls_server untrusted;
+        RTF_ASSERT(untrusted.port != 0);
+        untrusted.serve_silently();
+        string error;
+        auto outcome = tls_connect_with_auth("127.0.0.1", untrusted.port, error);
+        untrusted.worker.join();
+        RTF_ASSERT(outcome == tls_outcome::certificate_refused);
     }
-    
-    // Test 2: Self-signed certificate should fail with auth enabled
+
+    // Untrusted, authentication off: taken, and it answers.
     {
-        r_utils::r_ssl_socket sock(true); // enable_auth = true
-        try {
-            sock.connect("self-signed.badssl.com", 443);
-            // If we get here, the connection succeeded when it shouldn't have
-            RTF_ASSERT(false && "Connection to self-signed cert should have failed");
-        } catch (const std::exception&) {
-            // Expected - connection should fail due to invalid cert
-            RTF_ASSERT(!sock.valid());
+        one_shot_tls_server untrusted;
+        RTF_ASSERT(untrusted.port != 0);
+        untrusted.serve_adding_one();
+        r_ssl_socket sock(false);
+        sock.set_io_timeout(3000);
+        uint32_t val = 41;
+        bool spoke = false;
+        try
+        {
+            sock.connect("127.0.0.1", untrusted.port);
+            spoke = sock.valid();
+            r_networking::r_send(sock, &val, 4);
+            r_networking::r_recv(sock, &val, 4);
         }
+        catch(const std::exception&) { spoke = false; }
+        untrusted.worker.join();
+        RTF_ASSERT(spoke && val == 42);
     }
-    
-    // Test 3: Self-signed certificate should work with auth disabled
+
+    // Nothing listening: not a certificate refused, so a site that can't be reached is skipped, not counted as refused.
     {
-        r_utils::r_ssl_socket sock(false); // enable_auth = false
-        RTF_ASSERT_NO_THROW(sock.connect("self-signed.badssl.com", 443));
-        RTF_ASSERT(sock.valid());
-        sock.close();
+        string error;
+        RTF_ASSERT(tls_connect_with_auth("127.0.0.1", RTF_NEXT_PORT(), error) == tls_outcome::not_connected);
     }
-    
-    // Test 4: Expired certificate should fail with auth enabled
-    {
-        r_utils::r_ssl_socket sock(true); // enable_auth = true
-        try {
-            sock.connect("expired.badssl.com", 443);
-            RTF_ASSERT(false && "Connection to expired cert should have failed");
-        } catch (const std::exception&) {
-            // Expected - connection should fail
-            RTF_ASSERT(!sock.valid());
-        }
-    }
-    
-    // Test 5: Wrong host certificate should fail with auth enabled
-    {
-        r_utils::r_ssl_socket sock(true); // enable_auth = true
-        try {
-            sock.connect("wrong.host.badssl.com", 443);
-            RTF_ASSERT(false && "Connection to wrong host cert should have failed");
-        } catch (const std::exception&) {
-            // Expected - connection should fail
-            RTF_ASSERT(!sock.valid());
-        }
-    }
+
+    // A good certificate, authentication on: a live site, taken.
+    string error;
+    auto outcome = tls_connect_with_auth("www.google.com", 443, error);
+    if(outcome == tls_outcome::not_connected)
+        RTF_SKIP("the local checks passed, but www.google.com couldn't be reached, so a good certificate wasn't checked: " + error);
+    RTF_ASSERT(outcome == tls_outcome::accepted);
 }
 
 // Without authentication, the server's certificate isn't checked: a local server with its own self-signed certificate,
