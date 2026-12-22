@@ -9,7 +9,9 @@
 #include <iterator>
 #include <string>
 #include <vector>
-#ifndef IS_WINDOWS
+#ifdef IS_WINDOWS
+#include <windows.h>
+#else
 #include <grp.h>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -153,11 +155,27 @@ void test_r_recording_access::test_new_files_and_open_ones_are_private_too()
     RTF_ASSERT(_who(_dir / "Porch.nts") == others::none);
 
 #ifdef IS_WINDOWS
-    // The README's way to let another account in: it reaches the files that are there, and stays.
-    RTF_ASSERT(_run("icacls \"" + _dir.string() + "\" /grant \"*S-1-5-32-545:(OI)(CI)F\" /t"));
+    // The README's way to let another account in reaches the files that are there, and stays. On the folder alone it
+    // does when there are only recordings in it: those take their access from the folder.
+    const string users = "*S-1-5-32-545:";
+    auto let_in = [](const fs::path& to, const string& whom) { return _run("icacls \"" + to.string() + "\" /grant \"" + whom + "\""); };
+    RTF_ASSERT(let_in(_dir, users + "(OI)(CI)F"));
+    RTF_ASSERT(_who(_dir / "Garage.nts") == others::by_default);
+    RTF_ASSERT(let_in(_dir / "*", users + "F"));
     keep_recordings_private(_dir.string());
     RTF_ASSERT(_who(_dir) == others::on_purpose);
     RTF_ASSERT(_who(_dir / "Garage.nts") == others::on_purpose);
+
+    // Beside other files each recording is closed by itself, so it takes the second command.
+    const auto mixed = _open_folder("mixed");
+    _camera_file(mixed / "Garage.nts");
+    _camera_file(mixed / "holiday.mp4");
+    keep_recordings_private(mixed.string());
+    RTF_ASSERT(let_in(mixed, users + "(OI)(CI)RX"));
+    RTF_ASSERT(_who(mixed / "Garage.nts") == others::none);
+    RTF_ASSERT(let_in(mixed / "*", users + "RX"));
+    keep_recordings_private(mixed.string());
+    RTF_ASSERT(_who(mixed / "Garage.nts") == others::on_purpose);
 #endif
 }
 
@@ -278,31 +296,91 @@ void test_r_recording_access::test_a_folder_everyone_may_change_is_said()
 #endif
 }
 
+#ifdef IS_WINDOWS
+// While it lives this thread is an ordinary account's, not an administrator's: what an administrator made is another's.
+struct as_an_ordinary_account
+{
+    HANDLE token {nullptr};
+    bool ok {false};
+    as_an_ordinary_account()
+    {
+        uint8_t sid[SECURITY_MAX_SID_SIZE];
+        DWORD size = sizeof(sid);
+        BOOL admin = FALSE;
+        HANDLE mine = nullptr;
+        if(!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) || !CheckTokenMembership(nullptr, sid, &admin) || !admin ||
+           !OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_IMPERSONATE, &mine))
+            return;
+        SID_AND_ATTRIBUTES without {sid, 0};
+        ok = CreateRestrictedToken(mine, DISABLE_MAX_PRIVILEGE, 1, &without, 0, nullptr, 0, nullptr, &token) && ImpersonateLoggedOnUser(token);
+        CloseHandle(mine);
+    }
+    ~as_an_ordinary_account()
+    {
+        RevertToSelf();
+        if(token)
+            CloseHandle(token);
+    }
+};
+#endif
+
 void test_r_recording_access::test_recordings_in_another_accounts_folder()
 {
 #ifdef IS_WINDOWS
-    // As after Windows was installed again: this account made the files, but may not change the folder, and all it may
-    // do in it is what every signed-in account may. "Owner rights" (S-1-3-4) takes away what a folder's owner may always
-    // do, so that this account's own folder stands in for another's.
-    RTF_ASSERT(_run("icacls \"" + _root.string() + "\" /inheritance:r /grant *S-1-5-11:(OI)(CI)M *S-1-3-4:(CI)M"));
-    RTF_ASSERT(_who(_dir) == others::by_default);
-    RTF_ASSERT_EQUAL(_open_files(_dir), CAMERA_FILES.size());
-    RTF_ASSERT(r_file_access::make_private(_dir.string()) == r_file_access::kept::refused);
+    // As after Windows was installed again: the folder is not this account's to change, and all it may do in it is what
+    // every signed-in account may. The files it makes there are its own.
+    RTF_ASSERT(_run("icacls \"" + _root.string() + "\" /inheritance:r /grant *S-1-5-11:(OI)(CI)M *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"));
+    const auto dir = _open_folder("anothers");
+    as_an_ordinary_account ordinary;
+    if(!ordinary.ok)
+        RTF_SKIP("only an administrator can make the other account's folder");
+    for(const auto& f : CAMERA_FILES)
+        _camera_file(dir / f);
+    RTF_ASSERT(_who(dir) == others::by_default);
+    RTF_ASSERT_EQUAL(_open_files(dir), CAMERA_FILES.size());
+    RTF_ASSERT(r_file_access::make_private(dir.string()) == r_file_access::kept::refused);
 
-    RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
-    RTF_ASSERT(_who(_dir) == others::by_default);
-    RTF_ASSERT_EQUAL(_open_files(_dir), (size_t)0);
+    RTF_ASSERT_EQUAL(keep_recordings_private(dir.string()), string());
+    RTF_ASSERT(_who(dir) == others::by_default);
+    RTF_ASSERT_EQUAL(_open_files(dir), (size_t)0);
 
     // This account still has its files, and can make more, which the next look closes.
-    _write(_dir / "Garage.nts", "more");
-    RTF_ASSERT(fs::file_size(_dir / "Garage.nts") == 4);
-    _write(_dir / "Porch.nts");
-    RTF_ASSERT(_who(_dir / "Porch.nts") == others::by_default);
-    RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
-    RTF_ASSERT(_who(_dir / "Porch.nts") == others::none);
-    RTF_ASSERT(fs::remove(_dir / "Porch.nts"));
+    _write(dir / "Garage.nts", "more");
+    RTF_ASSERT(fs::file_size(dir / "Garage.nts") == 4);
+    _write(dir / "Porch.nts");
+    RTF_ASSERT(_who(dir / "Porch.nts") == others::by_default);
+    RTF_ASSERT_EQUAL(keep_recordings_private(dir.string()), string());
+    RTF_ASSERT(_who(dir / "Porch.nts") == others::none);
+    _write(dir / "Porch.nts", "more");
+    RTF_ASSERT(fs::file_size(dir / "Porch.nts") == 4);
+    RTF_ASSERT(fs::remove(dir / "Porch.nts"));
 #else
     RTF_SKIP("needs a second account");
+#endif
+}
+
+void test_r_recording_access::test_an_account_this_computer_doesnt_know()
+{
+#ifdef IS_WINDOWS
+    // As after Windows was installed again, when an administrator has let the new account in: what Revere gave the old
+    // one is still there.
+    const string old = "*S-1-5-21-1111111111-2222222222-3333333333-1001:(OI)(CI)F";
+    RTF_ASSERT(_run("icacls \"" + _dir.string() + "\" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F " + old + " /t"));
+    RTF_ASSERT(_run("icacls \"" + _dir.string() + "\" | findstr /C:\"S-1-5-21-1111111111-2222222222-3333333333-1001\""));
+    RTF_ASSERT(_who(_dir) == others::none);
+    RTF_ASSERT_EQUAL(_open_files(_dir), (size_t)0);
+    RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
+
+    // Beside what the drive gives everyone, it may be someone a person let in: left as it is.
+    const auto shared = _open_folder("shared");
+    _camera_file(shared / "Garage.nts");
+    RTF_ASSERT(_run("icacls \"" + shared.string() + "\" /grant " + old));
+    RTF_ASSERT(_who(shared) == others::on_purpose);
+    keep_recordings_private(shared.string());
+    RTF_ASSERT(_run("icacls \"" + shared.string() + "\" | findstr /C:\"S-1-5-21-1111111111-2222222222-3333333333-1001\""));
+    RTF_ASSERT(_who(shared / "Garage.nts") != others::none);
+#else
+    RTF_SKIP("on Windows an account's entry outlives it");
 #endif
 }
 

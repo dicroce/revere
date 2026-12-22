@@ -6,7 +6,10 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <chrono>
+#include <map>
 #include <memory>
+#include <mutex>
 #else
 #include <cerrno>
 #include <grp.h>
@@ -91,6 +94,27 @@ bool _is_root(const wstring& path)
     return p.has_root_path() && p.relative_path().empty();
 }
 
+// Whether this computer can't name the account: it is gone, as after Windows was installed again, or it is one of a work
+// network that is away. That can take seconds to find out, so the answer is kept, and asked for again after an hour.
+bool _unknown(PSID sid)
+{
+    using clock = chrono::steady_clock;
+    static mutex lock;
+    static map<vector<uint8_t>, pair<bool, clock::time_point>> asked;
+    auto bytes = reinterpret_cast<uint8_t*>(sid);
+    const vector<uint8_t> key(bytes, bytes + GetLengthSid(sid));
+    lock_guard<mutex> g(lock);
+    auto found = asked.find(key);
+    if(found != asked.end() && (!found->second.first || clock::now() - found->second.second < chrono::hours(1)))
+        return found->second.first;
+    wchar_t name[256], domain[256];
+    DWORD name_size = 256, domain_size = 256;
+    SID_NAME_USE use;
+    const bool unknown = !LookupAccountSidW(nullptr, sid, name, &name_size, domain, &domain_size, &use) && GetLastError() == ERROR_NONE_MAPPED;
+    asked[key] = {unknown, clock::now()};
+    return unknown;
+}
+
 wstring _volume(const wstring& path)
 {
     vector<wchar_t> root(MAX_PATH + 1);
@@ -124,6 +148,7 @@ r_file_access::others r_file_access::who_else(const string& path)
     // A drive's own list is the one it came with, though nothing hands it down.
     const bool root = _is_root(wide);
     auto found = others::none;
+    bool unknown = false;
     for(DWORD i = 0; i < acl->AceCount; ++i)
     {
         void* entry = nullptr;
@@ -136,10 +161,16 @@ r_file_access::others r_file_access::who_else(const string& path)
         if(std::any_of(ours.begin(), ours.end(), [&](vector<uint8_t>& o) { return !o.empty() && EqualSid(o.data(), sid); }))
             continue;
         if((header->AceFlags & INHERITED_ACE) == 0 && !root)
-            return others::on_purpose;
+        {
+            if(!_unknown(sid))
+                return others::on_purpose;
+            unknown = true;
+            continue;
+        }
         found = others::by_default;
     }
-    return found;
+    // An account that isn't known opens nothing here. But it may be back, so its own entry is never taken off.
+    return unknown && found == others::by_default ? others::on_purpose : found;
 }
 
 r_file_access::kept r_file_access::make_private(const string& path)

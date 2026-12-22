@@ -12,6 +12,7 @@ public:
       TEST(test_r_recording_access::test_a_group_with_the_owners_name_keeps_its_access);
       TEST(test_r_recording_access::test_a_folder_everyone_may_change_is_said);
       TEST(test_r_recording_access::test_recordings_in_another_accounts_folder);
+      TEST(test_r_recording_access::test_an_account_this_computer_doesnt_know);
       TEST(test_r_recording_access::test_a_disk_that_keeps_no_permissions_is_said);
       TEST(test_r_recording_access::test_nothing_is_said_when_nobody_else_can_get_there);
       TEST(test_r_recording_access::test_whom_an_access_list_names);
@@ -32,6 +33,7 @@ public:
     void test_a_group_with_the_owners_name_keeps_its_access();
     void test_a_folder_everyone_may_change_is_said();
     void test_recordings_in_another_accounts_folder();
+    void test_an_account_this_computer_doesnt_know();
     void test_a_disk_that_keeps_no_permissions_is_said();
     void test_nothing_is_said_when_nobody_else_can_get_there();
     void test_whom_an_access_list_names();
