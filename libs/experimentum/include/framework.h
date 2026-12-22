@@ -43,6 +43,11 @@ std::string rtf_format(const char* fmt, va_list& args);
 void rtf_remove_file(const std::string& fileName);
 bool rtf_file_exists(const std::string& fileName);
 
+// The folder the test program was started in. A run works in a folder of its
+// own inside it (see main), so a file put beside the program for the tests is
+// at this path, not in the working directory.
+std::string rtf_starting_folder();
+
 class test_fixture;
 
 struct test_host {

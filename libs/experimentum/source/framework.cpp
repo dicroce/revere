@@ -240,6 +240,46 @@ vector<string> rtf_regular_files_in_dir(const string& dir) {
   return names;
 }
 
+static std::string g_starting_folder;
+
+std::string rtf_starting_folder() { return g_starting_folder; }
+
+// Prepends `dir` to the search path in the environment variable `name`.
+static void rtf_prepend_to_path(const char* name, const std::string& dir) {
+#ifdef _WIN32
+  const char sep = ';';
+#else
+  const char sep = ':';
+#endif
+  const char* was = getenv(name);
+  std::string value = dir;
+  if (was && *was)
+    value += sep + std::string(was);
+#ifdef _WIN32
+  // The C runtime's copy, and the process's own, which GLib reads.
+  _putenv_s(name, value.c_str());
+  SetEnvironmentVariableA(name, value.c_str());
+#else
+  setenv(name, value.c_str(), 1);
+#endif
+}
+
+// What a test finds in the working directory but must find in the starting
+// folder, now that the run works elsewhere: GStreamer's plugins. Revere loads
+// them from gstreamer_plugins in its working directory, else from
+// GST_PLUGIN_PATH, which gst_init scans too; a build puts them beside the
+// test programs on Windows.
+static void rtf_point_at_the_starting_folder(const std::filesystem::path& start) {
+  std::error_code ec;
+  auto gst = start / "gstreamer_plugins";
+  if (!std::filesystem::is_directory(gst, ec))
+    return;
+  rtf_prepend_to_path("GST_PLUGIN_PATH", gst.string());
+  // gst_init reads this one instead when it's set.
+  if (getenv("GST_PLUGIN_PATH_1_0"))
+    rtf_prepend_to_path("GST_PLUGIN_PATH_1_0", gst.string());
+}
+
 // Each run works in a folder of its own, made in the folder it was started
 // in, and removed at the end. Tests write files by fixed names (true_north.mp4,
 // test.db), so two runs side by side in one folder (two copies of one test
@@ -259,6 +299,8 @@ class rtf_run_folder {
     _was = fs::current_path(ec);
     if (ec)
       return;
+    g_starting_folder = _was.string();
+    rtf_point_at_the_starting_folder(_was);
     for (int i = 0; i < 100; ++i) {
       auto path = _was / rtf_format("ut_run_%d_%d", pid, i);
       if (!fs::create_directory(path, ec)) {
