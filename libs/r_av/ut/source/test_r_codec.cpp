@@ -589,10 +589,7 @@ void test_r_codec::test_hw_device_retry_moves_to_hardware_at_a_key_frame()
     // to the hardware at the first key frame where it can, with every picture whole.
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-    {
-        printf("test_hw_device_retry_moves_to_hardware_at_a_key_frame: no working hardware decoder here; skipped\n");
-        return;
-    }
+        RTF_SKIP("no working hardware decoder here");
 
     vector<uint8_t> extradata;
     auto packets = grey_gop5_stream(15, extradata);   // key frames at 0, 5 and 10
@@ -655,10 +652,7 @@ void test_r_codec::test_hw_device_retries_stop_after_a_few()
     // H.264 decoder has will do.
     auto accel = any_h264_hw_accel();
     if(accel == r_hw_accel::none)
-    {
-        printf("test_hw_device_retries_stop_after_a_few: no hardware decoder in this build; skipped\n");
-        return;
-    }
+        RTF_SKIP("no hardware decoder in this build");
 
     vector<uint8_t> extradata;
     const int pictures = (R_HW_DEVICE_RETRIES + 2) * 5;   // a key frame for each try, and one after the last
@@ -732,10 +726,7 @@ void test_r_codec::test_hw_device_retry_waits_double_up_to_a_minute()
     // first key frames at or after 5 s, then 10, 20 and 40 s later, then each minute, R_HW_DEVICE_RETRIES in all.
     auto accel = any_h264_hw_accel();
     if(accel == r_hw_accel::none)
-    {
-        printf("test_hw_device_retry_waits_double_up_to_a_minute: no hardware decoder in this build; skipped\n");
-        return;
-    }
+        RTF_SKIP("no hardware decoder in this build");
 
     vector<uint8_t> extradata;
     auto packets = grey_gop5_stream(380, extradata);
@@ -773,10 +764,7 @@ void test_r_codec::test_hw_device_freed_after_a_minute_is_picked_up()
     // restart): picked up at the first try after, at 75 s and at 135 s, and kept. Needs a working hardware decoder.
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-    {
-        printf("test_hw_device_freed_after_a_minute_is_picked_up: no working hardware decoder here; skipped\n");
-        return;
-    }
+        RTF_SKIP("no working hardware decoder here");
 
     vector<uint8_t> extradata;
     auto packets = grey_gop5_stream(150, extradata);

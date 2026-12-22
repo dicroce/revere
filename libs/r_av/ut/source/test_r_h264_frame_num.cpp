@@ -435,7 +435,7 @@ void test_r_h264_frame_num::test_real_encoder_stream()
 void test_r_h264_frame_num::test_videotoolbox_gap_handling()
 {
     if(r_find_best_hw_accel(AV_CODEC_ID_H264) != r_hw_accel::videotoolbox)
-        return;
+        RTF_SKIP("VideoToolbox isn't this machine's hardware decoder (macOS only)");
 
     // GOP of 120 (4 s at 30 fps), so the freeze runs into the software fallback.
     auto aus = encode_stream(240, 120, r_hw_accel::videotoolbox);
