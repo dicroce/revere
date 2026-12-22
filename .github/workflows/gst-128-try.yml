@@ -109,7 +109,7 @@ jobs:
           }
           $top = Find-GstTop $dir
           if (-not $top) {
-            Write-Host "could not locate the installed tree; dumping $dir:"
+            Write-Host "could not locate the installed tree; dumping ${dir}:"
             Get-ChildItem $dir -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
             throw "GStreamer tree not found under $dir (exit $($p.ExitCode))"
           }
