@@ -354,6 +354,9 @@ if(NOT TARGET ffmpeg::ffmpeg)
         if(NOT _avcodec_major)
             message(FATAL_ERROR "No libavcodec version found in ${_avcodec_version_header}.")
         endif()
+        # Read again when that FFmpeg is replaced by another in the same folder.
+        file(TO_CMAKE_PATH "${_avcodec_version_header}" _avcodec_version_header)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_avcodec_version_header}")
         target_compile_definitions(ffmpeg::ffmpeg INTERFACE R_FFMPEG_AVCODEC_MAJOR=${_avcodec_major})
 
         if(SNAP_BUILD)
