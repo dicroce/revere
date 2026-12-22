@@ -8,6 +8,7 @@ public:
       TEST(test_r_pipeline::test_gst_source_h264_aac);
       TEST(test_r_pipeline::test_stream_info_get_video_codec_framerate);
       TEST(test_r_pipeline::test_rtsp_protocol_flags);
+      TEST(test_r_pipeline::test_plugin_path_splits_at_the_platforms_separator);
       TEST(test_r_pipeline::test_rtsp_jitterbuffer_latency);
       TEST(test_r_pipeline::test_rtsp_teardown_timeout);
       TEST(test_r_pipeline::test_gst_source_stop_sends_teardown);
@@ -46,6 +47,7 @@ public:
     void test_gst_source_h264_aac();
     void test_stream_info_get_video_codec_framerate();
     void test_rtsp_protocol_flags();
+    void test_plugin_path_splits_at_the_platforms_separator();
     void test_rtsp_jitterbuffer_latency();
     void test_rtsp_teardown_timeout();
     void test_gst_source_stop_sends_teardown();
