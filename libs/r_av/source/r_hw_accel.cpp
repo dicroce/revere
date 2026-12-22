@@ -123,7 +123,7 @@ namespace
 bool r_av::r_hw_device_failure_is_temporary(int ret, const std::string& why)
 {
     return ret == AVERROR(ENOMEM) || why.find("OUT_OF_MEMORY") != std::string::npos ||
-           why.find("DEVICES_UNAVAILABLE") != std::string::npos;
+           why.find("DEVICE_UNAVAILABLE") != std::string::npos;
 }
 
 void r_av::r_hw_accel_probe_forget()

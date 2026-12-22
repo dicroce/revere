@@ -62,7 +62,7 @@ R_API void r_hw_device_create_override(int (*create)(AVBufferRef**, AVHWDeviceTy
 
 // Whether a failed r_hw_device_create (its result and `why`) may work a moment
 // later: the GPU short of memory (CUDA_ERROR_OUT_OF_MEMORY, ENOMEM) or its
-// devices taken by another process (CUDA_ERROR_DEVICES_UNAVAILABLE). Anything
+// devices taken by another process (CUDA_ERROR_DEVICE_UNAVAILABLE). Anything
 // else (no driver, no device, not supported) is taken to last.
 R_API bool r_hw_device_failure_is_temporary(int ret, const std::string& why);
 

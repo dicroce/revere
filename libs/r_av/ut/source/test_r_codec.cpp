@@ -856,7 +856,7 @@ void test_r_codec::test_which_device_failures_are_temporary()
     // Short of memory, or the devices taken by another process: may work a moment later.
     RTF_ASSERT(r_hw_device_failure_is_temporary(AVERROR_EXTERNAL,
         "cuCtxCreate(&hwctx->cuda_ctx, desired_flags, hwctx->internal->cuda_device) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory\n"));
-    RTF_ASSERT(r_hw_device_failure_is_temporary(AVERROR_EXTERNAL, "cuInit(0) failed -> CUDA_ERROR_DEVICES_UNAVAILABLE: CUDA-capable device(s) is/are busy or unavailable\n"));
+    RTF_ASSERT(r_hw_device_failure_is_temporary(AVERROR_EXTERNAL, "cuInit(0) failed -> CUDA_ERROR_DEVICE_UNAVAILABLE: CUDA-capable device(s) is/are busy or unavailable\n"));
     RTF_ASSERT(r_hw_device_failure_is_temporary(AVERROR(ENOMEM), ""));
 
     // No driver, no device, or no reason given: taken to last.
