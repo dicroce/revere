@@ -571,4 +571,30 @@ void test_r_storage_ops::test_operations_leave_another_cameras_files_alone()
         RTF_ASSERT_EQUAL(_files_left(_from, "Garage"), CAMERA_FILE_ENDS.size());
         fs::remove(_to / there);
     }
+
+    // Its smaller stream would be recorded into a file of that name there: both refused too, with or without one of its
+    // own to move.
+    camera.sub_mode.set_value("on");
+    camera.sub_status.set_value("ok");
+    camera.sub_rtsp_url.set_value("rtsp://127.0.0.1:1/sub");
+    RTF_ASSERT(substream_wanted(camera));
+    rig.devices.save_camera(camera);
+    _write(_to / "Garage_sub.nts", "another camera's");
+    for(bool own_ring : {true, false})
+    {
+        if(!own_ring)
+            fs::remove(_from / "Garage_sub.nts");
+        const auto left = CAMERA_FILE_ENDS.size() - (own_ring ? 0 : 1);
+        for(bool move : {true, false})
+        {
+            r_storage_op op;
+            if(move)
+                storage_move(rig.top, *rig.sk, rig.devices, camera, _to.string(), op);
+            else storage_reset(rig.top, *rig.sk, rig.devices, camera, _to.string(), op);
+            RTF_ASSERT(op.error && !op.running);
+            RTF_ASSERT(op.get_status().find("Garage_sub.nts") != string::npos);
+            RTF_ASSERT_EQUAL(_read(_to / "Garage_sub.nts"), string("another camera's"));
+            RTF_ASSERT_EQUAL(_files_left(_from, "Garage"), left);
+        }
+    }
 }

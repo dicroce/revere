@@ -262,6 +262,18 @@ static vector<string> _file_names(const string& top_dir, const r_camera& camera)
     return names;
 }
 
+// Throws when the camera's smaller stream, once its recording is in dir, would be recorded to a file that isn't this
+// camera's: ensure_substream_ring() records into the one it finds there, whoever made it.
+static void _refuse_anothers_ring(const string& top_dir, const r_camera& camera, const string& dir)
+{
+    if(!substream_wanted(camera))
+        return;
+    auto nts = storage_path(top_dir, camera.record_file_path.value());
+    auto ring = substream_ring_path(_join(dir, std::filesystem::path(nts).filename().string()));
+    if(r_fs::file_exists(ring) && !_same_file(ring, substream_ring_path(nts)))
+        throw std::runtime_error("Destination file already exists: " + ring + "\nRemove it first or choose a different directory.");
+}
+
 // The camera's files that exist, each with its file name; its ring only when `with_ring`.
 static vector<pair<string, string>> _storage_file_pairs(const string& top_dir, const r_camera& camera, bool with_ring)
 {
@@ -468,6 +480,8 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
             if(std::filesystem::exists(dst) && src != dst)
                 R_THROW(("Destination file already exists: %s\nRemove it first or choose a different directory.", dst.c_str()));
         }
+        // Its smaller stream may have no file yet to be in that list.
+        _refuse_anothers_ring(top_dir, camera, new_dir);
 
         stream_keeper.suspend(camera.id);
         suspended = true;
@@ -597,6 +611,7 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
             if(r_fs::file_exists(dst) && !_same_file(dst, f))
                 throw std::runtime_error("Destination file already exists: " + dst + "\nRemove it first or choose a different directory.");
         }
+        _refuse_anothers_ring(top_dir, camera, target_dir);
 
         stream_keeper.suspend(camera.id);
         suspended = true;

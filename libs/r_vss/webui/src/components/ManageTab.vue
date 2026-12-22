@@ -161,6 +161,21 @@
       </div>
     </div>
 
+    <!-- removed, but the recordings it was asked to delete were kept -->
+    <div v-if="keptAfterRemove" class="overlay" @mousedown="onBackdropDown" @mouseup.self="backdropPress && (keptAfterRemove = null)">
+      <div class="dialog">
+        <header><h3>Camera Removed</h3></header>
+        <div class="body">
+          <p><strong>{{ keptAfterRemove.name }}</strong> was removed, but its recordings were not deleted.</p>
+          <p>{{ keptAfterRemove.note }}</p>
+        </div>
+        <footer>
+          <span class="spacer"></span>
+          <button class="primary" @click="keptAfterRemove = null">OK</button>
+        </footer>
+      </div>
+    </div>
+
     <!-- properties: edited in place of the lists, as in the desktop app's camera pane -->
     <section v-if="propsTarget" class="props-pane">
       <header class="props-head">
@@ -418,6 +433,9 @@ const removeTarget = ref(null)
 // Why the camera's files would be kept (another camera entry uses them), and whether the recorder has been asked.
 const filesKeptNote = ref('')
 const removeChecked = ref(false)
+// The camera removed and why its files were kept after all: the recorder decides when it deletes, so it can differ from
+// what the dialog could say before.
+const keptAfterRemove = ref(null)
 const deleteFiles = ref(false)
 const removePassword = ref('')
 const removePasswordField = ref(null)
@@ -842,7 +860,9 @@ async function confirmRemove() {
   removeBusy.value = true
   removeError.value = ''
   try {
-    await removeCamera(removeTarget.value.id, deleteFiles.value, removePassword.value)
+    const { id, friendly_name, camera_name } = removeTarget.value
+    const answer = await removeCamera(id, deleteFiles.value, removePassword.value)
+    if (deleteFiles.value && answer.files_kept_note) keptAfterRemove.value = { name: friendly_name || camera_name || id, note: answer.files_kept_note }
     removeTarget.value = null
     removePassword.value = ''
     await refresh()
