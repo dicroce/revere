@@ -202,8 +202,8 @@ clip transcode(int64_t start, int64_t end, int64_t window, const string& codec =
             auto& f = out["frames"][i];
             newest = f["ts"].get_value<int64_t>();
             const bool is_video = f["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO;
-            // No picture from before the window, but for the rounding to 1/30 s, and no sound from before the clip.
-            RTF_ASSERT(newest >= (is_video ? from - 17 : T0 + start));
+            // No picture from before the window, but for the rounding to 1/30 s.
+            RTF_ASSERT(!is_video || newest >= from - 17);
             auto& to_list = is_video ? c.video : c.audio;
             to_list.push_back({newest, f["key"].get_string() == "true", f["data"].get_blob()});
         }
@@ -419,6 +419,9 @@ void test_r_transcode_session::test_windows_join_up_with_sound_in_step()
     RTF_ASSERT_EQUAL(heard.size(), (size_t)3);
     for(size_t i = 0; i < 3; ++i)
         RTF_ASSERT(llabs(heard[i] - recorded[i]) <= 40);
+    // It begins with the first sound recorded in it, not with the encoder's silence before that.
+    auto first = find_if(r.audio.begin(), r.audio.end(), [](const frame& f) { return f.ts >= T0 + 2600; });
+    RTF_ASSERT_EQUAL(c.audio[0].ts, first->ts);
     check_pictures(r, c, 2600, 19500);
 }
 
