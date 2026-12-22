@@ -100,6 +100,11 @@ void test_service_unit::test_a_unit_without_the_option_gives_nothing()
 
 void test_service_unit::test_a_relative_path_is_made_absolute()
 {
+#ifdef IS_WINDOWS
+    // The service file is for systemd, so Linux only; these are Linux paths, which Windows reads another way
+    // (no drive: not a full path; \ for /).
+    RTF_SKIP("the service file is Linux only, and these are Linux paths");
+#else
     RTF_ASSERT_EQUAL(absolute_service_path("recordings", "/home/someone"), string("/home/someone/recordings"));
     RTF_ASSERT_EQUAL(absolute_service_path("./recordings/", "/home/someone"), string("/home/someone/recordings"));
     RTF_ASSERT_EQUAL(absolute_service_path("../shared/revere", "/home/someone"), string("/home/shared/revere"));
@@ -108,6 +113,7 @@ void test_service_unit::test_a_relative_path_is_made_absolute()
     RTF_ASSERT_EQUAL(absolute_service_path("/", "/home/someone"), string("/"));
     RTF_ASSERT_EQUAL(absolute_service_path("my disk", "/mnt"), string("/mnt/my disk"));
     RTF_ASSERT(absolute_service_path("", "/home/someone").empty());
+#endif
 }
 
 void test_service_unit::test_the_program_keeps_its_dollar()
@@ -243,6 +249,11 @@ void test_service_unit::test_the_data_directory_stays_writable()
 
 void test_service_unit::test_a_path_under_a_directory()
 {
+#ifdef IS_WINDOWS
+    // The service file is for systemd, so Linux only; these are Linux paths, which Windows reads another way
+    // (no drive: not a full path; \ for /).
+    RTF_SKIP("the service file is Linux only, and these are Linux paths");
+#else
     RTF_ASSERT(service_path_under("/home", "/home"));
     RTF_ASSERT(service_path_under("/home/", "/home"));
     RTF_ASSERT(service_path_under("/home/me/revere", "/home"));
@@ -257,10 +268,16 @@ void test_service_unit::test_a_path_under_a_directory()
     RTF_ASSERT(!service_path_under("/home/../srv/video", "/home"));
     RTF_ASSERT(!service_path_under("/var/lib/revere", "/tmp"));
     RTF_ASSERT(!service_path_under("", "/home") && !service_path_under("/home/me", ""));
+#endif
 }
 
 void test_service_unit::test_a_tmp_install_is_not_hidden_from_itself()
 {
+#ifdef IS_WINDOWS
+    // The service file is for systemd, so Linux only; these are Linux paths, which Windows reads another way
+    // (no drive: not a full path; \ for /).
+    RTF_SKIP("the service file is Linux only, and these are Linux paths");
+#else
     const string exe = "/opt/revere/revere", data = "/var/lib/revere", secret = "/var/lib/revere/secret";
 
     // Outside /tmp: PrivateTmp=.
@@ -290,6 +307,7 @@ void test_service_unit::test_a_tmp_install_is_not_hidden_from_itself()
     RTF_ASSERT(service_sandbox_notes(service_places()).empty());
     RTF_ASSERT(service_sandbox_notes(in_tmp).find("/tmp") != string::npos);
     RTF_ASSERT(service_sandbox_notes(in_tmp).back() == '\n');
+#endif
 }
 
 void test_service_unit::test_a_unit_never_hides_home_directories()
