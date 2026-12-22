@@ -16,6 +16,7 @@ extern "C"
 #include "r_av/r_hw_accel.h"
 #include "r_utils/r_macro.h"
 #include <vector>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -87,6 +88,9 @@ public:
     R_API void set_low_latency();
     R_API r_decoder_gap_stats gap_stats() const;
 
+    // The backend decoding now: the one asked for, or none (software) when it couldn't be had.
+    R_API r_hw_accel hw_accel() const;
+
 private:
     void _clear();
     void _release_hw_frame();
@@ -94,6 +98,8 @@ private:
     int _open_context();
     void _fall_back_to_software(int rc);
     void _rebuild_in_software();
+    void _rebuild(r_hw_accel accel, AVBufferRef* device);
+    void _try_hw_again();
 
     AVCodecID _codec_id;
     r_hw_accel _hw_accel;
@@ -117,6 +123,12 @@ private:
     int _hw_send_failures {0};
     // Sends that failed in a burst of any kind (successes in it don't end it): logged once, then every few seconds with a count.
     r_failure_run _send_failure_run;
+    // The hardware device couldn't be made when the decoder was (see R_HW_DEVICE_RETRIES): the backend to try again,
+    // when, and how many tries are left. none when there's nothing to try.
+    r_hw_accel _hw_retry_accel {r_hw_accel::none};
+    std::chrono::steady_clock::time_point _hw_retry_at {};
+    int _hw_retries_left {0};
+    int _hw_retry_delay_ms {0};
 
     void _open_codec();
     static AVPixelFormat _get_hw_format(AVCodecContext* ctx, const AVPixelFormat* pix_fmts);
@@ -133,6 +145,21 @@ private:
 
 // A hardware decoder falls back to software after this many sends in a row fail with AVERROR_EXTERNAL.
 constexpr int R_HW_DECODE_FAILURES_TO_FALL_BACK = 5;
+
+// An H.264 or H.265 decoder whose hardware device couldn't be made (a GPU whose memory a process that just exited
+// still holds: the recorder restarting) decodes in software, and tries the device again this many times, at the first
+// key frame R_HW_DEVICE_RETRY_FIRST_MS after it was made, then at twice the wait each time. Moving to the hardware at
+// a key frame needs nothing from before it; only pictures the software decoder still held back (a frame per thread)
+// are dropped, once.
+constexpr int R_HW_DEVICE_RETRIES = 3;
+constexpr int R_HW_DEVICE_RETRY_FIRST_MS = 5000;
+
+// Tests only: the first wait before trying the hardware device again, in milliseconds (less than 0 restores
+// R_HW_DEVICE_RETRY_FIRST_MS).
+R_API void r_video_decoder_hw_retry_wait_override(int ms);
+
+// Whether an Annex B access unit holds a key frame: an IDR for H.264, an IRAP picture for H.265. Other codecs: false.
+R_API bool r_annexb_has_key_frame(AVCodecID codec_id, const uint8_t* data, size_t size);
 
 // Tests only: decode() sends packets through `send` instead of avcodec_send_packet (nullptr restores it).
 R_API void r_video_decoder_send_override(int (*send)(AVCodecContext*, const AVPacket*));
