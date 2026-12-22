@@ -1187,7 +1187,10 @@ tls_outcome tls_connect_with_auth(const string& host, int port, string& error)
     catch(const std::exception& e)
     {
         error = e.what();
-        if(error.find("erification failed") == string::npos)
+        const bool certificate = error.find("erification failed") != string::npos;
+        // The reason only: what() goes on with the stack trace.
+        error = error.substr(0, error.find('\n'));
+        if(!certificate)
             return tls_outcome::not_connected;
         return sock.valid() ? tls_outcome::accepted : tls_outcome::certificate_refused;
     }
