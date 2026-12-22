@@ -83,6 +83,13 @@ static string _answer_without(const fs::path& dir)
 
 void test_r_storage_folder::test_a_temp_folder_is_refused()
 {
+#ifdef IS_WINDOWS
+    // No /tmp on Windows, and a path from the root with no drive isn't a full path there: refused as one, before
+    // anything is made.
+    for(auto p : {"/tmp/recordings", "/var/tmp/recordings", "/private/tmp/recordings"})
+        RTF_ASSERT(storage_folder_problem(p).find("full path") != string::npos);
+    RTF_ASSERT(storage_folder_problem(_root.string()).empty());
+#else
     // By its path, before anything is made there: the same answer whether it exists or not.
     const string deleted = "gets deleted";
     for(auto p : {"/tmp", "/tmp/", "/tmp/recordings", "/var/tmp/recordings", "/srv/../tmp/recordings",
@@ -94,6 +101,7 @@ void test_r_storage_folder::test_a_temp_folder_is_refused()
                   "/private/srv/recordings"})
         RTF_ASSERT(storage_folder_problem(p).find(deleted) == string::npos);
     RTF_ASSERT(storage_folder_problem(_root.string()).empty());
+#endif
 }
 
 void test_r_storage_folder::test_a_folder_revere_can_write_in_is_taken()
@@ -152,6 +160,11 @@ void test_r_storage_folder::test_a_path_that_isnt_full_is_refused()
 
 void test_r_storage_folder::test_a_service_says_why_a_home_folder_cant_be_used()
 {
+#ifdef IS_WINDOWS
+    // Revere isn't a systemd service on Windows (how_revere_sees_homes: not_a_service), so no home folder is hidden
+    // from it, and /home is a Linux path.
+    RTF_SKIP("Revere is a systemd service only on Linux");
+#else
     // A folder in a home that isn't there (nothing is made under /home).
     const string in_home = "/home/.revere-storage-folder-ut-not-there/recordings";
     RTF_ASSERT(!fs::exists("/home/.revere-storage-folder-ut-not-there"));
@@ -195,6 +208,7 @@ void test_r_storage_folder::test_a_service_says_why_a_home_folder_cant_be_used()
         setenv("INVOCATION_ID", saved.c_str(), 1);
     else
         unsetenv("INVOCATION_ID");
+#endif
 #endif
 }
 
