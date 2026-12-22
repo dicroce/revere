@@ -21,6 +21,8 @@ public:
       TEST(test_r_codec::test_a_backend_that_works_comes_before_a_busy_gpu);
       TEST(test_r_codec::test_hw_accel_without_a_decoder_decodes_in_software);
       TEST(test_r_codec::test_hw_encoder_open_failure_encodes_in_software);
+      TEST(test_r_codec::test_a_gpu_short_of_memory_at_the_first_encoder_probe_is_tried_again);
+      TEST(test_r_codec::test_an_encoder_that_works_comes_before_a_busy_gpu);
       TEST(test_r_codec::test_hw_encoder_missing_encodes_in_software);
       TEST(test_r_codec::test_software_encoder_failure_still_throws);
       TEST(test_r_codec::test_hw_decode_failure_is_remembered);
@@ -65,6 +67,8 @@ public:
     void test_a_backend_that_works_comes_before_a_busy_gpu();
     void test_hw_accel_without_a_decoder_decodes_in_software();
     void test_hw_encoder_open_failure_encodes_in_software();
+    void test_a_gpu_short_of_memory_at_the_first_encoder_probe_is_tried_again();
+    void test_an_encoder_that_works_comes_before_a_busy_gpu();
     void test_hw_encoder_missing_encodes_in_software();
     void test_software_encoder_failure_still_throws();
     void test_hw_decode_failure_is_remembered();
