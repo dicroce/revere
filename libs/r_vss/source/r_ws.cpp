@@ -4561,12 +4561,14 @@ r_http::r_server_response r_ws::_post_remove_camera(r_utils::r_socket_base& conn
                 return refused.value();
         }
 
-        query_remove_camera(_top_dir, _devices, camera_id, delete_files);
+        // Kept when another camera entry uses them; the note says which (delete_camera_files).
+        const auto kept_note = query_remove_camera(_top_dir, _devices, camera_id, delete_files);
 
         json j;
         j["camera_id"] = camera_id;
         j["status"] = "discovered";
-        j["files_deleted"] = delete_files;
+        j["files_deleted"] = delete_files && kept_note.empty();
+        j["files_kept_note"] = kept_note;
 
         r_server_response response;
         response.set_content_type("text/json");
@@ -5090,6 +5092,12 @@ r_http::r_server_response r_ws::_get_storage_info(r_utils::r_socket_base&, const
         // The days the file holds at the current bitrate (as the desktop shows).
         j["retention_days"] = (bps > 0 && nb > 0 && bs > 0) ? ((double)(nb * bs) / (double)bps / 86400.0) : 0.0;
 
+        // Another camera entry on the same files: what removing this camera, and what starting fresh or a new
+        // retention, says about it ("" when there is none).
+        const auto shared = files_shared_with(_top_dir, _devices.get_all_cameras(), camera);
+        j["files_kept_note"] = files_kept_note(shared);
+        j["files_deleted_note"] = files_deleted_note(shared);
+
         // With days: the file size Change retention would make, for the dialog.
         if(args.find("days") != args.end())
         {
@@ -5198,6 +5206,9 @@ r_http::r_server_response r_ws::_post_storage_move(r_utils::r_socket_base& conn,
         auto current_dir = std::filesystem::path(storage_path(_top_dir, camera.record_file_path.value())).parent_path();
         if(!start_fresh && std::filesystem::equivalent(current_dir, new_dir, ec))
             return _json_error(response_bad_request, "The recording files are already in that folder.");
+        const auto shared = files_shared_with(_top_dir, _devices.get_all_cameras(), camera);
+        if(!shared.live.is_null())
+            return _json_error(response_conflict, files_deleted_note(shared));
         // Last, so the password is asked for (and a wrong one counted) only for a request that would go ahead.
         if(start_fresh)
         {
@@ -5255,6 +5266,10 @@ r_http::r_server_response r_ws::_post_storage_change_retention(r_utils::r_socket
         int64_t bps = _camera_byte_rate(_stream_keeper, camera.id);
         if(bps <= 0)
             return _json_error(response_bad_request, "This camera isn't receiving video, so there's no bitrate to size the file from.");
+
+        const auto shared = files_shared_with(_top_dir, _devices.get_all_cameras(), camera);
+        if(!shared.live.is_null())
+            return _json_error(response_conflict, files_deleted_note(shared));
 
         auto sz = required_file_size_for_retention_hours((int64_t)(days * 24.0), bps);
 

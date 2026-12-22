@@ -225,7 +225,8 @@ R_API void query_configure_camera(const std::string& top_dir, r_disco::r_devices
 // delete_files is true, also waits for the stream keeper to release file
 // handles and then deletes the camera's storage files (.nts and the motion
 // .mdb/.db/.mdnts/.mdnts.db[-shm/-wal] set). Mirrors the desktop Remove dialog.
-R_API void query_remove_camera(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, bool delete_files);
+// Returns why files asked to be deleted were kept (delete_camera_files), or "".
+R_API std::string query_remove_camera(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, bool delete_files);
 
 // Updates an assigned camera's recording settings (motion detection, motion
 // pruning, minimum continuous retention hours) and persists them. When motion

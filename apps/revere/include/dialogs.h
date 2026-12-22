@@ -725,6 +725,7 @@ void remove_camera_modal(
     ImGuiContext*,
     const std::string& name,
     const std::string& camera_name,
+    const std::string& files_kept_note,   // why its files can't be deleted with it, or ""
     bool& delete_files,
     DELETE_FILES_CB delete_files_cb,
     KEEP_FILES_CB keep_files_cb,
@@ -738,7 +739,12 @@ void remove_camera_modal(
     d.heading(camera_name);
     d.body("Revere stops recording this camera and removes it from the list.");
     d.gap(6.0f);
-    d.toggle("##delete_files", "Also delete its recordings",
+    if(!files_kept_note.empty())
+    {
+        delete_files = false;
+        d.body(files_kept_note);
+    }
+    else d.toggle("##delete_files", "Also delete its recordings",
         "Permanently deletes this camera's video and motion data from disk. This can't be undone.",
         &delete_files);
 
@@ -1340,6 +1346,7 @@ void change_retention_modal(
     const std::string& camera_name,
     int64_t byte_rate,
     bool motion_detection,
+    const std::string& shared_note,   // another camera entry on the same files, or ""
     double& retention_days,
     bool& confirm_delete,
     int64_t& out_num_blocks,
@@ -1400,6 +1407,8 @@ void change_retention_modal(
 
         d.gap(6.0f);
         d.body("Resizing recreates the recording file, which permanently deletes this camera's existing recordings.", status_danger_text);
+        if(!shared_note.empty())
+            d.body(shared_note);
         d.gap(2.0f);
         d.toggle("##confirm", "Delete the existing recordings", nullptr, &confirm_delete);
 
@@ -1444,6 +1453,7 @@ void move_storage_modal(
     const std::string& name,
     const std::string& camera_name,
     std::string& new_dir,
+    const std::string& shared_note,   // another camera entry on the same files, or ""
     bool& start_fresh,
     bool& delete_confirmed,
     float progress,
@@ -1486,6 +1496,8 @@ void move_storage_modal(
         {
             d.gap(2.0f);
             d.body("This camera's existing recordings will be permanently deleted.", status_danger_text);
+            if(!shared_note.empty())
+                d.body(shared_note);
             d.toggle("##confirm", "Delete the existing recordings", nullptr, &delete_confirmed);
         }
 

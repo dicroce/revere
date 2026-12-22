@@ -133,12 +133,15 @@
         <header><h3>Remove Camera</h3></header>
         <div class="body">
           <p>Remove camera: <strong>{{ removeTarget.friendly_name || removeTarget.camera_name || removeTarget.id }}</strong></p>
-          <p>Do you want to delete the camera’s storage files?</p>
-          <p class="muted">This will permanently delete video recordings and motion detection data.</p>
-          <label class="check">
-            <input type="checkbox" v-model="deleteFiles" :disabled="removeBusy" />
-            <span>Delete storage files (.nts, .mdb, .mdnts, .db)</span>
-          </label>
+          <p v-if="filesKeptNote">{{ filesKeptNote }}</p>
+          <template v-else>
+            <p>Do you want to delete the camera’s storage files?</p>
+            <p class="muted">This will permanently delete video recordings and motion detection data.</p>
+            <label class="check">
+              <input type="checkbox" v-model="deleteFiles" :disabled="removeBusy || !removeChecked" />
+              <span>Delete storage files (.nts, .mdb, .mdnts, .db)</span>
+            </label>
+          </template>
           <label v-if="deleteFiles" class="erase-password">
             <span>Web password, to delete the recordings</span>
             <input ref="removePasswordField" v-model="removePassword" v-focus type="password" autocomplete="current-password" :disabled="removeBusy" @keyup.enter="confirmRemove" />
@@ -383,7 +386,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUpdated, onUnmounted } from 'vue'
 import {
   isAuthed, getCameras, getDiscoveryStatus,
-  removeCamera, stopCamera, startCamera, updateCameraProperties, forgetCamera, addRtspCamera,
+  removeCamera, getStorageInfo, stopCamera, startCamera, updateCameraProperties, forgetCamera, addRtspCamera,
   getDoorbellPresses, getDoorbellMailSetup, startDoorbellPressTest, newDoorbellMailLogin, cameraReboot,
 } from '../api.js'
 import KeepAwakeSection from './KeepAwakeSection.vue'
@@ -412,6 +415,9 @@ const wizardCamera = ref(null)
 const forgetting = ref(null)
 
 const removeTarget = ref(null)
+// Why the camera's files would be kept (another camera entry uses them), and whether the recorder has been asked.
+const filesKeptNote = ref('')
+const removeChecked = ref(false)
 const deleteFiles = ref(false)
 const removePassword = ref('')
 const removePasswordField = ref(null)
@@ -811,6 +817,18 @@ function askRemove(camera) {
   deleteFiles.value = false
   removePassword.value = ''
   removeError.value = ''
+  checkRemove(camera)
+}
+
+async function checkRemove(camera) {
+  filesKeptNote.value = ''
+  removeChecked.value = false
+  let note = ''
+  // Not answered: the files can be asked for, and the recorder keeps them itself when it must.
+  try { note = (await getStorageInfo(camera.id)).files_kept_note || '' } catch { /* as above */ }
+  if (removeTarget.value !== camera) return
+  filesKeptNote.value = note
+  removeChecked.value = true
 }
 
 function cancelRemove() {

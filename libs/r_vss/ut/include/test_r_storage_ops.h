@@ -14,6 +14,11 @@ public:
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_its_substream_ring);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_its_thumbnail_strip);
       TEST(test_r_storage_ops::test_a_strip_is_made_beside_the_recording_for_the_days_asked);
+      TEST(test_r_storage_ops::test_files_another_entry_uses_are_never_deleted);
+      TEST(test_r_storage_ops::test_a_ring_that_is_another_cameras_recording_is_kept);
+      TEST(test_r_storage_ops::test_a_person_is_told_who_else_uses_the_files);
+      TEST(test_r_storage_ops::test_remove_says_why_the_files_were_kept);
+      TEST(test_r_storage_ops::test_operations_leave_another_cameras_files_alone);
     RTF_FIXTURE_END();
 
     virtual ~test_r_storage_ops() throw() {}
@@ -31,4 +36,9 @@ public:
     void test_deleting_a_camera_takes_its_substream_ring();
     void test_deleting_a_camera_takes_its_thumbnail_strip();
     void test_a_strip_is_made_beside_the_recording_for_the_days_asked();
+    void test_files_another_entry_uses_are_never_deleted();
+    void test_a_ring_that_is_another_cameras_recording_is_kept();
+    void test_a_person_is_told_who_else_uses_the_files();
+    void test_remove_says_why_the_files_were_kept();
+    void test_operations_leave_another_cameras_files_alone();
 };

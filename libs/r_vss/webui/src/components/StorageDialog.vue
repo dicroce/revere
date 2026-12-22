@@ -22,6 +22,7 @@
           </label>
           <template v-if="startFresh">
             <p class="danger">This camera's existing recordings will be permanently deleted.</p>
+            <p v-if="info?.files_deleted_note" class="text">{{ info.files_deleted_note }}</p>
             <label class="check">
               <input type="checkbox" v-model="deleteConfirmed" />
               <span>Delete the existing recordings</span>
@@ -48,6 +49,7 @@
           </template>
 
           <p class="danger">Resizing recreates the recording file, which permanently deletes this camera's existing recordings.</p>
+          <p v-if="info?.files_deleted_note" class="text">{{ info.files_deleted_note }}</p>
           <label class="check">
             <input type="checkbox" v-model="deleteConfirmed" :disabled="!info || !(info.byte_rate > 0)" />
             <span>Delete the existing recordings</span>
@@ -213,7 +215,11 @@ async function cancel() {
 }
 
 onMounted(async () => {
-  if (props.mode !== 'retention') return
+  if (props.mode !== 'retention') {
+    // Only for files_deleted_note; the recorder refuses by itself what it must.
+    try { info.value = await getStorageInfo(props.camera.id) } catch { /* as above */ }
+    return
+  }
   try {
     info.value = await getStorageInfo(props.camera.id)
     // Start from what the file holds now, as the desktop does.
