@@ -1171,6 +1171,157 @@ void test_r_codec::test_hw_encoder_open_failure_encodes_in_software()
     RTF_ASSERT(is_hw_encoder(avcodec_find_encoder_by_name(hw.name())));
 }
 
+namespace
+{
+// The backends r_find_best_hw_accel_encoder tries for H.264 in this build, in its order, with their device types.
+vector<pair<r_hw_accel, AVHWDeviceType>> h264_encoder_probe_order()
+{
+#if defined(IS_WINDOWS)
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA},
+        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}};
+#elif defined(IS_MACOS)
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
+#else
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA}};
+#endif
+    vector<pair<r_hw_accel, AVHWDeviceType>> found;
+    for(auto& b : order)
+    {
+        const char* name = r_hw_accel_encoder_name(b.first, AV_CODEC_ID_H264);
+        if(name && avcodec_find_encoder_by_name(name))
+            found.push_back(b);
+    }
+    return found;
+}
+
+// Only one backend's device can be made (a stand-in the probe only frees); the others aren't there.
+AVHWDeviceType g_only_type = AV_HWDEVICE_TYPE_NONE;
+int device_create_only_one(AVBufferRef** ctx, AVHWDeviceType type)
+{
+    if(type != g_only_type)
+        return missing_device_create(ctx, type);
+    *ctx = av_buffer_alloc(1);
+    return *ctx ? 0 : AVERROR(ENOMEM);
+}
+}
+
+void test_r_codec::test_every_encoder_the_probe_finds_takes_our_frames()
+{
+    // A backend whose device can be made but whose encoder refuses the frames r_video_encoder gives it (h264_vaapi
+    // takes only frames on its own device) never opens: found, it means software for the life of the process. So
+    // each backend in turn is the only one there, and an encoder made with the answer mustn't be refused for its
+    // pixel format. FFmpeg checks that before it needs the hardware, so none is needed here.
+    vector<string> refused;
+    r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& message) {
+        if(message.find("Specified pixel format") != string::npos)
+            refused.push_back(message);
+    });
+    vector<r_hw_accel> found;
+    for(auto type : {AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_VAAPI, AV_HWDEVICE_TYPE_QSV, AV_HWDEVICE_TYPE_D3D11VA,
+                     AV_HWDEVICE_TYPE_VIDEOTOOLBOX})
+    {
+        r_hw_accel_probe_forget();
+        g_only_type = type;
+        r_hw_device_create_override(device_create_only_one);
+        auto accel = r_find_best_hw_accel_encoder(AV_CODEC_ID_H264);
+        r_hw_device_create_override(nullptr);
+        if(accel == r_hw_accel::none)
+            continue;
+        found.push_back(accel);
+        try { auto enc = make_encoder(accel); } catch(...) {}
+    }
+    r_hw_accel_probe_forget();
+    r_logger::clear_log_callback();
+
+    vector<r_hw_accel> expected;
+    for(auto& b : h264_encoder_probe_order())
+        expected.push_back(b.first);
+    RTF_ASSERT(refused.empty());
+    RTF_ASSERT(found == expected);
+}
+
+void test_r_codec::test_a_gpu_short_of_memory_at_the_first_encoder_probe_is_tried_again()
+{
+    // The very first encoder probe finds the GPU short of memory: the backend is the answer all the same, with a line
+    // in the log for each device that couldn't be made, and an encoder made with it while the GPU is still short
+    // encodes in software (each new encoder tries the hardware). A backend missing for good (no driver) is passed
+    // over, as before. No hardware needed: every device creation fails.
+    auto order = h264_encoder_probe_order();
+    if(order.empty())
+        RTF_SKIP("no hardware encoder in this build");
+
+    vector<string> lines;
+    r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& message) {
+        if(message.find("encode for codec") != string::npos || message.find("hardware encoder for codec") != string::npos)
+            lines.push_back(message);
+    });
+    r_hw_accel_probe_forget();
+    r_hw_device_create_override(failing_device_create);   // CUDA's out-of-memory words
+    auto short_of_memory = r_find_best_hw_accel_encoder(AV_CODEC_ID_H264);
+    r_hw_device_create_override(nullptr);
+    auto busy_lines = lines;
+
+    // An encoder made with that answer, the GPU still short, so the hardware encoder won't open: software.
+    r_hw_encoder_open_override(hw_encoder_without_a_session);
+    bool encoded = false, in_software = false;
+    try
+    {
+        auto enc = make_encoder(short_of_memory);
+        in_software = enc.hw_accel() == r_hw_accel::none && !is_hw_encoder(avcodec_find_encoder_by_name(enc.name()));
+        encoded = encodes_grey(enc);
+    }
+    catch(...) {}
+    r_hw_encoder_open_override(nullptr);
+
+    // No driver at the very first probe: passed over, every backend the same way.
+    lines.clear();
+    r_hw_accel_probe_forget();
+    r_hw_device_create_override(missing_device_create);
+    auto missing = r_find_best_hw_accel_encoder(AV_CODEC_ID_H264);
+    r_hw_device_create_override(nullptr);
+    r_hw_accel_probe_forget();
+    r_logger::clear_log_callback();
+    auto missing_lines = lines;
+
+    RTF_ASSERT(short_of_memory == order.front().first);
+    RTF_ASSERT(encoded);
+    RTF_ASSERT(in_software);
+    RTF_ASSERT(missing == r_hw_accel::none);
+
+    // A line per backend saying why, then the busy one chosen; with no driver, a line per backend.
+    RTF_ASSERT(busy_lines.size() == order.size() + 1);
+    for(size_t i = 0; i < order.size(); ++i)
+    {
+        RTF_ASSERT(busy_lines[i].find("couldn't make its device just now") != string::npos);
+        RTF_ASSERT(busy_lines[i].find("CUDA_ERROR_OUT_OF_MEMORY") != string::npos);
+    }
+    RTF_ASSERT(busy_lines.back().find("though its device couldn't be made just now") != string::npos);
+    RTF_ASSERT(missing_lines.size() == order.size());
+    for(auto& l : missing_lines)
+    {
+        RTF_ASSERT(l.find("unavailable") != string::npos);
+        RTF_ASSERT(l.find("Cannot load libcuda.so.1") != string::npos);
+    }
+}
+
+void test_r_codec::test_an_encoder_that_works_comes_before_a_busy_gpu()
+{
+    // The first encoder backend's GPU is short of memory at the probe, and a later backend works: the one that works
+    // is the answer. No hardware needed.
+    auto order = h264_encoder_probe_order();
+    if(order.size() < 2)
+        RTF_SKIP("fewer than two hardware encoders for H.264 in this build");
+
+    r_hw_accel_probe_forget();
+    g_busy_type = order[0].second;
+    r_hw_device_create_override(device_create_first_busy);
+    auto chosen = r_find_best_hw_accel_encoder(AV_CODEC_ID_H264);
+    r_hw_device_create_override(nullptr);
+    r_hw_accel_probe_forget();
+
+    RTF_ASSERT(chosen == order[1].first);
+}
+
 void test_r_codec::test_hw_encoder_missing_encodes_in_software()
 {
     // Asked for a backend whose H.264 encoder this build doesn't have: software too, where it used to throw.
