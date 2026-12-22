@@ -84,10 +84,12 @@ struct r_store_status
 // A manifest that can't be read, or no installed one to compare with, asks for more too: nothing shows it doesn't.
 R_API bool manifest_asks_for_more(const std::string& installed_manifest_json, const std::string& new_manifest_json);
 
-// The same for Revere Cloud, which the person already uses, except that a new setting counts only if the cloud can change
-// it ("remote", or a group with such a field): one that is only for the person at the recorder gives nobody else a say.
-// Actions, and everything the cloud can change, still ask.
-R_API bool cloud_manifest_asks_for_more(const std::string& installed_manifest_json, const std::string& new_manifest_json);
+// The same for Revere Cloud, which the person already uses, except for three things. A new setting counts only if the
+// cloud can change it ("remote", or a group with such a field): one that is only for the person at the recorder gives
+// nobody else a say. The plugin interface doesn't count: this revere has to support it anyway
+// (check_plugin_manifest()). And no installed manifest (null: a copy from an installer older than manifests) counts as
+// one that declared nothing. Actions, and everything the cloud can change, still ask.
+R_API bool cloud_manifest_asks_for_more(const std::string* installed_manifest_json, const std::string& new_manifest_json);
 
 // Whether entry's plugin in release_version asks for more than the installed copy, for deps::asks_for_more. The new
 // manifest is downloaded and must pass check_plugin_manifest() first: one that doesn't asks for more, whatever it says.

@@ -1123,43 +1123,50 @@ void test_r_plugin_store::test_cloud_manifest_asks_for_more()
     RTF_ASSERT(MANIFESTS_V58.size() == 5);
     for(const auto& installed : MANIFESTS_V58)
     {
-        RTF_ASSERT(!cloud_manifest_asks_for_more(installed, MANIFEST_V59));
+        RTF_ASSERT(!cloud_manifest_asks_for_more(&installed, MANIFEST_V59));
         RTF_ASSERT(manifest_asks_for_more(installed, MANIFEST_V59));
         // A setting the cloud can change asks, for Revere Cloud too.
-        RTF_ASSERT(cloud_manifest_asks_for_more(installed, MANIFEST_V59_REMOTE));
+        RTF_ASSERT(cloud_manifest_asks_for_more(&installed, MANIFEST_V59_REMOTE));
     }
-    // A later plugin interface than the installed one's still asks, whatever the plugin.
+    // From v0.0.47's too, which are for an earlier plugin interface: that alone asks only for any other plugin.
     RTF_ASSERT(MANIFESTS_V47.size() == 5);
     for(const auto& installed : MANIFESTS_V47)
-        RTF_ASSERT(cloud_manifest_asks_for_more(installed, MANIFEST_V59));
+    {
+        RTF_ASSERT(!cloud_manifest_asks_for_more(&installed, MANIFEST_V59));
+        RTF_ASSERT(manifest_asks_for_more(installed, MANIFEST_V58_LINUX));
+        RTF_ASSERT(cloud_manifest_asks_for_more(&installed, MANIFEST_V59_REMOTE));
+    }
+    // No manifest: the same as one that declared nothing.
+    RTF_ASSERT(!cloud_manifest_asks_for_more(nullptr, MANIFEST_V59));
+    RTF_ASSERT(cloud_manifest_asks_for_more(nullptr, MANIFEST_V59_REMOTE));
+    RTF_ASSERT(cloud_manifest_asks_for_more(nullptr, "not a manifest"));
     // The person's own setting that the cloud can change from now on asks.
-    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V59, MANIFEST_V59_REMOTE));
-    RTF_ASSERT(!cloud_manifest_asks_for_more(MANIFEST_V59, MANIFEST_V59));
+    RTF_ASSERT(cloud_manifest_asks_for_more(&MANIFEST_V59, MANIFEST_V59_REMOTE));
+    RTF_ASSERT(!cloud_manifest_asks_for_more(&MANIFEST_V59, MANIFEST_V59));
     // One that can't be read asks, on either side.
     const string broken = "not a manifest";
-    RTF_ASSERT(cloud_manifest_asks_for_more(broken, MANIFEST_V59));
-    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, broken));
+    RTF_ASSERT(cloud_manifest_asks_for_more(&broken, MANIFEST_V59));
+    RTF_ASSERT(cloud_manifest_asks_for_more(&MANIFEST_V58_LINUX, broken));
 
     auto with = [](const string& setup, const string& api = "1.2") {
         return string("{\"format\":1,\"platform\":\"linux\",\"arch\":\"x86_64\",\"revere_version\":\"0.0.59\",\"file\":\"p.so\",\"size\":1,") +
                "\"sha256\":\"" + string(64, 'a') + "\",\"plugin_api\":\"" + api + "\"" + (setup.empty() ? string() : ",\"setup_api\":\"1.0\",\"setup\":" + setup) + "}";
     };
     // A setting that doesn't say it is only for the person at the recorder is one the cloud can change.
-    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, with("{\"settings\":[{\"id\":\"a\",\"scope\":\"plugin\",\"type\":\"switch\",\"name\":\"A\"}]}")));
+    RTF_ASSERT(cloud_manifest_asks_for_more(&MANIFEST_V58_LINUX, with("{\"settings\":[{\"id\":\"a\",\"scope\":\"plugin\",\"type\":\"switch\",\"name\":\"A\"}]}")));
     // An action asks, whoever can start it.
-    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, with("{\"actions\":[{\"id\":\"a\",\"scope\":\"plugin\",\"name\":\"A\",\"remote\":false}]}")));
+    RTF_ASSERT(cloud_manifest_asks_for_more(&MANIFEST_V58_LINUX, with("{\"actions\":[{\"id\":\"a\",\"scope\":\"plugin\",\"name\":\"A\",\"remote\":false}]}")));
     // A group counts as the person's own only if it and every field in it are.
     auto group = [&](const string& group_remote, const string& field_remote) {
         return with("{\"settings\":[{\"id\":\"g\",\"scope\":\"plugin\",\"type\":\"group\",\"name\":\"G\"" + group_remote +
                     ",\"fields\":[{\"id\":\"f\",\"type\":\"switch\",\"name\":\"F\"" + field_remote + "}]}]}");
     };
     const string local = ",\"remote\":false";
-    RTF_ASSERT(!cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, group(local, local)));
-    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, group("", local)));
-    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, group(local, "")));
-    // A later plugin interface than the installed manifest names asks, as for any plugin.
-    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, with("", "1.3")));
-    RTF_ASSERT(!cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, with("")));
+    RTF_ASSERT(!cloud_manifest_asks_for_more(&MANIFEST_V58_LINUX, group(local, local)));
+    RTF_ASSERT(cloud_manifest_asks_for_more(&MANIFEST_V58_LINUX, group("", local)));
+    RTF_ASSERT(cloud_manifest_asks_for_more(&MANIFEST_V58_LINUX, group(local, "")));
+    RTF_ASSERT(!cloud_manifest_asks_for_more(&MANIFEST_V58_LINUX, with("", "1.3")));
+    RTF_ASSERT(!cloud_manifest_asks_for_more(&MANIFEST_V58_LINUX, with("")));
 }
 
 // The comparison as revere makes it: with the release's signed manifest and the copy that was skipped.
@@ -1168,8 +1175,8 @@ void test_r_plugin_store::test_catalog_update_asks_for_more()
     auto folder = s_top / "system_plugins";
     cloud_release release;
 
-    // No manifest beside the plugin: nothing shows what it had. What makes a plugin Revere Cloud is its id, not its file's name.
-    RTF_ASSERT(release.asks(_cloud_entry()));
+    // No manifest beside the plugin: fine for Revere Cloud only. What makes it that is its id, not its file's name.
+    RTF_ASSERT(!release.asks(_cloud_entry()));
     RTF_ASSERT(release.asks(_cloud_entry("another")));
     _write(folder / (CLOUD_FILE + ".json"), cloud_update_fixture::MANIFEST_V58_LINUX);
     RTF_ASSERT(!release.asks(_cloud_entry()));
@@ -1203,7 +1210,7 @@ void test_r_plugin_store::test_catalog_update_asks_for_more()
     RTF_ASSERT_THROWS(offline.asks(_cloud_entry()), r_exception);
 }
 
-// Revere Cloud follows revere's update by itself; one with no manifest waits for the person.
+// Revere Cloud follows revere's update by itself: from the last release's copy, and from one with no manifest.
 void test_r_plugin_store::test_cloud_updates_by_itself()
 {
     auto plugin = s_top / "system_plugins" / CLOUD_FILE;
@@ -1217,12 +1224,6 @@ void test_r_plugin_store::test_cloud_updates_by_itself()
         cloud_release release;
         r_plugin_store store(_cloud_deps(w, release));
         store.auto_update();
-        if(!has_manifest)
-        {
-            RTF_ASSERT(_until([&]() { return !store.auto_updating(REVERE_CLOUD_CATALOG_ID); }));
-            RTF_ASSERT(!_cloud_runs(w) && w.installs == 0);
-            continue;
-        }
         RTF_ASSERT(_until([&]() { return _cloud_runs(w); }));
         RTF_ASSERT(_read(plugin) == cloud_update_fixture::PLUGIN_BYTES);
         RTF_ASSERT(_read(plugin_manifest_path(plugin.string())) == cloud_update_fixture::MANIFEST_V59);

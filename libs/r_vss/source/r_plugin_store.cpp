@@ -174,20 +174,21 @@ bool r_vss::manifest_asks_for_more(const string& installed_manifest_json, const 
     }
 }
 
-bool r_vss::cloud_manifest_asks_for_more(const string& installed_manifest_json, const string& new_manifest_json)
+bool r_vss::cloud_manifest_asks_for_more(const string* installed_manifest_json, const string& new_manifest_json)
 {
     try
     {
         auto now = parse_plugin_manifest(new_manifest_json);
-        auto installed = parse_plugin_manifest(installed_manifest_json);
-        if(now.plugin_api > installed.plugin_api)
-            return true;
         // What a copy without a declaration declared: nothing, in the new one's terms.
         r_plugin_setup was;
         was.api = now.setup.api;
         was.understood = true;
-        if(installed.has_setup)
-            was = installed.setup;
+        if(installed_manifest_json)
+        {
+            auto installed = parse_plugin_manifest(*installed_manifest_json);
+            if(installed.has_setup)
+                was = installed.setup;
+        }
         return now.has_setup && setup_asks_for_more(was, now.setup, true);
     }
     catch(const exception&)
@@ -227,10 +228,10 @@ bool r_vss::catalog_update_asks_for_more(const r_catalog_entry& entry,
     const bool is_revere_cloud = entry.id == REVERE_CLOUD_CATALOG_ID;
     auto installed_path = plugin_manifest_path(path);
     if(!r_fs::file_exists(installed_path))
-        return true;
+        return !is_revere_cloud || cloud_manifest_asks_for_more(nullptr, fresh);
     auto bytes = r_fs::read_file(installed_path);
     string installed(bytes.begin(), bytes.end());
-    return is_revere_cloud ? cloud_manifest_asks_for_more(installed, fresh) : manifest_asks_for_more(installed, fresh);
+    return is_revere_cloud ? cloud_manifest_asks_for_more(&installed, fresh) : manifest_asks_for_more(installed, fresh);
 }
 
 r_plugin_store::r_plugin_store(const deps& d) :
