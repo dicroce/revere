@@ -388,14 +388,14 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
                         _note_look(msg.camera_id, buffered.ts, whole_frame);
                         _record_look(msg.camera_id, buffered.ts, detections.size());
                         _camera_detections[msg.camera_id].insert(_camera_detections[msg.camera_id].end(), detections.begin(), detections.end());
+                        _camera_last_look[msg.camera_id] = std::move(whole_frame);
                     }
                 }
             }
 
-            // An event started by one frame (object detection saw someone in it) and ended before the next, as by a
-            // stop, ends on its start frame.
             const auto start_ts_it = _camera_motion_start_time.find(msg.camera_id);
-            const bool ends_on_start_frame = (start_ts_it != _camera_motion_start_time.end()) && (msg.ts <= start_ts_it->second);
+            const bool ends_on_start_frame = (start_ts_it != _camera_motion_start_time.end()) &&
+                r_vss::r_early_alerts::ends_on_start_frame(start_ts_it->second, msg.ts, _camera_last_look.count(msg.camera_id) > 0);
 
             // Process END frame
             size_t expected_size = msg.width * msg.height * 3;
