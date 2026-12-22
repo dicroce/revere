@@ -471,6 +471,14 @@ void r_motion_engine::_entry_point()
             ++_processed;
         }
     }
+
+    // Stopping, with motion still going on some cameras: their events end here. An event's seconds reach the motion ring
+    // only when it ends, so one left open was never recorded. Each on its own: one that fails doesn't lose the others.
+    for(auto& wc : _work_contexts)
+    {
+        try { _end_event_before_reset(*wc.second, "the recorder is stopping"); }
+        catch(const std::exception& e) { R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__); }
+    }
 }
 
 map<string, shared_ptr<r_motion_work_context>>::iterator r_motion_engine::_create_work_context(const r_motion_work_item& item)
