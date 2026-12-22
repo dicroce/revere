@@ -1,5 +1,9 @@
 #include "test_r_plugin_store.h"
+#include "cloud_update_fixture.h"
+#include "plugin_manifest_fixture.h"
 #include "r_vss/r_plugin_store.h"
+#include "r_vss/r_cloud_install.h"
+#include "r_utils/r_exception.h"
 #include "r_utils/r_file.h"
 #include <algorithm>
 #include <atomic>
@@ -1029,4 +1033,251 @@ void test_r_plugin_store::test_legacy_terms()
     d2.legacy_terms = [](const string&) -> uint32_t { return 2; };
     r_plugin_store store2(d2);
     RTF_ASSERT(_find(_open(store2), "cloud")->needs_terms);
+}
+
+namespace
+{
+
+const string CLOUD_FILE = "revere_cloud_system_plugin.so";
+
+r_catalog_entry _cloud_entry(const string& id = REVERE_CLOUD_CATALOG_ID)
+{
+    auto e = _plugin(id, CLOUD_FILE, 1);
+    e.plugin = "cloud-plugin.so";
+    e.manifest = "cloud-plugin.so.json";
+    e.signature = "cloud-plugin.so.json.sig";
+    return e;
+}
+
+// Release v0.0.59's files for Revere Cloud, by the last part of their URL.
+struct cloud_release
+{
+    map<string, string> files;
+    atomic<int> failures {0};   // this many downloads fail first
+
+    cloud_release()
+    {
+        files["cloud-plugin.so"] = cloud_update_fixture::PLUGIN_BYTES;
+        files["cloud-plugin.so.json"] = cloud_update_fixture::MANIFEST_V59;
+        files["cloud-plugin.so.json.sig"] = plugin_fixture::unhex(cloud_update_fixture::MANIFEST_V59_SIG_HEX);
+    }
+
+    r_plugin_fetch fetch()
+    {
+        return [this](const string& url, size_t) {
+            if(failures > 0)
+            {
+                --failures;
+                R_STHROW(r_exception, ("no network"));
+            }
+            auto it = files.find(url.substr(url.rfind('/') + 1));
+            if(it == files.end())
+                R_STHROW(r_not_found_exception, ("Not found: %s", url.c_str()));
+            return vector<uint8_t>(it->second.begin(), it->second.end());
+        };
+    }
+
+    bool asks(const r_catalog_entry& e, const vector<r_skipped_system_plugin>& skipped = {})
+    {
+        return catalog_update_asks_for_more(e, "0.0.59", skipped, (s_top / "system_plugins").string(), fetch(),
+                                            {cloud_update_fixture::CLOUD_KEY}, "linux", "x86_64");
+    }
+};
+
+// A revere v0.0.59 that found the last release's Revere Cloud, with the real comparison, install and terms record.
+r_plugin_store::deps _cloud_deps(world& w, cloud_release& release)
+{
+    w.revere_version = w.catalog_version = "0.0.59";
+    w.entries = {_cloud_entry()};
+    w.skipped = {_skip("revere_cloud_system_plugin", r_plugin_check::wrong_version)};
+    auto d = w.make();
+    d.asks_for_more = [&w, &release](const r_catalog_entry& e, const string&) {
+        vector<r_skipped_system_plugin> skipped;
+        {
+            lock_guard<mutex> g(w.lock);
+            skipped = w.skipped;
+        }
+        return release.asks(e, skipped);
+    };
+    d.install = [&w, &release](const r_catalog_entry& e, const string& rel, const string& dir) {
+        ++w.installs;
+        return install_catalog_plugin(e, rel, dir, release.fetch(), {cloud_update_fixture::CLOUD_KEY}, "linux", "x86_64");
+    };
+    d.legacy_terms = [](const string&) -> uint32_t { return 1; };
+    return d;
+}
+
+bool _cloud_runs(world& w)
+{
+    lock_guard<mutex> g(w.lock);
+    return w.loaded.count("revere_cloud_system_plugin") > 0;
+}
+
+}
+
+// From each of v0.0.58's published manifests to the next one, whose first setting is only for the person at the
+// recorder: Revere Cloud asks for nothing more, and any other plugin still does.
+void test_r_plugin_store::test_cloud_manifest_asks_for_more()
+{
+    using namespace cloud_update_fixture;
+    RTF_ASSERT(MANIFESTS_V58.size() == 5);
+    for(const auto& installed : MANIFESTS_V58)
+    {
+        RTF_ASSERT(!cloud_manifest_asks_for_more(installed, MANIFEST_V59));
+        RTF_ASSERT(manifest_asks_for_more(installed, MANIFEST_V59));
+        // A setting the cloud can change asks, for Revere Cloud too.
+        RTF_ASSERT(cloud_manifest_asks_for_more(installed, MANIFEST_V59_REMOTE));
+    }
+    // A later plugin interface than the installed one's still asks, whatever the plugin.
+    RTF_ASSERT(MANIFESTS_V47.size() == 5);
+    for(const auto& installed : MANIFESTS_V47)
+        RTF_ASSERT(cloud_manifest_asks_for_more(installed, MANIFEST_V59));
+    // The person's own setting that the cloud can change from now on asks.
+    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V59, MANIFEST_V59_REMOTE));
+    RTF_ASSERT(!cloud_manifest_asks_for_more(MANIFEST_V59, MANIFEST_V59));
+    // One that can't be read asks, on either side.
+    const string broken = "not a manifest";
+    RTF_ASSERT(cloud_manifest_asks_for_more(broken, MANIFEST_V59));
+    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, broken));
+
+    auto with = [](const string& setup, const string& api = "1.2") {
+        return string("{\"format\":1,\"platform\":\"linux\",\"arch\":\"x86_64\",\"revere_version\":\"0.0.59\",\"file\":\"p.so\",\"size\":1,") +
+               "\"sha256\":\"" + string(64, 'a') + "\",\"plugin_api\":\"" + api + "\"" + (setup.empty() ? string() : ",\"setup_api\":\"1.0\",\"setup\":" + setup) + "}";
+    };
+    // A setting that doesn't say it is only for the person at the recorder is one the cloud can change.
+    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, with("{\"settings\":[{\"id\":\"a\",\"scope\":\"plugin\",\"type\":\"switch\",\"name\":\"A\"}]}")));
+    // An action asks, whoever can start it.
+    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, with("{\"actions\":[{\"id\":\"a\",\"scope\":\"plugin\",\"name\":\"A\",\"remote\":false}]}")));
+    // A group counts as the person's own only if it and every field in it are.
+    auto group = [&](const string& group_remote, const string& field_remote) {
+        return with("{\"settings\":[{\"id\":\"g\",\"scope\":\"plugin\",\"type\":\"group\",\"name\":\"G\"" + group_remote +
+                    ",\"fields\":[{\"id\":\"f\",\"type\":\"switch\",\"name\":\"F\"" + field_remote + "}]}]}");
+    };
+    const string local = ",\"remote\":false";
+    RTF_ASSERT(!cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, group(local, local)));
+    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, group("", local)));
+    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, group(local, "")));
+    // A later plugin interface than the installed manifest names asks, as for any plugin.
+    RTF_ASSERT(cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, with("", "1.3")));
+    RTF_ASSERT(!cloud_manifest_asks_for_more(MANIFEST_V58_LINUX, with("")));
+}
+
+// The comparison as revere makes it: with the release's signed manifest and the copy that was skipped.
+void test_r_plugin_store::test_catalog_update_asks_for_more()
+{
+    auto folder = s_top / "system_plugins";
+    cloud_release release;
+
+    // No manifest beside the plugin: nothing shows what it had. What makes a plugin Revere Cloud is its id, not its file's name.
+    RTF_ASSERT(release.asks(_cloud_entry()));
+    RTF_ASSERT(release.asks(_cloud_entry("another")));
+    _write(folder / (CLOUD_FILE + ".json"), cloud_update_fixture::MANIFEST_V58_LINUX);
+    RTF_ASSERT(!release.asks(_cloud_entry()));
+    RTF_ASSERT(release.asks(_cloud_entry("another")));
+
+    // The copy that was skipped is the one compared with, wherever it is: here one whose manifest can't be read.
+    auto beside_revere = s_top / "beside_revere" / CLOUD_FILE;
+    _write(plugin_manifest_path(beside_revere.string()), "not a manifest");
+    auto skipped = _skip("revere_cloud_system_plugin", r_plugin_check::wrong_version);
+    skipped.path = beside_revere.string();
+    RTF_ASSERT(release.asks(_cloud_entry(), {skipped}));
+    _write(plugin_manifest_path(beside_revere.string()), cloud_update_fixture::MANIFEST_V58_LINUX);
+    RTF_ASSERT(!release.asks(_cloud_entry(), {skipped}));
+    // Another plugin that was skipped too, as after every update of revere, has no say.
+    auto other = _skip("revere_homekit_system_plugin", r_plugin_check::wrong_version);
+    other.path = (s_top / "beside_revere" / "other.so").string();
+    _write(plugin_manifest_path(other.path), "not a manifest");
+    RTF_ASSERT(!release.asks(_cloud_entry(), {skipped, other}));
+
+    // A new manifest that isn't signed as it should be asks, whatever it says.
+    cloud_release changed;
+    changed.files["cloud-plugin.so.json"].back() = ' ';
+    RTF_ASSERT(changed.asks(_cloud_entry()));
+    cloud_release other_signature;
+    other_signature.files["cloud-plugin.so.json.sig"] = plugin_fixture::unhex(plugin_fixture::MANIFEST_SIG_HEX);
+    RTF_ASSERT(other_signature.asks(_cloud_entry()));
+
+    // A download that fails is no answer.
+    cloud_release offline;
+    offline.failures = 1;
+    RTF_ASSERT_THROWS(offline.asks(_cloud_entry()), r_exception);
+}
+
+// Revere Cloud follows revere's update by itself; one with no manifest waits for the person.
+void test_r_plugin_store::test_cloud_updates_by_itself()
+{
+    auto plugin = s_top / "system_plugins" / CLOUD_FILE;
+    for(bool has_manifest : {true, false})
+    {
+        fs::remove_all(s_top / "system_plugins");
+        _write(plugin, "the last release's");
+        if(has_manifest)
+            _write(plugin_manifest_path(plugin.string()), cloud_update_fixture::MANIFEST_V58_LINUX);
+        world w;
+        cloud_release release;
+        r_plugin_store store(_cloud_deps(w, release));
+        store.auto_update();
+        if(!has_manifest)
+        {
+            RTF_ASSERT(_until([&]() { return !store.auto_updating(REVERE_CLOUD_CATALOG_ID); }));
+            RTF_ASSERT(!_cloud_runs(w) && w.installs == 0);
+            continue;
+        }
+        RTF_ASSERT(_until([&]() { return _cloud_runs(w); }));
+        RTF_ASSERT(_read(plugin) == cloud_update_fixture::PLUGIN_BYTES);
+        RTF_ASSERT(_read(plugin_manifest_path(plugin.string())) == cloud_update_fixture::MANIFEST_V59);
+    }
+}
+
+// One with no manifest is never replaced by a plugin that isn't signed as it should be, whether it would have gone in
+// by itself or a person asked for it.
+void test_r_plugin_store::test_cloud_without_manifest_needs_a_signature()
+{
+    auto plugin = s_top / "system_plugins" / CLOUD_FILE;
+    auto refused = [&](function<void(cloud_release&)> spoil) {
+        fs::remove_all(s_top / "system_plugins");
+        _write(plugin, "the last release's");
+        world w;
+        cloud_release release;
+        spoil(release);
+        r_plugin_store store(_cloud_deps(w, release));
+        store.auto_update();
+        RTF_ASSERT(_until([&]() { return !store.auto_updating(REVERE_CLOUD_CATALOG_ID); }));
+        RTF_ASSERT(!_cloud_runs(w) && _read(plugin) == "the last release's");
+        _open(store);
+        string why;
+        if(store.install(REVERE_CLOUD_CATALOG_ID, 1, why))
+            _idle(store);
+        RTF_ASSERT(!_cloud_runs(w) && _read(plugin) == "the last release's");
+        RTF_ASSERT(!fs::exists(plugin_manifest_path(plugin.string())));
+    };
+    // The manifest was changed; another manifest's signature; a signature from another key; the plugin itself was changed.
+    refused([](cloud_release& r) { r.files["cloud-plugin.so.json"] = cloud_update_fixture::MANIFEST_V59_REMOTE; });
+    refused([](cloud_release& r) { r.files["cloud-plugin.so.json.sig"] = plugin_fixture::unhex(cloud_update_fixture::MANIFEST_V59_REMOTE_SIG_HEX); });
+    refused([](cloud_release& r) { r.files["cloud-plugin.so.json.sig"] = plugin_fixture::unhex(plugin_fixture::MANIFEST_SIG_HEX); });
+    refused([](cloud_release& r) { r.files["cloud-plugin.so"].back() = '!'; });
+}
+
+// What the new version asks for couldn't be downloaded: tried again later, not left for the person as if it asked for more.
+void test_r_plugin_store::test_auto_update_retries_unknown()
+{
+    auto plugin = s_top / "system_plugins" / CLOUD_FILE;
+    _write(plugin, "the last release's");
+    _write(plugin_manifest_path(plugin.string()), cloud_update_fixture::MANIFEST_V58_LINUX);
+    world w;
+    cloud_release release;
+    release.failures = 2;
+    r_plugin_store store(_cloud_deps(w, release));
+    store.auto_update();
+    RTF_ASSERT(_until([&]() { return _cloud_runs(w); }));
+    RTF_ASSERT(w.fetches == 3 && w.installs == 1);
+
+    // The page doesn't say "asks for more" for it either.
+    world w2;
+    cloud_release offline;
+    offline.failures = 1000;
+    r_plugin_store page(_cloud_deps(w2, offline));
+    auto s = _open(page);
+    auto e = _find(s, REVERE_CLOUD_CATALOG_ID);
+    RTF_ASSERT(e->state == r_plugin_state::needs_update && e->update_blocked.empty() && e->can_update);
 }

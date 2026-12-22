@@ -433,3 +433,56 @@ void test_r_cloud_install::test_check_for_update()
         RTF_ASSERT(s.update_detail == "download_failed: no network");
     }
 }
+
+// A recorder that is paired and has no record of the terms, as one set up with Revere Cloud's own installer: pairing
+// counts as accepting one fixed version, and the record says so.
+void test_r_cloud_install::test_terms_by_pairing()
+{
+    auto file = s_dir / "revere_cloud_terms.json";
+    auto accepted = [&](bool paired) {
+        fake_host host;
+        auto d = host.deps();
+        d.paired = [paired]() { return paired; };
+        return r_cloud_install(d).status().terms_accepted;
+    };
+    fs::remove(file);
+    RTF_ASSERT(!accepted(false));
+    RTF_ASSERT(!fs::exists(file));
+
+    RTF_ASSERT(accepted(true));
+    auto record = _read(file);
+    RTF_ASSERT(record.find("\"by\": \"pairing\"") != string::npos);
+    RTF_ASSERT(record.find(string("\"version\": \"") + REVERE_CLOUD_TERMS_VERSION_BY_PAIRING + "\"") != string::npos);
+    RTF_ASSERT(record.find("accepted_at") == string::npos);   // when it was isn't known
+    // It lasts, also once the recorder is no longer paired, and isn't written again.
+    RTF_ASSERT(accepted(false));
+    RTF_ASSERT(accepted(true));
+    RTF_ASSERT(_read(file) == record);
+
+    // Never in place of a record that is there: an older version still asks, and so does a file that can't be read.
+    for(const string& there : {string("{\"version\": \"2020-01-01\", \"accepted_at\": \"2020-01-01T00:00:00Z\"}"), string("not json")})
+    {
+        { ofstream(file) << there; }
+        RTF_ASSERT(!accepted(true));
+        RTF_ASSERT(_read(file) == there);
+    }
+}
+
+void test_r_cloud_install::test_paired()
+{
+    auto config = s_dir / "config" / "revere_cloud_cfg.json";
+    fs::create_directories(config.parent_path());
+    auto paired = [&](const string& text) {
+        { ofstream(config) << text; }
+        return revere_cloud_paired(s_dir.string());
+    };
+    RTF_ASSERT(!revere_cloud_paired(s_dir.string()));
+    RTF_ASSERT(paired("{\"revere_cloud_gateway_id\": \"g\", \"revere_cloud_access_token\": \"t\"}"));
+    // Removed from its account, or never finished pairing.
+    RTF_ASSERT(!paired("{\"revere_cloud_gateway_id\": \"g\", \"revere_cloud_access_token\": \"\"}"));
+    RTF_ASSERT(!paired("{\"revere_cloud_gateway_id\": \"g\"}"));
+    RTF_ASSERT(!paired("{\"revere_cloud_access_token\": \"t\"}"));
+    RTF_ASSERT(!paired("{\"revere_cloud_gateway_id\": 1, \"revere_cloud_access_token\": \"t\"}"));
+    RTF_ASSERT(!paired("[]"));
+    RTF_ASSERT(!paired("not json"));
+}

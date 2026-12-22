@@ -2,6 +2,7 @@
 #define _r_vss_r_plugin_store_h
 
 #include "r_vss/r_plugin_catalog.h"
+#include "r_vss/r_plugin_installer.h"
 #include "r_vss/r_plugin_setup.h"
 #include "r_utils/r_macro.h"
 #include <condition_variable>
@@ -83,8 +84,28 @@ struct r_store_status
 // A manifest that can't be read, or no installed one to compare with, asks for more too: nothing shows it doesn't.
 R_API bool manifest_asks_for_more(const std::string& installed_manifest_json, const std::string& new_manifest_json);
 
-// The setup half of that, on declarations already read: whether `now` asks for more than `was` (see above).
-R_API bool setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup& now);
+// The same for Revere Cloud, which the person already uses, except that a new setting counts only if the cloud can change
+// it ("remote", or a group with such a field): one that is only for the person at the recorder gives nobody else a say.
+// Actions, and everything the cloud can change, still ask.
+R_API bool cloud_manifest_asks_for_more(const std::string& installed_manifest_json, const std::string& new_manifest_json);
+
+// Whether entry's plugin in release_version asks for more than the installed copy, for deps::asks_for_more. The new
+// manifest is downloaded and must pass check_plugin_manifest() first: one that doesn't asks for more, whatever it says.
+// Which plugin is Revere Cloud goes by the entry's id, in the catalog the release key signed, never by a file's name.
+// The installed manifest is the one beside the copy that was skipped (which can sit beside revere itself), else in
+// user_dir. Throws if a download fails: nothing is known then.
+R_API bool catalog_update_asks_for_more(const r_catalog_entry& entry,
+                                        const std::string& release_version,
+                                        const std::vector<r_skipped_system_plugin>& skipped,
+                                        const std::string& user_dir,
+                                        const r_plugin_fetch& fetch,
+                                        const std::vector<std::string>& trusted_keys,
+                                        const std::string& platform,
+                                        const std::string& arch);
+
+// The setup half of that, on declarations already read: whether `now` asks for more than `was` (see above). With
+// local_settings_may_be_new, a new setting the cloud can't change doesn't count (cloud_manifest_asks_for_more()).
+R_API bool setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup& now, bool local_settings_may_be_new = false);
 
 class r_plugin_store
 {
@@ -112,7 +133,8 @@ public:
         std::function<uint32_t(const std::string& id)> legacy_terms;
         // Whether the plugin version in release_version would ask for more than the installed copy had (see
         // manifest_asks_for_more()). It may use the network, so it is asked from the background threads only, never under
-        // the store's lock; a plugin that does waits for the person. Optional: none given, none asks for more.
+        // the store's lock; a plugin that does waits for the person. It throws if it couldn't find out: auto_update()
+        // then tries again later. Optional: none given, none asks for more.
         std::function<bool(const r_catalog_entry& entry, const std::string& release_version)> asks_for_more;
         // A loaded plugin's own version (get_plugin_version); optional.
         std::function<std::string(const std::string& name)> plugin_version;
