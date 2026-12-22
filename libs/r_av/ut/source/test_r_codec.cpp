@@ -1176,11 +1176,13 @@ namespace
 // The backends r_find_best_hw_accel_encoder tries for H.264 in this build, in its order, with their device types.
 vector<pair<r_hw_accel, AVHWDeviceType>> h264_encoder_probe_order()
 {
-#if defined(IS_MACOS)
-    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
-#else
+#if defined(IS_WINDOWS)
     const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA},
         {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}};
+#elif defined(IS_MACOS)
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
+#else
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA}};
 #endif
     vector<pair<r_hw_accel, AVHWDeviceType>> found;
     for(auto& b : order)

@@ -246,12 +246,13 @@ r_hw_accel r_av::r_find_best_hw_accel_encoder(AVCodecID codec_id)
         r_hw_accel::none
     };
 #else  // Linux
-    // No vaapi: its encoders take only frames already on a VAAPI device, and r_video_encoder gives them NV12 in memory
-    // and no device, so they never open. Its device can be made all the same, so in this list it would be the answer,
-    // in place of one that opens. (Decoding with it works.)
+    // Only cuda, so AMD and Intel GPUs encode in software. (Decoding with them isn't affected.)
+    // vaapi: its encoders take only frames already on a VAAPI device, and r_video_encoder gives them NV12 in memory
+    // and no device, so they never open; its device can be made all the same, so here it would be the answer.
+    // qsv: not tested on Linux yet, and only an encoder that won't open falls back to software: one that fails later
+    // throws.
     static const r_hw_accel candidates[] = {
         r_hw_accel::cuda,
-        r_hw_accel::qsv,
         r_hw_accel::none
     };
 #endif
