@@ -1,4 +1,6 @@
 build/
+# A unit test run's own folder, left if the run was killed (libs/experimentum)
+ut_run_*/
 .claude/
 .vscode/
 __pycache__/

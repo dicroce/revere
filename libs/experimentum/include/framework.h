@@ -48,7 +48,7 @@ class test_fixture;
 struct test_host {
   test_host()
       : fixture(), test(nullptr), test_name(), exception_msg(), passed(false),
-        ran(false) {}
+        ran(false), skipped(false), skip_reason() {}
 
   test_fixture* fixture;
   void (test_fixture::*test)();
@@ -56,7 +56,20 @@ struct test_host {
   std::string exception_msg;
   bool passed;
   bool ran;
+  bool skipped;
+  std::string skip_reason;
 };
+
+// Thrown by RTF_SKIP. Not a std::exception, so a test's own catch of those
+// doesn't take it; a catch (...) around the call would, so call RTF_SKIP
+// outside any try block.
+struct rtf_skip {
+  std::string why;
+};
+
+/// A test that can't run here (no hardware decoder, say) ends with
+/// RTF_SKIP("why"): it's reported as [S] with the reason, not as a pass.
+#define RTF_SKIP(why) throw rtf_skip{why}
 
 #define RTF_ASSERT(a)                                                   \
   do {                                                                  \
@@ -128,6 +141,10 @@ class test_fixture {
       try {
         (i->fixture->*(*i).test)();
         i->passed = true;
+      } catch (const rtf_skip& skip) {
+        i->passed = true;
+        i->skipped = true;
+        i->skip_reason = skip.why;
       } catch (const std::exception& ex) {
         _something_failed = true;
         i->passed = false;
@@ -137,8 +154,12 @@ class test_fixture {
         (*i).passed = false;
       }
 
-      printf("[%s] %-50s\n", (!i->passed) ? "F" : "P",
-             (*i).test_name.c_str());
+      if (i->skipped)
+        printf("[S] %-50s skipped: %s\n", (*i).test_name.c_str(),
+               (*i).skip_reason.c_str());
+      else
+        printf("[%s] %-50s\n", (!i->passed) ? "F" : "P",
+               (*i).test_name.c_str());
 
       teardown();
       tests_run++;

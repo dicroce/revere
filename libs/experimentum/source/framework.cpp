@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <time.h>
+#include <filesystem>
 #include <mutex>
 #include <random>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include <stdio.h>
 #include <strsafe.h>
 #include <tchar.h>
+#include <process.h>
 #else
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -238,8 +240,62 @@ vector<string> rtf_regular_files_in_dir(const string& dir) {
   return names;
 }
 
+// Each run works in a folder of its own, made in the folder it was started
+// in, and removed at the end. Tests write files by fixed names (true_north.mp4,
+// test.db), so two runs side by side in one folder (two copies of one test
+// program, or two programs in one build folder) would overwrite and remove
+// each other's files. If the folder can't be made, the run works where it
+// was started, as before.
+class rtf_run_folder {
+ public:
+  rtf_run_folder() {
+    namespace fs = std::filesystem;
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = (int)getpid();
+#endif
+    std::error_code ec;
+    _was = fs::current_path(ec);
+    if (ec)
+      return;
+    for (int i = 0; i < 100; ++i) {
+      auto path = _was / rtf_format("ut_run_%d_%d", pid, i);
+      if (!fs::create_directory(path, ec)) {
+        if (ec)
+          return;
+        continue;  // left by an earlier run that didn't finish
+      }
+      fs::current_path(path, ec);
+      if (ec) {
+        fs::remove(path, ec);
+        return;
+      }
+      _path = path;
+      return;
+    }
+  }
+  ~rtf_run_folder() {
+    if (_path.empty())
+      return;
+    std::error_code ec;
+    std::filesystem::current_path(_was, ec);
+    std::filesystem::remove_all(_path, ec);
+    if (ec)
+      printf("Couldn't remove this run's folder %s: %s\n",
+             _path.string().c_str(), ec.message().c_str());
+  }
+  rtf_run_folder(const rtf_run_folder&) = delete;
+  rtf_run_folder& operator=(const rtf_run_folder&) = delete;
+
+ private:
+  std::filesystem::path _was;
+  std::filesystem::path _path;
+};
+
 int main(int argc, char* argv[]) {
   set_terminate(handle_terminate);
+  rtf_run_folder run_folder;
 
   std::string fixture_name = "";
   std::string test_name = "";
