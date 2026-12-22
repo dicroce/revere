@@ -1503,27 +1503,30 @@ void test_r_utils::test_ssl_socket_certificate_validation()
     }
 }
 
+// Without authentication, the server's certificate isn't checked: a local server with its own self-signed certificate,
+// which nothing trusts, is spoken to and answers. (It used badssl.com, so it failed now and then with the network.)
 void test_r_utils::test_ssl_socket_no_auth()
 {
-    // Test SSL socket creation without authentication
+    one_shot_tls_server server;
+    RTF_ASSERT(server.port != 0);
+    server.serve_adding_one();
+
     r_utils::r_ssl_socket sock(false);
-
-    // Connect to a test server (badssl.com provides various test cases)
-    RTF_ASSERT_NO_THROW(sock.connect("badssl.com", 443));
-
-    RTF_ASSERT(sock.valid());
-
-    const std::string request =
-        "GET / HTTP/1.1\r\n"
-        "Host: badssl.com\r\n"
-        "Connection: close\r\n"
-        "\r\n";
-
-    r_networking::r_send(sock, request.data(), request.size());
-
-    uint8_t buffer[1024] = {0};
-    int received = r_networking::r_recv(sock, buffer, sizeof(buffer));
-    RTF_ASSERT(received > 0);
+    sock.set_io_timeout(3000);
+    uint32_t val = 41;
+    bool spoke = false;
+    try
+    {
+        sock.connect("127.0.0.1", server.port);
+        spoke = sock.valid();
+        r_networking::r_send(sock, &val, 4);
+        r_networking::r_recv(sock, &val, 4);
+    }
+    catch(const std::exception&) { spoke = false; }
+    server.worker.join();
+    RTF_ASSERT(spoke);
+    RTF_ASSERT(val == 42);
+    RTF_ASSERT(server.error.empty());
 
     sock.close();
     RTF_ASSERT(!sock.valid());
