@@ -402,6 +402,15 @@ jobs:
           [ "$fail" -eq 0 ] || { echo "::error::smoke test failed"; exit 1; }
           echo "smoke test OK"
 
+      # Without an H.264 and an H.265 parser the smoke test still passes, but no camera records.
+      # With the AppImage's own libraries, so that its GStreamer loads its plugins.
+      - name: Check that the AppImage's video parsers load
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends gstreamer1.0-tools
+          root="$PWD/squashfs-root/usr"
+          bash revere/scripts/linux/check_video_parsers.sh "$root/lib/gstreamer-1.0" "$root/lib:$root/bin"
+
       # The AppImage (extracted by the smoke test) must carry exactly one FFmpeg,
       # revere's LGPL build, and no GPL library or GStreamer plugin.
       - name: Verify the bundled FFmpeg is LGPL
