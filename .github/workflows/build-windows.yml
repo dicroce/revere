@@ -42,6 +42,10 @@ jobs:
     runs-on: windows-latest
     outputs:
       cloud_ref: ${{ steps.cloudref.outputs.ref }}
+    env:
+      # MQTT (revere_mqtt) is built when REVERE_MQTT_TOKEN is set: read access to revere-video/revere_mqtt and
+      # revere-video/revere_plugin_core, both private. Without it, nothing of MQTT is built.
+      REVERE_MQTT: ${{ secrets.REVERE_MQTT_TOKEN != '' && 'on' || '' }}
 
     steps:
       - name: Checkout revere
@@ -126,6 +130,49 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.REVERE_HOMEKIT_TOKEN }}
 
+      # MQTT, version-locked to the tag like Apple Home, and held the same way while its entry in
+      # scripts/release/plugin_catalog_entries.json is: built as a check, nothing of it written out or released.
+      - name: Determine revere_mqtt ref
+        if: env.REVERE_MQTT == 'on'
+        id: mqttref
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REVERE_MQTT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if gh api "repos/revere-video/revere_mqtt/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              echo "ref=${tag}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::revere_mqtt is missing tag '${tag}'. Tag it too:"
+              echo "::error::(cd revere_mqtt && git tag ${tag} && git push origin ${tag})"
+              exit 1
+            fi
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout revere_mqtt
+        if: env.REVERE_MQTT == 'on'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: revere-video/revere_mqtt
+          ref: ${{ steps.mqttref.outputs.ref }}
+          path: revere_mqtt
+          # Full history + tags: the plugin's version comes from git describe.
+          fetch-depth: 0
+          token: ${{ secrets.REVERE_MQTT_TOKEN }}
+
+      # revere_mqtt pulls in revere_plugin_core at the commit it pins (FetchContent); the same token reads it.
+      # Removed again after the build.
+      - name: Let the build read revere_plugin_core
+        if: env.REVERE_MQTT == 'on'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REVERE_MQTT_TOKEN }}
+        run: git config --global url."https://x-access-token:${GH_TOKEN}@github.com/revere-video/revere_plugin_core".insteadOf "https://github.com/revere-video/revere_plugin_core"
+
       - name: Checkout revere-deps (manifest only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,12 +248,22 @@ jobs:
           REVERE_DIR: ${{ github.workspace }}\revere
           REVERE_CLOUD_DIR: ${{ github.workspace }}\revere_cloud
           REVERE_HOMEKIT_DIR: ${{ github.workspace }}\revere_homekit
+          REVERE_MQTT_DIR: ${{ env.REVERE_MQTT == 'on' && format('{0}\revere_mqtt', github.workspace) || '' }}
           REVERE_RELEASES_DIR: ${{ github.workspace }}\artifacts
           VC_REDIST_PATH: ${{ github.workspace }}\vc_redist.x64.exe
           INNO_COMPILER: C:\Program Files (x86)\Inno Setup 6\ISCC.exe
           REVERE_REQUIRE_SIGNED_PLUGINS: ${{ env.REQUIRE_SIGNED_PLUGINS }}
         run: |
           python revere\scripts\windows\build_installers.py --clean --no-cloud-installer
+
+      # The token revere_plugin_core was read with goes once the build is done.
+      - name: Forget the revere_plugin_core token
+        if: always() && env.REVERE_MQTT == 'on'
+        shell: bash
+        run: |
+          git config --global --name-only --get-regexp '^url\..*revere_plugin_core.*\.insteadof$' | while read -r key; do
+            git config --global --unset-all "$key"
+          done
 
       - name: Upload installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -237,6 +294,13 @@ jobs:
             --plugin revere/build/stage/revere/system_plugins/revere_homekit_system_plugin.dll \
             --version "${version#v}" --platform windows --arch x86_64 --asset-platform windows \
             --asset homekit --out cloud
+          # MQTT the same way, when it's built: held, its manifest and settings are still checked.
+          if [ "${REVERE_MQTT:-}" = on ]; then
+            python revere/scripts/release/write_plugin_manifest.py \
+              --plugin revere/build/stage/revere/system_plugins/revere_mqtt_system_plugin.dll \
+              --version "${version#v}" --platform windows --arch x86_64 --asset-platform windows \
+              --asset mqtt --setup revere_mqtt/setup.json --out cloud
+          fi
           mkdir -p cloud-icon
           cp revere/build/stage/revere/R.ico cloud-icon/
 
