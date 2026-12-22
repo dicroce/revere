@@ -140,10 +140,17 @@ void yolox_motion_plugin::stop()
             _thread.join();
         }
 
-        // The worker is gone: learn what each camera's last chain left pending.
+        // The worker is gone: learn what each camera's last chain left pending. Not from an end that has only just come:
+        // the motion engine stopped right before this, and ended the events still open mid-motion.
+        const int64_t now = r_vss::wall_clock_ms();
         std::vector<std::string> pending;
-        for (const auto& p : _camera_pending_anchors)
-            pending.push_back(p.first);
+        for (const auto& p : _camera_pending_anchors) {
+            if (r_vss::r_early_alerts::settled_end(p.second.ended_at, now))
+                pending.push_back(p.first);
+            else
+                R_LOG_INFO("yolox_motion_plugin: anchors on %s: none learnt from an event that ended %lld ms before the stop",
+                           p.first.c_str(), (long long)(now - p.second.ended_at));
+        }
         for (const auto& camera_id : pending)
             _learn_pending_anchors(camera_id);
     }
@@ -400,6 +407,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
             // says whether this end was the chain's last (see _camera_pending_anchors).
             pending_anchors pending;
             pending.ts = msg.ts;
+            pending.ended_at = msg.handed_at;
             pending.start_seen = _camera_chain_start_seen[msg.camera_id];
             pending.looks = _camera_chain_looks[msg.camera_id];
             for (const auto& d : _camera_end_frame_detections[msg.camera_id])

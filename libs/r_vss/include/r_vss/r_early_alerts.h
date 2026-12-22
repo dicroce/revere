@@ -187,6 +187,13 @@ public:
         std::vector<r_seen> seen;
     };
     static constexpr int64_t STILL_LOOKS_MS = 5000;
+    // An event's end is learnt from once the motion is known to be over: the camera's next event says so. At a stop there
+    // is no next one, and an end that has only just come may be the stop's own: the motion engine ends the events still
+    // open as it stops, mid-motion, and someone standing still then would become an anchor. So at a stop only an end this
+    // old is learnt from. Longer than a stop may take (a quit is killed after 10 s).
+    static constexpr int64_t SETTLED_END_MS = 10000;
+    // Both by the same clock.
+    static bool settled_end(int64_t ended_at_ms, int64_t now_ms) { return now_ms - ended_at_ms >= SETTLED_END_MS; }
     // How long after an anchor was last seen sitting there a vehicle on it, missed in the start frame, is still
     // taken to be the parked one. Longer ago than this it may have left and come back: it needs the start frame.
     static constexpr int64_t STILL_THERE_MS = 2 * 60 * 60 * 1000;
