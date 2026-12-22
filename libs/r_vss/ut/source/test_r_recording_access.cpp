@@ -11,6 +11,8 @@
 #include <vector>
 #ifdef IS_WINDOWS
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #else
 #include <grp.h>
 #include <pwd.h>
@@ -72,6 +74,38 @@ static size_t _open_files(const fs::path& dir)
 
 #ifdef IS_WINDOWS
 static bool _run(const string& command) { return system((command + " >nul 2>&1").c_str()) == 0; }
+
+// Gives a folder this owner or this access list, in Windows' own notation (SDDL): icacls takes no account that the
+// computer doesn't know. What is in the folder follows, where it takes its access from there.
+static bool _set_access(const fs::path& p, const string& sddl, SECURITY_INFORMATION what)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if(!ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
+        return false;
+    BOOL present = FALSE, by_default = FALSE;
+    PACL acl = nullptr;
+    PSID owner = nullptr;
+    auto wide = p.wstring();
+    const bool ok = GetSecurityDescriptorDacl(descriptor, &present, &acl, &by_default) &&
+                    GetSecurityDescriptorOwner(descriptor, &owner, &by_default) &&
+                    SetNamedSecurityInfoW(wide.data(), SE_FILE_OBJECT, what, owner, nullptr, acl, nullptr) == ERROR_SUCCESS;
+    LocalFree(descriptor);
+    return ok;
+}
+
+static bool _names(const fs::path& p, const string& sid)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL acl = nullptr;
+    if(GetNamedSecurityInfoW(p.wstring().c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS)
+        return false;
+    LPSTR text = nullptr;
+    const bool found = ConvertSecurityDescriptorToStringSecurityDescriptorA(descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &text, nullptr) &&
+                       string(text).find(sid) != string::npos;
+    LocalFree(text);
+    LocalFree(descriptor);
+    return found;
+}
 #endif
 
 void test_r_recording_access::setup()
@@ -331,6 +365,8 @@ void test_r_recording_access::test_recordings_in_another_accounts_folder()
     // every signed-in account may. The files it makes there are its own.
     RTF_ASSERT(_run("icacls \"" + _root.string() + "\" /inheritance:r /grant *S-1-5-11:(OI)(CI)M *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"));
     const auto dir = _open_folder("anothers");
+    if(!_set_access(dir, "O:BA", OWNER_SECURITY_INFORMATION))   // an owner may always change the access
+        RTF_SKIP("only an administrator can make the other account's folder");
     as_an_ordinary_account ordinary;
     if(!ordinary.ok)
         RTF_SKIP("only an administrator can make the other account's folder");
@@ -363,21 +399,23 @@ void test_r_recording_access::test_an_account_this_computer_doesnt_know()
 {
 #ifdef IS_WINDOWS
     // As after Windows was installed again, when an administrator has let the new account in: what Revere gave the old
-    // one is still there.
-    const string old = "*S-1-5-21-1111111111-2222222222-3333333333-1001:(OI)(CI)F";
-    RTF_ASSERT(_run("icacls \"" + _dir.string() + "\" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F " + old + " /t"));
-    RTF_ASSERT(_run("icacls \"" + _dir.string() + "\" | findstr /C:\"S-1-5-21-1111111111-2222222222-3333333333-1001\""));
+    // one is still there, on the folder, and the files take it from there.
+    const string old = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+    RTF_ASSERT(_set_access(_dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + old + ")", DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION));
+    RTF_ASSERT(_names(_dir, old) && _names(_dir / "Garage.nts", old));
+    RTF_ASSERT(_who(_dir) == others::none);
+    RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
+    RTF_ASSERT(_names(_dir, old));
     RTF_ASSERT(_who(_dir) == others::none);
     RTF_ASSERT_EQUAL(_open_files(_dir), (size_t)0);
-    RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
 
     // Beside what the drive gives everyone, it may be someone a person let in: left as it is.
     const auto shared = _open_folder("shared");
     _camera_file(shared / "Garage.nts");
-    RTF_ASSERT(_run("icacls \"" + shared.string() + "\" /grant " + old));
+    RTF_ASSERT(_set_access(shared, "D:(A;OICI;FA;;;" + old + ")", DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION));
     RTF_ASSERT(_who(shared) == others::on_purpose);
     keep_recordings_private(shared.string());
-    RTF_ASSERT(_run("icacls \"" + shared.string() + "\" | findstr /C:\"S-1-5-21-1111111111-2222222222-3333333333-1001\""));
+    RTF_ASSERT(_names(shared, old));
     RTF_ASSERT(_who(shared / "Garage.nts") != others::none);
 #else
     RTF_SKIP("on Windows an account's entry outlives it");
