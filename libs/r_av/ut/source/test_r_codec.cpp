@@ -1176,14 +1176,11 @@ namespace
 // The backends r_find_best_hw_accel_encoder tries for H.264 in this build, in its order, with their device types.
 vector<pair<r_hw_accel, AVHWDeviceType>> h264_encoder_probe_order()
 {
-#if defined(IS_WINDOWS)
-    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA},
-        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}};
-#elif defined(IS_MACOS)
+#if defined(IS_MACOS)
     const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
 #else
     const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA},
-        {r_hw_accel::vaapi, AV_HWDEVICE_TYPE_VAAPI}, {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}};
+        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}};
 #endif
     vector<pair<r_hw_accel, AVHWDeviceType>> found;
     for(auto& b : order)
@@ -1194,6 +1191,51 @@ vector<pair<r_hw_accel, AVHWDeviceType>> h264_encoder_probe_order()
     }
     return found;
 }
+
+// Only one backend's device can be made (a stand-in the probe only frees); the others aren't there.
+AVHWDeviceType g_only_type = AV_HWDEVICE_TYPE_NONE;
+int device_create_only_one(AVBufferRef** ctx, AVHWDeviceType type)
+{
+    if(type != g_only_type)
+        return missing_device_create(ctx, type);
+    *ctx = av_buffer_alloc(1);
+    return *ctx ? 0 : AVERROR(ENOMEM);
+}
+}
+
+void test_r_codec::test_every_encoder_the_probe_finds_takes_our_frames()
+{
+    // A backend whose device can be made but whose encoder refuses the frames r_video_encoder gives it (h264_vaapi
+    // takes only frames on its own device) never opens: found, it means software for the life of the process. So
+    // each backend in turn is the only one there, and an encoder made with the answer mustn't be refused for its
+    // pixel format. FFmpeg checks that before it needs the hardware, so none is needed here.
+    vector<string> refused;
+    r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& message) {
+        if(message.find("Specified pixel format") != string::npos)
+            refused.push_back(message);
+    });
+    vector<r_hw_accel> found;
+    for(auto type : {AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_VAAPI, AV_HWDEVICE_TYPE_QSV, AV_HWDEVICE_TYPE_D3D11VA,
+                     AV_HWDEVICE_TYPE_VIDEOTOOLBOX})
+    {
+        r_hw_accel_probe_forget();
+        g_only_type = type;
+        r_hw_device_create_override(device_create_only_one);
+        auto accel = r_find_best_hw_accel_encoder(AV_CODEC_ID_H264);
+        r_hw_device_create_override(nullptr);
+        if(accel == r_hw_accel::none)
+            continue;
+        found.push_back(accel);
+        try { auto enc = make_encoder(accel); } catch(...) {}
+    }
+    r_hw_accel_probe_forget();
+    r_logger::clear_log_callback();
+
+    vector<r_hw_accel> expected;
+    for(auto& b : h264_encoder_probe_order())
+        expected.push_back(b.first);
+    RTF_ASSERT(refused.empty());
+    RTF_ASSERT(found == expected);
 }
 
 void test_r_codec::test_a_gpu_short_of_memory_at_the_first_encoder_probe_is_tried_again()

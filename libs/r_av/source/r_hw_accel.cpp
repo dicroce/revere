@@ -246,9 +246,11 @@ r_hw_accel r_av::r_find_best_hw_accel_encoder(AVCodecID codec_id)
         r_hw_accel::none
     };
 #else  // Linux
+    // No vaapi: its encoders take only frames already on a VAAPI device, and r_video_encoder gives them NV12 in memory
+    // and no device, so they never open. Its device can be made all the same, so in this list it would be the answer,
+    // in place of one that opens. (Decoding with it works.)
     static const r_hw_accel candidates[] = {
         r_hw_accel::cuda,
-        r_hw_accel::vaapi,
         r_hw_accel::qsv,
         r_hw_accel::none
     };
