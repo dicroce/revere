@@ -183,6 +183,8 @@ struct r_stream_status
     // Set to record from the smaller stream, which is not delivering: on main for now, and tried again later.
     bool sub_away {false};
     int64_t sub_retry_in_ms {0};
+    // Why its smaller stream isn't recorded, when the file it needs is another camera's (substream_file_check); or "".
+    std::string sub_file_note;
     // Where its motion is found as of the keeper's last pass, and why that is main for a camera set to the smaller
     // stream (motion_source_view_of).
     motion_source_view motion_view;
@@ -782,6 +784,8 @@ private:
     std::map<std::string, bool> _recording_from_sub;
     // Cameras set to the smaller stream that it is not delivering for: on main for a while (r_sub_record_governor).
     r_sub_record_governor _sub_record_governor;
+    // Whether each smaller stream may be recorded to its file, or that is another camera's recording.
+    r_substream_file_guard _substream_files;
     std::vector<r_disco::r_camera> _cameras_on_the_wrong_stream();
     std::vector<r_disco::r_camera> _cameras_held_for_address(const std::vector<r_disco::r_camera>& running);
     std::vector<r_disco::r_camera> _cameras_stopped(const std::vector<r_disco::r_camera>& running);

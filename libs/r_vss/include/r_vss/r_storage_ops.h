@@ -57,8 +57,7 @@ struct storage_sharing
     bool any() const { return !live.is_null() || !old.is_null(); }
 };
 
-// Who else, in `all` (every entry, added or not), uses the recording file or the motion file of `camera`: by either of
-// those files of its own, or, when added, by recording its smaller stream to it (<name>_sub.nts, substream_ring_path).
+// Who else, in `all` (every entry, added or not), uses the recording file or the motion file of `camera`.
 // Paths are compared as the files they name: a bare name, other slashes, a link and, on Windows and macOS, other case.
 R_API storage_sharing files_shared_with(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
 
@@ -67,6 +66,26 @@ R_API storage_sharing files_shared_with(const std::string& top_dir, const std::v
 R_API std::string files_kept_note(const storage_sharing& shared);
 // Starting fresh or a new retention: the old entry points at the recordings this deletes; with a live one, why it can't.
 R_API std::string files_deleted_note(const storage_sharing& shared);
+
+// Whether a camera's smaller stream may be recorded to its ring's path (<name>_sub.nts, substream_ring_path), and when
+// not, what a person is told ("" when it couldn't be found out).
+struct substream_file_answer
+{
+    bool ok {false};
+    std::string note;
+};
+
+// Not when that file is another entry's recording ("Front door" and a camera "Front door sub"), or a recording no entry has any
+// more. Nothing is moved or renamed for it: the note says what a person can do.
+R_API substream_file_answer substream_file_check(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
+
+// A name for a new camera's recording in dir: "<stem>.nts", or with _1, _2 ... until it is free. Not free is a file that
+// is there already, by that name or where the camera's smaller stream would be kept, and a name that clashes with an
+// added camera's recording or smaller stream (r_disco::new_record_file_clash).
+R_API std::string free_recording_name(const std::string& dir, const std::string& stem, const std::vector<r_disco::r_camera>& assigned, const std::string& camera_id);
+
+// The size and number of blocks a recording file was made with, from its header. False when it can't be read.
+R_API bool recording_file_geometry(const std::string& path, uint32_t& block_size, uint32_t& blocks);
 
 // The one place a camera's files are deleted: its recording, its smaller stream's ring, its pictures and its motion
 // files. None of them are while another entry uses them; its ring is kept alone when it is another entry's recording.
@@ -118,7 +137,8 @@ R_API void move_storage_files(
 // making the new one would empty it.
 R_API void storage_reset(const std::string& top_dir, r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, const std::string& new_dir, r_storage_op& op);
 
-// Adopts an existing recording file (Repair, when the camera's is missing).
+// Adopts an existing recording file (Repair, when the camera's is missing). Refused when another added camera records to
+// it, or keeps its smaller stream in it.
 R_API void storage_locate(const std::string& top_dir, r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, const std::string& nts_path, r_storage_op& op);
 
 // Recreates the recording file with a new geometry (a new retention); the ring

@@ -219,6 +219,8 @@ void r_devices::assign_camera(r_camera& camera)
     {
         auto assigned = get_assigned_cameras();
         auto owner = record_file_owner(assigned, camera.record_file_path.value(), camera.id);
+        if(!owner)
+            owner = substream_file_owner(assigned, camera.record_file_path.value(), camera.id);
         if(owner)
         {
             R_LOG_ERROR("Not assigning camera %s: its recording file %s is already used by camera %s",
