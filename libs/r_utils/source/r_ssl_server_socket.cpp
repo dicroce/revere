@@ -13,6 +13,7 @@ extern "C" {
 #include <psa/crypto.h>
 }
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -284,9 +285,10 @@ pair<string, string> r_ssl_server_config::generate_self_signed(const string& com
 // r_ssl_server_socket
 // ---------------------------------------------------------------------------
 
-void r_ssl_server_socket::set_io_timeout(uint64_t ioTimeOut)
+void r_ssl_server_socket::set_io_timeout(uint64_t ioTimeOut, uint64_t handshakeTimeOut)
 {
     _ioTimeOut = ioTimeOut;
+    _handshakeTimeOut = handshakeTimeOut;
     // An accepted connection's socket already has accept()'s timeouts, which
     // bound each blocking recv()/send() inside the handshake: change them too.
     if(_st && _st->tls && _st->sok.valid())
@@ -306,6 +308,31 @@ void r_ssl_server_socket::set_io_timeout(uint64_t ioTimeOut)
         ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&io_timeout, sizeof(io_timeout));
     }
 }
+
+// The time a handshake or a read has, for as long as this lives.
+struct r_ssl_server_socket::deadline_scope
+{
+    deadline_scope(tls_state& st, uint64_t ms, uint64_t longest_silence) : _st(st)
+    {
+        _st.deadline = chrono::steady_clock::now() + chrono::milliseconds(ms);
+        _st.has_deadline = true;
+        _st.longest_silence = longest_silence;
+        _st.silent = false;
+    }
+    ~deadline_scope() { _st.has_deadline = false; }
+    deadline_scope(const deadline_scope&) = delete;
+    deadline_scope& operator=(const deadline_scope&) = delete;
+
+    // Rounded up to a whole ms: 0 once it is over, and not before.
+    static uint64_t left_ms(const tls_state& st)
+    {
+        const auto us = chrono::duration_cast<chrono::microseconds>(st.deadline - chrono::steady_clock::now()).count();
+        return us > 0 ? ((uint64_t)us + 999) / 1000 : 0;
+    }
+
+private:
+    tls_state& _st;
+};
 
 int r_ssl_server_socket::_bio_send(void* ctx, const unsigned char* buf, size_t len)
 {
@@ -346,6 +373,15 @@ int r_ssl_server_socket::_bio_recv(void* ctx, unsigned char* buf, size_t len)
         if(here == 0)
             return MBEDTLS_ERR_SSL_WANT_READ;
     }
+    else if(st->has_deadline)
+    {
+        uint64_t wait_ms = min(deadline_scope::left_ms(*st), st->longest_silence);
+        if(wait_ms == 0 || !st->sok.wait_till_recv_wont_block(wait_ms))
+        {
+            st->silent = true;
+            return st->sok.valid() ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_NET_RECV_FAILED;
+        }
+    }
     int ret = st->sok.recv(buf, len);
     if(ret < 0)
     {
@@ -365,21 +401,24 @@ int r_ssl_server_socket::_bio_recv(void* ctx, unsigned char* buf, size_t len)
 r_ssl_server_socket::r_ssl_server_socket() :
     _st(new tls_state()),
     _cfg(),
-    _ioTimeOut(10000)
+    _ioTimeOut(10000),
+    _handshakeTimeOut(10000)
 {
 }
 
 r_ssl_server_socket::r_ssl_server_socket(shared_ptr<r_ssl_server_config> cfg) :
     _st(new tls_state()),
     _cfg(move(cfg)),
-    _ioTimeOut(10000)
+    _ioTimeOut(10000),
+    _handshakeTimeOut(10000)
 {
 }
 
 r_ssl_server_socket::r_ssl_server_socket(r_ssl_server_socket&& obj) noexcept :
     _st(move(obj._st)),
     _cfg(move(obj._cfg)),
-    _ioTimeOut(obj._ioTimeOut)
+    _ioTimeOut(obj._ioTimeOut),
+    _handshakeTimeOut(obj._handshakeTimeOut)
 {
 }
 
@@ -413,6 +452,7 @@ r_ssl_server_socket& r_ssl_server_socket::operator=(r_ssl_server_socket&& obj) n
         _st = move(obj._st);
         _cfg = move(obj._cfg);
         _ioTimeOut = obj._ioTimeOut;
+        _handshakeTimeOut = obj._handshakeTimeOut;
     }
     return *this;
 }
@@ -443,6 +483,7 @@ r_ssl_server_socket r_ssl_server_socket::accept()
 
     r_ssl_server_socket conn(_cfg);
     conn._ioTimeOut = _ioTimeOut;
+    conn._handshakeTimeOut = _handshakeTimeOut;
     conn._st->sok = _st->sok.accept();
     conn._st->tls = true;
 
@@ -522,7 +563,7 @@ bool r_ssl_server_socket::_do_handshake() const
 {
     // const because wait_till_recv_wont_block() is const and must be able to
     // complete the handshake; the state lives behind the unique_ptr.
-    auto deadline = chrono::steady_clock::now() + chrono::milliseconds(_ioTimeOut);
+    deadline_scope deadline(*_st, _handshakeTimeOut, _ioTimeOut);
 
     int ret;
     while((ret = mbedtls_ssl_handshake(&_st->ssl)) != 0)
@@ -536,8 +577,8 @@ bool r_ssl_server_socket::_do_handshake() const
             return false;
         }
 
-        auto left = chrono::duration_cast<chrono::milliseconds>(deadline - chrono::steady_clock::now()).count();
-        if(left <= 0)
+        uint64_t wait_ms = deadline_scope::left_ms(*_st);
+        if(wait_ms == 0 || _st->silent)
         {
             R_LOG_INFO("TLS handshake from %s timed out.",
                        _st->sok.valid() ? _st->sok.get_peer_ip().c_str() : "?");
@@ -546,7 +587,6 @@ bool r_ssl_server_socket::_do_handshake() const
             return false;
         }
 
-        uint64_t wait_ms = (uint64_t)left;
         bool ready = (ret == MBEDTLS_ERR_SSL_WANT_READ)
             ? _st->sok.wait_till_recv_wont_block(wait_ms)
             : _st->sok.wait_till_send_wont_block(wait_ms);
@@ -619,8 +659,9 @@ int r_ssl_server_socket::recv(void* buf, size_t len)
     if(!_ensure_handshake())
         return MBEDTLS_ERR_SSL_CONN_EOF;
 
+    deadline_scope deadline(*_st, _ioTimeOut, _ioTimeOut);
     const int MAX_RETRIES = 50;
-    for(int retry = 0; retry < MAX_RETRIES; ++retry)
+    for(int retry = 0; retry < MAX_RETRIES && deadline_scope::left_ms(*_st) > 0; ++retry)
     {
         int ret = mbedtls_ssl_read(&_st->ssl, static_cast<unsigned char*>(buf), len);
         if(ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)

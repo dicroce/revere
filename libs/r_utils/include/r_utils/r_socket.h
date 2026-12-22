@@ -166,6 +166,8 @@ public:
     R_API r_socket& operator = ( const r_socket& ) = delete;
 
     R_API void set_io_timeout( uint64_t ioTimeOut ) { _ioTimeOut = ioTimeOut; }
+    // As r_ssl_server_socket's; there is no handshake here.
+    R_API void set_io_timeout( uint64_t ioTimeOut, uint64_t ) { _ioTimeOut = ioTimeOut; }
 
     R_API inline void create( int af ) { _sok.create(af); }
 
