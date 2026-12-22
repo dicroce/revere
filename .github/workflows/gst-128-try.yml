@@ -67,14 +67,15 @@ jobs:
           Write-Host "sha256 OK (computed == pinned == published): $got"
 
           # Gate 3: detached-signature check against GStreamer's signing key,
-          # committed to the repo (public key, not a secret). Import it into gpg's
-          # default keyring and verify. No GNUPGHOME, keyserver or dirmngr, none of
-          # which work in Git-for-Windows gpg; input paths (relative key, absolute
-          # .exe) are the forms that gpg already parses correctly here.
+          # committed to the repo (public key, not a secret). Git-for-Windows gpg
+          # needs keyboxd for --import and has no dirmngr; gpg --dearmor is a pure
+          # filter that needs neither, and gpgv reads the keyring file directly.
+          # The keyring is passed as a relative ./ path -- an absolute Windows
+          # path (D:\...) is parsed as a "D:" URL scheme and rejected.
           $key = 'revere/.github/workflows/gstreamer-release-key.asc'
-          gpg --no-autostart --batch --import $key 2>&1 | Write-Host
-          if ($LASTEXITCODE) { throw "could not import GStreamer signing key" }
-          $status = gpg --no-autostart --batch --status-fd 1 --verify "$exe.asc" $exe 2>&1 | Out-String
+          gpg --dearmor -o gst-key.gpg $key 2>&1 | Write-Host
+          if (-not (Test-Path gst-key.gpg)) { throw "could not dearmor GStreamer signing key" }
+          $status = gpgv --keyring ./gst-key.gpg --status-fd 1 "$exe.asc" $exe 2>&1 | Out-String
           Write-Host $status
           if (($status -notmatch 'GOODSIG') -or ($status -notmatch "VALIDSIG\s+$($env:GST_KEY_FPR)")) {
             throw "signature verification FAILED (no good/valid signature from $env:GST_KEY_FPR)"
