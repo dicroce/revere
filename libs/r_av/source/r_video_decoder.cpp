@@ -771,17 +771,23 @@ r_codec_state r_video_decoder::flush()
 
     _release_hw_frame();
 
+    // AVERROR_EOF: an earlier call already said there is no more input. The decoder can hold more than the one picture that
+    // call gave.
     int ret = avcodec_send_packet(_context, nullptr);
-    if(ret == AVERROR(EAGAIN))
-    {
+    if(ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
         return _flush_receive();
-    }
-    else if(ret == AVERROR_EOF)
-        return R_CODEC_STATE_EOF;
     else if(ret < 0)
         R_THROW(("Failed to flush decoder: %s", _ff_rc_to_msg(ret).c_str()));
 
     return _flush_receive();
+}
+
+void r_video_decoder::restart()
+{
+    _release_hw_frame();
+    _remaining_size = 0;
+    if(_codec_opened)
+        avcodec_flush_buffers(_context);
 }
 
 // The next picture still in the decoder, skipping any held back after lost frames.

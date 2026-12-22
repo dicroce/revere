@@ -70,6 +70,10 @@ public:
     R_API r_codec_state decode();
     R_API r_codec_state flush();
 
+    // Forgets what it was decoding: ready for another stretch of the same video, which begins at a key frame. After
+    // flush() it takes no more input without this.
+    R_API void restart();
+
     R_API std::shared_ptr<std::vector<uint8_t>> get(AVPixelFormat output_format, uint16_t output_width, uint16_t output_height, int alignment = 32);
 
     // The pts attach_buffer was given with the input of the picture decode() or flush() last gave; AV_NOPTS_VALUE if
