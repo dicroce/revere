@@ -147,6 +147,43 @@ void r_av::r_video_decoder_failure_window_override(int ms)
     g_failure_window_ms = ms > 0 ? ms : 10000;
 }
 
+static std::atomic<int> g_hw_retry_first_ms {R_HW_DEVICE_RETRY_FIRST_MS};
+
+void r_av::r_video_decoder_hw_retry_wait_override(int ms)
+{
+    g_hw_retry_first_ms = ms >= 0 ? ms : R_HW_DEVICE_RETRY_FIRST_MS;
+}
+
+static std::atomic<int64_t (*)()> g_hw_retry_now_ms {nullptr};
+
+void r_av::r_video_decoder_hw_retry_clock_override(int64_t (*now_ms)())
+{
+    g_hw_retry_now_ms = now_ms;
+}
+
+static chrono::steady_clock::time_point hw_retry_now()
+{
+    auto now_ms = g_hw_retry_now_ms.load();
+    return now_ms ? chrono::steady_clock::time_point(chrono::milliseconds(now_ms())) : chrono::steady_clock::now();
+}
+
+bool r_av::r_annexb_has_key_frame(AVCodecID codec_id, const uint8_t* data, size_t size)
+{
+    if(codec_id != AV_CODEC_ID_H264 && codec_id != AV_CODEC_ID_HEVC)
+        return false;
+    // Each NAL unit follows a 00 00 01 start code (a 4-byte 00 00 00 01 ends the same way).
+    for(size_t i = 0; i + 3 < size; ++i)
+    {
+        if(data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1)
+            continue;
+        const uint8_t header = data[i + 3];
+        if(codec_id == AV_CODEC_ID_H264 ? (header & 0x1f) == 5 : ((header >> 1) & 0x3f) >= 16 && ((header >> 1) & 0x3f) <= 21)
+            return true;
+        i += 2;
+    }
+    return false;
+}
+
 void r_av::r_video_decoder_send_override(int (*send)(AVCodecContext*, const AVPacket*))
 {
     g_send_packet = send;
@@ -221,8 +258,18 @@ r_video_decoder::r_video_decoder(AVCodecID codec_id, r_hw_accel accel, bool pars
 
         if(!_hw_device_ctx)
         {
-            R_LOG_WARNING("r_video_decoder: %s decode unavailable, decoding in software: %s",
-                          _accel_name(_hw_accel), why.c_str());
+            // The device can come free soon after (a GPU still held by a process that just exited): try it again at
+            // a later key frame, for the streams that have them.
+            const bool retry = _hw_pix_fmt != AV_PIX_FMT_NONE && (_codec_id == AV_CODEC_ID_H264 || _codec_id == AV_CODEC_ID_HEVC);
+            R_LOG_WARNING("r_video_decoder: %s decode unavailable, decoding in software%s: %s",
+                          _accel_name(_hw_accel), retry ? " (will try the hardware again)" : "", why.c_str());
+            if(retry)
+            {
+                _hw_retry_accel = _hw_accel;
+                _hw_retries_left = R_HW_DEVICE_RETRIES;
+                _hw_retry_delay_ms = g_hw_retry_first_ms.load();
+                _hw_retry_at = hw_retry_now() + chrono::milliseconds(_hw_retry_delay_ms);
+            }
             _hw_accel = r_hw_accel::none;
             _hw_pix_fmt = AV_PIX_FMT_NONE;
         }
@@ -273,6 +320,10 @@ r_video_decoder::r_video_decoder(r_video_decoder&& obj) :
     _codec_opened(std::move(obj._codec_opened)),
     _hw_send_failures(obj._hw_send_failures),
     _send_failure_run(obj._send_failure_run),
+    _hw_retry_accel(obj._hw_retry_accel),
+    _hw_retry_at(obj._hw_retry_at),
+    _hw_retries_left(obj._hw_retries_left),
+    _hw_retry_delay_ms(obj._hw_retry_delay_ms),
     _gaps(std::move(obj._gaps))
 {
     obj._codec_id = AV_CODEC_ID_NONE;
@@ -287,6 +338,7 @@ r_video_decoder::r_video_decoder(r_video_decoder&& obj) :
     obj._sw_frame = nullptr;
     obj._hw_device_ctx = nullptr;
     obj._hw_pix_fmt = AV_PIX_FMT_NONE;
+    obj._hw_retry_accel = r_hw_accel::none;
 
     // _context->opaque points into obj's _hw_pix_fmt — redirect to ours
     if(_context && _hw_accel != r_hw_accel::none)
@@ -336,6 +388,11 @@ r_video_decoder& r_video_decoder::operator=(r_video_decoder&& obj)
         _codec_opened = std::move(obj._codec_opened);
         _hw_send_failures = obj._hw_send_failures;
         _send_failure_run = obj._send_failure_run;
+        _hw_retry_accel = obj._hw_retry_accel;
+        obj._hw_retry_accel = r_hw_accel::none;
+        _hw_retry_at = obj._hw_retry_at;
+        _hw_retries_left = obj._hw_retries_left;
+        _hw_retry_delay_ms = obj._hw_retry_delay_ms;
         _gaps = std::move(obj._gaps);
 
         // _context->opaque points into obj's _hw_pix_fmt — redirect to ours
@@ -447,6 +504,12 @@ void r_video_decoder::attach_buffer(const uint8_t* data, size_t size, int64_t pt
 
 r_codec_state r_video_decoder::decode()
 {
+    // The hardware device again, at the start of a key frame's buffer once its wait is over: the new decoder starts
+    // at that key frame, so its pictures are whole (see R_HW_DEVICE_RETRIES).
+    if(_hw_retry_accel != r_hw_accel::none && _remaining_size > 0 && _pos == _buffer &&
+       hw_retry_now() >= _hw_retry_at && r_annexb_has_key_frame(_codec_id, _pos, (size_t)_remaining_size))
+        _try_hw_again();
+
     _open_codec();
 
     // A frame get() never downloaded still holds a decoder surface. Give it
@@ -621,6 +684,39 @@ void r_video_decoder::_fall_back_to_software(int rc)
 
 void r_video_decoder::_rebuild_in_software()
 {
+    _rebuild(r_hw_accel::none, nullptr);
+}
+
+void r_video_decoder::_try_hw_again()
+{
+    const auto accel = _hw_retry_accel;
+    string why;
+    AVBufferRef* device = nullptr;
+    int ret = r_hw_device_create(&device, r_hw_accel_to_device_type(accel), why);
+    if(ret >= 0 && device)
+    {
+        _hw_retry_accel = r_hw_accel::none;
+        R_LOG_INFO("r_video_decoder: %s decode available now; decoding in hardware from this key frame", _accel_name(accel));
+        _rebuild(accel, device);
+        return;
+    }
+    if(device)
+        av_buffer_unref(&device);
+    if(--_hw_retries_left <= 0)
+    {
+        _hw_retry_accel = r_hw_accel::none;
+        R_LOG_WARNING("r_video_decoder: %s decode still unavailable after %d more tries; decoding this stream in software: %s",
+                      _accel_name(accel), R_HW_DEVICE_RETRIES, (_ff_rc_to_msg(ret) + (why.empty() ? string() : ": " + why)).c_str());
+        return;
+    }
+    _hw_retry_delay_ms = (std::min)(_hw_retry_delay_ms * 2, R_HW_DEVICE_RETRY_MAX_MS);
+    _hw_retry_at = hw_retry_now() + chrono::milliseconds(_hw_retry_delay_ms);
+}
+
+// A new context for the codec, with the extradata: in software (accel none), or on `device` (whose reference this
+// takes). The parser and the scalers are kept.
+void r_video_decoder::_rebuild(r_hw_accel accel, AVBufferRef* device)
+{
     vector<uint8_t> extradata;
     if(_context && _context->extradata && _context->extradata_size > 0)
         extradata.assign(_context->extradata, _context->extradata + _context->extradata_size);
@@ -648,7 +744,19 @@ void r_video_decoder::_rebuild_in_software()
         memcpy(_context->extradata, extradata.data(), extradata.size());
         _context->extradata_size = (int)extradata.size();
     }
-    if(_codec->capabilities & AV_CODEC_CAP_FRAME_THREADS)
+    if(accel != r_hw_accel::none)
+    {
+        _hw_accel = accel;
+        _hw_device_ctx = device;
+        _hw_pix_fmt = r_hw_accel_get_pix_fmt(_codec, r_hw_accel_to_device_type(accel));
+        _sw_frame = av_frame_alloc();
+        if(!_sw_frame)
+            R_THROW(("Failed to allocate sw frame"));
+        _context->thread_count = 1;  // hw handles parallelism
+        if(_codec_id == AV_CODEC_ID_H264 && _hw_accel == r_hw_accel::videotoolbox)
+            _gaps = make_unique<gap_guard>();
+    }
+    else if(_codec->capabilities & AV_CODEC_CAP_FRAME_THREADS)
         _context->thread_type = FF_THREAD_FRAME;
     else if(_codec->capabilities & AV_CODEC_CAP_SLICE_THREADS)
         _context->thread_type = FF_THREAD_SLICE;
@@ -814,6 +922,11 @@ void r_video_decoder::set_low_latency()
         _context->thread_type = FF_THREAD_SLICE;
     else
         _context->thread_count = 1;
+}
+
+r_hw_accel r_video_decoder::hw_accel() const
+{
+    return _hw_accel;
 }
 
 void r_video_decoder::set_log_tag(const string& tag)

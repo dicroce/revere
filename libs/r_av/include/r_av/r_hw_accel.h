@@ -45,9 +45,10 @@ R_API bool r_hw_accel_format_failed_before(AVCodecID codec_id, int profile, AVPi
 R_API r_hw_accel r_find_best_hw_accel_encoder(AVCodecID codec_id);
 
 // Utilities used internally by decoder/encoder — not part of the public API
-// but exposed here so both can share them without duplication.
+// but exposed here so both can share them without duplication (the second is
+// exported for the codec tests).
 AVHWDeviceType r_hw_accel_to_device_type(r_hw_accel accel);
-AVPixelFormat  r_hw_accel_get_pix_fmt(const AVCodec* codec, AVHWDeviceType device_type);
+R_API AVPixelFormat r_hw_accel_get_pix_fmt(const AVCodec* codec, AVHWDeviceType device_type);
 
 // Creates a hardware device context (av_hwdevice_ctx_create) and returns its
 // result. On failure `why` gets the lines FFmpeg logged during the attempt:
