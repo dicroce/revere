@@ -194,6 +194,10 @@ public:
     static constexpr int64_t SETTLED_END_MS = 10000;
     // Both by the same clock.
     static bool settled_end(int64_t ended_at_ms, int64_t now_ms) { return now_ms - ended_at_ms >= SETTLED_END_MS; }
+    // Whether an event ends on the frame it started on, so there is no end frame to tell what sat still by: started by one
+    // frame (object detection saw someone in it) and ended before the next, as by a stop. `looked_since`: a later frame of
+    // it was looked at. With one, an end at or before the start is the clock having been set back, not the same frame.
+    static bool ends_on_start_frame(int64_t start_ts, int64_t end_ts, bool looked_since) { return end_ts <= start_ts && !looked_since; }
     // How long after an anchor was last seen sitting there a vehicle on it, missed in the start frame, is still
     // taken to be the parked one. Longer ago than this it may have left and come back: it needs the start frame.
     static constexpr int64_t STILL_THERE_MS = 2 * 60 * 60 * 1000;

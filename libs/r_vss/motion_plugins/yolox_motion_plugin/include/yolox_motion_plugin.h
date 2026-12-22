@@ -8,6 +8,7 @@
 #include "r_vss/r_person_tracker.h"
 #include "r_vss/r_event_timing.h"
 #include "r_vss/r_event_split.h"
+#include <atomic>
 #include <set>
 #include <memory>
 #include <vector>
@@ -66,7 +67,7 @@ private:
     r_vss::r_motion_event_plugin_host* _host;
     std::unique_ptr<ncnn::Net> _net;
     bool _initialized;
-    bool _running;
+    std::atomic<bool> _running;
     std::thread _thread;
     r_utils::r_blocking_q<MotionEventMessage> _event_queue;
     std::map<std::string, std::list<Detection>> _camera_detections;
@@ -106,6 +107,9 @@ private:
     std::map<std::string, int64_t> _camera_last_processed_ts; // Timestamp of last processed frame per camera (worker thread only)
     std::map<std::string, std::vector<Detection>> _camera_start_frame_detections;
     std::map<std::string, std::vector<Detection>> _camera_end_frame_detections;
+    // What the event's newest look after its start frame saw, whole frame: it stands in for the end frame of an event
+    // that ends as the plugin stops, which isn't looked at.
+    std::map<std::string, std::vector<Detection>> _camera_last_look;
     r_vss::r_early_alerts _early;
     // Person tracking (REVERE_YOLOX_TRACK_PEOPLE=1, off by default): while anyone may still be matched it is looked at
     // every TRACK_LOOK_MS, not every SLOW_LOOK_MS once its early alert has gone, and each look's people are matched to

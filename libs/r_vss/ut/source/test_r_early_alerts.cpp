@@ -902,3 +902,16 @@ void test_r_early_alerts::test_only_a_settled_end_is_learnt_from_at_a_stop()
     // No shorter than a quit may take, all of which can pass between the engine ending an event and the plugin's stop.
     RTF_ASSERT(E::SETTLED_END_MS >= 10000);
 }
+
+void test_r_early_alerts::test_an_event_that_ends_on_its_start_frame()
+{
+    // Started by one frame and ended before the next: that frame is no end frame to compare with itself.
+    RTF_ASSERT(E::ends_on_start_frame(T0, T0, false));
+    // Any later frame is, looked at before the end or not.
+    RTF_ASSERT(!E::ends_on_start_frame(T0, T0 + 1000, false));
+    RTF_ASSERT(!E::ends_on_start_frame(T0, T0 + 1000, true));
+    // The clock set back during the event: it ends "before" it started, but frames after the first were looked at, so
+    // its end frame is another one, and a parked car is still told by it.
+    RTF_ASSERT(!E::ends_on_start_frame(T0, T0 - 3600 * 1000, true));
+    RTF_ASSERT(!E::ends_on_start_frame(T0, T0, true));
+}

@@ -131,9 +131,6 @@ void yolox_motion_plugin::stop()
     // Stop processing thread
     if (_running) {
         _running = false;
-
-        FULL_MEM_BARRIER();
-
         _event_queue.wake();
 
         if (_thread.joinable()) {
@@ -246,15 +243,24 @@ void yolox_motion_plugin::_entry_point()
     while (_running) {
         try {
             auto maybe_msg = _event_queue.poll();
-
-            if (!_running) {
-                break;  // Exit if we're shutting down
-            }
-
             if (!maybe_msg.is_null()) {
                 _process_motion_event(maybe_msg.value());
             }
 
+        } catch (const std::exception& e) {
+            R_LOG_ERROR("yolox_motion_plugin: Error in worker thread: %s", e.what());
+        }
+    }
+
+    // Stopping. The motion engine stopped first and ended the events still open, so their ends are among what is
+    // queued: what was seen in them is written now, or the events stay without it. Nothing more is looked at (see
+    // _process_motion_event), so this is quick however much is queued.
+    while (_event_queue.size() > 0) {
+        try {
+            auto maybe_msg = _event_queue.poll(std::chrono::milliseconds(1));
+            if (!maybe_msg.is_null()) {
+                _process_motion_event(maybe_msg.value());
+            }
         } catch (const std::exception& e) {
             R_LOG_ERROR("yolox_motion_plugin: Error in worker thread: %s", e.what());
         }
@@ -268,6 +274,9 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
     }
 
     try {
+        // Stopping: no more looks. Detection on what is queued could hold the stop up for seconds, and a quit that runs
+        // long is killed.
+        const bool look = _running;
         const bool continues = (msg.evt == r_vss::motion_event_continue);
         if (msg.evt == r_vss::motion_event_start || continues) {
             // The chain: an event that continues the camera's last one (cut at the engine's max event length) keeps
@@ -295,6 +304,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
             _camera_disproven_classes[msg.camera_id].clear();
             _camera_start_frame_detections.erase(msg.camera_id);
             _camera_end_frame_detections.erase(msg.camera_id);
+            _camera_last_look.erase(msg.camera_id);
             {
                 std::lock_guard<std::mutex> lock(_buffer_mutex);
                 _camera_buffered_update.erase(msg.camera_id);
@@ -310,7 +320,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
 
             // Process START frame immediately
             size_t expected_size = msg.width * msg.height * 3;
-            if (msg.frame_data.size() == expected_size) {
+            if (look && msg.frame_data.size() == expected_size) {
                 std::vector<Detection> endpoint_detections;
                 auto detections = detect_persons(msg.frame_data.data(), msg.width, msg.height, msg.camera_id, msg.ts, msg.motion_bbox, msg.motion_regions, &endpoint_detections);
                 if (!in_chain) {
@@ -334,7 +344,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
         // Periodic UPDATE events come through the queue for long events
         if (msg.evt == r_vss::motion_event_update) {
             size_t expected_size = msg.width * msg.height * 3;
-            if (msg.frame_data.size() == expected_size) {
+            if (look && msg.frame_data.size() == expected_size) {
                 std::vector<Detection> whole_frame;
                 auto detections = detect_persons(msg.frame_data.data(), msg.width, msg.height, msg.camera_id, msg.ts, msg.motion_bbox, msg.motion_regions, &whole_frame);
                 _note_look(msg.camera_id, msg.ts, whole_frame);
@@ -342,6 +352,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
                 _camera_detections[msg.camera_id].insert(_camera_detections[msg.camera_id].end(), detections.begin(), detections.end());
                 _camera_last_processed_ts[msg.camera_id] = msg.ts;
                 _early_alerts_for(msg.camera_id, detections);
+                _camera_last_look[msg.camera_id] = std::move(whole_frame);
             }
         }
 
@@ -364,7 +375,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
 
             // Process buffered UPDATE frame if we have one (middle frame)
             // Skip if it's older than the last processed frame (we already sent a PERIODIC frame after it)
-            if (have_buffered) {
+            if (look && have_buffered) {
                 auto last_ts_it = _camera_last_processed_ts.find(msg.camera_id);
                 bool should_process = (last_ts_it == _camera_last_processed_ts.end()) ||
                                       (buffered.ts > last_ts_it->second);
@@ -377,13 +388,28 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
                         _note_look(msg.camera_id, buffered.ts, whole_frame);
                         _record_look(msg.camera_id, buffered.ts, detections.size());
                         _camera_detections[msg.camera_id].insert(_camera_detections[msg.camera_id].end(), detections.begin(), detections.end());
+                        _camera_last_look[msg.camera_id] = std::move(whole_frame);
                     }
                 }
             }
 
+            const auto start_ts_it = _camera_motion_start_time.find(msg.camera_id);
+            const bool ends_on_start_frame = (start_ts_it != _camera_motion_start_time.end()) &&
+                r_vss::r_early_alerts::ends_on_start_frame(start_ts_it->second, msg.ts, _camera_last_look.count(msg.camera_id) > 0);
+
             // Process END frame
             size_t expected_size = msg.width * msg.height * 3;
-            if (msg.frame_data.size() == expected_size) {
+            if (ends_on_start_frame) {
+                // Already looked at, and no end frame to compare with: everything sits still between a frame and itself,
+                // and the person who started the event would be left out of its record.
+            } else if (!look) {
+                // Not looked at: what the last look saw is in its place, so an object that sat still from the event's
+                // start until then is left out of the record as it would be. With no look since the start frame there
+                // is nothing to tell it by, and what the start frame saw moving is kept.
+                auto last_it = _camera_last_look.find(msg.camera_id);
+                if (last_it != _camera_last_look.end())
+                    _camera_end_frame_detections[msg.camera_id] = std::move(last_it->second);
+            } else if (msg.frame_data.size() == expected_size) {
                 std::vector<Detection> endpoint_detections;
                 auto detections = detect_persons(msg.frame_data.data(), msg.width, msg.height, msg.camera_id, msg.ts, msg.motion_bbox, msg.motion_regions, &endpoint_detections);
                 _note_look(msg.camera_id, msg.ts, endpoint_detections);
@@ -404,15 +430,18 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
             _analyze_and_log_detections(msg.camera_id, msg.ts);
 
             // Static anchors, from the frames that started the chain and ended this event: held until the next event
-            // says whether this end was the chain's last (see _camera_pending_anchors).
-            pending_anchors pending;
-            pending.ts = msg.ts;
-            pending.ended_at = msg.handed_at;
-            pending.start_seen = _camera_chain_start_seen[msg.camera_id];
-            pending.looks = _camera_chain_looks[msg.camera_id];
-            for (const auto& d : _camera_end_frame_detections[msg.camera_id])
-                pending.end_seen.push_back({get_class_name(d.class_id), {d.x1, d.y1, d.x2, d.y2}});
-            _camera_pending_anchors[msg.camera_id] = std::move(pending);
+            // says whether this end was the chain's last (see _camera_pending_anchors). Not without a look at an end frame:
+            // when the plugin is stopping, what sat still up to an earlier look may have left since.
+            if (look && !ends_on_start_frame) {
+                pending_anchors pending;
+                pending.ts = msg.ts;
+                pending.ended_at = msg.handed_at;
+                pending.start_seen = _camera_chain_start_seen[msg.camera_id];
+                pending.looks = _camera_chain_looks[msg.camera_id];
+                for (const auto& d : _camera_end_frame_detections[msg.camera_id])
+                    pending.end_seen.push_back({get_class_name(d.class_id), {d.x1, d.y1, d.x2, d.y2}});
+                _camera_pending_anchors[msg.camera_id] = std::move(pending);
+            }
 
             // Clear the detection list for this camera
             _camera_detections[msg.camera_id].clear();
@@ -421,6 +450,7 @@ void yolox_motion_plugin::_process_motion_event(const MotionEventMessage& msg)
             _camera_last_processed_ts.erase(msg.camera_id);
             _camera_start_frame_detections.erase(msg.camera_id);
             _camera_end_frame_detections.erase(msg.camera_id);
+            _camera_last_look.erase(msg.camera_id);
             _camera_timing.erase(msg.camera_id);
         }
 
