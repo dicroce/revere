@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -87,6 +88,16 @@ R_API r_tier_status tier_status_without_detector(const r_tier_status& status);
 //    first pull): off tier 1 MOG2 is stopped, so each such failure would
 //    leave the camera without motion detection until DOWN_MS passed and MOG2
 //    had started again.
+//  - A camera doesn't change tier in the middle of motion: while the camera
+//    has a motion or class report open, or MOG2 has a window open
+//    (mog2_window), a change waits for it to end, so one source sees the
+//    whole event (a camera whose first answer after a restart is an event
+//    would otherwise lose it: tier 1 doesn't use the camera's report of it,
+//    and the switch stops MOG2 part way through). It waits at most HOLD_MS
+//    (a busy street is never quiet); then the change goes ahead, and the
+//    event going on is cut there. A fall back to tier 1 because the camera's
+//    events are down doesn't wait (they ended the camera's open reports as
+//    they went down, and nothing else would see the motion).
 // A forced tier 2 or 3 also falls back to tier 1 while the subscription is
 // down; forced tier 1 stays.
 class r_tier_controller
@@ -101,6 +112,7 @@ public:
         VERIFY_DELAY_MS = 30000,
         STABLE_MS = 5 * 60 * 1000,
         DOWN_MS = 60 * 1000,
+        HOLD_MS = 60 * 1000,
         SILENCE_MS = 12 * 60 * 60 * 1000
     };
     static constexpr double MATCH_RATE = 0.8;
@@ -117,6 +129,8 @@ public:
     R_API void subscription(const std::string& camera_id, bool up, int64_t now_ms, bool answered = true);
 
     R_API void camera_motion(const std::string& camera_id, bool active, int64_t now_ms);
+    // Whether MOG2 has a motion window open for the camera now (tier 1).
+    R_API void mog2_window(const std::string& camera_id, bool open);
     R_API void camera_class(const std::string& camera_id, const std::string& what, bool active, int64_t now_ms);
 
     // A finished MOG2 event (only tier 1 cameras run MOG2).
@@ -162,6 +176,10 @@ private:
         int64_t verified_at {0};
         bool restored {false};                // verified before a restart, and not yet back on its tier
         bool on_trial {false};                // back on it without the STABLE_MS wait, and not yet up that long
+        std::set<std::string> open_classes;   // the camera's class reports open now
+        bool mog2_open {false};               // MOG2 has a window open
+        bool urgent {false};                  // this tick's decision is a fall back because the events are down
+        int64_t held_since {0};               // a change has waited for the motion to end since then (0: none waiting)
         std::string reason {"checking the camera's events against Revere's"};
         std::deque<_span> motion, person;     // the camera's recent spans
         std::deque<std::pair<int64_t, int64_t>> pending;  // MOG2 events waiting to be checked
@@ -176,6 +194,7 @@ private:
     void _check_pending(_camera& c, int64_t now_ms);
     void _verify(_camera& c);
     static bool _person_ok(const _camera& c);
+    static bool _busy(const _camera& c);
     int _decide(_camera& c, int64_t now_ms);
     void _prune(_camera& c, int64_t now_ms);
 

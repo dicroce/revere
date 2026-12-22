@@ -1198,6 +1198,8 @@ void r_stream_keeper::_tier_tick()
             _tiers.set_doorbell(f.id, f.doorbell);
             if(f.subscription >= 0)
                 _tiers.subscription(f.id, f.subscription == 1, now, f.answered);
+            // A change of tier waits while MOG2 has a window open (r_tier_controller: not in the middle of motion).
+            _tiers.mog2_window(f.id, _mog2_starts.count(f.id) > 0);
         }
         for(auto& id : _tiers.tick(now))
             changed.push_back({id, _tiers.status(id)});
