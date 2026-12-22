@@ -66,16 +66,15 @@ jobs:
           }
           Write-Host "sha256 OK (computed == pinned == published): $got"
 
-          # Gate 3: detached-signature check against GStreamer's pinned signing key.
-          $env:GNUPGHOME = Join-Path $env:RUNNER_TEMP 'gnupg'
-          New-Item -ItemType Directory -Force -Path $env:GNUPGHOME | Out-Null
-          $imported = $false
-          foreach ($ks in @('hkps://keyserver.ubuntu.com','hkp://keyserver.ubuntu.com:80')) {
-            gpg --batch --keyserver $ks --recv-keys $env:GST_KEY_FPR 2>&1 | Write-Host
-            if ($LASTEXITCODE -eq 0) { $imported = $true; break }
-          }
-          if (-not $imported) { throw "could not import GStreamer signing key $env:GST_KEY_FPR" }
-          $status = gpg --batch --status-fd 1 --verify "$exe.asc" $exe 2>&1 | Out-String
+          # Gate 3: detached-signature check against GStreamer's signing key,
+          # which is committed to the repo (public key, not a secret). gpgv needs
+          # no keyring home, keyserver or dirmngr -- Git-for-Windows gpg has none
+          # of those working. Dearmor the key to a keyring, then gpgv-verify.
+          $key  = 'revere/.github/workflows/gstreamer-release-key.asc'
+          $ring = Join-Path $env:RUNNER_TEMP 'gst-key.gpg'
+          gpg --no-autostart --batch --yes --dearmor -o $ring $key 2>&1 | Write-Host
+          if ($LASTEXITCODE -or -not (Test-Path $ring)) { throw "could not prepare signing keyring" }
+          $status = gpgv --keyring $ring --status-fd 1 "$exe.asc" $exe 2>&1 | Out-String
           Write-Host $status
           if (($status -notmatch 'GOODSIG') -or ($status -notmatch "VALIDSIG\s+$($env:GST_KEY_FPR)")) {
             throw "signature verification FAILED (no good/valid signature from $env:GST_KEY_FPR)"
