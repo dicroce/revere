@@ -2326,6 +2326,10 @@ string r_stream_keeper::create_restream_launch_string(r_pipeline::r_encoding vid
 
 void r_stream_keeper::_entry_point()
 {
+    // Before anything records: a recording an earlier version moved without its index gets it back.
+    if(_running && !_stopping)
+        bring_back_indexes(_top_dir, _devices.get_all_cameras());
+
     while(_running)
     {
         try

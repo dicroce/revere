@@ -36,6 +36,10 @@ struct r_storage_write_context
     std::string codec_parameters;
 };
 
+// The index nanots keeps beside a recording ("Garage.db" for "Garage.nts"), with SQLite's sidecars of it. A recording
+// without its index can't be recorded to or played, so they always go together.
+R_API std::vector<std::string> recording_index_files(const std::string& recording_path);
+
 class r_storage_file final
 {
 public:

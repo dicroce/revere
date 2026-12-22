@@ -337,6 +337,14 @@ void r_storage_file::remove_audio_blocks(const std::string& file_name, int64_t s
     }
 }
 
+vector<string> r_storage::recording_index_files(const string& recording_path)
+{
+    const auto dot = recording_path.find_last_of('.');
+    const auto slash = recording_path.find_last_of("/\\");
+    const auto base = (dot == string::npos || (slash != string::npos && dot < slash)) ? recording_path : recording_path.substr(0, dot);
+    return {base + ".db", base + ".db-shm", base + ".db-wal"};
+}
+
 void r_storage_file::allocate(const std::string& file_name, size_t block_size, size_t num_blocks)
 {
     auto base_name = file_name.substr(0, (file_name.find_last_of('.')));

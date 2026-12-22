@@ -3,6 +3,7 @@
 #include "r_vss/r_substream_recorder.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_storage/r_storage_file.h"
+#include "r_storage/r_storage_file_reader.h"
 #include "r_disco/r_agent.h"
 #include "r_disco/r_devices.h"
 #include "r_vss/r_query.h"
@@ -363,7 +364,7 @@ static r_disco::r_camera _entry(const string& id, const string& state, const str
     return c;
 }
 
-static const vector<string> CAMERA_FILE_ENDS = {".nts", "_sub.nts", ".thumbs", ".thumbs.db", ".pics", ".mdb", ".db", ".mdnts", ".mdnts.db"};
+static const vector<string> CAMERA_FILE_ENDS = {".nts", ".db", "_sub.nts", "_sub.db", ".thumbs", ".thumbs.db", ".pics", ".mdb", ".mdnts", ".mdnts.db"};
 
 static void _make_files(const fs::path& dir, const string& name)
 {
@@ -446,8 +447,8 @@ void test_r_storage_ops::test_a_ring_that_is_another_cameras_recording_is_kept()
     // Removing the first deletes its own files, and leaves the other's recording.
     _make_files(_from, "Front_door");
     RTF_ASSERT_EQUAL(delete_camera_files(_root.string(), {door, named_sub}, door), string());
-    RTF_ASSERT_EQUAL(_files_left(_from, "Front_door"), (size_t)1);
-    RTF_ASSERT(fs::exists(sub_nts));
+    RTF_ASSERT_EQUAL(_files_left(_from, "Front_door"), (size_t)2);
+    RTF_ASSERT(fs::exists(sub_nts) && fs::exists(_from / "Front_door_sub.db"));
 
     // Removing the other while the first records its smaller stream to it: kept. Without that stream it's only its own.
     door.sub_mode.set_value("on");
@@ -560,7 +561,7 @@ void test_r_storage_ops::test_operations_leave_another_cameras_files_alone()
 
     // Starting fresh in a folder with another camera's file of that name would empty it: refused, nothing deleted.
     rig.devices.save_camera(_entry("twin", "discovered", nts, mdb));
-    for(const char* there : {"Garage.nts", "Garage.mdb", "Garage.thumbs"})
+    for(const char* there : {"Garage.nts", "Garage.db", "Garage.mdb", "Garage.thumbs"})
     {
         _write(_to / there, "another camera's");
         r_storage_op op;
@@ -597,4 +598,202 @@ void test_r_storage_ops::test_operations_leave_another_cameras_files_alone()
             RTF_ASSERT_EQUAL(_files_left(_from, "Garage"), left);
         }
     }
+}
+
+namespace
+{
+// A recording with a few blocks of video in it; returns when its newest picture is from.
+int64_t _record(const fs::path& nts, int64_t from_ms, int frames = 40)
+{
+    if(!fs::exists(nts))
+        r_storage::r_storage_file::allocate(nts.string(), 65536, 10);
+    r_storage::r_storage_file sf(nts.string());
+    r_utils::r_nullable<string> params;
+    params.set_value(string("params"));
+    const vector<uint8_t> frame(6000, 0x11);
+    auto wc = sf.create_write_context("h264", params, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO);
+    for(int i = 0; i < frames; ++i)
+        sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % 5 == 0, from_ms + i * 100, i * 100);
+    return from_ms + (frames - 1) * 100;
+}
+
+int64_t _newest(const fs::path& nts)
+{
+    try
+    {
+        r_storage::r_storage_file_reader reader(nts.string());
+        const auto ts = reader.last_ts();
+        return ts.is_null() || reader.query_key(r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, ts.value()).empty() ? 0 : ts.value();
+    }
+    catch(const std::exception&) {}
+    return -1;
+}
+
+size_t _files_in(const fs::path& dir)
+{
+    return fs::exists(dir) ? (size_t)distance(fs::directory_iterator(dir), fs::directory_iterator()) : 0;
+}
+
+const int64_t AN_HOUR_AGO = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() - 3600000;
+}
+
+// A recording can't be recorded to or played without its index. A camera without motion detection has no motion file,
+// whose name the index shares, and its smaller stream's recording has an index too.
+void test_r_storage_ops::test_a_move_takes_the_index()
+{
+    for(bool copy : {false, true})
+    {
+        teardown();
+        setup();
+        const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO), sub_newest = _record(_from / "Garage_sub.nts", AN_HOUR_AGO, 30);
+        const auto blocks = recorded_blocks((_from / "Garage.nts").string()), sub_blocks = recorded_blocks((_from / "Garage_sub.nts").string());
+        RTF_ASSERT(blocks > 1 && sub_blocks > 1);
+
+        r_storage_op op;
+        string saved;
+        RTF_ASSERT(move_camera_files(_root.string(), _entry("garage", "assigned", (_from / "Garage.nts").string()), _to.string(), true, op,
+                                     [&](const r_disco::r_camera& c) { saved = c.record_file_path.value(); },
+                                     copy ? std::function<bool(const string&, const string&)>(_no_rename) : nullptr));
+        RTF_ASSERT((fs::path(saved) == _to / "Garage.nts"));
+        RTF_ASSERT_EQUAL(recorded_blocks((_to / "Garage.nts").string()), blocks);
+        RTF_ASSERT_EQUAL(recorded_blocks((_to / "Garage_sub.nts").string()), sub_blocks);
+        RTF_ASSERT_EQUAL(_newest(_to / "Garage.nts"), newest);
+        RTF_ASSERT_EQUAL(_newest(_to / "Garage_sub.nts"), sub_newest);
+        RTF_ASSERT_EQUAL(_files_in(_from), (size_t)0);
+        // And it records on.
+        RTF_ASSERT(_record(_to / "Garage.nts", AN_HOUR_AGO + 60000) == _newest(_to / "Garage.nts"));
+    }
+}
+
+void test_r_storage_ops::test_a_move_that_didnt_work_is_undone()
+{
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    const auto blocks = recorded_blocks((_from / "Garage.nts").string());
+    _write(_from / "Garage.thumbs", "strip");
+    const auto camera = _entry("garage", "assigned", (_from / "Garage.nts").string());
+
+    // The index arrives empty, or as one that knows of less.
+    r_storage::r_storage_file::allocate((_root / "empty.nts").string(), 65536, 10);
+    for(bool gone : {true, false})
+    {
+        auto spoil = [&](const string& src, const string&) {
+            if(fs::path(src).extension() == ".thumbs")   // copied after the index
+            {
+                fs::resize_file(_to / "Garage.db", 0);
+                if(!gone)
+                    fs::copy_file(_root / "empty.db", _to / "Garage.db", fs::copy_options::overwrite_existing);
+            }
+            return false;
+        };
+        r_storage_op op;
+        bool saved = false;
+        string why;
+        try { move_camera_files(_root.string(), camera, _to.string(), true, op, [&](const r_disco::r_camera&) { saved = true; }, spoil); }
+        catch(const std::exception& e) { why = e.what(); }
+        RTF_ASSERT(why.find("everything was put back") != string::npos);
+        RTF_ASSERT(!saved);
+        RTF_ASSERT_EQUAL(_files_in(_to), (size_t)0);
+        RTF_ASSERT_EQUAL(recorded_blocks((_from / "Garage.nts").string()), blocks);
+        RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+        RTF_ASSERT_EQUAL(_read(_from / "Garage.thumbs"), string("strip"));
+    }
+
+    // One that couldn't be recorded to before can still be moved: it is no worse off.
+    fs::remove(_from / "Garage.db");
+    r_storage_op op;
+    bool saved = false;
+    RTF_ASSERT(move_camera_files(_root.string(), camera, _to.string(), true, op, [&](const r_disco::r_camera&) { saved = true; }));
+    RTF_ASSERT(saved && fs::exists(_to / "Garage.nts"));
+}
+
+void test_r_storage_ops::test_deleting_a_camera_takes_the_index()
+{
+    _record(_from / "Garage.nts", AN_HOUR_AGO);
+    _record(_from / "Garage_sub.nts", AN_HOUR_AGO);
+    _write(_from / "Garage_2.db", "another's");
+    const auto camera = _entry("garage", "assigned", (_from / "Garage.nts").string());
+    RTF_ASSERT_EQUAL(delete_camera_files(_root.string(), {camera}, camera), string());
+    RTF_ASSERT_EQUAL(_files_in(_from), (size_t)1);
+
+    // A motion file named otherwise doesn't take the index of the recording that has its name.
+    _record(_from / "Porch.nts", AN_HOUR_AGO);
+    _write(_from / "Porch.mdb", "motion");
+    const auto other = _entry("other", "assigned", (_from / "Other.nts").string(), (_from / "Porch.mdb").string());
+    RTF_ASSERT_EQUAL(delete_camera_files(_root.string(), {other}, other), string());
+    RTF_ASSERT(!fs::exists(_from / "Porch.mdb"));
+    RTF_ASSERT(recorded_blocks((_from / "Porch.nts").string()) > 0);
+}
+
+// What a move by an earlier version left: the recordings in the new folder, their indexes in the old one.
+void test_r_storage_ops::test_an_index_left_behind_comes_back()
+{
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO), sub_newest = _record(_from / "Garage_sub.nts", AN_HOUR_AGO, 30);
+    fs::rename(_from / "Garage.nts", _to / "Garage.nts");
+    fs::rename(_from / "Garage_sub.nts", _to / "Garage_sub.nts");
+    // Trying to record made an empty one.
+    try { r_storage::r_storage_file opened((_to / "Garage.nts").string()); } catch(const std::exception&) {}
+    RTF_ASSERT(fs::exists(_to / "Garage.db"));
+    RTF_ASSERT_EQUAL(recorded_blocks((_to / "Garage.nts").string()), (int64_t)-1);
+
+    // Of the same name and longer, but another recording's.
+    const auto elsewhere = _root / "elsewhere";
+    fs::create_directories(elsewhere);
+    _record(elsewhere / "Garage.nts", AN_HOUR_AGO - 60000, 90);
+    fs::remove(elsewhere / "Garage.nts");
+
+    const auto garage = _entry("garage", "assigned", (_to / "Garage.nts").string());
+    const auto porch = _entry("porch", "discovered", (_from / "Porch.nts").string());
+    const auto yard = _entry("yard", "assigned", (elsewhere / "Yard.nts").string());
+
+    // Where it is isn't known: nothing found, and the wrong one isn't taken.
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, yard}), (size_t)0);
+    RTF_ASSERT(fs::exists(elsewhere / "Garage.db") && fs::exists(_from / "Garage.db"));
+    RTF_ASSERT(_newest(_to / "Garage.nts") <= 0);
+
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, yard, porch}), (size_t)2);
+    RTF_ASSERT_EQUAL(_files_in(_to), (size_t)4);
+    RTF_ASSERT_EQUAL(_newest(_to / "Garage.nts"), newest);
+    RTF_ASSERT_EQUAL(_newest(_to / "Garage_sub.nts"), sub_newest);
+    RTF_ASSERT_EQUAL(_files_in(_from), (size_t)0);
+    RTF_ASSERT(fs::exists(elsewhere / "Garage.db"));
+    RTF_ASSERT(_record(_to / "Garage.nts", AN_HOUR_AGO + 60000) == _newest(_to / "Garage.nts"));
+
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, yard, porch}), (size_t)0);
+
+    // Put back by hand, over the empty one, as the log says when Revere can't find it.
+    const auto last = _newest(_to / "Garage.nts");
+    RTF_ASSERT(recorded_blocks((_to / "Garage.nts").string()) > 0);   // closed as a writer: all of it is in the one file
+    fs::rename(_to / "Garage.db", _root / "kept.db");
+    try { r_storage::r_storage_file opened((_to / "Garage.nts").string()); } catch(const std::exception&) {}
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, yard, porch}), (size_t)0);
+    fs::copy_file(_root / "kept.db", _to / "Garage.db", fs::copy_options::overwrite_existing);
+    RTF_ASSERT_EQUAL(_newest(_to / "Garage.nts"), last);
+}
+
+void test_r_storage_ops::test_an_index_in_use_is_never_replaced()
+{
+    // Started fresh after the move: the new recording has an index of its own, if only an empty recording's.
+    _record(_from / "Garage.nts", AN_HOUR_AGO);
+    fs::remove(_from / "Garage.nts");
+    const auto old_index = _read(_from / "Garage.db");
+    r_storage::r_storage_file::allocate((_to / "Garage.nts").string(), 65536, 10);
+    const auto garage = _entry("garage", "assigned", (_to / "Garage.nts").string());
+    const auto porch = _entry("porch", "assigned", (_from / "Porch.nts").string());
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, porch}), (size_t)0);
+    RTF_ASSERT_EQUAL(recorded_blocks((_to / "Garage.nts").string()), (int64_t)0);
+    RTF_ASSERT(_read(_from / "Garage.db") == old_index);
+
+    // One with its recording beside it stays there, though a copy of that recording was made without it.
+    fs::remove(_from / "Garage.db");
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    fs::remove(_to / "Garage.db");
+    fs::copy_file(_from / "Garage.nts", _to / "Garage.nts", fs::copy_options::overwrite_existing);
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, porch}), (size_t)0);
+    RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+
+    // One that can't be read isn't an empty one.
+    fs::remove(_from / "Garage.nts");
+    _write(_to / "Garage.db", string(5000, 'x'));
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, porch}), (size_t)0);
+    RTF_ASSERT(_read(_to / "Garage.db") == string(5000, 'x'));
 }
