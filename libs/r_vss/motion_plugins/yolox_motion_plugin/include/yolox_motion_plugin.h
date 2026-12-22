@@ -83,10 +83,12 @@ private:
     // Static anchors are learnt once a chain: from the frame that started its first event and the frame that ended
     // its last. An end is held here until the camera's next event says whether it was the chain's last (a plain
     // start: learn from it then, before that event looks for anything) or a cut (a continue: drop it). Learning from a
-    // cut's frames, mid-motion, would make an anchor of someone standing still across it.
+    // cut's frames, mid-motion, would make an anchor of someone standing still across it. When the plugin stops there is
+    // no next event, and only an end that has settled is learnt from (r_vss::r_early_alerts::settled_end).
     struct pending_anchors
     {
         int64_t ts {0};
+        int64_t ended_at {0};   // wall clock when the end was handed to this plugin
         std::vector<r_vss::r_early_alerts::r_seen> start_seen, end_seen;
         std::vector<r_vss::r_early_alerts::r_look> looks;
     };

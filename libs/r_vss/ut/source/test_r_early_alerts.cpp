@@ -888,3 +888,17 @@ void test_r_early_alerts::test_frame_people_go_out_together()
     RTF_ASSERT(e.frame_people("c", at, frame, 4).empty());
     RTF_ASSERT(e.frame_people("c", at, frame, 9).empty());
 }
+
+void test_r_early_alerts::test_only_a_settled_end_is_learnt_from_at_a_stop()
+{
+    // At a stop, an event that ended a while ago is over: learnt from. One that ended just now may have been ended by the
+    // stop itself, with the motion still going: not.
+    RTF_ASSERT(E::settled_end(T0, T0 + 60 * 60 * 1000));
+    RTF_ASSERT(E::settled_end(T0, T0 + E::SETTLED_END_MS));
+    RTF_ASSERT(!E::settled_end(T0, T0 + E::SETTLED_END_MS - 1));
+    RTF_ASSERT(!E::settled_end(T0, T0));
+    // The clock was set back since: not known to be over.
+    RTF_ASSERT(!E::settled_end(T0, T0 - 5000));
+    // No shorter than a quit may take, all of which can pass between the engine ending an event and the plugin's stop.
+    RTF_ASSERT(E::SETTLED_END_MS >= 10000);
+}

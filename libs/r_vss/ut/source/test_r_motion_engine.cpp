@@ -9,10 +9,12 @@
 #include "r_av/r_demuxer.h"
 #include "r_pipeline/r_gst_buffer.h"
 #include "r_pipeline/r_gst_source.h"
+#include "r_utils/r_exception.h"
 #include "r_utils/r_file.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -582,9 +584,10 @@ struct reset_run
 };
 
 // Feeds bad_guy.mp4's key frames 1 s apart (a probe confirms, so an event starts on the first significant one), and
-// once the event has started and seen one more key frame, `reset` (a frame of another stream, or a removal).
+// once the event has started and seen one more key frame, `reset` (a frame of another stream, a removal, or a stop:
+// `queued` is false for that one, as it posts nothing for the engine to process).
 reset_run _reset_mid_event(const std::function<void(r_motion_engine&, const r_pipeline::r_gst_buffer&, int64_t)>& reset,
-                           bool in_event = true)
+                           bool in_event = true, bool queued = true)
 {
     r_pipeline::gstreamer_init();
     r_fs::write_file(bad_guy_mp4, bad_guy_mp4_len, "bad_guy.mp4");
@@ -623,8 +626,11 @@ reset_run _reset_mid_event(const std::function<void(r_motion_engine&, const r_pi
             if((in_event && started && run.last_ts > run.start_ts) || (!in_event && posted == 1))
             {
                 reset(engine, buf, ts);
-                ++posted;
-                wait();
+                if(queued)
+                {
+                    ++posted;
+                    wait();
+                }
                 reset_done = true;
                 break;
             }
@@ -648,30 +654,36 @@ reset_run _reset_mid_event(const std::function<void(r_motion_engine&, const r_pi
 
 void test_r_motion_engine::test_event_ends_when_its_state_is_reset()
 {
-    // An event in progress when the camera's motion state goes (a frame of the camera's other stream, or its motion
-    // source removed) ends then, at its newest key frame: its seconds reach the motion ring (/motion_events), and the
-    // plugins get motion_event_end. It used to be dropped with the state, never ended.
+    // An event in progress when the camera's motion state goes (a frame of the camera's other stream, its motion
+    // source removed, or the engine stopping) ends then, at its newest key frame: its seconds reach the motion ring
+    // (/motion_events), and the plugins get motion_event_end. It used to be dropped with the state, never ended.
     auto other_stream = _reset_mid_event([](r_motion_engine& e, const r_pipeline::r_gst_buffer& b, int64_t ts){
         e.post_frame(b, ts, "h264", "other-stream-params", "cam", true);
     });
     auto removed = _reset_mid_event([](r_motion_engine& e, const r_pipeline::r_gst_buffer&, int64_t){
         e.remove_work_context("cam");
     });
+    auto stopped = _reset_mid_event([](r_motion_engine& e, const r_pipeline::r_gst_buffer&, int64_t){
+        e.stop();
+    }, true, false);
     // Reset with no event in progress (after one key frame, still warming up): nothing to end.
-    for(bool by_removal : {false, true})
+    enum { other_params, removal, stop };
+    for(auto how : {other_params, removal, stop})
     {
-        auto idle = _reset_mid_event([by_removal](r_motion_engine& e, const r_pipeline::r_gst_buffer& b, int64_t ts){
-            if(by_removal)
+        auto idle = _reset_mid_event([how](r_motion_engine& e, const r_pipeline::r_gst_buffer& b, int64_t ts){
+            if(how == removal)
                 e.remove_work_context("cam");
+            else if(how == stop)
+                e.stop();
             else
                 e.post_frame(b, ts, "h264", "other-stream-params", "cam", true);
-        }, false);
+        }, false, how != stop);
         RTF_ASSERT(idle.start_ts < 0);
         RTF_ASSERT(std::none_of(idle.events.begin(), idle.events.end(), [](const captured_event& x){ return x.evt == motion_event_end; }));
         RTF_ASSERT(idle.ranges.empty());
     }
 
-    for(auto* run : {&other_stream, &removed})
+    for(auto* run : {&other_stream, &removed, &stopped})
     {
         RTF_ASSERT(run->start_ts > 0);
         int ends = 0;
@@ -684,6 +696,90 @@ void test_r_motion_engine::test_event_ends_when_its_state_is_reset()
         RTF_ASSERT_EQUAL(run->ranges[0].first, run->start_ts);
         RTF_ASSERT_EQUAL(run->ranges[0].second, run->last_ts);
     }
+}
+
+namespace
+{
+// Refuses one camera's motion_event_end.
+class throwing_event_sink : public capturing_event_sink
+{
+public:
+    explicit throwing_event_sink(const std::string& camera_id) : _camera_id(camera_id) {}
+    using capturing_event_sink::post;
+    void post(r_motion_event evt, const std::string& camera_id, int64_t ts, const std::vector<uint8_t>& frame_data, uint16_t width,
+              uint16_t height, const motion_region& bbox, const std::vector<motion_region>& motion_regions) override
+    {
+        if(evt == motion_event_end && camera_id == _camera_id)
+            R_THROW(("no end for this camera"));
+        capturing_event_sink::post(evt, camera_id, ts, frame_data, width, height, bbox, motion_regions);
+    }
+private:
+    std::string _camera_id;
+};
+}
+
+void test_r_motion_engine::test_stop_ends_every_cameras_event()
+{
+    // Two cameras with motion going on when the engine stops: both events are recorded, and a throw while ending the
+    // first one neither loses the second nor leaves the engine's thread (which would end the process).
+    r_pipeline::gstreamer_init();
+    r_fs::write_file(bad_guy_mp4, bad_guy_mp4_len, "bad_guy.mp4");
+    AVCodecID codec_id;
+    vector<uint8_t> extradata;
+    int vsi;
+    {
+        r_demuxer d("bad_guy.mp4", false);
+        vsi = d.get_video_stream_index();
+        codec_id = d.get_stream_info(vsi).codec_id;
+        extradata = d.get_extradata(vsi);
+    }
+    const std::vector<std::string> cameras {"cam_a", "cam_b"};   // ended in this order
+    std::map<std::string, std::shared_ptr<std::vector<std::pair<int64_t, int64_t>>>> ranges;
+    for(auto& c : cameras)
+        ranges[c] = std::make_shared<std::vector<std::pair<int64_t, int64_t>>>();
+    throwing_event_sink sink("cam_a");
+    auto started = [&](const std::string& camera_id) {
+        auto events = sink.events();
+        return std::any_of(events.begin(), events.end(), [&](const captured_event& e){ return e.evt == motion_event_start && e.camera_id == camera_id; });
+    };
+    {
+        r_motion_engine engine([&](const r_motion_work_item& item) -> std::shared_ptr<r_motion_work_context> {
+            return make_shared<r_motion_work_context>(codec_id, item.id, extradata, make_unique<recording_storage_sink>(ranges[item.id]));
+        }, sink);
+        engine.set_probe([](const std::string&, int64_t, const std::vector<uint8_t>&, uint16_t, uint16_t,
+                            const motion_region&, const std::vector<motion_region>&) { return true; });
+        engine.start();
+        r_demuxer demuxer("bad_guy.mp4", false);
+        int64_t ts = 1000000;
+        size_t posted = 0;
+        while(!(started("cam_a") && started("cam_b")) && demuxer.read_frame())
+        {
+            auto fi = demuxer.get_frame_info();
+            if(fi.index != vsi || !fi.key)
+                continue;
+            r_pipeline::r_gst_buffer buf(fi.data, fi.size);
+            for(auto& c : cameras)
+            {
+                engine.post_frame(buf, ts, "h264", "", c, true);
+                ++posted;
+                for(int i = 0; i < 500 && engine.processed_count() < posted; ++i)
+                    rtf_usleep(10000);
+            }
+            ts += 1000;
+        }
+        engine.stop();
+    }
+    r_fs::remove_file("bad_guy.mp4");
+
+    auto events = sink.events();
+    auto ends = [&](const std::string& camera_id) {
+        return std::count_if(events.begin(), events.end(), [&](const captured_event& e){ return e.evt == motion_event_end && e.camera_id == camera_id; });
+    };
+    RTF_ASSERT(started("cam_a") && started("cam_b"));
+    RTF_ASSERT_EQUAL((int)ends("cam_a"), 0);   // the one that threw
+    RTF_ASSERT_EQUAL((int)ends("cam_b"), 1);
+    for(auto& c : cameras)
+        RTF_ASSERT_EQUAL(ranges[c]->size(), (size_t)1);
 }
 
 void test_r_motion_engine::test_long_motion_is_a_chain_of_events()
