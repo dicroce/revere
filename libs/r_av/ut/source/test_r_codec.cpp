@@ -811,6 +811,129 @@ void test_r_codec::test_hw_device_freed_after_a_minute_is_picked_up()
     }
 }
 
+namespace
+{
+// A device that can't be made because the backend isn't there at all, as when CUDA's library won't load.
+int missing_device_create(AVBufferRef**, AVHWDeviceType)
+{
+    av_log(nullptr, AV_LOG_ERROR, "Cannot load libcuda.so.1\n");
+    return AVERROR_UNKNOWN;
+}
+
+// The backends r_find_best_hw_accel tries for H.264 in this build, in its order, with their device types.
+vector<pair<r_hw_accel, AVHWDeviceType>> h264_probe_order()
+{
+#if defined(IS_WINDOWS)
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA},
+        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}, {r_hw_accel::d3d11va, AV_HWDEVICE_TYPE_D3D11VA}};
+#elif defined(IS_MACOS)
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
+#else
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA},
+        {r_hw_accel::vaapi, AV_HWDEVICE_TYPE_VAAPI}, {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}};
+#endif
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    vector<pair<r_hw_accel, AVHWDeviceType>> found;
+    for(auto& b : order)
+        if(r_hw_accel_get_pix_fmt(codec, b.second) != AV_PIX_FMT_NONE)
+            found.push_back(b);
+    return found;
+}
+
+// The first backend's GPU short of memory; every other backend's device is made (a stand-in the probe only frees).
+AVHWDeviceType g_busy_type = AV_HWDEVICE_TYPE_NONE;
+int device_create_first_busy(AVBufferRef** ctx, AVHWDeviceType type)
+{
+    if(type == g_busy_type)
+        return failing_device_create(ctx, type);
+    *ctx = av_buffer_alloc(1);
+    return *ctx ? 0 : AVERROR(ENOMEM);
+}
+}
+
+void test_r_codec::test_which_device_failures_are_temporary()
+{
+    // Short of memory, or the devices taken by another process: may work a moment later.
+    RTF_ASSERT(r_hw_device_failure_is_temporary(AVERROR_EXTERNAL,
+        "cuCtxCreate(&hwctx->cuda_ctx, desired_flags, hwctx->internal->cuda_device) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory\n"));
+    RTF_ASSERT(r_hw_device_failure_is_temporary(AVERROR_EXTERNAL, "cuInit(0) failed -> CUDA_ERROR_DEVICE_UNAVAILABLE: CUDA-capable device(s) is/are busy or unavailable\n"));
+    RTF_ASSERT(r_hw_device_failure_is_temporary(AVERROR(ENOMEM), ""));
+
+    // No driver, no device, or no reason given: taken to last.
+    RTF_ASSERT(!r_hw_device_failure_is_temporary(AVERROR_UNKNOWN, "Cannot load libcuda.so.1\n"));
+    RTF_ASSERT(!r_hw_device_failure_is_temporary(AVERROR_EXTERNAL, "cuInit(0) failed -> CUDA_ERROR_NO_DEVICE: no CUDA-capable device is detected\n"));
+    RTF_ASSERT(!r_hw_device_failure_is_temporary(AVERROR_EXTERNAL, ""));
+}
+
+void test_r_codec::test_a_gpu_short_of_memory_at_the_first_probe_is_tried_again()
+{
+    // The very first probe finds the GPU short of memory: the backend is the answer all the same, and a decoder made
+    // with it decodes in software and tries the device again at its key frames. A backend missing for good (no
+    // driver) is passed over, as before. No hardware needed: every device creation fails.
+    if(any_h264_hw_accel() == r_hw_accel::none)
+        RTF_SKIP("no hardware decoder in this build");
+
+    r_hw_accel_probe_forget();
+    r_hw_device_create_override(failing_device_create);   // CUDA's out-of-memory words
+    auto short_of_memory = r_find_best_hw_accel(AV_CODEC_ID_H264);
+
+    // A decoder made with that answer, the GPU still short, a picture a second on a fake clock: software, and the
+    // device tried again at the key frames at 5 s and 15 s.
+    vector<uint8_t> extradata;
+    auto packets = grey_gop5_stream(20, extradata);
+    g_fake_now_ms = 0;
+    g_free_at_ms = INT64_MAX;
+    g_tried_at_ms.clear();
+    r_hw_device_create_override(device_create_freed_later);
+    r_video_decoder_hw_retry_clock_override(fake_now_ms);
+    bool software = false;
+    try
+    {
+        r_video_decoder dec(AV_CODEC_ID_H264, short_of_memory);
+        dec.set_extradata(extradata);
+        for(size_t i = 0; i < packets.size(); ++i)
+        {
+            g_fake_now_ms = (int64_t)i * 1000;
+            dec.attach_buffer(packets[i].data(), packets[i].size());
+            dec.decode();
+        }
+        software = dec.hw_accel() == r_hw_accel::none;
+    }
+    catch(...) {}
+    r_video_decoder_hw_retry_clock_override(nullptr);
+
+    // No driver at the very first probe: passed over, and every backend fails the same way.
+    r_hw_accel_probe_forget();
+    r_hw_device_create_override(missing_device_create);
+    auto missing = r_find_best_hw_accel(AV_CODEC_ID_H264);
+    r_hw_device_create_override(nullptr);
+    r_hw_accel_probe_forget();
+
+    RTF_ASSERT(short_of_memory != r_hw_accel::none);
+    RTF_ASSERT(short_of_memory == h264_probe_order().front().first);
+    RTF_ASSERT(software);
+    RTF_ASSERT(g_tried_at_ms == (vector<int64_t>{0, 5000, 15000}));
+    RTF_ASSERT(missing == r_hw_accel::none);
+}
+
+void test_r_codec::test_a_backend_that_works_comes_before_a_busy_gpu()
+{
+    // The first backend's GPU is short of memory at the probe, and a later backend works: the one that works is the
+    // answer, as hardware decoding now beats software while waiting for the first. No hardware needed.
+    auto order = h264_probe_order();
+    if(order.size() < 2)
+        RTF_SKIP("fewer than two hardware backends can decode H.264 in this build");
+
+    r_hw_accel_probe_forget();
+    g_busy_type = order[0].second;
+    r_hw_device_create_override(device_create_first_busy);
+    auto chosen = r_find_best_hw_accel(AV_CODEC_ID_H264);
+    r_hw_device_create_override(nullptr);
+    r_hw_accel_probe_forget();
+
+    RTF_ASSERT(chosen == order[1].first);
+}
+
 void test_r_codec::test_hw_accel_without_a_decoder_decodes_in_software()
 {
     // Asked for a backend this build's H.264 decoder doesn't have: software too, where it used to throw.

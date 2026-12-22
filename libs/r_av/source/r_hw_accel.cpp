@@ -120,6 +120,19 @@ namespace
     }
 }
 
+bool r_av::r_hw_device_failure_is_temporary(int ret, const std::string& why)
+{
+    return ret == AVERROR(ENOMEM) || why.find("OUT_OF_MEMORY") != std::string::npos ||
+           why.find("DEVICE_UNAVAILABLE") != std::string::npos;
+}
+
+void r_av::r_hw_accel_probe_forget()
+{
+    std::lock_guard<std::mutex> probe_guard(g_probe_lok);
+    g_decoder_cache.clear();
+    g_encoder_cache.clear();
+}
+
 int r_av::r_hw_device_create(AVBufferRef** device_ctx, AVHWDeviceType device_type, std::string& why)
 {
     return _with_logged_why(why, [&] {
@@ -288,6 +301,7 @@ r_hw_accel r_av::r_find_best_hw_accel(AVCodecID codec_id)
     };
 #endif
 
+    r_hw_accel busy = r_hw_accel::none;   // the first backend whose device couldn't be made just now
     for(auto accel : candidates)
     {
         if(accel == r_hw_accel::none)
@@ -307,6 +321,17 @@ r_hw_accel r_av::r_find_best_hw_accel(AVCodecID codec_id)
         {
             char errbuf[256];
             av_strerror(ret, errbuf, sizeof(errbuf));
+            if(r_hw_device_failure_is_temporary(ret, why))
+            {
+                // The backend is here, but its device couldn't be made just now (the GPU short of memory: another
+                // process, or a Revere that just exited, holding it). A later backend that works is taken before it;
+                // failing that, it's the answer below.
+                if(busy == r_hw_accel::none)
+                    busy = accel;
+                R_LOG_WARNING("r_av: %s decode for codec %d couldn't make its device just now: %s%s%s",
+                              _accel_name(accel), (int)codec_id, errbuf, why.empty() ? "" : ": ", why.c_str());
+                continue;
+            }
             R_LOG_INFO("r_av: %s decode for codec %d unavailable: %s%s%s", _accel_name(accel), (int)codec_id,
                        errbuf, why.empty() ? "" : ": ", why.c_str());
             continue;
@@ -318,6 +343,18 @@ r_hw_accel r_av::r_find_best_hw_accel(AVCodecID codec_id)
         R_LOG_INFO("r_av: hardware decoder for codec %d -> %s (probed once, cached)",
                    (int)codec_id, _accel_name(accel));
         return accel;
+    }
+
+    if(busy != r_hw_accel::none)
+    {
+        // Nothing else works, so the busy backend is the answer, kept like any other: a decoder that can't make its
+        // device decodes in software and tries it again at later key frames (R_HW_DEVICE_RETRIES), which "none" would
+        // rule out for the life of the process. (Probing again later instead would repeat the device creation the
+        // note on g_probe_lok warns of.)
+        g_decoder_cache[codec_id] = busy;
+        R_LOG_WARNING("r_av: hardware decoder for codec %d -> %s, though its device couldn't be made just now "
+                      "(decoders will try it again)", (int)codec_id, _accel_name(busy));
+        return busy;
     }
 
     g_decoder_cache[codec_id] = r_hw_accel::none;

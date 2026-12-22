@@ -60,6 +60,16 @@ R_API int r_hw_device_create(AVBufferRef** device_ctx, AVHWDeviceType device_typ
 // av_hwdevice_ctx_create (nullptr restores it).
 R_API void r_hw_device_create_override(int (*create)(AVBufferRef**, AVHWDeviceType));
 
+// Whether a failed r_hw_device_create (its result and `why`) may work a moment
+// later: the GPU short of memory (CUDA_ERROR_OUT_OF_MEMORY, ENOMEM) or its
+// devices taken by another process (CUDA_ERROR_DEVICE_UNAVAILABLE). Anything
+// else (no driver, no device, not supported) is taken to last.
+R_API bool r_hw_device_failure_is_temporary(int ret, const std::string& why);
+
+// Tests only: forget what r_find_best_hw_accel and r_find_best_hw_accel_encoder
+// found, so their next call probes again.
+R_API void r_hw_accel_probe_forget();
+
 // Opens an encoder (avcodec_open2) and returns its result. On failure `why` gets
 // the lines FFmpeg logged during the attempt, as for r_hw_device_create: a hardware
 // encoder says why it refused (no session left, driver, memory) only there, the
