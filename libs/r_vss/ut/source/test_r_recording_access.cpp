@@ -109,6 +109,13 @@ void test_r_recording_access::test_a_folder_of_recordings_becomes_private()
     RTF_ASSERT(!_run("icacls \"" + _dir.string() + "\" | findstr /C:\"Authenticated Users\""));
     RTF_ASSERT(!_run("icacls \"" + (_dir / "Garage.nts").string() + "\" | findstr /C:\"Authenticated Users\""));
     RTF_ASSERT(_run("icacls \"" + _root.string() + "\" | findstr /C:\"Authenticated Users\""));
+    // The README's way back, and what the next look does.
+    RTF_ASSERT(_run("icacls \"" + _dir.string() + "\" /reset /t"));
+    RTF_ASSERT(_who(_dir) == others::by_default);
+    RTF_ASSERT_EQUAL(_open_files(_dir), CAMERA_FILES.size());
+    RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
+    RTF_ASSERT(_who(_dir) == others::none);
+    RTF_ASSERT_EQUAL(_open_files(_dir), (size_t)0);
 #else
     struct stat st;
     RTF_ASSERT(stat(_dir.c_str(), &st) == 0 && (st.st_mode & 0707) == 0700);
@@ -144,6 +151,14 @@ void test_r_recording_access::test_new_files_and_open_ones_are_private_too()
 #endif
     keep_recordings_private(_dir.string());
     RTF_ASSERT(_who(_dir / "Porch.nts") == others::none);
+
+#ifdef IS_WINDOWS
+    // The README's way to let another account in: it reaches the files that are there, and stays.
+    RTF_ASSERT(_run("icacls \"" + _dir.string() + "\" /grant \"*S-1-5-32-545:(OI)(CI)F\" /t"));
+    keep_recordings_private(_dir.string());
+    RTF_ASSERT(_who(_dir) == others::on_purpose);
+    RTF_ASSERT(_who(_dir / "Garage.nts") == others::on_purpose);
+#endif
 }
 
 void test_r_recording_access::test_other_things_in_the_folder_are_left_alone()
@@ -260,6 +275,34 @@ void test_r_recording_access::test_a_folder_everyone_may_change_is_said()
     // The sticky bit lets each account delete only its own files.
     chmod(_dir.c_str(), 01777);
     RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
+#endif
+}
+
+void test_r_recording_access::test_recordings_in_another_accounts_folder()
+{
+#ifdef IS_WINDOWS
+    // As after Windows was installed again: this account made the files, but may not change the folder, and all it may
+    // do in it is what every signed-in account may. "Owner rights" (S-1-3-4) takes away what a folder's owner may always
+    // do, so that this account's own folder stands in for another's.
+    RTF_ASSERT(_run("icacls \"" + _root.string() + "\" /inheritance:r /grant *S-1-5-11:(OI)(CI)M *S-1-3-4:(CI)M"));
+    RTF_ASSERT(_who(_dir) == others::by_default);
+    RTF_ASSERT_EQUAL(_open_files(_dir), CAMERA_FILES.size());
+    RTF_ASSERT(r_file_access::make_private(_dir.string()) == r_file_access::kept::refused);
+
+    RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
+    RTF_ASSERT(_who(_dir) == others::by_default);
+    RTF_ASSERT_EQUAL(_open_files(_dir), (size_t)0);
+
+    // This account still has its files, and can make more, which the next look closes.
+    _write(_dir / "Garage.nts", "more");
+    RTF_ASSERT(fs::file_size(_dir / "Garage.nts") == 4);
+    _write(_dir / "Porch.nts");
+    RTF_ASSERT(_who(_dir / "Porch.nts") == others::by_default);
+    RTF_ASSERT_EQUAL(keep_recordings_private(_dir.string()), string());
+    RTF_ASSERT(_who(_dir / "Porch.nts") == others::none);
+    RTF_ASSERT(fs::remove(_dir / "Porch.nts"));
+#else
+    RTF_SKIP("needs a second account");
 #endif
 }
 

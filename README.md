@@ -202,7 +202,9 @@ To let someone else open them (a backup program under another account, say), sha
 
 A camera's **Properties** page says when others can open its recordings: because the folder is shared, or because the disk can't keep files to one account (FAT32, exFAT and some network shares).
 
-If you move the disk to another computer, or reinstall Windows, the recordings are still kept to the old account. An administrator can give the new one access, in the same places.
+If you move the disk to another computer, or reinstall Windows, the recordings are still kept to the old account, and Revere can't open them until an administrator gives the new account access. On Windows, in a Command Prompt opened with *Run as administrator*: `icacls "D:\Recordings" /grant "YourAccount:(OI)(CI)F" /t`.
+
+To undo it on Windows, for example before you go back to an older version of Revere, run `icacls "D:\Recordings" /reset /t` in the same kind of Command Prompt while Revere is closed. The files then get the drive's permissions again, and anything you shared yourself is taken off too. This version closes them again when it starts.
 
 #### Reaching the web UI from another computer
 

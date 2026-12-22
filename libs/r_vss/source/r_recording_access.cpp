@@ -119,21 +119,25 @@ string r_vss::keep_recordings_private(const string& dir)
     if(folder != r_file_access::others::on_purpose)
     {
         size_t changed = 0;
+        // Whether it stays open to others because this account may not change it.
         auto keep = [&](const string& path) {
             if(r_file_access::who_else(path) != r_file_access::others::by_default)
-                return;
+                return false;
             const auto kept = r_file_access::make_private(path);
             if(kept == r_file_access::kept::yes)
                 ++changed;
             by_disk = by_disk || kept == r_file_access::kept::not_by_the_disk;
+            return kept == r_file_access::kept::refused;
         };
+        bool folder_refused = false;
         // The folder first: on Windows it hands its access down to the files. Never a whole drive.
         if(!contents.others && !fs::u8path(dir).relative_path().empty())
-            keep(dir);
+            folder_refused = keep(dir);
         for(const auto& f : contents.recordings)
             keep(f);
         if(changed > 0)
-            R_LOG_INFO("Recordings in %s are now kept to the account Revere runs as.", dir.c_str());
+            R_LOG_INFO("Recordings in %s are now kept to the account Revere runs as.%s", dir.c_str(),
+                       folder_refused ? " The folder is another account's, so each new file is closed at the next look." : "");
     }
 
     if(!r_file_access::reachable(dir))
