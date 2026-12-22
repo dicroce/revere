@@ -161,25 +161,28 @@ void store(const recording& r)
 
 struct clip
 {
+    string codec;
     vector<frame> video, audio;
     string video_params, audio_params;
 };
 
 // The stored recording from start to end (ms after T0), transcoded in windows as the cloud plugin asks for them: each
 // starts 1 ms after the last frame of the answer before it.
-clip transcode(int64_t start, int64_t end, int64_t window)
+clip transcode(int64_t start, int64_t end, int64_t window, const string& codec = "h264", const string& encoder_tune = "zerolatency")
 {
     r_transcode_session s;
+    s.encoder_tune = encoder_tune;
     s.output_width = W;
     s.output_height = H;
     s.bitrate = 2000000;
     s.framerate_num = 30;
     s.framerate_den = 1;
-    s.output_codec_name = "h264";
+    s.output_codec_name = codec;
     s.target_audio_sample_rate = OUT_RATE;
     s.target_audio_channels = 2;
 
     clip c;
+    c.codec = codec;
     r_storage_file_reader reader(REC);
     for(int64_t from = T0 + start, last = T0 + end; from < last;)
     {
@@ -198,10 +201,17 @@ clip transcode(int64_t start, int64_t end, int64_t window)
         {
             auto& f = out["frames"][i];
             newest = f["ts"].get_value<int64_t>();
-            auto& to_list = (f["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO) ? c.video : c.audio;
+            const bool is_video = f["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO;
+            // No picture from before the window, but for the rounding to 1/30 s, and no sound from before the clip.
+            RTF_ASSERT(newest >= (is_video ? from - 17 : T0 + start));
+            auto& to_list = is_video ? c.video : c.audio;
             to_list.push_back({newest, f["key"].get_string() == "true", f["data"].get_blob()});
         }
         c.video_params = out["video_codec_parameters"].get_string();
+        // H.265's are written with "," between them, and read with ", ".
+        if(codec == "h265")
+            for(size_t at = 0; (at = c.video_params.find(",s", at)) != string::npos; at += 2)
+                c.video_params.insert(at + 1, " ");
         if(out.has_key("audio_codec_parameters"))
             c.audio_params = out["audio_codec_parameters"].get_string();
         from = (newest + 1 > from) ? newest + 1 : to;
@@ -303,7 +313,7 @@ void check_pictures(const recording& r, const clip& c, int64_t begins, int64_t e
 
     auto recorded = pictures(r.video_name, r.video_params, r.video);
     RTF_ASSERT_EQUAL(recorded.size(), r.video.size());
-    auto shown = pictures("h264", c.video_params, c.video);
+    auto shown = pictures(c.codec, c.video_params, c.video);
     RTF_ASSERT_EQUAL(shown.size(), c.video.size());
     RTF_ASSERT(recorded_in(shown[0].second, T0 + begins, T0 + begins, recorded));
 
@@ -410,6 +420,27 @@ void test_r_transcode_session::test_windows_join_up_with_sound_in_step()
     for(size_t i = 0; i < 3; ++i)
         RTF_ASSERT(llabs(heard[i] - recorded[i]) <= 40);
     check_pictures(r, c, 2600, 19500);
+}
+
+void test_r_transcode_session::test_an_encoder_that_holds_pictures_back()
+{
+    // As graphics cards do. Without its low-delay setting libx264 holds about 40 pictures, more than a short window here
+    // has, and libx265 about 20.
+    cleanup after;
+    recording r;
+    add_h264(r, 120, 60);
+    add_audio(r, 8000, {4000, 6000});
+    store(r);
+    for(auto& w : vector<pair<string, int64_t>>{{"h264", 1000}, {"h264", 10000}, {"h265", 1000}, {"h265", 10000}})
+    {
+        auto c = transcode(2600, 7000, w.second, w.first, "");
+        check_pictures(r, c, 2600, 7000);
+        auto heard = tones_at(c.audio_params, c.audio, OUT_RATE, 2);
+        RTF_ASSERT_EQUAL(heard.size(), (size_t)2);
+        RTF_ASSERT(llabs(heard[0] - 4000) <= 40 && llabs(heard[1] - 6000) <= 40);
+        // None missing on the way either: 30 a second.
+        RTF_ASSERT(c.video.size() >= 128);
+    }
 }
 
 void test_r_transcode_session::test_a_gap_in_the_recording()

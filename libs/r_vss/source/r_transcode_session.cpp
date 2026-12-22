@@ -63,6 +63,27 @@ vector<uint8_t> r_vss::extract_annexb_nalu(const uint8_t* data, size_t size, uin
     return {};
 }
 
+unique_ptr<r_video_encoder> r_transcode_session::open_encoder() const
+{
+    auto codec_id = r_av::encoding_to_av_codec_id(output_codec_name);
+    bool is_h265 = (output_codec_name == "h265" || output_codec_name == "hevc");
+    return make_unique<r_video_encoder>(
+        codec_id,
+        bitrate,
+        output_width,
+        output_height,
+        AVRational{(int)framerate_num, (int)framerate_den},
+        AV_PIX_FMT_YUV420P,
+        0,
+        (uint16_t)framerate_num,
+        is_h265 ? AV_PROFILE_HEVC_MAIN : AV_PROFILE_H264_MAIN,
+        is_h265 ? 120 : 41,
+        "",
+        encoder_tune,
+        r_find_best_hw_accel_encoder(codec_id)
+    );
+}
+
 r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms, const function<void()>& check)
 {
     bool has_audio = in_bt.has_key("has_audio") && (in_bt["has_audio"].get_string() == "true");
@@ -78,8 +99,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         auto video_codec_name   = in_bt["video_codec_name"].get_string();
         auto video_codec_params = in_bt["video_codec_parameters"].get_string();
 
-        auto codec_id     = r_av::encoding_to_av_codec_id(video_codec_name);
-        auto out_codec_id = r_av::encoding_to_av_codec_id(output_codec_name);
+        auto codec_id = r_av::encoding_to_av_codec_id(video_codec_name);
 
         auto extradata = r_pipeline::get_video_codec_extradata(video_codec_name, video_codec_params);
 
@@ -87,27 +107,8 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         if(!extradata.empty())
             decoder->set_extradata(extradata);
 
-        AVRational framerate{(int)framerate_num, (int)framerate_den};
-
-        bool is_h265 = (output_codec_name == "h265" || output_codec_name == "hevc");
-        int profile = is_h265 ? AV_PROFILE_HEVC_MAIN : AV_PROFILE_H264_MAIN;
-        int level   = is_h265 ? 120 : 41;
-
-        encoder = make_unique<r_video_encoder>(
-            out_codec_id,
-            bitrate,
-            output_width,
-            output_height,
-            framerate,
-            AV_PIX_FMT_YUV420P,
-            0,
-            (uint16_t)framerate_num,
-            profile,
-            level,
-            "",
-            "zerolatency",  // libx264 alone: it would hold back about 40 frames, and the clip would end without them
-            r_find_best_hw_accel_encoder(out_codec_id)
-        );
+        encoder = open_encoder();
+        encoder_header = encoder->get_extradata();
         R_LOG_INFO("[TRANSCODE] Encoding with %s", encoder->name());
 
         float fr = (float)framerate_num / (float)framerate_den;
@@ -218,16 +219,22 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     // The time of a picture in the encoder's timebase units.
     auto picture_ts = [&](int64_t pts) { return first_ts + pts * 1000LL * (int64_t)framerate_den / (int64_t)framerate_num; };
 
-    // Encodes a picture, and adds what the encoder returns: every packet, since those after it are built on it, and at
-    // its own time, since an encoder that holds pictures back returns an earlier one than it was just given.
+    // Adds what the encoder gave: at its own time, since one that holds pictures back returns an earlier one than it was
+    // just given.
+    auto add_picture = [&]()
+    {
+        ++encoder_packets;
+        auto pi = encoder->get();
+        add_frame(R_STORAGE_MEDIA_TYPE_VIDEO, picture_ts(pi.pts), pi.key, pi);
+    };
+
+    // Every packet is added, since those after it are built on it.
     auto encode_picture = [&](const vector<uint8_t>& yuv, int64_t pts)
     {
+        ++encoder_pictures;
         encoder->attach_buffer(yuv.data(), yuv.size(), pts);
         while(encoder->encode() == R_CODEC_STATE_HAS_OUTPUT)
-        {
-            auto pi = encoder->get();
-            add_frame(R_STORAGE_MEDIA_TYPE_VIDEO, picture_ts(pi.pts), pi.key, pi);
-        }
+            add_picture();
     };
 
     // Pictures come out of the decoder in the order they are shown, each with the time it was recorded at. With B-frames
@@ -379,6 +386,25 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         take_picture();
     while(!waiting.empty())
         encode_next();
+
+    // What the encoder still holds. (Graphics cards hold a picture or two.) No window is known to be the clip's last, so
+    // each gets all of its own. An encoder takes no more once it's emptied (libx264 refuses, though FFmpeg says it goes
+    // on), so a new one does. It is opened first: a clip has one header, so it has to make the same stream, and one that
+    // finds no room on the card is libx264. Without one, the pictures come with the next window.
+    if(encoder_pictures > encoder_packets)
+    {
+        auto next = open_encoder();
+        if(string(next->name()) == encoder->name() && next->get_extradata() == encoder_header)
+        {
+            while(encoder->flush() == R_CODEC_STATE_HAS_OUTPUT)
+                add_picture();
+            encoder = std::move(next);
+            encoder_pictures = encoder_packets = 0;
+        }
+        else
+            R_LOG_WARNING("[TRANSCODE] %s holds %zu pictures back until the next window: no second one to go on with",
+                          encoder->name(), encoder_pictures - encoder_packets);
+    }
 
     // A chunk that mostly didn't decode would go out as the last good picture repeated (see Fill above).
     if(transcode_mostly_failed(video_in, video_decoded))

@@ -32,6 +32,12 @@ struct r_transcode_session
 
     std::unique_ptr<r_av::r_video_decoder> decoder;
     std::unique_ptr<r_av::r_video_encoder> encoder;
+    // Given to this encoder, and got from it: some hold their last pictures back.
+    size_t encoder_pictures = 0;
+    size_t encoder_packets = 0;
+    std::vector<uint8_t> encoder_header; // its extradata when it opened
+    // For libx264 alone, which would hold back about 40 pictures. (Tests take it away, for an encoder that does.)
+    std::string encoder_tune = "zerolatency";
     bool codec_initialized = false;
     std::string output_video_codec_params;
 
@@ -65,7 +71,10 @@ struct r_transcode_session
 
     // Transcodes one window: in_bt is r_storage_file_reader::query()'s answer for it, which begins at the key frame at
     // or before start_ms. Returns the same kind of blob tree. check is called before each frame, and may throw to stop.
+    // Every picture of the window is in it. The last sound, less than 0.1 s, can come with the next window.
     R_API r_utils::r_blob_tree transcode(r_utils::r_blob_tree& in_bt, int64_t start_ms, const std::function<void()>& check);
+
+    std::unique_ptr<r_av::r_video_encoder> open_encoder() const;
 };
 
 // The first NAL unit of a type in an Annex-B H.264 bitstream, with its start code. Empty if there is none.
