@@ -3,11 +3,13 @@ project(r_utils)
 
 include(FetchContent)
 
-# Fetch mbedtls 3.6.3 from official repository
+# Fetch mbedtls 3.6.8 from official repository, pinned by commit (a tag can be moved).
+# include/mbedtls/mbedtls_config.h is that release's own file, unchanged: copy it again
+# when moving this. Our settings are in include/mbedtls/user_config.h.
 FetchContent_Declare(
     mbedtls
     GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
-    GIT_TAG v3.6.3
+    GIT_TAG 82e69999f91126589a28b70dd75b69fbcabe2711 # v3.6.8
 )
 
 # Configure mbedtls to build static libraries only

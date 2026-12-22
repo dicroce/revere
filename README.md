@@ -350,7 +350,7 @@ If you have a camera that doesn't work with Revere send me a message, maybe we c
 
 **Networking & Security:**
 - [pugixml](https://pugixml.org/) - XML parsing for ONVIF communication
-- [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (3.6.3) - TLS/SSL and cryptography
+- [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (3.6.8) - TLS/SSL and cryptography
 
 **Utilities:**
 - [date](https://github.com/HowardHinnant/date) - Howard Hinnant's date/time library

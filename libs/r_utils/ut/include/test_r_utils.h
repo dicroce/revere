@@ -47,6 +47,8 @@ public:
       TEST(test_r_utils::test_ssl_socket_certificate_validation);
       TEST(test_r_utils::test_ssl_socket_accepts_verify_result);
       TEST(test_r_utils::test_ssl_socket_still_refuses_bad_certificates);
+      TEST(test_r_utils::test_ssl_socket_accepts_a_sha1_signature_without_authentication);
+      TEST(test_r_utils::test_ssl_socket_offers_the_same_signatures_with_and_without_authentication);
       TEST(test_r_utils::test_ssl_socket_reused_object_handshakes_again);
       TEST(test_r_utils::test_ssl_socket_reused_object_refuses_a_bad_certificate_after_a_good_one);
       TEST(test_r_utils::test_ssl_socket_handshake_times_out_against_a_silent_server);
@@ -183,6 +185,8 @@ public:
     void test_ssl_socket_certificate_validation();
     void test_ssl_socket_accepts_verify_result();
     void test_ssl_socket_still_refuses_bad_certificates();
+    void test_ssl_socket_accepts_a_sha1_signature_without_authentication();
+    void test_ssl_socket_offers_the_same_signatures_with_and_without_authentication();
     void test_ssl_socket_reused_object_handshakes_again();
     void test_ssl_socket_reused_object_refuses_a_bad_certificate_after_a_good_one();
     void test_ssl_socket_handshake_times_out_against_a_silent_server();

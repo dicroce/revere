@@ -1309,6 +1309,151 @@ struct one_shot_tls_server
 
 }
 
+namespace
+{
+
+// A plain listener on a free local port, for tests that read or change the bytes of a handshake.
+struct raw_listener
+{
+    r_raw_socket sok;
+    int port {0};
+    raw_listener()
+    {
+        for(int i = 0; i < 10 && port == 0; ++i)
+        {
+            int p = RTF_NEXT_PORT();
+            try { sok.bind(p, "127.0.0.1"); port = p; } catch(...) {}
+        }
+        sok.listen();
+    }
+};
+
+// One TLS record, header and all: a type (22 is a handshake message, 21 an alert), a version, the length of the rest.
+vector<uint8_t> read_tls_record(r_raw_socket& sok)
+{
+    vector<uint8_t> rec(5);
+    r_networking::r_recv(sok, rec.data(), 5);
+    const size_t len = ((size_t)rec[3] << 8) | rec[4];
+    rec.resize(5 + len);
+    r_networking::r_recv(sok, rec.data() + 5, len);
+    return rec;
+}
+
+// Where a ClientHello's signature algorithms (IANA numbers, two bytes each) start, and how many there are.
+pair<size_t, size_t> find_offered_signatures(const vector<uint8_t>& hello)
+{
+    auto u16 = [&](size_t at) { return ((size_t)hello.at(at) << 8) | hello.at(at + 1); };
+    size_t at = 5 + 4 + 2 + 32;             // the record and message headers, the version, the random
+    at += 1 + hello.at(at);                 // the session id
+    at += 2 + u16(at);                      // the cipher suites
+    at += 1 + hello.at(at);                 // the compression methods
+    const size_t end = at + 2 + u16(at);
+    for(at += 2; at < end; at += 4 + u16(at + 2))
+    {
+        if(u16(at) == 13)                   // signature_algorithms
+            return {at + 6, u16(at + 4) / 2};
+    }
+    return {0, 0};
+}
+
+vector<uint16_t> offered_signatures(bool enable_auth)
+{
+    raw_listener listener;
+    RTF_ASSERT(listener.port != 0);
+    vector<uint8_t> hello;
+    thread server([&]() {
+        try { auto conn = listener.sok.accept(); hello = read_tls_record(conn); } catch(...) {}
+    });
+    r_ssl_socket client(enable_auth);
+    client.set_io_timeout(5000);
+    try { client.connect("127.0.0.1", listener.port); } catch(...) {}    // the server hangs up after the hello
+    server.join();
+
+    RTF_ASSERT(!hello.empty());
+    auto where = find_offered_signatures(hello);
+    vector<uint16_t> out;
+    for(size_t i = 0; i < where.second; ++i)
+        out.push_back((uint16_t)(((unsigned)hello.at(where.first + 2 * i) << 8) | hello.at(where.first + 2 * i + 1)));
+    return out;
+}
+
+}
+
+// Some older cameras speak TLS 1.2 and sign the handshake with SHA-1, though it isn't offered. A connection that doesn't
+// check certificates (what a camera gets) takes that signature and goes on. The camera here is a server that is told
+// SHA-1 is all the client offers, by changing the client's hello on its way. That change also means the handshake can't
+// finish, so what counts is the client's answer to the signature: its key exchange, and not an alert.
+void test_r_utils::test_ssl_socket_accepts_a_sha1_signature_without_authentication()
+{
+    static const uint16_t sha1_only[] = { MBEDTLS_TLS1_3_SIG_ECDSA_SHA1, MBEDTLS_TLS1_3_SIG_NONE };
+
+    raw_listener listener;
+    RTF_ASSERT(listener.port != 0);
+    one_shot_tls_server camera;
+    RTF_ASSERT(camera.port != 0);
+    mbedtls_ssl_conf_max_tls_version(camera.cfg->conf(), MBEDTLS_SSL_VERSION_TLS1_2);
+    mbedtls_ssl_conf_sig_algs(camera.cfg->conf(), sha1_only);
+    camera.serve_silently();
+
+    uint16_t signed_with = 0;
+    vector<uint8_t> answer;
+    string error;
+    thread between([&]() {
+        try
+        {
+            auto client_side = listener.sok.accept();
+            r_raw_socket camera_side;
+            camera_side.connect("127.0.0.1", camera.port);
+
+            auto hello = read_tls_record(client_side);
+            auto where = find_offered_signatures(hello);
+            for(size_t i = 0; i < where.second; ++i)
+            {
+                hello.at(where.first + 2 * i) = (uint8_t)(sha1_only[0] >> 8);
+                hello.at(where.first + 2 * i + 1) = (uint8_t)(sha1_only[0] & 0xff);
+            }
+            r_networking::r_send(camera_side, hello.data(), hello.size());
+
+            // The camera's messages, one to a record, up to its "hello done" (14).
+            for(uint8_t message = 0; message != 14;)
+            {
+                auto rec = read_tls_record(camera_side);
+                message = rec.at(0) == 22 ? rec.at(5) : 14;
+                if(message == 12)       // its key exchange: a named curve (3 bytes), a point, and the signature's algorithm
+                {
+                    const size_t alg = 5 + 4 + 3 + 1 + rec.at(5 + 4 + 3);
+                    signed_with = (uint16_t)(((unsigned)rec.at(alg) << 8) | rec.at(alg + 1));
+                }
+                r_networking::r_send(client_side, rec.data(), rec.size());
+            }
+            answer = read_tls_record(client_side);
+        }
+        catch(const std::exception& ex) { error = ex.what(); }
+    });
+
+    r_ssl_socket client(false);
+    client.set_io_timeout(5000);
+    try { client.connect("127.0.0.1", listener.port); } catch(...) {}
+    between.join();
+
+    RTF_ASSERT_EQUAL(error, string());
+    RTF_ASSERT_EQUAL(signed_with, sha1_only[0]);
+    RTF_ASSERT(answer.size() > 5);
+    RTF_ASSERT_EQUAL((int)answer[0], 22);   // a handshake message, not an alert
+    RTF_ASSERT_EQUAL((int)answer[5], 16);   // the client's key exchange
+}
+
+// The list a connection that doesn't check certificates has of its own is Mbed TLS's (which one that checks them uses)
+// but for SHA-1, and SHA-1 is never offered: servers are sent the same list, in the same order, by both.
+void test_r_utils::test_ssl_socket_offers_the_same_signatures_with_and_without_authentication()
+{
+    auto checked = offered_signatures(true);
+    RTF_ASSERT(checked.size() > 4);
+    for(uint16_t sha1 : {MBEDTLS_TLS1_3_SIG_ECDSA_SHA1, MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA1})
+        RTF_ASSERT(std::find(checked.begin(), checked.end(), sha1) == checked.end());
+    RTF_ASSERT(offered_signatures(false) == checked);
+}
+
 // One r_ssl_socket used for two connections in a row: the second one does its own handshake (a finished session from
 // the first would skip it), so the second server really is spoken to, and answers.
 void test_r_utils::test_ssl_socket_reused_object_handshakes_again()

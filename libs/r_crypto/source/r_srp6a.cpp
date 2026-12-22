@@ -3,11 +3,7 @@
 #include "r_crypto/r_random.h"
 #include "r_utils/r_exception.h"
 #include <mbedtls/bignum.h>
-// constant_time.h has no extern "C" of its own in mbedtls 3.6.
-extern "C"
-{
 #include <mbedtls/constant_time.h>
-}
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
 #include <initializer_list>
