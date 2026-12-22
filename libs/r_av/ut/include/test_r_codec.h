@@ -19,6 +19,11 @@ public:
       TEST(test_r_codec::test_which_device_failures_are_temporary);
       TEST(test_r_codec::test_a_gpu_short_of_memory_at_the_first_probe_is_tried_again);
       TEST(test_r_codec::test_a_backend_that_works_comes_before_a_busy_gpu);
+      TEST(test_r_codec::test_a_busy_cuda_is_checked_again_and_used_once_it_works);
+      TEST(test_r_codec::test_a_cuda_that_stays_busy_changes_nothing);
+      TEST(test_r_codec::test_only_a_busy_cuda_is_checked_again);
+      TEST(test_r_codec::test_one_check_of_a_busy_cuda_is_for_every_codec);
+      TEST(test_r_codec::test_nobody_waits_for_a_check_of_a_busy_cuda);
       TEST(test_r_codec::test_hw_accel_without_a_decoder_decodes_in_software);
       TEST(test_r_codec::test_hw_encoder_open_failure_encodes_in_software);
       TEST(test_r_codec::test_every_encoder_the_probe_finds_takes_our_frames);
@@ -66,6 +71,11 @@ public:
     void test_which_device_failures_are_temporary();
     void test_a_gpu_short_of_memory_at_the_first_probe_is_tried_again();
     void test_a_backend_that_works_comes_before_a_busy_gpu();
+    void test_a_busy_cuda_is_checked_again_and_used_once_it_works();
+    void test_a_cuda_that_stays_busy_changes_nothing();
+    void test_only_a_busy_cuda_is_checked_again();
+    void test_one_check_of_a_busy_cuda_is_for_every_codec();
+    void test_nobody_waits_for_a_check_of_a_busy_cuda();
     void test_hw_accel_without_a_decoder_decodes_in_software();
     void test_hw_encoder_open_failure_encodes_in_software();
     void test_every_encoder_the_probe_finds_takes_our_frames();
