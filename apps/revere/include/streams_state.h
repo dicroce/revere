@@ -39,6 +39,8 @@ struct streams_state
     // The substream fields as Save will write them.
     r_disco::r_camera sub;
     bool changed {false};
+    // Why the smaller stream in use isn't recorded, when the file it needs is another camera's; or "".
+    std::string file_note;
     // A setup started by choosing "Record from: Smaller stream" (op "set_up"), and what was there before it, so that
     // choosing the main stream again undoes it (op "undo"). `attempt` is bumped to drop a check still running.
     bool set_up_for_record {false};

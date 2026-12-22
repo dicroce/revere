@@ -620,18 +620,9 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
     if(!r_fs::file_exists(video_path))
         r_fs::mkdir(video_path);
 
-    // Derive a unique .nts filename from the friendly name.
-    auto stem = _safe_file_stem(friendly_name.empty() ? camera_id : friendly_name);
-    auto file_name = stem + ".nts";
+    // A free .nts filename from the friendly name.
+    auto file_name = free_recording_name(video_path, _safe_file_stem(friendly_name.empty() ? camera_id : friendly_name), devices.get_assigned_cameras(), camera_id);
     auto storage_path = video_path + PATH_SLASH + file_name;
-    // Taken by a file on disk, or by another assigned camera whose file is gone (one two cameras would then write).
-    auto assigned = devices.get_assigned_cameras();
-    auto taken = [&](const string& path) { return r_fs::file_exists(path) || r_disco::record_file_owner(assigned, path, camera_id) != nullptr; };
-    for(int n = 1; taken(storage_path); ++n)
-    {
-        file_name = stem + "_" + to_string(n) + ".nts";
-        storage_path = video_path + PATH_SLASH + file_name;
-    }
 
     // Size the ring buffer from the measured bitrate and requested retention.
     auto sz = r_storage::required_file_size_for_retention_hours((int64_t)(retention_days * 24.0), byte_rate);
@@ -929,7 +920,8 @@ vector<uint8_t> r_vss::query_get_video(const std::string& top_dir, r_devices& de
     if(substream)
     {
         path = substream_ring_path(path);
-        if(!r_fs::file_exists(path))
+        // Nor when the file there is another camera's recording.
+        if(!r_fs::file_exists(path) || !substream_file_check(top_dir, devices.get_all_cameras(), maybe_camera.value()).ok)
             throw r_utils::r_not_found_exception("Camera %s has no substream recording.", camera_id.c_str());
     }
 

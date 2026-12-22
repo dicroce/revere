@@ -4,6 +4,7 @@
 #include "r_vss/r_live_restream_host.h"
 #include "r_vss/r_lag_watchdog.h"
 #include "r_vss/r_rtsp_auth.h"
+#include "r_disco/r_record_file.h"
 #include "r_disco/r_substream.h"
 #include <gst/rtsp-server/rtsp-server.h>
 #include "r_pipeline/r_arg.h"
@@ -43,11 +44,7 @@ bool r_vss::substream_snapshot_fits(int w, int h, int sub_w, int sub_h, int main
 
 string r_vss::substream_ring_path(const string& record_file_path)
 {
-    auto slash = record_file_path.find_last_of("/\\");
-    auto dot = record_file_path.rfind('.');
-    if(dot == string::npos || (slash != string::npos && dot < slash))
-        return record_file_path + "_sub";
-    return record_file_path.substr(0, dot) + "_sub" + record_file_path.substr(dot);
+    return r_disco::substream_file_path(record_file_path);
 }
 
 string r_vss::view_mount_path(const string& label, const string& main_mount, const string& sub_mount, bool sub_fresh, bool grid_tile)
@@ -308,6 +305,42 @@ void r_vss::ensure_substream_ring(const string& ring_path)
 {
     if(!r_fs::file_exists(ring_path))
         r_storage_file::allocate(ring_path, SUBSTREAM_RING_BLOCK_SIZE, SUBSTREAM_RING_BLOCKS);
+}
+
+bool r_vss::holds_other_recordings(const string& path)
+{
+    uint32_t block_size = 0, blocks = 0;
+    return recording_file_geometry(path, block_size, blocks) && (block_size != SUBSTREAM_RING_BLOCK_SIZE || blocks != SUBSTREAM_RING_BLOCKS);
+}
+
+bool r_substream_file_guard::may_record(const string& camera_id, const string& ring, int64_t now_ms, const function<substream_file_answer()>& ask)
+{
+    {
+        lock_guard<mutex> g(_m);
+        auto it = _cameras.find(camera_id);
+        if(it != _cameras.end() && it->second.ring == ring && now_ms - it->second.asked_ms < SUBSTREAM_RESTART_BACKOFF_MS)
+            return it->second.answer.ok;
+    }
+    const auto answer = ask();
+    lock_guard<mutex> g(_m);
+    auto& st = _cameras[camera_id];
+    if(!answer.note.empty() && answer.note != st.answer.note)
+        R_LOG_WARNING("substream of %s: %s", camera_id.c_str(), answer.note.c_str());
+    st = {ring, now_ms, answer};
+    return answer.ok;
+}
+
+string r_substream_file_guard::note(const string& camera_id) const
+{
+    lock_guard<mutex> g(_m);
+    auto it = _cameras.find(camera_id);
+    return it == _cameras.end() ? string() : it->second.answer.note;
+}
+
+void r_substream_file_guard::forget(const string& camera_id)
+{
+    lock_guard<mutex> g(_m);
+    _cameras.erase(camera_id);
 }
 
 r_substream_recorder::r_substream_recorder(const r_camera& camera, const string& ring_path, const string& rtsp_protocols, r_frame_feeds* feeds, r_live_restream_host* sk, function<void(const r_live_key_frame&)> on_key_frame, motion_key_frame_cb on_motion_key_frame) :

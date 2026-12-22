@@ -2535,6 +2535,7 @@ void r_stream_keeper::_entry_point()
                     // Its substream recorder too, before the ack: whatever suspended the camera (a storage move, a
                     // reset) may move or delete the ring next.
                     _substream_governor.forget(cmd.first.id);
+                    _substream_files.forget(cmd.first.id);
                     _motion_governor.forget(cmd.first.id);
                     _motion_applied.erase(cmd.first.id);
                     _motion_views.erase(cmd.first.id);
@@ -2907,6 +2908,7 @@ void r_stream_keeper::_tend_substreams()
             _frame_feeds.substream_fresh(it->first, false);
             _forget_substream_key_frame(it->first);
             _substream_governor.forget(it->first);
+            _substream_files.forget(it->first);
             _motion_governor.forget(it->first);
             _motion_applied.erase(it->first);
             _motion_views.erase(it->first);
@@ -2926,6 +2928,12 @@ void r_stream_keeper::_tend_substreams()
         bool wanted = substream_wanted(cam);
         auto running = _substreams.find(id);
         const bool is_running = running != _substreams.end();
+        // Never to a file that is another camera's recording: that camera's comes first, whichever starts first.
+        if(!wanted)
+            _substream_files.forget(id);
+        else if(!is_running)
+            wanted = _substream_files.may_record(id, substream_ring_path(storage_path(_top_dir, cam.record_file_path.value())), now_ms,
+                [&]() { return substream_file_check(_top_dir, _devices.get_all_cameras(), cam); });
 
         r_substream_pass in;
         in.wanted = wanted;
@@ -3158,6 +3166,7 @@ vector<r_stream_status> r_stream_keeper::_fetch_stream_status() const
                 s.sub_away = _sub_record_governor.away(c.first, steady_ms);
                 s.sub_retry_in_ms = _sub_record_governor.retry_in_ms(c.first, steady_ms);
             }
+            s.sub_file_note = _substream_files.note(c.first);
             {
                 auto view = _motion_views.find(c.first);
                 if(view != _motion_views.end())

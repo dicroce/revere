@@ -211,6 +211,7 @@
               >{{ copied ? 'Copied' : 'Copy path' }}</button>
             </div>
           </div>
+          <p v-if="propsTarget.sub_file_note" class="warn">{{ propsTarget.sub_file_note }}</p>
           <div class="action-row">
             <p class="blurb">Move this camera's recording files to another folder or disk.</p>
             <button class="ghost small" :disabled="propsBusy" @click="openStorage('move')">Move storage…</button>

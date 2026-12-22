@@ -531,7 +531,7 @@ void streams_section(dialog_frame& d, streams_state& streams, STREAMS_CB streams
     using namespace r_ui_utils::theme;
 
     bool onvif, loading, working;
-    std::string recording;
+    std::string recording, file_note;
     std::vector<streams_state::candidate> candidates;
     r_disco::r_camera sub;
     {
@@ -540,6 +540,7 @@ void streams_section(dialog_frame& d, streams_state& streams, STREAMS_CB streams
         loading = streams.loading;
         working = streams.working;
         recording = streams.recording;
+        file_note = streams.file_note;
         candidates = streams.candidates;
         sub = streams.sub;
     }
@@ -628,6 +629,8 @@ void streams_section(dialog_frame& d, streams_state& streams, STREAMS_CB streams
         d.body("Live view and analysis: recording stream");
 
     // And, when it helps, why.
+    if(on && !file_note.empty())
+        d.body(file_note, r_ui_utils::theme::status_warning_text);
     if(working)
         d.body("Checking the camera...");
     else if(loading)
