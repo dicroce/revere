@@ -709,7 +709,7 @@ void r_video_decoder::_try_hw_again()
                       _accel_name(accel), R_HW_DEVICE_RETRIES, (_ff_rc_to_msg(ret) + (why.empty() ? string() : ": " + why)).c_str());
         return;
     }
-    _hw_retry_delay_ms *= 2;
+    _hw_retry_delay_ms = (std::min)(_hw_retry_delay_ms * 2, R_HW_DEVICE_RETRY_MAX_MS);
     _hw_retry_at = hw_retry_now() + chrono::milliseconds(_hw_retry_delay_ms);
 }
 

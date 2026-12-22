@@ -148,11 +148,15 @@ constexpr int R_HW_DECODE_FAILURES_TO_FALL_BACK = 5;
 
 // An H.264 or H.265 decoder whose hardware device couldn't be made (a GPU whose memory a process that just exited
 // still holds: the recorder restarting) decodes in software, and tries the device again this many times, at the first
-// key frame R_HW_DEVICE_RETRY_FIRST_MS after it was made, then at twice the wait each time. Moving to the hardware at
-// a key frame needs nothing from before it; only pictures the software decoder still held back (a frame per thread)
-// are dropped, once.
-constexpr int R_HW_DEVICE_RETRIES = 3;
+// key frame R_HW_DEVICE_RETRY_FIRST_MS after it was made, then at twice the wait each time, up to
+// R_HW_DEVICE_RETRY_MAX_MS: about 5, 15, 35 and 75 s after it was made, then each minute to about 5 minutes (a GPU
+// has been seen to come free about a minute after a restart). Each try makes a device on the stream's decode thread
+// (a fraction of a second for CUDA), so they are at most a minute apart once the first few have failed. Moving to the
+// hardware at a key frame needs nothing from before it; only pictures the software decoder still held back (a frame
+// per thread) are dropped, once.
+constexpr int R_HW_DEVICE_RETRIES = 8;
 constexpr int R_HW_DEVICE_RETRY_FIRST_MS = 5000;
+constexpr int R_HW_DEVICE_RETRY_MAX_MS = 60000;
 
 // Tests only: the first wait before trying the hardware device again, in milliseconds (less than 0 restores
 // R_HW_DEVICE_RETRY_FIRST_MS).

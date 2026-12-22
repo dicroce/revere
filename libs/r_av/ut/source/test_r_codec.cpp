@@ -534,6 +534,21 @@ int sometimes_failing_device_create(AVBufferRef** ctx, AVHWDeviceType type)
     return av_hwdevice_ctx_create(ctx, type, nullptr, nullptr, 0);
 }
 
+// The hardware decoder this build's H.264 decoder has, if any (for tests where every device creation fails, so no
+// hardware is needed).
+r_hw_accel any_h264_hw_accel()
+{
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    const pair<r_hw_accel, AVHWDeviceType> backends[] = {
+        {r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA}, {r_hw_accel::vaapi, AV_HWDEVICE_TYPE_VAAPI},
+        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}, {r_hw_accel::d3d11va, AV_HWDEVICE_TYPE_D3D11VA},
+        {r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
+    for(auto& [a, type] : backends)
+        if(r_hw_accel_get_pix_fmt(codec, type) != AV_PIX_FMT_NONE)
+            return a;
+    return r_hw_accel::none;
+}
+
 bool grey_picture(r_video_decoder& dec)
 {
     auto out = dec.get(AV_PIX_FMT_YUV420P, GREY_W, GREY_H, 1);
@@ -574,7 +589,10 @@ void test_r_codec::test_hw_device_retry_moves_to_hardware_at_a_key_frame()
     // to the hardware at the first key frame where it can, with every picture whole.
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;  // no hardware decoder on this machine
+    {
+        printf("test_hw_device_retry_moves_to_hardware_at_a_key_frame: no working hardware decoder here; skipped\n");
+        return;
+    }
 
     vector<uint8_t> extradata;
     auto packets = grey_gop5_stream(15, extradata);   // key frames at 0, 5 and 10
@@ -635,20 +653,16 @@ void test_r_codec::test_hw_device_retries_stop_after_a_few()
     // A device that never comes: R_HW_DEVICE_RETRIES tries, each at the first key frame after its wait, one warning at
     // the end, then software for good. No hardware needed: every device creation fails, so any backend this build's
     // H.264 decoder has will do.
-    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-    const pair<r_hw_accel, AVHWDeviceType> backends[] = {
-        {r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA}, {r_hw_accel::vaapi, AV_HWDEVICE_TYPE_VAAPI},
-        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}, {r_hw_accel::d3d11va, AV_HWDEVICE_TYPE_D3D11VA},
-        {r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
-    r_hw_accel accel = r_hw_accel::none;
-    for(auto& [a, type] : backends)
-        if(accel == r_hw_accel::none && r_hw_accel_get_pix_fmt(codec, type) != AV_PIX_FMT_NONE)
-            accel = a;
+    auto accel = any_h264_hw_accel();
     if(accel == r_hw_accel::none)
-        return;  // a build with no hardware decoders at all
+    {
+        printf("test_hw_device_retries_stop_after_a_few: no hardware decoder in this build; skipped\n");
+        return;
+    }
 
     vector<uint8_t> extradata;
-    auto packets = grey_gop5_stream(30, extradata);   // six key frames
+    const int pictures = (R_HW_DEVICE_RETRIES + 2) * 5;   // a key frame for each try, and one after the last
+    auto packets = grey_gop5_stream(pictures, extradata);
     vector<string> gave_up;
     r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& message) {
         if(message.find("still unavailable") != string::npos)
@@ -680,9 +694,10 @@ void test_r_codec::test_hw_device_retries_stop_after_a_few()
     r_video_decoder_hw_retry_wait_override(-1);
     r_logger::clear_log_callback();
 
-    // The decoder's own try, then one at each of the first three key frames (0, 5, 10), none between or after.
-    RTF_ASSERT(packets.size() == 30);
-    RTF_ASSERT(creates_after.size() == 30);
+    // The decoder's own try, then one at each of the first R_HW_DEVICE_RETRIES key frames (0, 5, 10, ...), none
+    // between or after.
+    RTF_ASSERT(packets.size() == (size_t)pictures);
+    RTF_ASSERT(creates_after.size() == (size_t)pictures);
     for(size_t i = 0; i < creates_after.size(); ++i)
         RTF_ASSERT(creates_after[i] == 1 + min((int)(i / 5) + 1, R_HW_DEVICE_RETRIES));
     RTF_ASSERT(g_creates == 1 + R_HW_DEVICE_RETRIES);
@@ -696,57 +711,116 @@ namespace
 {
 int64_t g_fake_now_ms = 0;
 int64_t fake_now_ms() { return g_fake_now_ms; }
+
+
+// Device creation that fails (as CUDA out of memory) until the fake clock reaches g_free_at_ms, then makes the real
+// device; each call's fake time goes in g_tried_at_ms.
+int64_t g_free_at_ms = 0;
+vector<int64_t> g_tried_at_ms;
+int device_create_freed_later(AVBufferRef** ctx, AVHWDeviceType type)
+{
+    g_tried_at_ms.push_back(g_fake_now_ms);
+    if(g_fake_now_ms < g_free_at_ms)
+        return failing_device_create(ctx, type);
+    return av_hwdevice_ctx_create(ctx, type, nullptr, nullptr, 0);
+}
 }
 
-void test_r_codec::test_hw_device_retry_wait_doubles()
+void test_r_codec::test_hw_device_retry_waits_double_up_to_a_minute()
 {
-    // A picture every 100 ms on a fake clock, a key frame every 500 ms, and a first wait of 1 s: the tries come at the
-    // first key frames at or after 1 s, then 2 s later (3 s), then 4 s after that (7 s).
-    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-    const pair<r_hw_accel, AVHWDeviceType> backends[] = {
-        {r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA}, {r_hw_accel::vaapi, AV_HWDEVICE_TYPE_VAAPI},
-        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}, {r_hw_accel::d3d11va, AV_HWDEVICE_TYPE_D3D11VA},
-        {r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
-    r_hw_accel accel = r_hw_accel::none;
-    for(auto& [a, type] : backends)
-        if(accel == r_hw_accel::none && r_hw_accel_get_pix_fmt(codec, type) != AV_PIX_FMT_NONE)
-            accel = a;
+    // A picture a second on a fake clock, a key frame every 5 s, a device that never comes: the tries come at the
+    // first key frames at or after 5 s, then 10, 20 and 40 s later, then each minute, R_HW_DEVICE_RETRIES in all.
+    auto accel = any_h264_hw_accel();
     if(accel == r_hw_accel::none)
-        return;  // a build with no hardware decoders at all
+    {
+        printf("test_hw_device_retry_waits_double_up_to_a_minute: no hardware decoder in this build; skipped\n");
+        return;
+    }
 
     vector<uint8_t> extradata;
-    auto packets = grey_gop5_stream(80, extradata);
-    g_creates = 0;
-    g_fail_creates = 1000;
+    auto packets = grey_gop5_stream(380, extradata);
     g_fake_now_ms = 0;
-    r_hw_device_create_override(sometimes_failing_device_create);
+    g_free_at_ms = INT64_MAX;
+    g_tried_at_ms.clear();
+    r_hw_device_create_override(device_create_freed_later);
     r_video_decoder_hw_retry_clock_override(fake_now_ms);
-    r_video_decoder_hw_retry_wait_override(1000);
-    vector<size_t> tried_at;
     try
     {
         r_video_decoder dec(AV_CODEC_ID_H264, accel);
         dec.set_extradata(extradata);
         for(size_t i = 0; i < packets.size(); ++i)
         {
-            g_fake_now_ms = (int64_t)i * 100;
-            int before = g_creates;
+            g_fake_now_ms = (int64_t)i * 1000;
             dec.attach_buffer(packets[i].data(), packets[i].size());
             dec.decode();
-            if(g_creates != before)
-                tried_at.push_back(i);
         }
     }
     catch(...) {}
     r_hw_device_create_override(nullptr);
     r_video_decoder_hw_retry_clock_override(nullptr);
-    r_video_decoder_hw_retry_wait_override(-1);
 
-    RTF_ASSERT(packets.size() == 80);
-    RTF_ASSERT(tried_at.size() == 3);
-    RTF_ASSERT(tried_at[0] == 10);
-    RTF_ASSERT(tried_at[1] == 30);
-    RTF_ASSERT(tried_at[2] == 70);
+    // The decoder's own try at 0, then the retries; none after the last, though the stream goes on past when the
+    // next would have been.
+    const vector<int64_t> expected {0, 5000, 15000, 35000, 75000, 135000, 195000, 255000, 315000};
+    RTF_ASSERT(packets.size() == 380);
+    RTF_ASSERT(R_HW_DEVICE_RETRIES == 8);
+    RTF_ASSERT(g_tried_at_ms == expected);
+}
+
+void test_r_codec::test_hw_device_freed_after_a_minute_is_picked_up()
+{
+    // A GPU that comes free 60 s and, in a second run, 90 s after the decoder was made (as one was seen to, after a
+    // restart): picked up at the first try after, at 75 s and at 135 s, and kept. Needs a working hardware decoder.
+    auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
+    if(accel == r_hw_accel::none)
+    {
+        printf("test_hw_device_freed_after_a_minute_is_picked_up: no working hardware decoder here; skipped\n");
+        return;
+    }
+
+    vector<uint8_t> extradata;
+    auto packets = grey_gop5_stream(150, extradata);
+    RTF_ASSERT(packets.size() == 150);
+    for(auto [free_at_s, on_hw_from_s] : {pair<int, size_t>{60, 75}, pair<int, size_t>{90, 135}})
+    {
+        g_fake_now_ms = 0;
+        g_free_at_ms = free_at_s * 1000;
+        g_tried_at_ms.clear();
+        r_hw_device_create_override(device_create_freed_later);
+        r_video_decoder_hw_retry_clock_override(fake_now_ms);
+        vector<r_hw_accel> accel_after;
+        int pictures = 0, grey = 0;
+        try
+        {
+            r_video_decoder dec(AV_CODEC_ID_H264, accel);
+            dec.set_extradata(extradata);
+            for(size_t i = 0; i < packets.size(); ++i)
+            {
+                g_fake_now_ms = (int64_t)i * 1000;
+                dec.attach_buffer(packets[i].data(), packets[i].size());
+                for(auto st = dec.decode(); st == R_CODEC_STATE_HAS_OUTPUT || st == R_CODEC_STATE_AGAIN_HAS_OUTPUT; st = dec.decode())
+                {
+                    ++pictures;
+                    if(grey_picture(dec))
+                        ++grey;
+                    if(st == R_CODEC_STATE_HAS_OUTPUT)
+                        break;
+                }
+                accel_after.push_back(dec.hw_accel());
+            }
+        }
+        catch(...) {}
+        r_hw_device_create_override(nullptr);
+        r_video_decoder_hw_retry_clock_override(nullptr);
+
+        RTF_ASSERT(accel_after.size() == 150);
+        RTF_ASSERT(accel_after[on_hw_from_s - 1] == r_hw_accel::none);
+        for(size_t i = on_hw_from_s; i < accel_after.size(); ++i)
+            RTF_ASSERT(accel_after[i] == accel);
+        RTF_ASSERT(g_tried_at_ms.back() == (int64_t)on_hw_from_s * 1000);
+        RTF_ASSERT(pictures >= 140);
+        RTF_ASSERT(grey == pictures);
+    }
 }
 
 void test_r_codec::test_hw_accel_without_a_decoder_decodes_in_software()

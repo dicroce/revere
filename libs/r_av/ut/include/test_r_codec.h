@@ -14,7 +14,8 @@ public:
       TEST(test_r_codec::test_annexb_key_frames);
       TEST(test_r_codec::test_hw_device_retry_moves_to_hardware_at_a_key_frame);
       TEST(test_r_codec::test_hw_device_retries_stop_after_a_few);
-      TEST(test_r_codec::test_hw_device_retry_wait_doubles);
+      TEST(test_r_codec::test_hw_device_retry_waits_double_up_to_a_minute);
+      TEST(test_r_codec::test_hw_device_freed_after_a_minute_is_picked_up);
       TEST(test_r_codec::test_hw_accel_without_a_decoder_decodes_in_software);
       TEST(test_r_codec::test_hw_encoder_open_failure_encodes_in_software);
       TEST(test_r_codec::test_hw_encoder_missing_encodes_in_software);
@@ -54,7 +55,8 @@ public:
     void test_annexb_key_frames();
     void test_hw_device_retry_moves_to_hardware_at_a_key_frame();
     void test_hw_device_retries_stop_after_a_few();
-    void test_hw_device_retry_wait_doubles();
+    void test_hw_device_retry_waits_double_up_to_a_minute();
+    void test_hw_device_freed_after_a_minute_is_picked_up();
     void test_hw_accel_without_a_decoder_decodes_in_software();
     void test_hw_encoder_open_failure_encodes_in_software();
     void test_hw_encoder_missing_encodes_in_software();
