@@ -1,0 +1,51 @@
+name: Test Windows installer
+
+# Installs RevereSetup.iss, built around stub programs, on a throwaway machine, and checks that it keeps a cloud plugin
+# the user installed (scripts/windows/installer_test/test_installers.ps1). A test only: it uses no secrets, and uploads
+# and publishes nothing. It doesn't test that the plugin loads when Revere starts.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**.iss'
+      - 'scripts/windows/installer_test/**'
+      - '.github/workflows/test-windows-installer.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test-installer:
+    # Never for a tag, not even one picked by hand in "Run workflow".
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: revere
+          persist-credentials: false
+
+      # RevereSetup.iss from just before #476, which removed the user's plugin: the test has to catch it.
+      - name: Checkout the installer script from before the fix
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0ef87f53227ccf2bf6def2782c4ebfdea43cebb0
+          path: before
+          persist-credentials: false
+          sparse-checkout: RevereSetup.iss
+          sparse-checkout-cone-mode: false
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      # Windows PowerShell, not pwsh: only it can compile the stub programs (Add-Type -OutputType).
+      - name: Test the installer
+        shell: powershell
+        run: |
+          .\revere\scripts\windows\installer_test\test_installers.ps1 `
+            -Script "$PWD\revere\RevereSetup.iss" `
+            -BeforeScript "$PWD\before\RevereSetup.iss" `
+            -Icon "$PWD\revere\apps\revere\R.ico"
