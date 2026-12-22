@@ -6,9 +6,14 @@
 #include "r_av/r_video_encoder.h"
 #include "r_av/r_hw_accel.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <future>
+#include <mutex>
+#include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "r_av/r_demuxer.h"
 #include "r_av/r_muxer.h"
@@ -840,6 +845,27 @@ vector<pair<r_hw_accel, AVHWDeviceType>> h264_probe_order()
     return found;
 }
 
+// The backends r_find_best_hw_accel_encoder tries for H.264 in this build, in its order, with their device types.
+vector<pair<r_hw_accel, AVHWDeviceType>> h264_encoder_probe_order()
+{
+#if defined(IS_WINDOWS)
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA},
+        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}};
+#elif defined(IS_MACOS)
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
+#else
+    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA}};
+#endif
+    vector<pair<r_hw_accel, AVHWDeviceType>> found;
+    for(auto& b : order)
+    {
+        const char* name = r_hw_accel_encoder_name(b.first, AV_CODEC_ID_H264);
+        if(name && avcodec_find_encoder_by_name(name))
+            found.push_back(b);
+    }
+    return found;
+}
+
 // The first backend's GPU short of memory; every other backend's device is made (a stand-in the probe only frees).
 AVHWDeviceType g_busy_type = AV_HWDEVICE_TYPE_NONE;
 int device_create_first_busy(AVBufferRef** ctx, AVHWDeviceType type)
@@ -934,6 +960,257 @@ void test_r_codec::test_a_backend_that_works_comes_before_a_busy_gpu()
     RTF_ASSERT(chosen == order[1].first);
 }
 
+namespace
+{
+// CUDA as the test sets it, every other backend's device made (a stand-in the probe only frees), and what was made.
+enum class cuda_is { busy, working, gone };
+atomic<cuda_is> g_cuda {cuda_is::busy};
+mutex g_made_lok;
+vector<AVHWDeviceType> g_made;
+AVHWDeviceType g_busy_too = AV_HWDEVICE_TYPE_NONE;
+int device_create_noted(AVBufferRef** ctx, AVHWDeviceType type)
+{
+    {
+        lock_guard<mutex> g(g_made_lok);
+        g_made.push_back(type);
+    }
+    if(type == AV_HWDEVICE_TYPE_CUDA && g_cuda == cuda_is::gone)
+        return missing_device_create(ctx, type);
+    if((type == AV_HWDEVICE_TYPE_CUDA && g_cuda == cuda_is::busy) || type == g_busy_too)
+        return failing_device_create(ctx, type);
+    *ctx = av_buffer_alloc(1);
+    return *ctx ? 0 : AVERROR(ENOMEM);
+}
+
+vector<AVHWDeviceType> take_made()
+{
+    lock_guard<mutex> g(g_made_lok);
+    return exchange(g_made, {});
+}
+
+// CUDA busy as the process starts, on a clock the test moves, and all of it put back at the end.
+struct busy_cuda
+{
+    explicit busy_cuda(int (*create)(AVBufferRef**, AVHWDeviceType) = device_create_noted)
+    {
+        g_cuda = cuda_is::busy;
+        g_busy_too = AV_HWDEVICE_TYPE_NONE;
+        g_fake_now_ms = 0;
+        take_made();
+        r_hw_accel_probe_forget();
+        r_hw_accel_probe_clock_override(fake_now_ms);
+        r_hw_device_create_override(create);
+    }
+    ~busy_cuda()
+    {
+        r_hw_device_create_override(nullptr);
+        r_hw_accel_probe_clock_override(nullptr);
+        r_hw_accel_probe_forget();
+    }
+};
+
+bool cuda_comes_before_another(const vector<pair<r_hw_accel, AVHWDeviceType>>& order)
+{
+    return order.size() >= 2 && order[0].first == r_hw_accel::cuda;
+}
+
+const vector<AVHWDeviceType> ONE_CUDA {AV_HWDEVICE_TYPE_CUDA};
+}
+
+void test_r_codec::test_a_busy_cuda_is_checked_again_and_used_once_it_works()
+{
+    // CUDA busy at the probe, so another backend is the answer: CUDA alone is tried again, 10 minutes apart at least
+    // however often the answer is asked for, and is the answer from the call that finds it working. No hardware needed.
+    auto order = h264_probe_order();
+    if(!cuda_comes_before_another(order))
+        RTF_SKIP("no CUDA with another hardware backend after it for H.264 in this build");
+    const auto other = order[1].first;
+
+    vector<string> lines;
+    r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& message) {
+        if(message.find("works now") != string::npos)
+            lines.push_back(message);
+    });
+    struct log_back { ~log_back() { r_logger::clear_log_callback(); } } log_back_at_the_end;
+    busy_cuda gpu;
+    auto asked = [&](int times) {
+        set<r_hw_accel> answers;
+        for(int i = 0; i < times; ++i)
+            answers.insert(r_find_best_hw_accel(AV_CODEC_ID_H264));
+        return answers;
+    };
+    const set<r_hw_accel> the_other {other}, cuda {r_hw_accel::cuda};
+
+    RTF_ASSERT(asked(1) == the_other);
+    r_video_decoder running(AV_CODEC_ID_H264, other);
+    RTF_ASSERT(running.hw_accel() == other);
+    take_made();
+
+    g_fake_now_ms = R_CUDA_RECHECK_MS - 1;
+    RTF_ASSERT(asked(100) == the_other);
+    RTF_ASSERT(take_made().empty());
+
+    // Due, and still busy: one try, and the next one 10 minutes on.
+    g_fake_now_ms = R_CUDA_RECHECK_MS;
+    RTF_ASSERT(asked(100) == the_other);
+    RTF_ASSERT(take_made() == ONE_CUDA);
+
+    // Free: not noticed before the next check is due, then used at once, and never tried again.
+    g_cuda = cuda_is::working;
+    g_fake_now_ms = 2 * R_CUDA_RECHECK_MS - 1;
+    RTF_ASSERT(asked(100) == the_other);
+    RTF_ASSERT(take_made().empty());
+    g_fake_now_ms = 2 * R_CUDA_RECHECK_MS;
+    RTF_ASSERT(asked(100) == cuda);
+    RTF_ASSERT(take_made() == ONE_CUDA);
+    RTF_ASSERT(lines.size() == 1);
+    g_fake_now_ms = 100 * R_CUDA_RECHECK_MS;
+    RTF_ASSERT(asked(100) == cuda);
+    RTF_ASSERT(take_made().empty());
+
+    // The decoder that was running stays where it was.
+    RTF_ASSERT(running.hw_accel() == other);
+}
+
+void test_r_codec::test_a_cuda_that_stays_busy_changes_nothing()
+{
+    // Busy all day, the answer asked for every minute: the other backend all along, a try each 10 minutes, and not a
+    // line in the log for them. Then the driver goes: one more try, and no more after it. No hardware needed.
+    auto order = h264_probe_order();
+    if(!cuda_comes_before_another(order))
+        RTF_SKIP("no CUDA with another hardware backend after it for H.264 in this build");
+
+    busy_cuda gpu;
+    RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_H264) == order[1].first);
+    take_made();
+
+    int lines = 0;
+    r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& message) {
+        if(message.find("r_av:") != string::npos)
+            ++lines;
+    });
+    struct log_back { ~log_back() { r_logger::clear_log_callback(); } } log_back_at_the_end;
+    const int DAY = 24 * 60;
+    bool same = true;
+    auto a_day = [&] {
+        for(int i = 0; i < DAY; ++i)
+        {
+            g_fake_now_ms += 60 * 1000;
+            same = same && r_find_best_hw_accel(AV_CODEC_ID_H264) == order[1].first;
+        }
+    };
+    a_day();
+    RTF_ASSERT(same);
+    RTF_ASSERT(take_made() == vector<AVHWDeviceType>(DAY / 10, AV_HWDEVICE_TYPE_CUDA));
+    RTF_ASSERT(lines == 0);
+
+    g_cuda = cuda_is::gone;
+    a_day();
+    RTF_ASSERT(same);
+    RTF_ASSERT(take_made() == ONE_CUDA);
+    RTF_ASSERT(lines == 1);
+}
+
+void test_r_codec::test_only_a_busy_cuda_is_checked_again()
+{
+    // Making and freeing Intel and D3D11 devices over and over has crashed a driver, so nothing is tried again for a
+    // CUDA that wasn't there, whether the backend after it works or is itself busy. No hardware needed.
+    auto order = h264_probe_order();
+    if(!cuda_comes_before_another(order))
+        RTF_SKIP("no CUDA with another hardware backend after it for H.264 in this build");
+
+    for(auto busy_too : {AV_HWDEVICE_TYPE_NONE, order[1].second})
+    {
+        busy_cuda gpu;
+        g_cuda = cuda_is::gone;
+        g_busy_too = busy_too;
+        const auto answer = r_find_best_hw_accel(AV_CODEC_ID_H264);
+        take_made();
+        g_cuda = cuda_is::working;
+        g_busy_too = AV_HWDEVICE_TYPE_NONE;
+        g_fake_now_ms = 100 * R_CUDA_RECHECK_MS;
+        RTF_ASSERT(answer == order[1].first);
+        RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_H264) == answer);
+        RTF_ASSERT(take_made().empty());
+    }
+}
+
+void test_r_codec::test_one_check_of_a_busy_cuda_is_for_every_codec()
+{
+    // H.264 and H.265 decoding, and encoding where another encoder comes after CUDA's, all passed it over: one check,
+    // and all of them use it. No hardware needed.
+    auto order = h264_probe_order();
+    if(!cuda_comes_before_another(order))
+        RTF_SKIP("no CUDA with another hardware backend after it for H.264 in this build");
+    const bool encoders = cuda_comes_before_another(h264_encoder_probe_order());
+
+    busy_cuda gpu;
+    RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_H264) != r_hw_accel::cuda);
+    RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_HEVC) != r_hw_accel::cuda);
+    RTF_ASSERT((r_find_best_hw_accel_encoder(AV_CODEC_ID_H264) != r_hw_accel::cuda) == encoders);
+    take_made();
+
+    g_cuda = cuda_is::working;
+    g_fake_now_ms = R_CUDA_RECHECK_MS;
+    // From the encoder's side where it has something to check.
+    if(encoders)
+        RTF_ASSERT(r_find_best_hw_accel_encoder(AV_CODEC_ID_H264) == r_hw_accel::cuda);
+    RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_HEVC) == r_hw_accel::cuda);
+    RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_H264) == r_hw_accel::cuda);
+    RTF_ASSERT(r_find_best_hw_accel_encoder(AV_CODEC_ID_H264) == r_hw_accel::cuda);
+    RTF_ASSERT(take_made() == ONE_CUDA);
+}
+
+namespace
+{
+// CUDA's device takes until the test says so to be made, once g_hold_cuda is set.
+atomic<bool> g_hold_cuda {false}, g_cuda_held {false};
+int device_create_held(AVBufferRef** ctx, AVHWDeviceType type)
+{
+    if(type == AV_HWDEVICE_TYPE_CUDA && g_hold_cuda)
+    {
+        g_cuda_held = true;
+        while(g_hold_cuda)
+            this_thread::sleep_for(milliseconds(1));
+    }
+    return device_create_noted(ctx, type);
+}
+}
+
+void test_r_codec::test_nobody_waits_for_a_check_of_a_busy_cuda()
+{
+    // While one caller checks CUDA, others get the answer there is, at once, and start no check of their own; the one
+    // that checked gets CUDA. No hardware needed.
+    auto order = h264_probe_order();
+    if(!cuda_comes_before_another(order))
+        RTF_SKIP("no CUDA with another hardware backend after it for H.264 in this build");
+
+    g_hold_cuda = false;
+    g_cuda_held = false;
+    busy_cuda gpu(device_create_held);
+    RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_H264) == order[1].first);
+    take_made();
+
+    g_cuda = cuda_is::working;
+    g_fake_now_ms = R_CUDA_RECHECK_MS;
+    g_hold_cuda = true;
+    auto checking = async(launch::async, [] { return r_find_best_hw_accel(AV_CODEC_ID_H264); });
+    const auto deadline = steady_clock::now() + seconds(10);
+    while(!g_cuda_held && steady_clock::now() < deadline)
+        this_thread::sleep_for(milliseconds(1));
+    auto other = async(launch::async, [] { return r_find_best_hw_accel(AV_CODEC_ID_H264); });
+    const bool at_once = other.wait_for(seconds(10)) == future_status::ready;
+    g_hold_cuda = false;
+    const auto others_answer = other.get(), checkers_answer = checking.get();
+
+    RTF_ASSERT(g_cuda_held);
+    RTF_ASSERT(at_once);
+    RTF_ASSERT(others_answer == order[1].first);
+    RTF_ASSERT(checkers_answer == r_hw_accel::cuda);
+    RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_H264) == r_hw_accel::cuda);
+    RTF_ASSERT(take_made() == ONE_CUDA);
+}
+
 void test_r_codec::test_hw_accel_without_a_decoder_decodes_in_software()
 {
     // Asked for a backend this build's H.264 decoder doesn't have: software too, where it used to throw.
@@ -979,16 +1256,18 @@ void test_r_codec::test_hw_decode_failure_is_remembered()
         if(message.find("decode in software from now on") != string::npos)
             warnings.push_back(message);
     });
-    r_hw_accel_format_failed(AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P10LE);
-    r_hw_accel_format_failed(AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P10LE);
+    r_hw_accel_format_failed(AV_PIX_FMT_QSV, AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P10LE);
+    r_hw_accel_format_failed(AV_PIX_FMT_QSV, AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P10LE);
     r_logger::clear_log_callback();
 
     RTF_ASSERT(warnings.size() == 1);
-    RTF_ASSERT(r_hw_accel_format_failed_before(AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P10LE));
+    RTF_ASSERT(r_hw_accel_format_failed_before(AV_PIX_FMT_QSV, AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P10LE));
     // Another profile or pixel format of the codec, and the codec itself, keep the hardware.
-    RTF_ASSERT(!r_hw_accel_format_failed_before(AV_CODEC_ID_VP9, AV_PROFILE_VP9_0, AV_PIX_FMT_YUV420P));
-    RTF_ASSERT(!r_hw_accel_format_failed_before(AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P));
+    RTF_ASSERT(!r_hw_accel_format_failed_before(AV_PIX_FMT_QSV, AV_CODEC_ID_VP9, AV_PROFILE_VP9_0, AV_PIX_FMT_YUV420P));
+    RTF_ASSERT(!r_hw_accel_format_failed_before(AV_PIX_FMT_QSV, AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P));
     RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_VP9) == before);
+    // And so does another backend: a stream one GPU can't decode goes to CUDA once that works (R_CUDA_RECHECK_MS).
+    RTF_ASSERT(!r_hw_accel_format_failed_before(AV_PIX_FMT_CUDA, AV_CODEC_ID_VP9, AV_PROFILE_VP9_2, AV_PIX_FMT_YUV420P10LE));
 }
 
 namespace
@@ -1053,20 +1332,25 @@ void test_r_codec::test_hw_failure_on_one_format_keeps_others_in_hardware()
     auto packets = grey_422_stream(extradata);
     if(packets.empty())
         RTF_SKIP("this build can't make a 4:2:2 stream");
+    AVPixelFormat hw_pix_fmt = AV_PIX_FMT_NONE;
+    for(auto& b : h264_probe_order())
+        if(b.first == accel)
+            hw_pix_fmt = r_hw_accel_get_pix_fmt(avcodec_find_decoder(AV_CODEC_ID_H264), b.second);
+    RTF_ASSERT(hw_pix_fmt != AV_PIX_FMT_NONE);
 
     {
         r_video_decoder dec(AV_CODEC_ID_H264, accel);
         RTF_ASSERT(decodes_grey_packets(dec, packets, extradata));
     }
-    if(!r_hw_accel_format_failed_before(AV_CODEC_ID_H264, AV_PROFILE_H264_HIGH_422, AV_PIX_FMT_YUV422P))
+    if(!r_hw_accel_format_failed_before(hw_pix_fmt, AV_CODEC_ID_H264, AV_PROFILE_H264_HIGH_422, AV_PIX_FMT_YUV422P))
         RTF_SKIP("this machine's hardware decodes 4:2:2 too, so nothing failed");
 
     // The 4:2:0 cameras: still hardware, and still decoding.
     RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_H264) == accel);
-    RTF_ASSERT(!r_hw_accel_format_failed_before(AV_CODEC_ID_H264, AV_PROFILE_H264_MAIN, AV_PIX_FMT_YUV420P));
+    RTF_ASSERT(!r_hw_accel_format_failed_before(hw_pix_fmt, AV_CODEC_ID_H264, AV_PROFILE_H264_MAIN, AV_PIX_FMT_YUV420P));
     r_video_decoder main_stream(AV_CODEC_ID_H264, accel);
     RTF_ASSERT(decodes_grey(main_stream));
-    RTF_ASSERT(!r_hw_accel_format_failed_before(AV_CODEC_ID_H264, AV_PROFILE_H264_MAIN, AV_PIX_FMT_YUV420P));
+    RTF_ASSERT(!r_hw_accel_format_failed_before(hw_pix_fmt, AV_CODEC_ID_H264, AV_PROFILE_H264_MAIN, AV_PIX_FMT_YUV420P));
 
     // A second 4:2:2 stream: software from the start, and decoding.
     r_video_decoder again(AV_CODEC_ID_H264, accel);
@@ -1173,27 +1457,6 @@ void test_r_codec::test_hw_encoder_open_failure_encodes_in_software()
 
 namespace
 {
-// The backends r_find_best_hw_accel_encoder tries for H.264 in this build, in its order, with their device types.
-vector<pair<r_hw_accel, AVHWDeviceType>> h264_encoder_probe_order()
-{
-#if defined(IS_WINDOWS)
-    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA},
-        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}};
-#elif defined(IS_MACOS)
-    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
-#else
-    const pair<r_hw_accel, AVHWDeviceType> order[] = {{r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA}};
-#endif
-    vector<pair<r_hw_accel, AVHWDeviceType>> found;
-    for(auto& b : order)
-    {
-        const char* name = r_hw_accel_encoder_name(b.first, AV_CODEC_ID_H264);
-        if(name && avcodec_find_encoder_by_name(name))
-            found.push_back(b);
-    }
-    return found;
-}
-
 // Only one backend's device can be made (a stand-in the probe only frees); the others aren't there.
 AVHWDeviceType g_only_type = AV_HWDEVICE_TYPE_NONE;
 int device_create_only_one(AVBufferRef** ctx, AVHWDeviceType type)

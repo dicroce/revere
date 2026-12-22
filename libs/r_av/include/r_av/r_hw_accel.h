@@ -10,6 +10,7 @@ extern "C"
 
 #include "r_utils/r_macro.h"
 
+#include <cstdint>
 #include <string>
 
 namespace r_av
@@ -27,18 +28,24 @@ enum class r_hw_accel
 
 // Probes available hardware in platform-preferred order and returns the best
 // backend that can decode codec_id, or r_hw_accel::none for software fallback.
+// The answer is kept for the life of the process, but for one case: CUDA passed
+// over for another backend because its GPU was busy at the probe. A call checks
+// CUDA again then, R_CUDA_RECHECK_MS apart at least, and once it works it is the
+// answer (the encoder's too).
 R_API r_hw_accel r_find_best_hw_accel(AVCodecID codec_id);
+constexpr int64_t R_CUDA_RECHECK_MS = 10 * 60 * 1000;
 
 // A decoder found that its hardware can't decode its stream after all: the device
 // opened, but the driver refused the stream's format (a VAAPI driver without H.264,
 // or without this profile or chroma format). It is remembered for that format only
-// (codec, profile and software pixel format): a later stream in the same format
-// decodes in software from the start instead of failing the same way, while other
-// formats, and so other cameras, keep the hardware. r_find_best_hw_accel is unchanged.
-R_API void r_hw_accel_format_failed(AVCodecID codec_id, int profile, AVPixelFormat sw_pix_fmt);
+// (codec, profile and software pixel format) on that backend (its pixel format,
+// r_hw_accel_get_pix_fmt): a later stream in the same format decodes in software
+// from the start instead of failing the same way, while other formats, and so other
+// cameras, keep the hardware. r_find_best_hw_accel is unchanged.
+R_API void r_hw_accel_format_failed(AVPixelFormat hw_pix_fmt, AVCodecID codec_id, int profile, AVPixelFormat sw_pix_fmt);
 
-// True once r_hw_accel_format_failed has been called for this format.
-R_API bool r_hw_accel_format_failed_before(AVCodecID codec_id, int profile, AVPixelFormat sw_pix_fmt);
+// True once r_hw_accel_format_failed has been called for this format on this backend.
+R_API bool r_hw_accel_format_failed_before(AVPixelFormat hw_pix_fmt, AVCodecID codec_id, int profile, AVPixelFormat sw_pix_fmt);
 
 // Probes available hardware encoders and returns the best backend, or none.
 // Note: D3D11VA is decode-only and is never returned by this function.
@@ -69,6 +76,10 @@ R_API bool r_hw_device_failure_is_temporary(int ret, const std::string& why);
 // Tests only: forget what r_find_best_hw_accel and r_find_best_hw_accel_encoder
 // found, so their next call probes again.
 R_API void r_hw_accel_probe_forget();
+
+// Tests only: the clock CUDA's checks are timed by, in milliseconds (nullptr
+// restores steady_clock).
+R_API void r_hw_accel_probe_clock_override(int64_t (*now_ms)());
 
 // Opens an encoder (avcodec_open2) and returns its result. On failure `why` gets
 // the lines FFmpeg logged during the attempt, as for r_hw_device_create: a hardware

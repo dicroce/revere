@@ -2,6 +2,8 @@
 #include "r_av/r_hw_accel.h"
 #include "r_utils/r_logger.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <map>
 #include <mutex>
@@ -33,13 +35,27 @@ namespace
     //     -> r_find_best_hw_accel -> av_buffer_unref
     //     -> d3d11!NDXGI::CDevice::~CDevice -> igd10umt64xe!... -> int 29h
     //
-    // The answer cannot change while the process runs, so probe once per codec
-    // and remember it. The lock is deliberately held ACROSS the probe, not just
-    // around the cache: that way at most one hardware device probe is ever in
-    // flight, instead of one per concurrent request.
+    // So probe once per codec and remember the answer. The lock is deliberately
+    // held ACROSS the probe, not just around the cache: that way at most one
+    // hardware device probe is ever in flight, instead of one per concurrent
+    // request.
+    //
+    // One answer can get better while the process runs: CUDA passed over for a
+    // backend that worked, only because its GPU was busy just then. That is
+    // checked again (_cached_answer), and it is safe to: CUDA alone, never the
+    // list, so no Intel or D3D11 device is made for it, and by one caller each
+    // R_CUDA_RECHECK_MS at most.
+    struct probe_answer
+    {
+        r_hw_accel accel {r_hw_accel::none};
+        bool cuda_was_busy {false};   // cuda comes before accel, and was passed over for a failure that may pass
+    };
     std::mutex g_probe_lok;
-    std::map<AVCodecID, r_hw_accel> g_decoder_cache;
-    std::map<AVCodecID, r_hw_accel> g_encoder_cache;
+    std::map<AVCodecID, probe_answer> g_decoder_cache;
+    std::map<AVCodecID, probe_answer> g_encoder_cache;
+    int64_t g_cuda_recheck_at_ms = 0;
+    bool g_cuda_rechecking = false;
+    std::atomic<int64_t (*)()> g_probe_now_ms {nullptr};
 
     // FFmpeg says why a device couldn't be created only in its log, which
     // otherwise goes to stderr (nowhere, on Windows). While r_hw_device_create
@@ -131,6 +147,12 @@ void r_av::r_hw_accel_probe_forget()
     std::lock_guard<std::mutex> probe_guard(g_probe_lok);
     g_decoder_cache.clear();
     g_encoder_cache.clear();
+    g_cuda_recheck_at_ms = 0;
+}
+
+void r_av::r_hw_accel_probe_clock_override(int64_t (*now_ms)())
+{
+    g_probe_now_ms = now_ms;
 }
 
 int r_av::r_hw_device_create(AVBufferRef** device_ctx, AVHWDeviceType device_type, std::string& why)
@@ -224,15 +246,75 @@ static bool _device_works(r_hw_accel accel, AVCodecID codec_id, const char* use,
     return false;
 }
 
+static int64_t _probe_now_ms()
+{
+    auto now_ms = g_probe_now_ms.load();
+    return now_ms ? now_ms()
+                  : (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The probes' answer for a codec: `accel` works. If cuda was passed over for it only because it was busy, cuda is
+// checked again later. g_probe_lok is held.
+static void _keep_answer(std::map<AVCodecID, probe_answer>& cache, AVCodecID codec_id, r_hw_accel accel, r_hw_accel busy)
+{
+    const bool cuda_was_busy = (busy == r_hw_accel::cuda);   // `busy` is the first busy one, and cuda leads every list it's in
+    cache[codec_id] = {accel, cuda_was_busy};
+    if(cuda_was_busy)
+        g_cuda_recheck_at_ms = _probe_now_ms() + R_CUDA_RECHECK_MS;
+}
+
+// The answer kept for a codec (there is one). When cuda was passed over for it as busy and a check is due, this caller
+// makes it, a fraction of a second, with the lock (`probe_guard`, held) released: every other caller gets the answer
+// there is meanwhile. Whether cuda's device can be made isn't up to the codec, or to decoding or encoding, so one check
+// is for all the answers that passed it over. Decoders and encoders that exist keep the backend they were made with.
+static r_hw_accel _cached_answer(std::unique_lock<std::mutex>& probe_guard, const std::map<AVCodecID, probe_answer>& cache, AVCodecID codec_id)
+{
+    const probe_answer kept = cache.at(codec_id);
+    if(!kept.cuda_was_busy || g_cuda_rechecking || _probe_now_ms() < g_cuda_recheck_at_ms)
+        return kept.accel;
+
+    g_cuda_rechecking = true;
+    probe_guard.unlock();
+    AVBufferRef* hw_device_ctx = nullptr;
+    std::string why;
+    const int ret = r_hw_device_create(&hw_device_ctx, AV_HWDEVICE_TYPE_CUDA, why);
+    if(hw_device_ctx)
+        av_buffer_unref(&hw_device_ctx);
+    probe_guard.lock();
+    g_cuda_rechecking = false;
+
+    if(ret < 0 && r_hw_device_failure_is_temporary(ret, why))
+    {
+        // Still busy, as it may be for hours (a game): not a line in the log each time.
+        g_cuda_recheck_at_ms = _probe_now_ms() + R_CUDA_RECHECK_MS;
+        return kept.accel;
+    }
+
+    // It works, or it's gone for good (the driver removed): either way it isn't checked again.
+    for(auto* answers : {&g_decoder_cache, &g_encoder_cache})
+        for(auto& [codec, answer] : *answers)
+            if(answer.cuda_was_busy)
+                answer = {ret >= 0 ? r_hw_accel::cuda : answer.accel, false};
+    if(ret >= 0)
+        R_LOG_INFO("r_av: cuda was busy when it was first probed and works now: new decoders and encoders use it");
+    else
+    {
+        char errbuf[256];
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        R_LOG_INFO("r_av: cuda was busy when it was first probed and is unavailable now, so it isn't checked again: %s%s%s",
+                   errbuf, why.empty() ? "" : ": ", why.c_str());
+    }
+    return ret >= 0 ? r_hw_accel::cuda : kept.accel;
+}
+
 r_hw_accel r_av::r_find_best_hw_accel_encoder(AVCodecID codec_id)
 {
     // See the note on g_probe_lok: probe at most once per codec, and never
     // concurrently.
-    std::lock_guard<std::mutex> probe_guard(g_probe_lok);
+    std::unique_lock<std::mutex> probe_guard(g_probe_lok);
 
-    auto cached = g_encoder_cache.find(codec_id);
-    if(cached != g_encoder_cache.end())
-        return cached->second;
+    if(g_encoder_cache.count(codec_id))
+        return _cached_answer(probe_guard, g_encoder_cache, codec_id);
 
 #if defined(IS_WINDOWS)
     static const r_hw_accel candidates[] = {
@@ -275,7 +357,7 @@ r_hw_accel r_av::r_find_best_hw_accel_encoder(AVCodecID codec_id)
         if(r_hw_accel_to_device_type(accel) != AV_HWDEVICE_TYPE_NONE && !_device_works(accel, codec_id, "encode", busy))
             continue;
 
-        g_encoder_cache[codec_id] = accel;
+        _keep_answer(g_encoder_cache, codec_id, accel, busy);
         R_LOG_INFO("r_av: hardware encoder for codec %d -> %s (probed once, cached)",
                    (int)codec_id, _accel_name(accel));
         return accel;
@@ -286,13 +368,13 @@ r_hw_accel r_av::r_find_best_hw_accel_encoder(AVCodecID codec_id)
         // Nothing else works, so the busy backend is the answer, kept like any other: each new encoder tries it and
         // encodes in software while it can't (r_video_encoder), where "none" would rule it out for the life of the
         // process.
-        g_encoder_cache[codec_id] = busy;
+        g_encoder_cache[codec_id] = {busy};
         R_LOG_WARNING("r_av: hardware encoder for codec %d -> %s, though its device couldn't be made just now "
                       "(each new encoder tries it again)", (int)codec_id, _accel_name(busy));
         return busy;
     }
 
-    g_encoder_cache[codec_id] = r_hw_accel::none;
+    g_encoder_cache[codec_id] = {r_hw_accel::none};
     return r_hw_accel::none;
 }
 
@@ -300,16 +382,15 @@ r_hw_accel r_av::r_find_best_hw_accel(AVCodecID codec_id)
 {
     // See the note on g_probe_lok: probe at most once per codec, and never
     // concurrently. This is the path that was being hit per /jpg request.
-    std::lock_guard<std::mutex> probe_guard(g_probe_lok);
+    std::unique_lock<std::mutex> probe_guard(g_probe_lok);
 
-    auto cached = g_decoder_cache.find(codec_id);
-    if(cached != g_decoder_cache.end())
-        return cached->second;
+    if(g_decoder_cache.count(codec_id))
+        return _cached_answer(probe_guard, g_decoder_cache, codec_id);
 
     const AVCodec* codec = avcodec_find_decoder(codec_id);
     if(!codec)
     {
-        g_decoder_cache[codec_id] = r_hw_accel::none;
+        g_decoder_cache[codec_id] = {r_hw_accel::none};
         return r_hw_accel::none;
     }
 
@@ -347,12 +428,12 @@ r_hw_accel r_av::r_find_best_hw_accel(AVCodecID codec_id)
             continue;
         }
 
-        // A busy backend is passed for now: a later one that works is taken before it; failing that, it's the answer
-        // below.
+        // A busy backend is passed for now: a later one that works is taken before it (and cuda checked again later);
+        // failing that, it's the answer below.
         if(!_device_works(accel, codec_id, "decode", busy))
             continue;
 
-        g_decoder_cache[codec_id] = accel;
+        _keep_answer(g_decoder_cache, codec_id, accel, busy);
         R_LOG_INFO("r_av: hardware decoder for codec %d -> %s (probed once, cached)",
                    (int)codec_id, _accel_name(accel));
         return accel;
@@ -362,37 +443,37 @@ r_hw_accel r_av::r_find_best_hw_accel(AVCodecID codec_id)
     {
         // Nothing else works, so the busy backend is the answer, kept like any other: a decoder that can't make its
         // device decodes in software and tries it again at later key frames (R_HW_DEVICE_RETRIES), which "none" would
-        // rule out for the life of the process. (Probing again later instead would repeat the device creation the
-        // note on g_probe_lok warns of.)
-        g_decoder_cache[codec_id] = busy;
+        // rule out for the life of the process.
+        g_decoder_cache[codec_id] = {busy};
         R_LOG_WARNING("r_av: hardware decoder for codec %d -> %s, though its device couldn't be made just now "
                       "(decoders will try it again)", (int)codec_id, _accel_name(busy));
         return busy;
     }
 
-    g_decoder_cache[codec_id] = r_hw_accel::none;
+    g_decoder_cache[codec_id] = {r_hw_accel::none};
     return r_hw_accel::none;
 }
 
 namespace
 {
-    // The formats hardware decode failed on: codec, profile, software pixel format.
+    // The formats hardware decode failed on: the backend's pixel format, codec, profile, software pixel format.
     std::mutex g_failed_formats_lok;
-    std::set<std::tuple<int, int, int>> g_failed_formats;
+    std::set<std::tuple<int, int, int, int>> g_failed_formats;
 }
 
-void r_av::r_hw_accel_format_failed(AVCodecID codec_id, int profile, AVPixelFormat sw_pix_fmt)
+void r_av::r_hw_accel_format_failed(AVPixelFormat hw_pix_fmt, AVCodecID codec_id, int profile, AVPixelFormat sw_pix_fmt)
 {
     std::lock_guard<std::mutex> g(g_failed_formats_lok);
-    if(!g_failed_formats.insert({(int)codec_id, profile, (int)sw_pix_fmt}).second)
+    if(!g_failed_formats.insert({(int)hw_pix_fmt, (int)codec_id, profile, (int)sw_pix_fmt}).second)
         return;
+    auto hw = av_get_pix_fmt_name(hw_pix_fmt);
     auto fmt = av_get_pix_fmt_name(sw_pix_fmt);
-    R_LOG_WARNING("r_av: hardware decode for codec %d, profile %d, %s failed on this machine's driver; streams in that format decode in software from now on",
-                  (int)codec_id, profile, fmt ? fmt : "unknown format");
+    R_LOG_WARNING("r_av: hardware decode (%s) for codec %d, profile %d, %s failed on this machine's driver; streams in that format decode in software from now on",
+                  hw ? hw : "unknown", (int)codec_id, profile, fmt ? fmt : "unknown format");
 }
 
-bool r_av::r_hw_accel_format_failed_before(AVCodecID codec_id, int profile, AVPixelFormat sw_pix_fmt)
+bool r_av::r_hw_accel_format_failed_before(AVPixelFormat hw_pix_fmt, AVCodecID codec_id, int profile, AVPixelFormat sw_pix_fmt)
 {
     std::lock_guard<std::mutex> g(g_failed_formats_lok);
-    return g_failed_formats.count({(int)codec_id, profile, (int)sw_pix_fmt}) > 0;
+    return g_failed_formats.count({(int)hw_pix_fmt, (int)codec_id, profile, (int)sw_pix_fmt}) > 0;
 }

@@ -429,7 +429,7 @@ AVPixelFormat r_video_decoder::_get_hw_format(AVCodecContext* ctx, const AVPixel
 
     // A format the hardware already failed on (FFmpeg has set the stream's profile and software format by now)
     // goes straight to software, without failing the same way again.
-    bool failed_before = *target != AV_PIX_FMT_NONE && r_hw_accel_format_failed_before(ctx->codec_id, ctx->profile, ctx->sw_pix_fmt);
+    bool failed_before = *target != AV_PIX_FMT_NONE && r_hw_accel_format_failed_before(*target, ctx->codec_id, ctx->profile, ctx->sw_pix_fmt);
     if(!failed_before)
         for(const AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p)
             if(*p == *target)
@@ -443,7 +443,7 @@ AVPixelFormat r_video_decoder::_get_hw_format(AVCodecContext* ctx, const AVPixel
     if(*target != AV_PIX_FMT_NONE)
     {
         if(!failed_before)
-            r_hw_accel_format_failed(ctx->codec_id, ctx->profile, ctx->sw_pix_fmt);
+            r_hw_accel_format_failed(*target, ctx->codec_id, ctx->profile, ctx->sw_pix_fmt);
         *target = AV_PIX_FMT_NONE;
     }
     for(const AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p)
