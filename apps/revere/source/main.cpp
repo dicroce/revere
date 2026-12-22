@@ -266,6 +266,8 @@ struct revere_ui_state
     // camera removal dialog
     bool delete_camera_files {false};
     std::string camera_to_remove_name;
+    // Why its files would be kept, when another camera entry uses them; "" when they can be deleted.
+    std::string camera_to_remove_kept_note;
     // camera stop dialog: the camera, and what the dialog calls it
     std::string camera_to_stop_id;
     std::string camera_to_stop_name;
@@ -696,160 +698,17 @@ static std::string _get_storage_path(const std::string& record_file_path)
     return revere::join_path(revere::sub_dir("video"), record_file_path);
 }
 
-void _delete_camera_files(const r_disco::r_camera& camera)
+// Deletes a removed camera's files, unless another camera entry uses them (r_storage_ops.h, as the web UI's Remove does).
+void _delete_camera_files(r_disco::r_devices& devices, const r_disco::r_camera& camera)
 {
     source_info_reads_stopped no_reads(camera.id);
+    r_vss::delete_camera_files(r_fs::platform_path(revere::top_dir()), devices.get_all_cameras(), camera);
+}
 
-    // Delete the main storage file (.nts)
-    if(!camera.record_file_path.is_null())
-    {
-        auto storage_path = _get_storage_path(camera.record_file_path.value());
-        if(r_fs::file_exists(storage_path))
-        {
-            try
-            {
-                r_fs::remove_file(storage_path);
-                R_LOG_INFO("Deleted camera storage file: %s", storage_path.c_str());
-            }
-            catch(const std::exception& e)
-            {
-                R_LOG_ERROR("Failed to delete storage file %s: %s", storage_path.c_str(), e.what());
-            }
-        }
-
-        // The substream's ring beside it (r_substream_recorder.h).
-        auto ring_path = r_vss::substream_ring_path(storage_path);
-        if(r_fs::file_exists(ring_path))
-        {
-            try
-            {
-                r_fs::remove_file(ring_path);
-                R_LOG_INFO("Deleted camera substream file: %s", ring_path.c_str());
-            }
-            catch(const std::exception& e)
-            {
-                R_LOG_ERROR("Failed to delete substream file %s: %s", ring_path.c_str(), e.what());
-            }
-        }
-
-        // Its thumbnail strip and its event pictures, with their catalogs and journals (r_storage/r_thumb_storage_file.h).
-        for(const auto& thumb_file : r_storage::camera_picture_files(storage_path))
-        {
-            if(!r_fs::file_exists(thumb_file))
-                continue;
-            try
-            {
-                r_fs::remove_file(thumb_file);
-                R_LOG_INFO("Deleted camera thumbnail file: %s", thumb_file.c_str());
-            }
-            catch(const std::exception& e)
-            {
-                R_LOG_ERROR("Failed to delete thumbnail file %s: %s", thumb_file.c_str(), e.what());
-            }
-        }
-    }
-
-    // Delete motion detection files (.mdb and .mdnts)
-    if(!camera.motion_detection_file_path.is_null())
-    {
-        auto motion_base_path = _get_storage_path(camera.motion_detection_file_path.value());
-
-        // Delete .mdb file (ring buffer)
-        if(r_fs::file_exists(motion_base_path))
-        {
-            try
-            {
-                r_fs::remove_file(motion_base_path);
-                R_LOG_INFO("Deleted camera motion file: %s", motion_base_path.c_str());
-            }
-            catch(const std::exception& e)
-            {
-                R_LOG_ERROR("Failed to delete motion file %s: %s", motion_base_path.c_str(), e.what());
-            }
-        }
-
-        // Delete .db file (SQLite database for ring buffer)
-        auto mdb_db_path = motion_base_path;
-        if(mdb_db_path.size() >= 4 && mdb_db_path.substr(mdb_db_path.size() - 4) == ".mdb")
-        {
-            mdb_db_path = mdb_db_path.substr(0, mdb_db_path.size() - 4) + ".db";
-            if(r_fs::file_exists(mdb_db_path))
-            {
-                try
-                {
-                    r_fs::remove_file(mdb_db_path);
-                    R_LOG_INFO("Deleted camera motion database file: %s", mdb_db_path.c_str());
-                }
-                catch(const std::exception& e)
-                {
-                    R_LOG_ERROR("Failed to delete motion database file %s: %s", mdb_db_path.c_str(), e.what());
-                }
-            }
-        }
-
-        // Delete .mdnts file (metadata storage)
-        auto mdnts_path = motion_base_path;
-        if(mdnts_path.size() >= 4 && mdnts_path.substr(mdnts_path.size() - 4) == ".mdb")
-        {
-            mdnts_path = mdnts_path.substr(0, mdnts_path.size() - 4) + ".mdnts";
-            if(r_fs::file_exists(mdnts_path))
-            {
-                try
-                {
-                    r_fs::remove_file(mdnts_path);
-                    R_LOG_INFO("Deleted camera metadata file: %s", mdnts_path.c_str());
-                }
-                catch(const std::exception& e)
-                {
-                    R_LOG_ERROR("Failed to delete metadata file %s: %s", mdnts_path.c_str(), e.what());
-                }
-            }
-
-            // Delete .mdnts.db file (SQLite database for metadata storage)
-            auto mdnts_db_path = mdnts_path + ".db";
-            if(r_fs::file_exists(mdnts_db_path))
-            {
-                try
-                {
-                    r_fs::remove_file(mdnts_db_path);
-                    R_LOG_INFO("Deleted camera metadata database file: %s", mdnts_db_path.c_str());
-                }
-                catch(const std::exception& e)
-                {
-                    R_LOG_ERROR("Failed to delete metadata database file %s: %s", mdnts_db_path.c_str(), e.what());
-                }
-            }
-
-            // Delete SQLite WAL-mode journal files (-shm and -wal)
-            auto mdnts_db_shm_path = mdnts_db_path + "-shm";
-            if(r_fs::file_exists(mdnts_db_shm_path))
-            {
-                try
-                {
-                    r_fs::remove_file(mdnts_db_shm_path);
-                    R_LOG_INFO("Deleted SQLite shared memory file: %s", mdnts_db_shm_path.c_str());
-                }
-                catch(const std::exception& e)
-                {
-                    R_LOG_ERROR("Failed to delete SQLite shm file %s: %s", mdnts_db_shm_path.c_str(), e.what());
-                }
-            }
-
-            auto mdnts_db_wal_path = mdnts_db_path + "-wal";
-            if(r_fs::file_exists(mdnts_db_wal_path))
-            {
-                try
-                {
-                    r_fs::remove_file(mdnts_db_wal_path);
-                    R_LOG_INFO("Deleted SQLite WAL file: %s", mdnts_db_wal_path.c_str());
-                }
-                catch(const std::exception& e)
-                {
-                    R_LOG_ERROR("Failed to delete SQLite wal file %s: %s", mdnts_db_wal_path.c_str(), e.what());
-                }
-            }
-        }
-    }
+// Who else uses a camera's files, for the dialogs that delete them.
+static r_vss::storage_sharing _files_shared_with(r_disco::r_devices& devices, const r_disco::r_camera& camera)
+{
+    return r_vss::files_shared_with(r_fs::platform_path(revere::top_dir()), devices.get_all_cameras(), camera);
 }
 
 // The dialogs' side of a storage operation; progress, status and the
@@ -862,6 +721,8 @@ struct storage_op_state : r_vss::r_storage_op
     std::string new_dir;
     bool start_fresh{false};
     bool delete_confirmed{false};
+    // What a person is told before the recordings are deleted when another camera entry uses them; "" otherwise.
+    std::string shared_note;
 
     // Change-retention op: target ring geometry derived from byte_rate + days.
     bool motion_detection{false};
@@ -1974,6 +1835,7 @@ void configure_camera_setup_wizard(
                 "Move storage",
                 s_storage_op.camera_name,
                 s_storage_op.new_dir,
+                s_storage_op.shared_note,
                 s_storage_op.start_fresh,
                 s_storage_op.delete_confirmed,
                 s_storage_op.progress.load(),
@@ -2118,6 +1980,7 @@ void configure_camera_setup_wizard(
                 s_storage_op.camera_name,
                 s_storage_op.byte_rate,
                 s_storage_op.motion_detection,
+                s_storage_op.shared_note,
                 s_storage_op.retention_days,
                 s_storage_op.delete_confirmed,
                 s_storage_op.new_num_blocks,
@@ -2202,6 +2065,7 @@ void configure_camera_setup_wizard(
                 GImGui,
                 "Remove camera",
                 ui_state.camera_to_remove_name,
+                ui_state.camera_to_remove_kept_note,
                 ui_state.delete_camera_files,
                 [&](){
                     // Delete files callback
@@ -2235,7 +2099,7 @@ void configure_camera_setup_wizard(
                             }
 
                             if(stopped)
-                                _delete_camera_files(camera);
+                                _delete_camera_files(devices, camera);
                             else R_LOG_ERROR("Camera %s still recording after 30s; not deleting its files", camera.id.c_str());
                         }
                     }
@@ -3820,6 +3684,7 @@ int main(int argc, char** argv)
         {
             auto c = maybe_c.value();
             // Store camera name for display in the dialog
+            ui_state.camera_to_remove_kept_note = r_vss::files_kept_note(_files_shared_with(devices, c));
             ui_state.camera_to_remove_name = c.friendly_name.is_null() ?
                 c.camera_name.value() : c.friendly_name.value();
             // Reset the delete files checkbox to false (unchecked by default)
@@ -3951,6 +3816,7 @@ int main(int argc, char** argv)
                     auto& c = maybe_camera.value();
                     s_storage_op.camera_id = c.id;
                     s_storage_op.camera_name = c.friendly_name.is_null() ? c.camera_name.value() : c.friendly_name.value();
+                    s_storage_op.shared_note = r_vss::files_deleted_note(_files_shared_with(devices, c));
                     s_storage_op.new_dir.clear();
                     s_storage_op.running = false;
                     s_storage_op.done = false;
@@ -3988,6 +3854,7 @@ int main(int argc, char** argv)
 
                     s_storage_op.camera_id = c.id;
                     s_storage_op.camera_name = c.friendly_name.is_null() ? c.camera_name.value() : c.friendly_name.value();
+                    s_storage_op.shared_note = r_vss::files_deleted_note(_files_shared_with(devices, c));
                     s_storage_op.byte_rate = bps;
                     s_storage_op.motion_detection = !c.do_motion_detection.is_null() && c.do_motion_detection.value();
                     s_storage_op.retention_days = (cap_days > 0.0) ? cap_days : 1.0;

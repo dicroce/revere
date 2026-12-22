@@ -3,6 +3,7 @@
 
 #include "r_disco/r_camera.h"
 #include "r_utils/r_macro.h"
+#include "r_utils/r_nullable.h"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -47,14 +48,38 @@ R_API std::string storage_path(const std::string& top_dir, const std::string& fi
 // nothing when motion_path exists.
 R_API void create_motion_files(const std::string& motion_path);
 
-// Deletes a camera's recording file and its motion files (.mdb and sidecars).
-R_API void delete_camera_files(const std::string& top_dir, const r_disco::r_camera& camera);
+// Another camera entry that uses a camera's recording or motion files. Removing a camera keeps its entry, with the paths
+// of its files; set up again on its existing recording file, the camera then has a second entry with the same paths.
+struct storage_sharing
+{
+    r_utils::r_nullable<r_disco::r_camera> live;   // one that is added, so it may be recording to them
+    r_utils::r_nullable<r_disco::r_camera> old;    // one that isn't added any more
+    bool any() const { return !live.is_null() || !old.is_null(); }
+};
+
+// Who else, in `all` (every entry, added or not), uses the recording file or the motion file of `camera`: by either of
+// those files of its own, or, when added, by recording its smaller stream to it (<name>_sub.nts, substream_ring_path).
+// Paths are compared as the files they name: a bare name, other slashes, a link and, on Windows and macOS, other case.
+R_API storage_sharing files_shared_with(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
+
+// What a person is told about it; each is empty when it has nothing to say.
+// Removing the camera: its files are kept, and which entry to forget first to have them deleted.
+R_API std::string files_kept_note(const storage_sharing& shared);
+// Starting fresh or a new retention: the old entry points at the recordings this deletes; with a live one, why it can't.
+R_API std::string files_deleted_note(const storage_sharing& shared);
+
+// The one place a camera's files are deleted: its recording, its smaller stream's ring, its pictures and its motion
+// files. None of them are while another entry uses them; its ring is kept alone when it is another entry's recording.
+// Returns why they were kept, "" when they were deleted. `all` is every entry, `camera` with them: without it the list
+// wasn't read (r_devices::get_all_cameras gives an empty one then), and nothing is deleted.
+R_API std::string delete_camera_files(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
 
 // Moves the camera's files to new_dir (rename, or a chunked copy across
 // filesystems, which cancel_requested stops) and points the camera at them.
 // All or nothing: the camera is saved only once every file is in place, a
 // copied file's source is deleted only after that save, and a cancel or a
 // failure before it puts every file back where it was (move_storage_files).
+// Refused, as storage_reset and storage_change_retention are, while another added camera uses the files.
 R_API void storage_move(const std::string& top_dir, r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, const std::string& new_dir, r_storage_op& op);
 
 // The file moves under storage_move, on their own so they can be tested.
@@ -71,7 +96,8 @@ R_API void move_storage_files(
     const std::function<bool(const std::string&, const std::string&)>& try_rename = {});
 
 // Deletes the camera's recordings and creates empty files of the same size in
-// new_dir (the current folder when empty).
+// new_dir (the current folder when empty). Refused when new_dir has a file of one of those names that isn't the camera's:
+// making the new one would empty it.
 R_API void storage_reset(const std::string& top_dir, r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, const std::string& new_dir, r_storage_op& op);
 
 // Adopts an existing recording file (Repair, when the camera's is missing).

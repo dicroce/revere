@@ -5,6 +5,7 @@
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_disco/r_devices.h"
+#include "r_disco/r_record_file.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
 #include "r_storage/r_ring.h"
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -72,14 +74,133 @@ static string _motion_base(const string& top_dir, const r_camera& camera)
     return (mdb.size() >= 4 && mdb.substr(mdb.size() - 4) == ".mdb") ? mdb.substr(0, mdb.size() - 4) : mdb;
 }
 
-void r_vss::delete_camera_files(const string& top_dir, const r_camera& camera)
+// The path as one spelling of the file it names: absolute, with links resolved as far as it exists, forward slashes, and
+// lower case where case doesn't tell files apart.
+static string _resolved(const string& path)
+{
+    if(path.empty())
+        return path;
+    std::error_code ec;
+    auto p = std::filesystem::absolute(path, ec);
+    if(ec)
+        p = path;
+    auto whole = std::filesystem::weakly_canonical(p, ec);
+    return record_file_detail::normalized((ec ? p.lexically_normal() : whole).string());
+}
+
+static bool _same_file(const string& a, const string& b)
+{
+    if(a.empty() || b.empty())
+        return false;
+    if(_resolved(a) == _resolved(b))
+        return true;
+    // Two names of one file that no spelling shows: a disk that ignores case on Linux, a hard link.
+    std::error_code ec;
+    return std::filesystem::equivalent(a, b, ec) && !ec;
+}
+
+namespace
+{
+// The files that tell whether two entries share: the others are named after these.
+struct key_files
+{
+    string recording;
+    string ring;
+    string motion;
+};
+}
+
+static key_files _key_files(const string& top_dir, const r_camera& camera)
+{
+    key_files k;
+    if(!camera.record_file_path.is_null() && !camera.record_file_path.value().empty())
+    {
+        k.recording = storage_path(top_dir, camera.record_file_path.value());
+        k.ring = substream_ring_path(k.recording);
+    }
+    if(!camera.motion_detection_file_path.is_null() && !camera.motion_detection_file_path.value().empty())
+        k.motion = storage_path(top_dir, camera.motion_detection_file_path.value());
+    return k;
+}
+
+storage_sharing r_vss::files_shared_with(const string& top_dir, const vector<r_camera>& all, const r_camera& camera)
+{
+    storage_sharing shared;
+    const auto mine = _key_files(top_dir, camera);
+    for(const auto& c : all)
+    {
+        if(c.id == camera.id)
+            continue;
+        const bool live = c.state == "assigned";
+        auto& found = live ? shared.live : shared.old;
+        if(!found.is_null())
+            continue;
+        const auto theirs = _key_files(top_dir, c);
+        if(_same_file(mine.recording, theirs.recording) || _same_file(mine.motion, theirs.motion) ||
+           (live && substream_wanted(c) && _same_file(mine.recording, theirs.ring)))
+            found.set_value(c);
+    }
+    return shared;
+}
+
+// Whether the camera's smaller stream's ring is another entry's recording ("Front door" and a camera "Front door sub").
+static bool _ring_is_a_recording(const string& top_dir, const vector<r_camera>& all, const r_camera& camera)
+{
+    const auto ring = _key_files(top_dir, camera).ring;
+    for(const auto& c : all)
+        if(c.id != camera.id && _same_file(ring, _key_files(top_dir, c).recording))
+            return true;
+    return false;
+}
+
+// "Garage" (192.168.1.20): two entries of one camera often have one name, so the address goes with it.
+static string _entry_label(const r_camera& c)
+{
+    string name = !c.friendly_name.is_null() ? c.friendly_name.value() : string();
+    if(name.empty() && !c.camera_name.is_null())
+        name = c.camera_name.value();
+    if(name.empty())
+        name = c.id;
+    return "\"" + name + "\"" + ((c.ipv4.is_null() || c.ipv4.value().empty()) ? string() : " (" + c.ipv4.value() + ")");
+}
+
+string r_vss::files_kept_note(const storage_sharing& shared)
+{
+    if(!shared.live.is_null())
+        return "Its recordings are kept, because the camera " + _entry_label(shared.live.value()) + " uses the same files.";
+    if(!shared.old.is_null())
+        return "Its recordings are kept, because an old entry, " + _entry_label(shared.old.value()) +
+               ", points at the same files. To delete them, forget that entry under Discovered first.";
+    return string();
+}
+
+string r_vss::files_deleted_note(const storage_sharing& shared)
+{
+    if(!shared.live.is_null())
+        return "The camera " + _entry_label(shared.live.value()) + " uses the same files, so they can't be moved or deleted.";
+    if(!shared.old.is_null())
+        return "An old entry, " + _entry_label(shared.old.value()) + ", points at the same recordings. They are deleted for it too.";
+    return string();
+}
+
+static bool _has_entry(const vector<r_camera>& all, const string& id)
+{
+    for(const auto& c : all)
+        if(c.id == id)
+            return true;
+    return false;
+}
+
+// Every file of the camera's, but its ring only when `ring`. Only for callers that have asked who shares them.
+static void _delete_files(const string& top_dir, const r_camera& camera, bool ring)
 {
     if(!camera.record_file_path.is_null())
     {
         auto nts = storage_path(top_dir, camera.record_file_path.value());
         _remove_if_exists(nts);
         // The substream's ring beside it (r_substream_recorder.h).
-        _remove_if_exists(substream_ring_path(nts));
+        if(ring)
+            _remove_if_exists(substream_ring_path(nts));
         // Its thumbnail strip and its event pictures, with their catalogs and journals (r_storage/r_thumb_storage_file.h).
         for(const auto& f : r_storage::camera_picture_files(nts))
             _remove_if_exists(f);
@@ -93,13 +214,68 @@ void r_vss::delete_camera_files(const string& top_dir, const r_camera& camera)
     }
 }
 
+string r_vss::delete_camera_files(const string& top_dir, const vector<r_camera>& all, const r_camera& camera)
+{
+    auto kept = _has_entry(all, camera.id) ? files_kept_note(files_shared_with(top_dir, all, camera))
+                                           : string("Its recordings are kept, because Revere couldn't check whether another camera uses them.");
+    if(!kept.empty())
+    {
+        R_LOG_WARNING("Camera %s: files not deleted. %s", camera.id.c_str(), kept.c_str());
+        return kept;
+    }
+    _delete_files(top_dir, camera, !_ring_is_a_recording(top_dir, all, camera));
+    return string();
+}
+
+// Every entry, for an operation on the camera's files that no other added camera may be using: throws when one is, or
+// when the list can't be read. A plain error, as a person reads its text in the dialog (an r_exception's ends with the
+// stack).
+static vector<r_camera> _entries_unless_shared(const string& top_dir, r_devices& devices, const r_camera& camera)
+{
+    auto all = devices.get_all_cameras();
+    if(!_has_entry(all, camera.id))
+        throw std::runtime_error("Revere couldn't check whether another camera uses these files, so nothing was changed.");
+    auto shared = files_shared_with(top_dir, all, camera);
+    if(!shared.live.is_null())
+        throw std::runtime_error(files_deleted_note(shared));
+    return all;
+}
+
 static string _join(const string& dir, const string& file_name)
 {
     return dir + PATH_SLASH + file_name;
 }
 
-// The camera's files that exist, each with its file name.
-static vector<pair<string, string>> _storage_file_pairs(const string& top_dir, const r_camera& camera)
+// What storage_reset makes for the camera, where it is now: its recording and motion files and what's named after them.
+static vector<string> _file_names(const string& top_dir, const r_camera& camera)
+{
+    vector<string> names;
+    if(!camera.record_file_path.is_null())
+    {
+        names.push_back(storage_path(top_dir, camera.record_file_path.value()));
+        for(const auto& f : r_storage::camera_picture_files(names.front()))
+            names.push_back(f);
+    }
+    if(!camera.motion_detection_file_path.is_null())
+        for(auto ext : MOTION_EXTS)
+            names.push_back(_motion_base(top_dir, camera) + ext);
+    return names;
+}
+
+// Throws when the camera's smaller stream, once its recording is in dir, would be recorded to a file that isn't this
+// camera's: ensure_substream_ring() records into the one it finds there, whoever made it.
+static void _refuse_anothers_ring(const string& top_dir, const r_camera& camera, const string& dir)
+{
+    if(!substream_wanted(camera))
+        return;
+    auto nts = storage_path(top_dir, camera.record_file_path.value());
+    auto ring = substream_ring_path(_join(dir, std::filesystem::path(nts).filename().string()));
+    if(r_fs::file_exists(ring) && !_same_file(ring, substream_ring_path(nts)))
+        throw std::runtime_error("Destination file already exists: " + ring + "\nRemove it first or choose a different directory.");
+}
+
+// The camera's files that exist, each with its file name; its ring only when `with_ring`.
+static vector<pair<string, string>> _storage_file_pairs(const string& top_dir, const r_camera& camera, bool with_ring)
 {
     vector<pair<string, string>> files;
 
@@ -110,7 +286,7 @@ static vector<pair<string, string>> _storage_file_pairs(const string& top_dir, c
             files.push_back({p, std::filesystem::path(p).filename().string()});
         // The substream's ring beside it (r_substream_recorder.h), moved with it.
         auto ring = substream_ring_path(p);
-        if(r_fs::file_exists(ring))
+        if(with_ring && r_fs::file_exists(ring))
             files.push_back({ring, std::filesystem::path(ring).filename().string()});
         // Its thumbnail strip and its event pictures, and what nanots keeps beside them, moved with it.
         for(const auto& f : r_storage::camera_picture_files(p))
@@ -294,7 +470,8 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
     bool suspended = false;
     try
     {
-        auto files = _storage_file_pairs(top_dir, camera);
+        const bool with_ring = !_ring_is_a_recording(top_dir, _entries_unless_shared(top_dir, devices, camera), camera);
+        auto files = _storage_file_pairs(top_dir, camera, with_ring);
 
         // Check for conflicts before touching anything
         for(auto& [src, fn] : files)
@@ -303,13 +480,15 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
             if(std::filesystem::exists(dst) && src != dst)
                 R_THROW(("Destination file already exists: %s\nRemove it first or choose a different directory.", dst.c_str()));
         }
+        // Its smaller stream may have no file yet to be in that list.
+        _refuse_anothers_ring(top_dir, camera, new_dir);
 
         stream_keeper.suspend(camera.id);
         suspended = true;
 
         // Again, now the camera's files are closed: closing them removes SQLite's sidecars (-shm, -wal), which were
         // listed above if they were there then.
-        files = _storage_file_pairs(top_dir, camera);
+        files = _storage_file_pairs(top_dir, camera, with_ring);
 
         if(files.empty())
         {
@@ -409,9 +588,33 @@ bool r_vss::allocate_camera_pictures(const string& nts_path, double days, bool m
 
 void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, const string& new_dir, r_storage_op& op)
 {
+    bool suspended = false;
     try
     {
+        const auto all = _entries_unless_shared(top_dir, devices, camera);
+
+        // Compute target directory
+        string target_dir = new_dir;
+        if(target_dir.empty() && !camera.record_file_path.is_null())
+            target_dir = std::filesystem::path(storage_path(top_dir, camera.record_file_path.value())).parent_path().string();
+        if(target_dir.empty())
+        {
+            target_dir = top_dir + PATH_SLASH + "video";
+            r_fs::mkdir_p(target_dir);
+        }
+
+        // Making a recording file empties one that is there, so a name in the new folder that isn't this camera's own
+        // stops it before anything is deleted.
+        for(const auto& f : _file_names(top_dir, camera))
+        {
+            auto dst = _join(target_dir, std::filesystem::path(f).filename().string());
+            if(r_fs::file_exists(dst) && !_same_file(dst, f))
+                throw std::runtime_error("Destination file already exists: " + dst + "\nRemove it first or choose a different directory.");
+        }
+        _refuse_anothers_ring(top_dir, camera, target_dir);
+
         stream_keeper.suspend(camera.id);
+        suspended = true;
 
         // The strip and the event pictures it has are made again at the same sizes, as the recording is.
         uint32_t strip_blocks = 0;
@@ -423,18 +626,8 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
         }
 
         op.set_status("Deleting old storage files...");
-        delete_camera_files(top_dir, camera);
+        _delete_files(top_dir, camera, !_ring_is_a_recording(top_dir, all, camera));
         op.progress = 0.3f;
-
-        // Compute target directory
-        string target_dir = new_dir;
-        if(target_dir.empty() && !camera.record_file_path.is_null())
-            target_dir = std::filesystem::path(storage_path(top_dir, camera.record_file_path.value())).parent_path().string();
-        if(target_dir.empty())
-        {
-            target_dir = top_dir + PATH_SLASH + "video";
-            r_fs::mkdir_p(target_dir);
-        }
 
         string new_nts_path;
         string new_mdb_path;
@@ -478,7 +671,8 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
         op.set_status(string("Error: ") + e.what());
         op.error = true;
         op.running = false;
-        stream_keeper.resume(camera.id);
+        if(suspended)
+            stream_keeper.resume(camera.id);
     }
 }
 
@@ -552,15 +746,19 @@ void r_vss::storage_locate(const string&, r_stream_keeper& stream_keeper, r_devi
 
 void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, int64_t new_num_blocks, int64_t new_block_size, double retention_days, r_storage_op& op)
 {
+    bool suspended = false;
     try
     {
         if(new_num_blocks <= 0 || new_block_size <= 0)
             R_THROW(("Invalid retention size."));
 
+        const auto all = _entries_unless_shared(top_dir, devices, camera);
+
         stream_keeper.suspend(camera.id);
+        suspended = true;
 
         op.set_status("Deleting old recordings...");
-        delete_camera_files(top_dir, camera);
+        _delete_files(top_dir, camera, !_ring_is_a_recording(top_dir, all, camera));
         op.progress = 0.3f;
 
         string nts_path;
@@ -599,6 +797,7 @@ void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& str
         op.set_status(string("Error: ") + e.what());
         op.error = true;
         op.running = false;
-        stream_keeper.resume(camera.id);
+        if(suspended)
+            stream_keeper.resume(camera.id);
     }
 }

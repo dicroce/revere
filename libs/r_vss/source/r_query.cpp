@@ -691,7 +691,7 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
     }
 }
 
-void r_vss::query_remove_camera(const string& top_dir, r_devices& devices, const string& camera_id, bool delete_files)
+string r_vss::query_remove_camera(const string& top_dir, r_devices& devices, const string& camera_id, bool delete_files)
 {
     auto maybe_camera = devices.get_camera_by_id(camera_id);
     if(maybe_camera.is_null())
@@ -709,8 +709,9 @@ void r_vss::query_remove_camera(const string& top_dir, r_devices& devices, const
         // Give the stream keeper time to close handles before we delete (Windows
         // won't remove a file with open handles). Matches the desktop's wait.
         std::this_thread::sleep_for(std::chrono::milliseconds(3000));
-        delete_camera_files(top_dir, camera);
+        return delete_camera_files(top_dir, devices.get_all_cameras(), camera);
     }
+    return string();
 }
 
 void r_vss::query_update_camera_properties(const string& top_dir, r_devices& devices, const string& camera_id, bool do_motion_detection, bool do_motion_pruning, int min_continuous_recording_hours, const r_nullable<string>& motion_tier, const r_nullable<string>& kind, const r_nullable<string>& press_source, const r_nullable<string>& record_from)

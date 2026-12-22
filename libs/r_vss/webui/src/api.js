@@ -233,7 +233,8 @@ export async function configureCamera(payload) {
 
 // Stops recording the camera (it returns to Discovered). When deleteFiles is
 // true the server also deletes its storage files, which takes a few seconds
-// while recording handles are released, and wants the web password again.
+// while recording handles are released, and wants the web password again. Files another camera entry uses are kept:
+// files_deleted is false then, and files_kept_note says why.
 export async function removeCamera(cameraId, deleteFiles, password) {
   const res = await apiFetch('/remove_camera', {
     method: 'POST',
