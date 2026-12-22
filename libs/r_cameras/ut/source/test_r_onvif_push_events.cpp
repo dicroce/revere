@@ -650,3 +650,52 @@ void test_r_onvif_push_events::test_the_clock_is_read_hourly()
     RTF_ASSERT(r_onvif_events::clock_read_due(true, 0));
     RTF_ASSERT_EQUAL((int)r_onvif_events::CLOCK_READ_EVERY_S, 3600);
 }
+
+void test_r_onvif_push_events::test_answered_once_a_pull_comes_back()
+{
+    // Up as soon as the camera accepts the subscription; answered only when a pull comes back, here an empty one held
+    // for 2 s.
+    fake_camera cam(11136);
+    cam.pull_works = true;
+    cam.hold_pull_s = 2;
+    events_rig rig(cam.port);
+    RTF_ASSERT(_until([&]() { return rig.events->status().up; }));
+    RTF_ASSERT(!rig.events->status().answered);
+    RTF_ASSERT(_until([&]() { return rig.events->status().answered; }));
+    RTF_ASSERT(rig.events->status().up);
+}
+
+void test_r_onvif_push_events::test_pulls_that_never_work_never_answer()
+{
+    // The camera accepts the subscription and fails every pull: up for a while, never answered, then down.
+    fake_camera cam(11137);
+    cam.pull_works = true;
+    cam.pull_fails = true;
+    events_rig rig(cam.port);
+    bool was_up = false, answered = false;
+    RTF_ASSERT(_until([&]() {
+        auto s = rig.events->status();
+        was_up = was_up || s.up;
+        answered = answered || s.answered;
+        return s.state == "down";
+    }, 10000));
+    RTF_ASSERT(was_up);
+    RTF_ASSERT(!answered);
+    RTF_ASSERT(!rig.events->status().answered);
+}
+
+void test_r_onvif_push_events::test_push_is_answered_by_its_first_notification()
+{
+    // Push has nothing to pull: the first notification Revere can read answers it. Junk doesn't.
+    fake_camera cam(11138);
+    cam.pull_support = "false";
+    events_rig rig(cam.port);
+    RTF_ASSERT(_until([&]() { return rig.events->status().state == "subscribed"; }));
+    RTF_ASSERT(!rig.events->status().answered);
+    string url = cam.consumer_url();
+    RTF_ASSERT_EQUAL(_post_notify(url, "this is not xml <"), 200);
+    this_thread::sleep_for(chrono::milliseconds(300));
+    RTF_ASSERT(!rig.events->status().answered);
+    RTF_ASSERT_EQUAL(_post_notify(url, _notify(true)), 200);
+    RTF_ASSERT(_until([&]() { return rig.events->status().answered; }));
+}

@@ -71,8 +71,22 @@ R_API r_tier_status tier_status_without_detector(const r_tier_status& status);
 //    own person events can miss one (it sent only motion while someone stood at the door). Its verification is kept
 //    as it is, so a camera that stops being a doorbell goes to tier 2 then. Forced tiers are unchanged.
 //  - The verified tier outlives a restart: the caller saves verified_tier()
-//    and gives it back with restore(); the camera then returns to it once its
-//    subscription has been up for STABLE_MS, without checking again.
+//    and gives it back with restore(); the camera returns to it, without
+//    checking again, as soon as this run's subscription is up and has
+//    answered (a pull came back, even empty: an ONVIF subscription counts as
+//    up as soon as the camera accepts it, and pulls that then fail can take two
+//    25 s timeouts to bring it down, with MOG2 stopped meanwhile). Waiting
+//    STABLE_MS there would leave it on tier 1 just when MOG2 has only started
+//    (its first frames build its picture of the scene and find nothing), and
+//    the camera's own reports aren't used on tier 1: an event in the first
+//    minutes after a restart was lost. Until the subscription has stayed up
+//    for STABLE_MS it is on trial: if it drops, the camera is back on tier 1
+//    at once rather than after DOWN_MS, and it returns as any camera does.
+//  - STABLE_MS otherwise guards against a subscription that comes up and
+//    fails again (a camera can accept the subscription and then fail its
+//    first pull): off tier 1 MOG2 is stopped, so each such failure would
+//    leave the camera without motion detection until DOWN_MS passed and MOG2
+//    had started again.
 // A forced tier 2 or 3 also falls back to tier 1 while the subscription is
 // down; forced tier 1 stays.
 class r_tier_controller
@@ -98,7 +112,9 @@ public:
 
     // The camera has a working event subscription (state "subscribed") or not.
     // A camera never reported on (no subscription at all) stays on tier 1.
-    R_API void subscription(const std::string& camera_id, bool up, int64_t now_ms);
+    // answered: the subscription has delivered something (a pull came back, even empty; a notification arrived). Only
+    // the return after a restart waits for it.
+    R_API void subscription(const std::string& camera_id, bool up, int64_t now_ms, bool answered = true);
 
     R_API void camera_motion(const std::string& camera_id, bool active, int64_t now_ms);
     R_API void camera_class(const std::string& camera_id, const std::string& what, bool active, int64_t now_ms);
@@ -138,11 +154,14 @@ private:
         bool doorbell {false};
         bool known {false};                   // a subscription has been reported
         bool up {false};
+        bool answered {false};                // up, and it has delivered something
         int64_t up_since {0}, down_since {0};
         int64_t last_motion_ms {0};           // the camera's last motion start or end
         int tier {motion_tier_1};
         int verified_tier {0};                // automatic: 2 or 3 once verified, 0 until then
         int64_t verified_at {0};
+        bool restored {false};                // verified before a restart, and not yet back on its tier
+        bool on_trial {false};                // back on it without the STABLE_MS wait, and not yet up that long
         std::string reason {"checking the camera's events against Revere's"};
         std::deque<_span> motion, person;     // the camera's recent spans
         std::deque<std::pair<int64_t, int64_t>> pending;  // MOG2 events waiting to be checked
