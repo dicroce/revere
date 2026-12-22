@@ -363,7 +363,7 @@ void test_r_recording_access::test_recordings_in_another_accounts_folder()
 #ifdef IS_WINDOWS
     // As after Windows was installed again: the folder is not this account's to change, and all it may do in it is what
     // every signed-in account may. The files it makes there are its own.
-    RTF_ASSERT(_run("icacls \"" + _root.string() + "\" /inheritance:r /grant *S-1-5-11:(OI)(CI)M *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F"));
+    RTF_ASSERT(_set_access(_root, "D:P(A;OICI;0x1301bf;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION));
     const auto dir = _open_folder("anothers");
     if(!_set_access(dir, "O:BA", OWNER_SECURITY_INFORMATION))   // an owner may always change the access
         RTF_SKIP("only an administrator can make the other account's folder");
