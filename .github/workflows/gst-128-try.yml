@@ -15,6 +15,9 @@ env:
   GST_VERSION: 1.28.10
   GST_URL: https://gstreamer.freedesktop.org/data/pkg/windows/1.28.10/msvc/gstreamer-1.0-msvc-x86_64-1.28.10.exe
   GST_SHA256: 7c43ad886d746267f818e84aeaddafca1f7d41099a35ef0762b7bef181d3df11
+  # GStreamer MSVC release signing key (Nirbheek Chauhan). Verified locally: the
+  # 1.28.10 x86_64 installer's .asc is a good signature from this fingerprint.
+  GST_KEY_FPR: 11D6AD3CFDA817993C0CC0C2EFE43A1C560FDD64
   DEPS_REPO: dicroce/revere-deps
   DEPS_VERSION: windows-deps-v2
   # Build these test programs and run these tests against the new GStreamer.
@@ -24,7 +27,7 @@ jobs:
   gst128:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 45
     steps:
       - name: Checkout revere
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,55 +43,77 @@ jobs:
           path: revere-deps
           persist-credentials: false
 
-      - name: Download & verify the GStreamer installer
+      - name: Download & verify the GStreamer installer (sha256 + signature gates)
         shell: pwsh
+        timeout-minutes: 10
         run: |
           $ProgressPreference = 'SilentlyContinue'
           $exe = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
           Write-Host "Downloading $env:GST_URL"
           Invoke-WebRequest -Uri $env:GST_URL -OutFile $exe
+          Invoke-WebRequest -Uri "$($env:GST_URL).asc" -OutFile "$exe.asc"
+          Invoke-WebRequest -Uri "$($env:GST_URL).sha256sum" -OutFile "$exe.sha256sum"
+
+          # Gate 1: computed hash must equal our pinned hash.
           $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           if ($got -ne $env:GST_SHA256.ToLower()) {
             throw "installer sha256 mismatch: got $got expected $env:GST_SHA256"
           }
-          Write-Host "installer sha256 OK: $got"
-          # Best-effort signature note (not a gate): record the detached sig exists.
-          try {
-            Invoke-WebRequest -Uri "$($env:GST_URL).asc" -OutFile "$exe.asc"
-            Write-Host "detached signature downloaded ($((Get-Item "$exe.asc").Length) bytes); gpg verify needs GStreamer's key, logged only."
-          } catch { Write-Host "no .asc fetched: $($_.Exception.Message)" }
+          # Gate 2: the publisher's own .sha256sum must equal the pinned hash too.
+          $pub = ((Get-Content "$exe.sha256sum" -Raw).Trim() -split '\s+')[0].ToLower()
+          if ($pub -ne $env:GST_SHA256.ToLower()) {
+            throw "published .sha256sum ($pub) != pinned $env:GST_SHA256"
+          }
+          Write-Host "sha256 OK (computed == pinned == published): $got"
 
-      - name: Silent install GStreamer
+          # Gate 3: detached-signature check against GStreamer's pinned signing key.
+          $env:GNUPGHOME = Join-Path $env:RUNNER_TEMP 'gnupg'
+          New-Item -ItemType Directory -Force -Path $env:GNUPGHOME | Out-Null
+          $imported = $false
+          foreach ($ks in @('hkps://keyserver.ubuntu.com','hkp://keyserver.ubuntu.com:80')) {
+            gpg --batch --keyserver $ks --recv-keys $env:GST_KEY_FPR 2>&1 | Write-Host
+            if ($LASTEXITCODE -eq 0) { $imported = $true; break }
+          }
+          if (-not $imported) { throw "could not import GStreamer signing key $env:GST_KEY_FPR" }
+          $status = gpg --batch --status-fd 1 --verify "$exe.asc" $exe 2>&1 | Out-String
+          Write-Host $status
+          if (($status -notmatch 'GOODSIG') -or ($status -notmatch "VALIDSIG\s+$($env:GST_KEY_FPR)")) {
+            throw "signature verification FAILED (no good/valid signature from $env:GST_KEY_FPR)"
+          }
+          Write-Host "signature OK: good signature from $env:GST_KEY_FPR"
+
+      - name: Silent install GStreamer (Inno Setup, extract-only flags)
         shell: pwsh
+        timeout-minutes: 10
         run: |
+          # The MSVC installer is Inno Setup (confirmed: innoextract reports its
+          # loader; 7-Zip/WiX dark do not apply). /SUPPRESSMSGBOXES guarantees no
+          # dialog can block the runner, so a wrong assumption fails fast, not at
+          # the job timeout. /CURRENTUSER avoids elevation.
           $exe = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
-          function Find-GstTop {
-            Get-ChildItem 'C:\gstreamer' -Recurse -Directory -ErrorAction SilentlyContinue |
+          $dir = 'C:\gst'
+          $log = Join-Path $env:RUNNER_TEMP 'gst-install.log'
+          Write-Host "silent-installing to $dir"
+          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList `
+            '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/DIR=$dir","/LOG=$log"
+          Write-Host "installer exit code: $($p.ExitCode)"
+          if (Test-Path $log) { Write-Host "--- install log (tail)"; Get-Content $log -Tail 40 }
+          function Find-GstTop($root) {
+            if (-not (Test-Path $root)) { return $null }
+            if ((Test-Path "$root\bin\gst-launch-1.0.exe") -and (Test-Path "$root\include\gstreamer-1.0")) { return $root }
+            Get-ChildItem $root -Recurse -Directory -ErrorAction SilentlyContinue |
               Where-Object {
                 (Test-Path (Join-Path $_.FullName 'bin\gst-launch-1.0.exe')) -and
                 (Test-Path (Join-Path $_.FullName 'include\gstreamer-1.0'))
               } | Select-Object -First 1 -ExpandProperty FullName
           }
-          $attempts = @(
-            @('/install','/quiet','/norestart'),  # WiX Burn bundle
-            @('/S'),                                # NSIS
-            @('/quiet','/norestart'),
-            @('/VERYSILENT','/NORESTART')           # Inno
-          )
-          $top = $null
-          foreach ($a in $attempts) {
-            Write-Host "trying installer args: $($a -join ' ')"
-            $p = Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru -ErrorAction SilentlyContinue
-            Write-Host "  exit code: $($p.ExitCode)"
-            Start-Sleep -Seconds 5
-            $top = Find-GstTop
-            if ($top) { Write-Host "installed at $top"; break }
-          }
+          $top = Find-GstTop $dir
           if (-not $top) {
-            Write-Host "could not locate the installed tree; dumping C:\gstreamer:"
-            Get-ChildItem 'C:\gstreamer' -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
-            throw "GStreamer install dir not found after all attempts"
+            Write-Host "could not locate the installed tree; dumping $dir:"
+            Get-ChildItem $dir -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
+            throw "GStreamer tree not found under $dir (exit $($p.ExitCode))"
           }
+          Write-Host "GStreamer tree at $top"
           Add-Content $env:GITHUB_ENV "GST_TOP_DIR=$top"
 
       - name: Package the GStreamer tree (flat zip) + hash
@@ -106,6 +131,35 @@ jobs:
           $info = "gstreamer-win64.zip`nversion=$env:GST_VERSION`nsize=$size`nsha256=$sha`nsource=$env:GST_URL`ninstaller_sha256=$env:GST_SHA256"
           Write-Host $info
           Set-Content -Path (Join-Path $PWD 'zip-info.txt') -Value $info
+
+      - name: Compare the plugin set with the v2 bundle
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          # A missing plugin must surface here as a diff, not later as a broken
+          # camera. Compares plugin DLLs under lib\gstreamer-1.0 of the new tree
+          # against the current v2 bundle named in the manifest.
+          $ProgressPreference = 'SilentlyContinue'
+          $manifest = Get-Content revere-deps/manifest.json -Raw | ConvertFrom-Json
+          $g = $manifest.deps.gstreamer
+          $v2zip = Join-Path $env:RUNNER_TEMP 'gstreamer-v2.zip'
+          Invoke-WebRequest -Uri $g.url -OutFile $v2zip
+          $got = (Get-FileHash $v2zip -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $g.sha256.ToLower()) { throw "v2 gstreamer zip sha256 mismatch: $got" }
+          $v2dir = Join-Path $env:RUNNER_TEMP 'gstreamer-v2'
+          Expand-Archive -Path $v2zip -DestinationPath $v2dir -Force
+          function Plugins($root) {
+            Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '[\\/]gstreamer-1\.0[\\/]' -and $_.Extension -eq '.dll' } |
+              ForEach-Object { $_.Name } | Sort-Object -Unique
+          }
+          $v2 = @(Plugins $v2dir); $v3 = @(Plugins $env:GST_TOP_DIR)
+          Write-Host "v2 plugin DLLs: $($v2.Count); v3 (1.28.10) plugin DLLs: $($v3.Count)"
+          $removed = @($v2 | Where-Object { $_ -notin $v3 })
+          $added   = @($v3 | Where-Object { $_ -notin $v2 })
+          if ($removed) { Write-Host "::warning::in v2 but NOT in v3 (check these features still work): $($removed -join ', ')" }
+          if ($added)   { Write-Host "new in v3: $($added -join ', ')" }
+          if (-not $removed -and -not $added) { Write-Host "plugin set identical to v2" }
 
       - name: Upload the packaged bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
