@@ -1,0 +1,115 @@
+name: Test on Windows
+
+# Builds unit test programs on Windows and runs the ones asked for: by hand for any branch, and on pull requests that
+# change files whose Windows code differs. A test only: it uses no secrets, and uploads and publishes nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or commit to test (empty: the branch picked above)'
+        default: ''
+      tests:
+        description: 'Tests to run, separated by spaces: <program>, or <program>:<fixture>'
+        default: ''
+  pull_request:
+    paths:
+      - 'libs/r_utils/**/r_file*'
+      - 'libs/r_utils/ut/source/test_r_utils.cpp'
+      - 'libs/r_vss/**/*r_storage_ops*'
+      - 'libs/r_vss/**/*r_storage_folder*'
+      - '.github/workflows/test-windows-units.yml'
+
+permissions:
+  contents: read
+
+# Neither read nor written: a branch's code runs here, and release builds restore their libraries from main's cache.
+cache-mode: none
+
+env:
+  DEPS_REPO: dicroce/revere-deps
+  # As in build-windows.yml.
+  DEPS_VERSION: windows-deps-v2
+  TESTS: ${{ inputs.tests || 'ut:test_r_utils r_vss_ut:test_r_storage_ops r_vss_ut:test_r_storage_folder' }}
+
+jobs:
+  test-windows:
+    # Never for a tag, not even one picked by hand in "Run workflow".
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: revere
+          # Full history + tags so CMake's `git describe` version detection works.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout revere-deps (manifest only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.DEPS_REPO }}
+          path: revere-deps
+          persist-credentials: false
+
+      # Downloaded each time, not cached: a cache saved from here, after a branch's code has run, must never be one a
+      # release build restores.
+      - name: Download & verify dependencies
+        shell: pwsh
+        run: |
+          $manifest = Get-Content revere-deps/manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.deps_version -ne $env:DEPS_VERSION) {
+            throw "manifest deps_version '$($manifest.deps_version)' != expected '$env:DEPS_VERSION'."
+          }
+          $ProgressPreference = 'SilentlyContinue'
+          foreach ($p in $manifest.deps.PSObject.Properties) {
+            $name = $p.Name
+            $zip  = Join-Path $env:RUNNER_TEMP $p.Value.file
+            Invoke-WebRequest -Uri $p.Value.url -OutFile $zip
+            $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($sha -ne $p.Value.sha256.ToLower()) { throw "sha256 mismatch for ${name}: got $sha" }
+            Expand-Archive -Path $zip -DestinationPath (Join-Path deps $name) -Force
+            Remove-Item $zip -Force
+          }
+          $root = Join-Path $PWD deps
+          Add-Content $env:GITHUB_ENV "OPENCV_TOP_DIR=$root\opencv"
+          Add-Content $env:GITHUB_ENV "GST_TOP_DIR=$root\gstreamer"
+          Add-Content $env:GITHUB_ENV "FFMPEG_TOP_DIR=$root\ffmpeg"
+          Add-Content $env:GITHUB_ENV "NCNN_TOP_DIR=$root\ncnn"
+          # Where the test programs find their DLLs.
+          Get-ChildItem deps -Recurse -Directory -Filter bin | Where-Object { Get-ChildItem $_.FullName -Filter *.dll } |
+            ForEach-Object { Write-Host $_.FullName; Add-Content $env:GITHUB_PATH $_.FullName }
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build the test programs
+        shell: pwsh
+        run: |
+          cmake -S revere -B build
+          if ($LASTEXITCODE) { exit 1 }
+          $programs = -split $env:TESTS | ForEach-Object { ($_ -split ':')[0] } | Select-Object -Unique
+          cmake --build build --config Release --parallel --target $programs
+          exit $LASTEXITCODE
+
+      - name: Run the tests
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($t in -split $env:TESTS) {
+            $program, $fixture = $t -split ':', 2
+            Write-Host "::group::$t"
+            Push-Location build\bin\Release
+            if ($fixture) { & ".\$program.exe" $fixture } else { & ".\$program.exe" }
+            $code = $LASTEXITCODE
+            Pop-Location
+            Write-Host "::endgroup::"
+            Write-Host "$t : exit code $code"
+            if ($code -ne 0) { $failed += $t }
+          }
+          if ($failed) { Write-Host "::error::Failed: $($failed -join ', ')"; exit 1 }
