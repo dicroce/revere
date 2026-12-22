@@ -3,10 +3,12 @@ project(r_storage)
 
 include(FetchContent)
 
+# A fixed commit, so the same Revere always builds with the same nanots. To take a newer one, change it here.
+# To build with a local copy: -DFETCHCONTENT_SOURCE_DIR_NANOTS=/path/to/nanots
 FetchContent_Declare(
   nanots
   GIT_REPOSITORY https://github.com/dicroce/nanots.git
-  GIT_TAG main
+  GIT_TAG 0b518e503cee32ac7f8d6dfb56811c99253e4c60
 )
 FetchContent_MakeAvailable(nanots)
 

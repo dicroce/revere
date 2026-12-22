@@ -39,7 +39,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
+        run: choco install innosetup --version=6.7.1 --allow-downgrade --no-progress -y
 
       # Windows PowerShell, not pwsh: only it can compile the stub programs (Add-Type -OutputType).
       - name: Test the installer
