@@ -191,6 +191,19 @@ To change an option, add a drop-in with `sudo systemctl edit revere`. A service 
 
 The AppImage and the Snap can't install the service: build from source (or use the arm64 `.deb`) and run `--install-service` from there.
 
+#### Who can open the recordings
+
+Revere keeps recordings to the account it runs as, on Linux, macOS and Windows, in the desktop app and as a service: other accounts on the computer can't open the files, and a folder with nothing but recordings in it is closed to them too. This goes for folders you were already recording to as well. Other files in the folder are left as they are. When the service records in a folder in your home folder, you can still open the files.
+
+To let someone else open them (a backup program under another account, say), share the folder on purpose, and Revere leaves it that way:
+
+- **Linux:** add the person to Revere's group, or name them: `sudo setfacl -R -m u:them:rX,d:u:them:rX /mnt/recordings`.
+- **Windows:** add them under the folder's *Properties → Security*.
+
+A camera's **Properties** page says when others can open its recordings: because the folder is shared, or because the disk can't keep files to one account (FAT32, exFAT and some network shares).
+
+If you move the disk to another computer, or reinstall Windows, the recordings are still kept to the old account. An administrator can give the new one access, in the same places.
+
 #### Reaching the web UI from another computer
 
 The web UI (http://localhost:8088/) listens on the machine Revere runs on and nowhere else. On a server with no screen, open an SSH tunnel from the computer you're using:

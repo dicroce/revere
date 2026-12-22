@@ -211,6 +211,7 @@
               >{{ copied ? 'Copied' : 'Copy path' }}</button>
             </div>
           </div>
+          <p v-if="folderNote" class="warn">{{ folderNote }}</p>
           <div class="action-row">
             <p class="blurb">Move this camera's recording files to another folder or disk.</p>
             <button class="ghost small" :disabled="propsBusy" @click="openStorage('move')">Move storage…</button>
@@ -540,6 +541,17 @@ const confirmingDiscard = ref(false)
 const propsBusy = ref(false)
 const propsError = ref('')
 const copied = ref(false)
+
+// Who else can open the camera's recordings where they are, when somebody can: asked as the pane opens, and again when
+// the files have moved.
+const folderNote = ref('')
+watch(propsTarget, async (camera) => {
+  folderNote.value = ''
+  if (!camera?.record_file_path) return
+  let note = ''
+  try { note = (await getStorageInfo(camera.id)).folder_note || '' } catch { /* the pane works without it */ }
+  if (propsTarget.value === camera) folderNote.value = note
+})
 
 // Move storage / Change retention, opened from Camera Properties (which they
 // replace, as on the desktop).

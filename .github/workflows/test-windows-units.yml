@@ -17,6 +17,7 @@ on:
       - 'libs/r_utils/ut/source/test_r_utils.cpp'
       - 'libs/r_vss/**/*r_storage_ops*'
       - 'libs/r_vss/**/*r_storage_folder*'
+      - 'libs/r_vss/**/*r_recording_access*'
       - '.github/workflows/test-windows-units.yml'
 
 permissions:
@@ -29,7 +30,7 @@ env:
   DEPS_REPO: dicroce/revere-deps
   # As in build-windows.yml.
   DEPS_VERSION: windows-deps-v2
-  TESTS: ${{ inputs.tests || 'ut:test_r_utils r_vss_ut:test_r_storage_ops r_vss_ut:test_r_storage_folder' }}
+  TESTS: ${{ inputs.tests || 'ut:test_r_utils r_vss_ut:test_r_storage_ops r_vss_ut:test_r_storage_folder r_vss_ut:test_r_recording_access' }}
 
 jobs:
   test-windows:

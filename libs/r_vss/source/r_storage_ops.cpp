@@ -1,5 +1,6 @@
 
 #include "r_vss/r_storage_ops.h"
+#include "r_vss/r_recording_access.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_vss/r_substream_recorder.h"
 #include "r_vss/r_stream_keeper.h"
@@ -331,6 +332,7 @@ static void _copy_file_chunked(const string& src, const string& dst, std::functi
     if(!in) R_THROW(("Failed to open %s for reading", src.c_str()));
     std::ofstream out(dst, std::ios::binary | std::ios::trunc);
     if(!out) R_THROW(("Failed to open %s for writing", dst.c_str()));
+    keep_new_recording_private(dst);
 
     vector<char> buf(CHUNK);
     uint64_t copied = 0;
@@ -483,6 +485,9 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
         // Its smaller stream may have no file yet to be in that list.
         _refuse_anothers_ring(top_dir, camera, new_dir);
 
+        // Before the first file is there; and again once they all are, for what a person is told about the folder.
+        stream_keeper.keep_folder_private(new_dir);
+
         stream_keeper.suspend(camera.id);
         suspended = true;
 
@@ -521,6 +526,8 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
                 camera.motion_detection_file_path.set_value(new_mdb_path);
             devices.save_camera(camera);
         });
+
+        stream_keeper.keep_folder_private(new_dir);
 
         op.set_status("Move complete. Recording will resume.");
         op.progress = 1.f;
@@ -659,6 +666,8 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
         if(!new_mdb_path.empty())
             camera.motion_detection_file_path.set_value(new_mdb_path);
         devices.save_camera(camera);
+
+        stream_keeper.keep_folder_private(target_dir);
 
         op.set_status("Reset complete. Recording will resume.");
         op.progress = 1.f;

@@ -12,6 +12,7 @@
 #include "r_vss/r_recording_context.h"
 #include "r_vss/r_playback_restream.h"
 #include "r_vss/r_storage_ops.h"
+#include <filesystem>
 #include "r_disco/r_substream.h"
 #include "r_disco/r_record_file.h"
 #include "r_vss/r_query.h"
@@ -1970,6 +1971,30 @@ std::chrono::hours r_stream_keeper::get_retention_hours(const string& camera_id)
     return std::chrono::hours(0);
 }
 
+void r_stream_keeper::_tend_recording_access()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if(!_recording_access_due && now - _last_recording_access < std::chrono::minutes(5))
+        return;
+    _recording_access_due = false;
+    _last_recording_access = now;
+    try
+    {
+        _recording_access.tend(recording_folders(_top_dir, _devices.get_all_cameras()));
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_WARNING("Couldn't look at who may open the recordings: %s", e.what());
+    }
+}
+
+std::string r_stream_keeper::recording_folder_note(const r_camera& camera) const
+{
+    if(camera.record_file_path.is_null() || camera.record_file_path.value().empty())
+        return std::string();
+    return _recording_access.note(recording_folder(_top_dir, camera.record_file_path.value()));
+}
+
 void r_stream_keeper::_update_retention_cache()
 {
     auto now = std::chrono::steady_clock::now();
@@ -2439,6 +2464,7 @@ void r_stream_keeper::_entry_point()
             }
 
             _tend_substreams();
+            _tend_recording_access();
 
             // If the set of assigned cameras changed (one added or forgotten),
             // notify the system plugins so e.g. the cloud plugin pushes the
@@ -2834,6 +2860,7 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
             const bool from_sub = recording_from_sub(camera, sub_away);
             _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols, &_md_writers);
             _recording_from_sub[camera.id] = from_sub;
+            _recording_access_due = true;
             if(from_sub)
                 R_LOG_INFO("Camera %s records from its smaller stream", camera.id.c_str());
             // Which logins the stream's address offers: asked on the watch's thread, never here.
@@ -2962,6 +2989,7 @@ void r_stream_keeper::_tend_substreams()
                         // recorder's source thread; its frames are key frames.
                         post_frame_to_motion_engine(buffer, ts, codec_name, codec_parameters, id, true, 0);
                     });
+                _recording_access_due = true;
                 R_LOG_INFO("substream of %s: recording to %s", id.c_str(), ring.c_str());
             }
             catch(const exception& e)
