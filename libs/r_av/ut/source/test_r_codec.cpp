@@ -692,6 +692,63 @@ void test_r_codec::test_hw_device_retries_stop_after_a_few()
     RTF_ASSERT(grey > 0);
 }
 
+namespace
+{
+int64_t g_fake_now_ms = 0;
+int64_t fake_now_ms() { return g_fake_now_ms; }
+}
+
+void test_r_codec::test_hw_device_retry_wait_doubles()
+{
+    // A picture every 100 ms on a fake clock, a key frame every 500 ms, and a first wait of 1 s: the tries come at the
+    // first key frames at or after 1 s, then 2 s later (3 s), then 4 s after that (7 s).
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    const pair<r_hw_accel, AVHWDeviceType> backends[] = {
+        {r_hw_accel::cuda, AV_HWDEVICE_TYPE_CUDA}, {r_hw_accel::vaapi, AV_HWDEVICE_TYPE_VAAPI},
+        {r_hw_accel::qsv, AV_HWDEVICE_TYPE_QSV}, {r_hw_accel::d3d11va, AV_HWDEVICE_TYPE_D3D11VA},
+        {r_hw_accel::videotoolbox, AV_HWDEVICE_TYPE_VIDEOTOOLBOX}};
+    r_hw_accel accel = r_hw_accel::none;
+    for(auto& [a, type] : backends)
+        if(accel == r_hw_accel::none && r_hw_accel_get_pix_fmt(codec, type) != AV_PIX_FMT_NONE)
+            accel = a;
+    if(accel == r_hw_accel::none)
+        return;  // a build with no hardware decoders at all
+
+    vector<uint8_t> extradata;
+    auto packets = grey_gop5_stream(80, extradata);
+    g_creates = 0;
+    g_fail_creates = 1000;
+    g_fake_now_ms = 0;
+    r_hw_device_create_override(sometimes_failing_device_create);
+    r_video_decoder_hw_retry_clock_override(fake_now_ms);
+    r_video_decoder_hw_retry_wait_override(1000);
+    vector<size_t> tried_at;
+    try
+    {
+        r_video_decoder dec(AV_CODEC_ID_H264, accel);
+        dec.set_extradata(extradata);
+        for(size_t i = 0; i < packets.size(); ++i)
+        {
+            g_fake_now_ms = (int64_t)i * 100;
+            int before = g_creates;
+            dec.attach_buffer(packets[i].data(), packets[i].size());
+            dec.decode();
+            if(g_creates != before)
+                tried_at.push_back(i);
+        }
+    }
+    catch(...) {}
+    r_hw_device_create_override(nullptr);
+    r_video_decoder_hw_retry_clock_override(nullptr);
+    r_video_decoder_hw_retry_wait_override(-1);
+
+    RTF_ASSERT(packets.size() == 80);
+    RTF_ASSERT(tried_at.size() == 3);
+    RTF_ASSERT(tried_at[0] == 10);
+    RTF_ASSERT(tried_at[1] == 30);
+    RTF_ASSERT(tried_at[2] == 70);
+}
+
 void test_r_codec::test_hw_accel_without_a_decoder_decodes_in_software()
 {
     // Asked for a backend this build's H.264 decoder doesn't have: software too, where it used to throw.

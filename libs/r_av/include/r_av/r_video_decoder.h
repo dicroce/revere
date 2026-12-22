@@ -158,6 +158,9 @@ constexpr int R_HW_DEVICE_RETRY_FIRST_MS = 5000;
 // R_HW_DEVICE_RETRY_FIRST_MS).
 R_API void r_video_decoder_hw_retry_wait_override(int ms);
 
+// Tests only: the clock the hardware device's tries are timed by, in milliseconds (nullptr restores steady_clock).
+R_API void r_video_decoder_hw_retry_clock_override(int64_t (*now_ms)());
+
 // Whether an Annex B access unit holds a key frame: an IDR for H.264, an IRAP picture for H.265. Other codecs: false.
 R_API bool r_annexb_has_key_frame(AVCodecID codec_id, const uint8_t* data, size_t size);
 

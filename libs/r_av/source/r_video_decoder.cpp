@@ -154,6 +154,19 @@ void r_av::r_video_decoder_hw_retry_wait_override(int ms)
     g_hw_retry_first_ms = ms >= 0 ? ms : R_HW_DEVICE_RETRY_FIRST_MS;
 }
 
+static std::atomic<int64_t (*)()> g_hw_retry_now_ms {nullptr};
+
+void r_av::r_video_decoder_hw_retry_clock_override(int64_t (*now_ms)())
+{
+    g_hw_retry_now_ms = now_ms;
+}
+
+static chrono::steady_clock::time_point hw_retry_now()
+{
+    auto now_ms = g_hw_retry_now_ms.load();
+    return now_ms ? chrono::steady_clock::time_point(chrono::milliseconds(now_ms())) : chrono::steady_clock::now();
+}
+
 bool r_av::r_annexb_has_key_frame(AVCodecID codec_id, const uint8_t* data, size_t size)
 {
     if(codec_id != AV_CODEC_ID_H264 && codec_id != AV_CODEC_ID_HEVC)
@@ -255,7 +268,7 @@ r_video_decoder::r_video_decoder(AVCodecID codec_id, r_hw_accel accel, bool pars
                 _hw_retry_accel = _hw_accel;
                 _hw_retries_left = R_HW_DEVICE_RETRIES;
                 _hw_retry_delay_ms = g_hw_retry_first_ms.load();
-                _hw_retry_at = chrono::steady_clock::now() + chrono::milliseconds(_hw_retry_delay_ms);
+                _hw_retry_at = hw_retry_now() + chrono::milliseconds(_hw_retry_delay_ms);
             }
             _hw_accel = r_hw_accel::none;
             _hw_pix_fmt = AV_PIX_FMT_NONE;
@@ -494,7 +507,7 @@ r_codec_state r_video_decoder::decode()
     // The hardware device again, at the start of a key frame's buffer once its wait is over: the new decoder starts
     // at that key frame, so its pictures are whole (see R_HW_DEVICE_RETRIES).
     if(_hw_retry_accel != r_hw_accel::none && _remaining_size > 0 && _pos == _buffer &&
-       chrono::steady_clock::now() >= _hw_retry_at && r_annexb_has_key_frame(_codec_id, _pos, (size_t)_remaining_size))
+       hw_retry_now() >= _hw_retry_at && r_annexb_has_key_frame(_codec_id, _pos, (size_t)_remaining_size))
         _try_hw_again();
 
     _open_codec();
@@ -697,7 +710,7 @@ void r_video_decoder::_try_hw_again()
         return;
     }
     _hw_retry_delay_ms *= 2;
-    _hw_retry_at = chrono::steady_clock::now() + chrono::milliseconds(_hw_retry_delay_ms);
+    _hw_retry_at = hw_retry_now() + chrono::milliseconds(_hw_retry_delay_ms);
 }
 
 // A new context for the codec, with the extradata: in software (accel none), or on `device` (whose reference this
