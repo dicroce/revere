@@ -61,6 +61,7 @@ void r_camera_events_base::_entry_point()
     }
     lock_guard<mutex> g(_lock);
     _status.up = false;
+    _status.answered = false;
     // A source that gave up by itself ("no events") keeps saying why.
     if (!_keep_running)
         _status.state = "stopped";

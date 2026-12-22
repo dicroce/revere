@@ -40,6 +40,9 @@ struct r_camera_events_status
 {
     std::string source;                 // where events come from: "onvif", "reolink"
     bool up {false};                    // events are flowing (subscribed, polling...)
+    // This subscription has answered at least once: a pull came back (even empty), a notification arrived, a poll
+    // worked. An ONVIF subscription is up as soon as the camera accepts it, before a pull has worked.
+    bool answered {false};
     // The source's own word for it: for ONVIF "starting", "subscribed",
     // "down" (retrying), "no events" (the camera has no events service), "not supported" (the camera said it doesn't
     // support the subscription: asked again only every few hours), "stopped".

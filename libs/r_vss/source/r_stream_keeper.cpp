@@ -1164,11 +1164,12 @@ void r_stream_keeper::_tier_tick()
 
     // Each camera's setting, saved verification and subscription state,
     // gathered before the lock.
-    struct fact { string id; string setting; int subscription; int saved_verified; bool doorbell; };  // subscription: -1 none, 0 down, 1 up
+    // subscription: -1 none, 0 down, 1 up; answered: up, and it has delivered something (r_camera_events_status)
+    struct fact { string id; string setting; int subscription; int saved_verified; bool doorbell; bool answered; };
     vector<fact> facts;
     for(auto& s : streams)
     {
-        fact f {s.first, string(), -1, 0, false};
+        fact f {s.first, string(), -1, 0, false, false};
         auto c = _devices.get_camera_by_id(s.first);
         f.doorbell = !c.is_null() && r_disco::camera_kind(c.value()) == "doorbell";
         if(!c.is_null() && !c.value().motion_tier.is_null())
@@ -1179,6 +1180,7 @@ void r_stream_keeper::_tier_tick()
         {
             auto events = _camera_events.status(s.first);
             f.subscription = tier_subscription_state(true, events.up, events.unavailable());
+            f.answered = events.up && events.answered;
         }
         facts.push_back(f);
     }
@@ -1195,7 +1197,9 @@ void r_stream_keeper::_tier_tick()
             _tiers.set_setting(f.id, f.setting);
             _tiers.set_doorbell(f.id, f.doorbell);
             if(f.subscription >= 0)
-                _tiers.subscription(f.id, f.subscription == 1, now);
+                _tiers.subscription(f.id, f.subscription == 1, now, f.answered);
+            // A change of tier waits while MOG2 has a window open (r_tier_controller: not in the middle of motion).
+            _tiers.mog2_window(f.id, _mog2_starts.count(f.id) > 0);
         }
         for(auto& id : _tiers.tick(now))
             changed.push_back({id, _tiers.status(id)});

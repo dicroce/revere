@@ -144,6 +144,7 @@ void test_r_tier_controller::test_down_falls_back_and_returns()
     t.tick(up_at + T::STABLE_MS - 1);
     RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
     t.camera_motion("a", true, up_at + 1000);  // not silent
+    t.camera_motion("a", false, up_at + 5000);
     t.tick(up_at + T::STABLE_MS);
     RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_3);
 }
@@ -242,9 +243,8 @@ void test_r_tier_controller::test_restore()
     t.restore("b", 7, 0);   // not a tier: ignored
     t.subscription("a", true, 1000);
     t.subscription("b", true, 1000);
-    t.tick(1000 + T::STABLE_MS - 1);
-    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
-    t.tick(1000 + T::STABLE_MS);
+    // Back on its tier as soon as this run's subscription is up: no checking again, and no STABLE_MS wait.
+    t.tick(1000);
     RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
     RTF_ASSERT_EQUAL(t.status("a").checked, 0);
     RTF_ASSERT_EQUAL(t.tier("b"), (int)motion_tier_1);
@@ -256,6 +256,234 @@ void test_r_tier_controller::test_restore()
     t.tick(T::SILENCE_MS + 1);
     RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
     RTF_ASSERT_EQUAL(t.verified_tier("a"), 0);   // to be saved as unverified
+}
+
+// After a restart the camera's reports are the motion as soon as its subscription is up: one switch off tier 1 (MOG2
+// stops, the camera's events take over), so an event then is the camera's alone, not MOG2's too, and the camera
+// doesn't flip between the two while its subscription stays up.
+void test_r_tier_controller::test_restore_switches_once_when_subscribed()
+{
+    T t;
+    t.restore("a", 2, 0);
+    t.restore("c", 3, 0);
+    // The first tick, before the subscriptions are reported: tier 1, MOG2.
+    RTF_ASSERT(t.tick(0).empty());
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+
+    t.subscription("a", true, 2000);
+    t.subscription("c", true, 2000);
+    auto changed = t.tick(2000);
+    RTF_ASSERT_EQUAL(changed.size(), (size_t)2);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+    RTF_ASSERT_EQUAL(t.tier("c"), (int)motion_tier_3);
+
+    // An event ten seconds after the start, as on the camera that lost one: reported while on tier 2.
+    t.camera_motion("a", true, 10000);
+    t.camera_class("a", "person", true, 10500);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+    t.camera_class("a", "person", false, 14000);
+    t.camera_motion("a", false, 15000);
+
+    // Every tick through the trial and past it: no further switch.
+    for (int64_t now = 4000; now <= 2000 + T::STABLE_MS + 10 * 1000; now += 2000)
+        RTF_ASSERT(t.tick(now).empty());
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+    RTF_ASSERT_EQUAL(t.tier("c"), (int)motion_tier_3);
+}
+
+// A restored camera whose subscription doesn't come up (or isn't reported) stays with MOG2.
+void test_r_tier_controller::test_restore_without_subscription_stays_tier_1()
+{
+    T t;
+    t.restore("a", 2, 0);
+    t.restore("b", 2, 0);
+    t.subscription("a", false, 1000);
+    for (int64_t now = 1000; now <= 1000 + T::STABLE_MS + T::DOWN_MS; now += 2000)
+        RTF_ASSERT(t.tick(now).empty());
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+    RTF_ASSERT(t.status("a").reason.find("down") != string::npos);
+    RTF_ASSERT_EQUAL(t.tier("b"), (int)motion_tier_1);
+    RTF_ASSERT_EQUAL(t.verified_tier("a"), (int)motion_tier_2);   // still verified: not checked again
+
+    // Up at last, still the first time this run: back on its tier at once.
+    int64_t up_at = 1000 + T::STABLE_MS + T::DOWN_MS + 2000;
+    t.subscription("a", true, up_at);
+    t.tick(up_at);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+}
+
+// Created, but its pulls never work: the camera accepted the subscription (so it's up), and each pull fails, two 25 s
+// timeouts before it's called down. Nothing has come back, so the camera stays with MOG2 throughout, and goes to its
+// tier once a later subscription answers.
+void test_r_tier_controller::test_restore_waits_for_the_subscription_to_answer()
+{
+    T t;
+    t.restore("a", 2, 0);
+    for (int64_t now = 1000; now <= 52000; now += 2000)
+    {
+        t.subscription("a", true, now, false);
+        RTF_ASSERT(t.tick(now).empty());
+    }
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+
+    // Called down after the second failed pull, and retried after a backoff: still tier 1.
+    t.subscription("a", false, 52000);
+    for (int64_t now = 52000; now <= 52000 + T::DOWN_MS + 10000; now += 2000)
+        RTF_ASSERT(t.tick(now).empty());
+
+    // A new subscription whose first pull comes back: its tier at once.
+    int64_t up_at = 52000 + T::DOWN_MS + 12000;
+    t.subscription("a", true, up_at, false);
+    t.tick(up_at);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+    t.subscription("a", true, up_at + 300, true);
+    t.tick(up_at + 2000);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+}
+
+// A subscription that fails soon after the restart: back to MOG2 at the next tick, not after DOWN_MS (the camera
+// would have no motion detection for that minute), and then it waits for STABLE_MS like any camera.
+void test_r_tier_controller::test_restore_drop_on_trial_falls_back_at_once()
+{
+    T t;
+    t.restore("a", 2, 0);
+    t.subscription("a", true, 1000);
+    t.tick(1000);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+
+    t.subscription("a", false, 30000);
+    auto changed = t.tick(30000);
+    RTF_ASSERT_EQUAL(changed.size(), (size_t)1);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+    RTF_ASSERT(t.status("a").reason.find("dropped soon after the restart") != string::npos);
+
+    int64_t up_at = 40000;
+    t.subscription("a", true, up_at);
+    t.tick(up_at);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+    t.tick(up_at + T::STABLE_MS - 1);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+    t.camera_motion("a", true, up_at + 1000);  // not silent
+    t.camera_motion("a", false, up_at + 5000);
+    t.tick(up_at + T::STABLE_MS);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+}
+
+// Once the subscription has stayed up for STABLE_MS the trial is over: a short drop is ridden out as always.
+void test_r_tier_controller::test_restore_after_trial_waits_out_a_drop()
+{
+    T t;
+    t.restore("a", 2, 0);
+    t.subscription("a", true, 1000);
+    t.tick(1000);
+    t.tick(1000 + T::STABLE_MS);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+
+    int64_t down_at = 1000 + T::STABLE_MS + 1000;
+    t.subscription("a", false, down_at);
+    t.tick(down_at);
+    t.tick(down_at + T::DOWN_MS - 1);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+    t.tick(down_at + T::DOWN_MS);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+}
+
+// The subscription's first answer is an event (a push camera's first notification, or a long pull that comes back with
+// it). The camera stays on tier 1 until the event is over, so MOG2 isn't stopped part way through it, and then goes.
+void test_r_tier_controller::test_restore_first_answer_is_an_event()
+{
+    T t;
+    t.restore("a", 2, 0);
+    t.subscription("a", true, 1000, false);
+    t.tick(1000);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+
+    t.camera_motion("a", true, 120000);
+    t.camera_class("a", "vehicle", true, 120400);
+    t.mog2_window("a", true);
+    t.subscription("a", true, 120500, true);
+    RTF_ASSERT(t.tick(121000).empty());
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+    RTF_ASSERT(t.status("a").reason.find("once the motion going on now ends") != string::npos);
+
+    // The camera's motion report ends, its vehicle and MOG2's window are still open: still waiting.
+    t.camera_motion("a", false, 127000);
+    RTF_ASSERT(t.tick(127500).empty());
+    // MOG2's window closes; the vehicle alone is still open: still waiting.
+    t.mog2_window("a", false);
+    RTF_ASSERT(t.tick(128500).empty());
+    t.camera_class("a", "vehicle", false, 129000);
+    auto changed = t.tick(131000);
+    RTF_ASSERT_EQUAL(changed.size(), (size_t)1);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+}
+
+// Any change waits for the motion, not only the return after a restart: here, back after an outage.
+void test_r_tier_controller::test_a_change_waits_for_mog2s_window()
+{
+    T t;
+    t.subscription("a", true, 0);
+    auto now = _events(t, "a", 10 * MIN, (int)T::MIN_EVENTS);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_3);
+    t.subscription("a", false, now);
+    t.tick(now + T::DOWN_MS);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+
+    int64_t up_at = now + 10 * MIN;
+    t.subscription("a", true, up_at);
+    t.mog2_window("a", true);
+    t.tick(up_at + T::STABLE_MS);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+    t.mog2_window("a", false);
+    t.tick(up_at + T::STABLE_MS + 2000);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_3);
+}
+
+// A busy street is never quiet: the change waits HOLD_MS from when it was due, then goes ahead.
+void test_r_tier_controller::test_constant_motion_holds_a_change_for_hold_ms()
+{
+    T t;
+    t.restore("a", 2, 0);
+    t.camera_motion("a", true, 500);
+    t.mog2_window("a", true);
+    t.subscription("a", true, 1000);
+    for (int64_t now = 1000; now < 1000 + T::HOLD_MS; now += 2000)
+        RTF_ASSERT(t.tick(now).empty());
+    t.tick(1000 + T::HOLD_MS - 1);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+    auto changed = t.tick(1000 + T::HOLD_MS);
+    RTF_ASSERT_EQUAL(changed.size(), (size_t)1);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+}
+
+// A fall back because the camera's events are down doesn't wait for the motion: nothing else would see it.
+void test_r_tier_controller::test_events_down_fall_back_mid_motion()
+{
+    // On trial after a restart: back to tier 1 at the next tick.
+    T t;
+    t.restore("a", 2, 0);
+    t.subscription("a", true, 1000);
+    t.tick(1000);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_2);
+    t.camera_motion("a", true, 20000);
+    t.camera_class("a", "person", true, 20500);
+    t.subscription("a", false, 30000);
+    t.tick(30000);
+    RTF_ASSERT_EQUAL(t.tier("a"), (int)motion_tier_1);
+
+    // After the trial: back to tier 1 at DOWN_MS, the camera's report still open.
+    T u;
+    u.restore("a", 2, 0);
+    u.subscription("a", true, 1000);
+    u.tick(1000);
+    u.tick(1000 + T::STABLE_MS);
+    u.camera_motion("a", true, 1000 + T::STABLE_MS + 1000);
+    int64_t down_at = 1000 + T::STABLE_MS + 2000;
+    u.subscription("a", false, down_at);
+    u.tick(down_at + T::DOWN_MS - 1);
+    RTF_ASSERT_EQUAL(u.tier("a"), (int)motion_tier_2);
+    u.tick(down_at + T::DOWN_MS);
+    RTF_ASSERT_EQUAL(u.tier("a"), (int)motion_tier_1);
 }
 
 void test_r_tier_controller::test_forced_tiers()

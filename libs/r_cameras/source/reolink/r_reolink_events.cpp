@@ -86,7 +86,7 @@ void r_reolink_events::_run()
         try
         {
             auto first = client.poll();
-            _update([](r_camera_events_status& s) { s.up = true; s.state = "polling"; s.port = 80; s.last_error.clear(); });
+            _update([](r_camera_events_status& s) { s.up = true; s.answered = true; s.state = "polling"; s.port = 80; s.last_error.clear(); });
             R_LOG_INFO("%spolling the camera's API", _prefix().c_str());
             backoff_s = 10;
 
@@ -108,6 +108,7 @@ void r_reolink_events::_run()
             string what = _first_line(e.what());
             _update([&](r_camera_events_status& s) {
                 s.up = false;
+                s.answered = false;
                 s.state = "down";
                 ++s.failures;
                 s.last_error = stage + ": " + what;

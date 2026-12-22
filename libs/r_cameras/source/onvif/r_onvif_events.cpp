@@ -118,7 +118,7 @@ void r_onvif_events::_run()
             if (events.is_null())
             {
                 int port = ep.value().port;
-                _update([port](r_camera_events_status& s) { s.up = false; s.state = "no events"; s.port = port; });
+                _update([port](r_camera_events_status& s) { s.up = false; s.answered = false; s.state = "no events"; s.port = port; });
                 R_LOG_INFO("%sthe camera has no events service", _prefix().c_str());
                 return;
             }
@@ -159,7 +159,7 @@ void r_onvif_events::_run()
             } unsubscribe_it{cam, pp};
             {
                 int port = ep.value().port;
-                _update([port](r_camera_events_status& s) { s.up = true; s.state = "subscribed"; s.port = port; s.last_error.clear(); });
+                _update([port](r_camera_events_status& s) { s.up = true; s.answered = false; s.state = "subscribed"; s.port = port; s.last_error.clear(); });
             }
             R_LOG_INFO("%ssubscribed on port %d", _prefix().c_str(), ep.value().port);
             backoff_s = 10;
@@ -168,6 +168,7 @@ void r_onvif_events::_run()
 
             auto renewed = steady_clock::now();
             int failed_pulls = 0;
+            bool answered = false;
             while (_running())
             {
                 stage = "PullMessages";
@@ -177,6 +178,11 @@ void r_onvif_events::_run()
                 {
                     pulled = cam.pull_messages(pp, LONG_PULL_S, 100);
                     failed_pulls = 0;
+                    if (!answered)
+                    {
+                        answered = true;
+                        _update([](r_camera_events_status& s) { s.answered = true; });
+                    }
                 }
                 catch (const exception& e)
                 {
@@ -228,6 +234,7 @@ void r_onvif_events::_run()
             const bool not_supported = r_onvif::events_unsupported(stage, e.what());
             _update([&](r_camera_events_status& s) {
                 s.up = false;
+                s.answered = false;
                 s.state = not_supported ? "not supported" : "down";
                 ++s.failures;
                 s.last_error = stage + ": " + what;
@@ -310,7 +317,7 @@ void r_onvif_events::_push_session(r_onvif::r_onvif_cam& cam, const string& even
         // Not cut short by a stop: the interrupt only ends the request in flight.
         ~unsubscribe_on_exit() { try { cam.set_interrupt(nullptr); cam.unsubscribe(sub); } catch (...) {} }
     } unsubscribe_it{cam, sub};
-    _update([port](r_camera_events_status& s) { s.up = true; s.state = "subscribed"; s.port = port; s.last_error.clear(); });
+    _update([port](r_camera_events_status& s) { s.up = true; s.answered = false; s.state = "subscribed"; s.port = port; s.last_error.clear(); });
     backoff_s = 10;
     R_LOG_INFO("%ssubscribed for push events on port %d (notifications to %s:%d)", _prefix().c_str(), port, local_ip.c_str(), listener->port());
 
@@ -349,6 +356,8 @@ void r_onvif_events::_push_session(r_onvif::r_onvif_cam& cam, const string& even
                 auto parsed = r_onvif::parse_notify(body);
                 const string signature = _signature(parsed);
                 _apply(_tracker.process(parsed));
+                if (!received)
+                    _update([](r_camera_events_status& s) { s.answered = true; });
                 received = true;
                 const auto now = steady_clock::now();
                 const int gap_s = (int)duration_cast<seconds>(now - last_notify).count();

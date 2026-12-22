@@ -20,7 +20,7 @@ void r_tier_controller::set_doorbell(const string& camera_id, bool doorbell)
     _cameras[camera_id].doorbell = doorbell;
 }
 
-void r_tier_controller::subscription(const string& camera_id, bool up, int64_t now_ms)
+void r_tier_controller::subscription(const string& camera_id, bool up, int64_t now_ms, bool answered)
 {
     auto& c = _cameras[camera_id];
     if (!c.known || up != c.up)
@@ -32,6 +32,7 @@ void r_tier_controller::subscription(const string& camera_id, bool up, int64_t n
     }
     c.known = true;
     c.up = up;
+    c.answered = up && answered;
 }
 
 void r_tier_controller::camera_motion(const string& camera_id, bool active, int64_t now_ms)
@@ -49,9 +50,13 @@ void r_tier_controller::camera_motion(const string& camera_id, bool active, int6
 
 void r_tier_controller::camera_class(const string& camera_id, const string& what, bool active, int64_t now_ms)
 {
+    auto& c = _cameras[camera_id];
+    if (active)
+        c.open_classes.insert(what);
+    else
+        c.open_classes.erase(what);
     if (what != "person")
         return;
-    auto& c = _cameras[camera_id];
     if (active)
     {
         if (c.person.empty() || c.person.back().end != 0)
@@ -59,6 +64,17 @@ void r_tier_controller::camera_class(const string& camera_id, const string& what
     }
     else if (!c.person.empty() && c.person.back().end == 0)
         c.person.back().end = now_ms;
+}
+
+void r_tier_controller::mog2_window(const string& camera_id, bool open)
+{
+    _cameras[camera_id].mog2_open = open;
+}
+
+bool r_tier_controller::_busy(const _camera& c)
+{
+    bool camera_motion = !c.motion.empty() && c.motion.back().end == 0;
+    return camera_motion || !c.open_classes.empty() || c.mog2_open;
 }
 
 void r_tier_controller::mog2_event(const string& camera_id, int64_t start_ms, int64_t end_ms)
@@ -106,6 +122,7 @@ void r_tier_controller::restore(const string& camera_id, int verified_tier, int6
     auto& c = _cameras[camera_id];
     c.verified_tier = verified_tier;
     c.verified_at = now_ms;   // the silence check counts from now
+    c.restored = true;
 }
 
 bool r_tier_controller::_overlaps(const deque<_span>& spans, int64_t start, int64_t end, int64_t now_ms)
@@ -172,6 +189,7 @@ void r_tier_controller::_verify(_camera& c)
 int r_tier_controller::_decide(_camera& c, int64_t now_ms)
 {
     bool down_long = c.known && !c.up && now_ms - c.down_since >= DOWN_MS;
+    c.urgent = false;
 
     if (c.forced == motion_tier_1)
     {
@@ -188,6 +206,7 @@ int r_tier_controller::_decide(_camera& c, int64_t now_ms)
         }
         if (down_long)
         {
+            c.urgent = true;
             c.reason = "the camera's events are down; Revere's own detection until they are back";
             return motion_tier_1;
         }
@@ -222,20 +241,41 @@ int r_tier_controller::_decide(_camera& c, int64_t now_ms)
     if (now_ms - max(c.last_motion_ms, c.verified_at) >= SILENCE_MS)
     {
         c.verified_tier = 0;
+        c.restored = c.on_trial = false;
         c.window.clear();
         c.person_checks.clear();
         c.reason = "the camera reported no motion for 12 hours; checking it again";
         return motion_tier_1;
     }
+    // Back on its tier after a restart without the wait (below): a subscription that drops before it has stayed up
+    // STABLE_MS hands the motion back to MOG2 at once, and then waits like any other.
+    if (c.on_trial)
+    {
+        if (!c.up)
+        {
+            c.on_trial = false;
+            c.urgent = true;
+            c.reason = "the camera's events dropped soon after the restart; Revere's own detection until they stay up";
+            return motion_tier_1;
+        }
+        if (now_ms - c.up_since >= STABLE_MS)
+            c.on_trial = false;
+    }
     if (down_long)
     {
+        c.urgent = true;
         c.reason = "the camera's events are down; Revere's own detection until they are back";
         return motion_tier_1;
     }
     if (c.tier == motion_tier_1 && (!c.up || now_ms - c.up_since < STABLE_MS))
     {
-        c.reason = "the camera's events match; waiting for its subscription to stay up";
-        return motion_tier_1;
+        // Verified before a restart, and this run's subscription is up and has answered: back to its tier now (see
+        // the class comment).
+        if (!(c.restored && c.answered))
+        {
+            c.reason = "the camera's events match; waiting for its subscription to stay up";
+            return motion_tier_1;
+        }
     }
     // Verified for tier 3, and its person reports now shown to match: tier 2.
     if (c.verified_tier == motion_tier_3 && _person_ok(c))
@@ -273,8 +313,29 @@ vector<string> r_tier_controller::tick(int64_t now_ms)
         auto& c = p.second;
         _check_pending(c, now_ms);
         int t = _decide(c, now_ms);
-        if (t != c.tier)
+        if (t == c.tier)
+            c.held_since = 0;
+        else
         {
+            // Not in the middle of motion (see the class comment), unless the events are down or it has waited HOLD_MS.
+            if (!c.urgent && _busy(c))
+            {
+                if (c.held_since == 0)
+                    c.held_since = now_ms;
+                if (now_ms - c.held_since < HOLD_MS)
+                {
+                    c.reason = r_string_utils::format("tier %d once the motion going on now ends (at most %d s): %s", t, (int)(HOLD_MS / 1000), c.reason.c_str());
+                    _prune(c, now_ms);
+                    continue;
+                }
+            }
+            c.held_since = 0;
+            // Back on a tier verified before a restart: on trial until its subscription has stayed up STABLE_MS.
+            if (c.tier == motion_tier_1 && c.restored)
+            {
+                c.restored = false;
+                c.on_trial = now_ms - c.up_since < STABLE_MS;
+            }
             c.tier = t;
             changed.push_back(p.first);
         }

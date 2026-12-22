@@ -26,6 +26,9 @@ public:
       TEST(test_r_onvif_push_events::test_two_failed_pulls_make_a_new_subscription);
       TEST(test_r_onvif_push_events::test_the_clock_is_read_again_when_asked);
       TEST(test_r_onvif_push_events::test_the_clock_is_read_hourly);
+      TEST(test_r_onvif_push_events::test_answered_once_a_pull_comes_back);
+      TEST(test_r_onvif_push_events::test_pulls_that_never_work_never_answer);
+      TEST(test_r_onvif_push_events::test_push_is_answered_by_its_first_notification);
     RTF_FIXTURE_END();
 
     virtual ~test_r_onvif_push_events() throw() {}
@@ -53,4 +56,7 @@ public:
     void test_two_failed_pulls_make_a_new_subscription();
     void test_the_clock_is_read_again_when_asked();
     void test_the_clock_is_read_hourly();
+    void test_answered_once_a_pull_comes_back();
+    void test_pulls_that_never_work_never_answer();
+    void test_push_is_answered_by_its_first_notification();
 };
