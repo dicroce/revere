@@ -116,6 +116,44 @@ jobs:
           Write-Host "GStreamer tree at $top"
           Add-Content $env:GITHUB_ENV "GST_TOP_DIR=$top"
 
+      - name: Curate the bundle to Revere's plugin allowlist (drop GPL)
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          # Revere loads exactly these 14 plugins (apps/CMakeLists.txt, identical
+          # on every platform). Trim the tree to them so the public bundle carries
+          # nothing Revere doesn't load and no GPL plugin or library. A guard fails
+          # the build if one of the 14 is missing or a GPL library is still present.
+          $allow = @(
+            'gstalaw','gstapp','gstaudioconvert','gstaudioparsers','gstaudioresample',
+            'gstcoreelements','gstmulaw','gstopus','gstrtp','gstrtpmanager','gstrtsp',
+            'gsttcp','gstudp','gstvideoparsersbad'
+          )
+          $plugdir = Join-Path $env:GST_TOP_DIR 'lib\gstreamer-1.0'
+          Get-ChildItem $plugdir -File |
+            Where-Object { $_.Extension -in '.dll','.pdb' -and ($_.BaseName -notin $allow) } |
+            ForEach-Object { Remove-Item $_.FullName -Force }
+          # GPL external libraries only the dropped plugins needed.
+          $gplRe = '(?i)^(lib)?(x264|x265|a52|dca|dvdread|dvdnav|mpeg2)'
+          Get-ChildItem $env:GST_TOP_DIR -Recurse -File -Include *.dll |
+            Where-Object { $_.Name -match $gplRe } |
+            ForEach-Object { Write-Host "removing GPL library $($_.Name)"; Remove-Item $_.FullName -Force }
+          # Guard 1: every allowlisted plugin is still present.
+          $present = @(Get-ChildItem $plugdir -File -Filter *.dll | ForEach-Object { $_.BaseName })
+          $missing = @($allow | Where-Object { $_ -notin $present })
+          if ($missing) { throw "allowlisted plugins missing after curation: $($missing -join ', ')" }
+          # Guard 2: no GPL library remains anywhere in the tree.
+          $leftGpl = @(Get-ChildItem $env:GST_TOP_DIR -Recurse -File -Include *.dll | Where-Object { $_.Name -match $gplRe })
+          if ($leftGpl.Count) { throw "GPL library still present: $(($leftGpl | ForEach-Object { $_.Name }) -join ', ')" }
+          # Guard 3: keep GLib's TLS module (glib-networking). RTSP-over-TLS (rtsps)
+          # goes through GStreamer's GIO TLS, which is this module, NOT one of the
+          # 14 plugins -- without it rtsps cannot work at all.
+          $tls = @(Get-ChildItem (Join-Path $env:GST_TOP_DIR 'lib\gio\modules') -File -ErrorAction SilentlyContinue |
+                   Where-Object { $_.Name -match '(?i)gio(openssl|gnutls)' })
+          if (-not $tls.Count) { throw "GLib TLS module (gioopenssl/giognutls) missing -- rtsps would not work" }
+          Write-Host "TLS module kept: $(($tls | ForEach-Object { $_.Name }) -join ', ')"
+          Write-Host "curated plugin set ($($present.Count)): $(($present | Sort-Object) -join ', ')"
+
       - name: Package the GStreamer tree (flat zip) + hash
         shell: pwsh
         run: |
@@ -131,35 +169,6 @@ jobs:
           $info = "gstreamer-win64.zip`nversion=$env:GST_VERSION`nsize=$size`nsha256=$sha`nsource=$env:GST_URL`ninstaller_sha256=$env:GST_SHA256"
           Write-Host $info
           Set-Content -Path (Join-Path $PWD 'zip-info.txt') -Value $info
-
-      - name: Compare the plugin set with the v2 bundle
-        shell: pwsh
-        timeout-minutes: 10
-        run: |
-          # A missing plugin must surface here as a diff, not later as a broken
-          # camera. Compares plugin DLLs under lib\gstreamer-1.0 of the new tree
-          # against the current v2 bundle named in the manifest.
-          $ProgressPreference = 'SilentlyContinue'
-          $manifest = Get-Content revere-deps/manifest.json -Raw | ConvertFrom-Json
-          $g = $manifest.deps.gstreamer
-          $v2zip = Join-Path $env:RUNNER_TEMP 'gstreamer-v2.zip'
-          Invoke-WebRequest -Uri $g.url -OutFile $v2zip
-          $got = (Get-FileHash $v2zip -Algorithm SHA256).Hash.ToLower()
-          if ($got -ne $g.sha256.ToLower()) { throw "v2 gstreamer zip sha256 mismatch: $got" }
-          $v2dir = Join-Path $env:RUNNER_TEMP 'gstreamer-v2'
-          Expand-Archive -Path $v2zip -DestinationPath $v2dir -Force
-          function Plugins($root) {
-            Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match '[\\/]gstreamer-1\.0[\\/]' -and $_.Extension -eq '.dll' } |
-              ForEach-Object { $_.Name } | Sort-Object -Unique
-          }
-          $v2 = @(Plugins $v2dir); $v3 = @(Plugins $env:GST_TOP_DIR)
-          Write-Host "v2 plugin DLLs: $($v2.Count); v3 (1.28.10) plugin DLLs: $($v3.Count)"
-          $removed = @($v2 | Where-Object { $_ -notin $v3 })
-          $added   = @($v3 | Where-Object { $_ -notin $v2 })
-          if ($removed) { Write-Host "::warning::in v2 but NOT in v3 (check these features still work): $($removed -join ', ')" }
-          if ($added)   { Write-Host "new in v3: $($added -join ', ')" }
-          if (-not $removed -and -not $added) { Write-Host "plugin set identical to v2" }
 
       - name: Upload the packaged bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
