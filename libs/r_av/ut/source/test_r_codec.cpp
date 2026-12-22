@@ -474,7 +474,7 @@ void test_r_codec::test_hw_device_failure_decodes_in_software()
     // throwing and failing the stream.
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;  // no hardware decoder on this machine to fail
+        RTF_SKIP("no hardware decoder on this machine to fail");
 
     vector<string> warnings;
     r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& message) {
@@ -525,7 +525,7 @@ void test_r_codec::test_hw_accel_without_a_decoder_decodes_in_software()
             break;
         }
     if(missing == r_hw_accel::none)
-        return;  // a build with every backend
+        RTF_SKIP("this build has every hardware backend");
 
     bool decoded = false;
     try
@@ -617,18 +617,18 @@ void test_r_codec::test_hw_failure_on_one_format_keeps_others_in_hardware()
     // others, in a format it can, keep the hardware.
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;  // no hardware decoder on this machine
+        RTF_SKIP("no hardware decoder on this machine");
     vector<uint8_t> extradata;
     auto packets = grey_422_stream(extradata);
     if(packets.empty())
-        return;  // this build can't make a 4:2:2 stream
+        RTF_SKIP("this build can't make a 4:2:2 stream");
 
     {
         r_video_decoder dec(AV_CODEC_ID_H264, accel);
         RTF_ASSERT(decodes_grey_packets(dec, packets, extradata));
     }
     if(!r_hw_accel_format_failed_before(AV_CODEC_ID_H264, AV_PROFILE_H264_HIGH_422, AV_PIX_FMT_YUV422P))
-        return;  // this machine's hardware decodes 4:2:2 too: nothing failed
+        RTF_SKIP("this machine's hardware decodes 4:2:2 too, so nothing failed");
 
     // The 4:2:0 cameras: still hardware, and still decoding.
     RTF_ASSERT(r_find_best_hw_accel(AV_CODEC_ID_H264) == accel);
@@ -709,7 +709,7 @@ void test_r_codec::test_hw_encoder_open_failure_encodes_in_software()
     // software, with one warning saying why in FFmpeg's own words, instead of throwing and failing the export.
     auto accel = r_find_best_hw_accel_encoder(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;  // no hardware encoder on this machine to fail
+        RTF_SKIP("no hardware encoder on this machine to fail");
 
     vector<string> warnings;
     r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& message) {
@@ -751,7 +751,7 @@ void test_r_codec::test_hw_encoder_missing_encodes_in_software()
             break;
         }
     if(missing == r_hw_accel::none)
-        return;  // a build with every backend
+        RTF_SKIP("this build has every hardware backend");
 
     bool encoded = false;
     try
@@ -909,7 +909,7 @@ void test_r_codec::test_dead_hw_context_falls_back_to_software()
     // pictures come back from the next key frame.
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;  // no hardware decoder on this machine
+        RTF_SKIP("no hardware decoder on this machine");
     vector<uint8_t> extradata;
     auto packets = grey_gop10_stream(extradata);
 
@@ -1118,7 +1118,7 @@ void test_r_codec::test_hw_invalid_data_does_not_fall_back()
     // after packet, is given the stream's next packets as before: software would get the same bad data.
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;
+        RTF_SKIP("no hardware decoder on this machine");
     vector<uint8_t> extradata;
     auto packets = grey_gop10_stream(extradata);
     log_count logs;
@@ -1140,7 +1140,7 @@ void test_r_codec::test_hw_failures_not_in_a_row_keep_the_hardware()
     // hardware too, which is a failure in a row).
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;
+        RTF_SKIP("no hardware decoder on this machine");
     vector<uint8_t> extradata;
     auto packets = grey_gop10_stream(extradata, 1);
     int grey = 0;
@@ -1173,7 +1173,7 @@ void test_r_codec::test_hw_decoder_that_wont_open_decodes_in_software()
     // It used to throw "Failed to open codec: Generic error in an external library", failing the export or stream.
     auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;
+        RTF_SKIP("no hardware decoder on this machine");
     vector<uint8_t> extradata;
     auto packets = grey_gop10_stream(extradata);
     int grey = 0, warnings = 0;
@@ -1281,7 +1281,7 @@ void test_r_codec::test_a_forced_key_frame_is_an_idr_in_hardware()
 {
     const auto accel = r_find_best_hw_accel_encoder(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;
+        RTF_SKIP("no hardware encoder on this machine");
     check_forced_keys(encode_with_forced_keys(accel));
 }
 
@@ -1424,6 +1424,6 @@ void test_r_codec::test_a_picture_keeps_its_input_pts_in_hardware()
 {
     const auto accel = r_find_best_hw_accel(AV_CODEC_ID_H264);
     if(accel == r_hw_accel::none)
-        return;
+        RTF_SKIP("no hardware decoder on this machine");
     check_pictures_keep_their_pts(accel);
 }
