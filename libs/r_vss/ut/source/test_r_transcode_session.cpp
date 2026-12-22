@@ -1,0 +1,440 @@
+#include "test_r_transcode_session.h"
+#include "r_vss/r_transcode_session.h"
+#include "r_av/r_muxer.h"
+#include "r_pipeline/r_stream_info.h"
+#include "r_storage/r_storage_file.h"
+#include "r_storage/r_storage_file_reader.h"
+#include "r_utils/r_string_utils.h"
+#include "stream_probe_clips.h"
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <tuple>
+
+using namespace r_vss;
+using namespace r_av;
+using namespace r_storage;
+using namespace r_utils;
+using namespace std;
+
+REGISTER_TEST_FIXTURE(test_r_transcode_session);
+
+namespace
+{
+
+const string DIR = "transcode_session";
+const string REC = DIR + "/cam.nts";
+const int64_t T0 = 1764400000000;
+const int W = 320, H = 240;
+const int AUDIO_RATE = 16000, OUT_RATE = 44100;
+
+typedef vector<uint8_t> bytes;
+
+struct frame { int64_t ts; bool key; bytes data; };
+
+struct recording
+{
+    string video_name, video_params, audio_params;
+    vector<frame> video, audio;
+};
+
+// Frame n of the test picture: a bright square that is somewhere else in each frame, on a grain that never changes. (With
+// the grain a whole picture costs an encoder far more than the change from the one before, so it adds no key frames.)
+bytes picture(int n)
+{
+    static const bytes grain = []() {
+        bytes g(W * H * 3 / 2, 128);
+        uint32_t x = 1;
+        for(int i = 0; i < W * H; ++i)
+        {
+            x = x * 1103515245u + 12345u;
+            g[i] = (uint8_t)(70 + (x >> 16) % 24);
+        }
+        return g;
+    }();
+    auto yuv = grain;
+    const int x = 8 + (n * 37) % (W - 64), y = 8 + (n * 53) % (H - 64);
+    for(int j = y; j < y + 48; ++j)
+        for(int i = x; i < x + 48; ++i)
+            yuv[j * W + i] = 230;
+    return yuv;
+}
+
+// H.264 at 15 frames a second with a key frame every gop frames.
+void add_h264(recording& r, int n_frames, int gop)
+{
+    r_video_encoder enc(AV_CODEC_ID_H264, 1500000, W, H, AVRational{15, 1}, AV_PIX_FMT_YUV420P, 0, (uint16_t)gop,
+                        AV_PROFILE_H264_MAIN, 41, "veryfast", "zerolatency");
+    auto take = [&](r_codec_state s) {
+        if(s != R_CODEC_STATE_HAS_OUTPUT)
+            return false;
+        auto pi = enc.get();
+        r.video.push_back({T0 + pi.pts * 1000 / 15, pi.key, bytes(pi.data, pi.data + pi.size)});
+        return true;
+    };
+    for(int n = 0; n < n_frames; ++n)
+    {
+        auto p = picture(n);
+        enc.attach_buffer(p.data(), p.size(), n);
+        while(take(enc.encode()));
+    }
+    while(take(enc.flush()));
+    RTF_ASSERT_EQUAL(r.video.size(), (size_t)n_frames);
+    for(int n = 0; n < n_frames; ++n)
+        RTF_ASSERT(r.video[n].key == (n % gop == 0));
+    r.video_name = "h264";
+    r.video_params = r_pipeline::build_video_codec_params("h264", enc.get_extradata(), 15.f);
+}
+
+// A clip made for the stream probe tests (no build has a software H.265 encoder to count on, or one that makes B-frames):
+// 30 frames at 15 a second, a key frame every 15, an AUD before each frame.
+void add_clip(recording& r, const string& name, const uint8_t* p, size_t size)
+{
+    const bool h265 = name == "h265";
+    vector<pair<int, size_t>> nals;   // type, where its start code begins
+    for(size_t i = 0; i + 4 < size; ++i)
+        if(p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1)
+            nals.push_back({h265 ? (p[i + 3] >> 1) & 0x3F : p[i + 3] & 0x1F, (i > 0 && p[i - 1] == 0) ? i - 1 : i});
+    map<int, string> sets;
+    for(size_t n = 0; n < nals.size(); ++n)
+    {
+        const auto type = nals[n].first;
+        auto from = nals[n].second, to = (n + 1 < nals.size()) ? nals[n + 1].second : size;
+        if(type == (h265 ? 35 : 9))
+            r.video.push_back({T0 + (int64_t)r.video.size() * 1000 / 15, r.video.size() % 15 == 0, {}});
+        r.video.back().data.insert(r.video.back().data.end(), p + from, p + to);
+        auto body = from + (p[from + 2] == 1 ? 3 : 4);
+        if((h265 ? (type >= 32 && type <= 34) : (type == 7 || type == 8)) && !sets.count(type))
+            sets[type] = r_string_utils::to_base64(p + body, to - body);
+    }
+    RTF_ASSERT_EQUAL(r.video.size(), (size_t)30);
+    r.video_name = name;
+    r.video_params = h265 ? "sprop-vps=" + sets[32] + ", sprop-sps=" + sets[33] + ", sprop-pps=" + sets[34] + ", sc_framerate=15"
+                          : "sprop-parameter-sets=" + sets[7] + "," + sets[8] + ", sc_framerate=15";
+}
+
+// AAC, 64 ms a packet: silence, and a tone 200 ms long from each of the given times.
+void add_audio(recording& r, int64_t ms, const vector<int64_t>& tones)
+{
+    r_audio_encoder enc(AV_CODEC_ID_AAC, 64000, AUDIO_RATE, 1, AV_SAMPLE_FMT_FLTP);
+    const int n = enc.get_frame_size();
+    auto take = [&](r_codec_state s) {
+        if(s != R_CODEC_STATE_HAS_OUTPUT)
+            return false;
+        auto pi = enc.get();
+        if(pi.pts >= 0)
+            r.audio.push_back({T0 + pi.pts * 1000 / AUDIO_RATE, true, bytes(pi.data, pi.data + pi.size)});
+        return true;
+    };
+    for(int64_t at = 0; at * 1000 / AUDIO_RATE < ms; at += n)
+    {
+        vector<float> pcm(n);
+        for(int i = 0; i < n; ++i)
+            for(auto t : tones)
+                if((at + i) * 1000 / AUDIO_RATE >= t && (at + i) * 1000 / AUDIO_RATE < t + 200)
+                    pcm[i] = 0.6f * (float)sin((at + i) * 2 * 3.14159265 * 1000 / AUDIO_RATE);
+        enc.attach_buffer((const uint8_t*)pcm.data(), pcm.size() * sizeof(float), at);
+        take(enc.encode());
+    }
+    while(take(enc.flush()));
+    r.audio_params = r_pipeline::build_audio_codec_params(enc.get_extradata(), AUDIO_RATE, 1);
+}
+
+void store(const recording& r)
+{
+    filesystem::remove_all(DIR);
+    filesystem::create_directories(DIR);
+    r_storage_file::allocate(REC, 1024 * 1024, 16);
+    r_storage_file sf(REC);
+    auto v = sf.create_write_context(r.video_name, r_nullable<string>(r.video_params), R_STORAGE_MEDIA_TYPE_VIDEO);
+    for(auto& f : r.video)
+        sf.write_frame(v, R_STORAGE_MEDIA_TYPE_VIDEO, f.data.data(), f.data.size(), f.key, f.ts, f.ts - T0);
+    if(r.audio.empty())
+        return;
+    auto a = sf.create_write_context("mpeg4-generic", r_nullable<string>(r.audio_params), R_STORAGE_MEDIA_TYPE_AUDIO);
+    for(auto& f : r.audio)
+        sf.write_frame(a, R_STORAGE_MEDIA_TYPE_AUDIO, f.data.data(), f.data.size(), f.key, f.ts, f.ts - T0);
+}
+
+struct clip
+{
+    vector<frame> video, audio;
+    string video_params, audio_params;
+};
+
+// The stored recording from start to end (ms after T0), transcoded in windows as the cloud plugin asks for them: each
+// starts 1 ms after the last frame of the answer before it.
+clip transcode(int64_t start, int64_t end, int64_t window)
+{
+    r_transcode_session s;
+    s.output_width = W;
+    s.output_height = H;
+    s.bitrate = 2000000;
+    s.framerate_num = 30;
+    s.framerate_den = 1;
+    s.output_codec_name = "h264";
+    s.target_audio_sample_rate = OUT_RATE;
+    s.target_audio_channels = 2;
+
+    clip c;
+    r_storage_file_reader reader(REC);
+    for(int64_t from = T0 + start, last = T0 + end; from < last;)
+    {
+        auto to = (min)(from + window, last);
+        auto answer = reader.query(R_STORAGE_MEDIA_TYPE_ALL, from, to);
+        uint32_t version = 0;
+        auto in = r_blob_tree::deserialize(answer.data(), answer.size(), version);
+        if(!in.has_key("frames"))
+        {
+            from = to;
+            continue;
+        }
+        auto out = s.transcode(in, from, []() {});
+        int64_t newest = 0;
+        for(size_t i = 0; out.has_key("frames") && i < out["frames"].size(); ++i)
+        {
+            auto& f = out["frames"][i];
+            newest = f["ts"].get_value<int64_t>();
+            auto& to_list = (f["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO) ? c.video : c.audio;
+            to_list.push_back({newest, f["key"].get_string() == "true", f["data"].get_blob()});
+        }
+        c.video_params = out["video_codec_parameters"].get_string();
+        if(out.has_key("audio_codec_parameters"))
+            c.audio_params = out["audio_codec_parameters"].get_string();
+        from = (newest + 1 > from) ? newest + 1 : to;
+    }
+    return c;
+}
+
+// The pictures a player that starts at the first of these frames gets, each with its time: they are shown in order, one
+// for each frame.
+vector<pair<int64_t, bytes>> pictures(const string& name, const string& params, const vector<frame>& frames)
+{
+    r_video_decoder dec(encoding_to_av_codec_id(name));
+    auto ed = r_pipeline::get_video_codec_extradata(name, params);
+    if(!ed.empty())
+        dec.set_extradata(ed);
+    vector<pair<int64_t, bytes>> out;
+    auto take = [&](r_codec_state s) {
+        if(s != R_CODEC_STATE_HAS_OUTPUT && s != R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+            return false;
+        RTF_ASSERT(out.size() < frames.size());
+        out.push_back({frames[out.size()].ts, *dec.get(AV_PIX_FMT_YUV420P, W, H, 1)});
+        return true;
+    };
+    for(auto& f : frames)
+    {
+        dec.attach_buffer(f.data.data(), f.data.size());
+        while(take(dec.decode()));
+    }
+    while(take(dec.flush()));
+    return out;
+}
+
+double difference(const bytes& a, const bytes& b)
+{
+    int64_t sum = 0;
+    for(int i = 0; i < W * H; ++i)
+        sum += abs((int)a[i] - (int)b[i]);
+    return (double)sum / (W * H);
+}
+
+// Whether this picture is the one recorded at a time in [from, to]: none of the others looks more like it. (Some pictures
+// of the clips are the same as the one before.)
+bool recorded_in(const bytes& p, int64_t from, int64_t to, const vector<pair<int64_t, bytes>>& recorded)
+{
+    double best = 1e9, there = 1e9;
+    for(auto& r : recorded)
+    {
+        auto d = difference(p, r.second);
+        best = (min)(best, d);
+        if(r.first >= from && r.first <= to)
+            there = (min)(there, d);
+    }
+    return best < 6.0 && there <= best + 0.02;
+}
+
+// When each tone begins, in ms after T0, for a player that starts at the first of these packets.
+vector<int64_t> tones_at(const string& params, const vector<frame>& frames, int rate, int channels)
+{
+    r_audio_decoder dec(AV_CODEC_ID_AAC);
+    dec.set_extradata(r_pipeline::get_audio_codec_extradata(params));
+    vector<float> pcm;
+    for(auto& f : frames)
+    {
+        dec.attach_buffer(f.data.data(), f.data.size());
+        auto s = dec.decode();
+        if(s != R_CODEC_STATE_HAS_OUTPUT && s != R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+            continue;
+        // Its packets are played one after another, but for one that begins well after the last ended.
+        auto begins = (size_t)((f.ts - frames[0].ts) * rate / 1000);
+        if(begins > pcm.size() + rate / 10)
+            pcm.resize(begins, 0.f);
+        auto got = dec.get(AV_SAMPLE_FMT_FLTP, rate, channels);
+        auto n = got->size() / sizeof(float) / channels;   // the first channel comes first
+        pcm.insert(pcm.end(), (const float*)got->data(), (const float*)got->data() + n);
+    }
+    vector<int64_t> out;
+    size_t quiet = rate;
+    for(size_t i = 0; i < pcm.size(); ++i)
+    {
+        if(fabs(pcm[i]) < 0.2f)
+        {
+            ++quiet;
+            continue;
+        }
+        if(quiet > (size_t)rate / 10)
+            out.push_back(frames[0].ts - T0 + (int64_t)i * 1000 / rate);
+        quiet = 0;
+    }
+    return out;
+}
+
+// A clip that plays from its first frame, shows what was recorded at each time, and begins at `begins`. slack: how far from
+// its time a picture may be shown, besides the rounding to 1/30 s.
+void check_pictures(const recording& r, const clip& c, int64_t begins, int64_t ends, int64_t slack = 0)
+{
+    RTF_ASSERT(!c.video.empty());
+    RTF_ASSERT(c.video[0].key);
+    RTF_ASSERT_EQUAL(c.video[0].ts - T0, begins);
+
+    auto recorded = pictures(r.video_name, r.video_params, r.video);
+    RTF_ASSERT_EQUAL(recorded.size(), r.video.size());
+    auto shown = pictures("h264", c.video_params, c.video);
+    RTF_ASSERT_EQUAL(shown.size(), c.video.size());
+    RTF_ASSERT(recorded_in(shown[0].second, T0 + begins, T0 + begins, recorded));
+
+    int64_t last = -1;
+    for(auto& s : shown)
+    {
+        RTF_ASSERT(s.first > last);
+        last = s.first;
+        // A picture is shown until the next one, 66 or 67 ms later.
+        RTF_ASSERT(recorded_in(s.second, s.first - 67 - slack, s.first + 17 + slack, recorded));
+    }
+    RTF_ASSERT(last - T0 <= ends && last - T0 >= ends - 134);
+}
+
+struct cleanup { ~cleanup() { error_code ec; filesystem::remove_all(DIR, ec); } };
+
+}
+
+void test_r_transcode_session::test_a_start_between_key_frames_begins_with_a_key_frame()
+{
+    // A key frame every 4 s, and a start 2.6 s after one.
+    cleanup after;
+    recording r;
+    add_h264(r, 120, 60);
+    store(r);
+    check_pictures(r, transcode(2600, 7000, 10000), 2600, 7000);
+}
+
+void test_r_transcode_session::test_h265_a_start_between_key_frames_begins_with_a_key_frame()
+{
+    cleanup after;
+    recording r;
+    add_clip(r, "h265", sp_h265_b0_h265, sp_h265_b0_h265_len);
+    store(r);
+    check_pictures(r, transcode(600, 1900, 10000), 600, 1900);
+}
+
+void test_r_transcode_session::test_b_frames_keep_every_picture_in_order()
+{
+    // Two of every three pictures come out of the decoder before one that was recorded ahead of them.
+    cleanup after;
+    const vector<tuple<string, const uint8_t*, size_t>> clips = {
+        make_tuple(string("h264"), sp_h264_b_h264, (size_t)sp_h264_b_h264_len),
+        make_tuple(string("h265"), sp_h265_b2_h265, (size_t)sp_h265_b2_h265_len)};
+    for(auto& clip_data : clips)
+    {
+        recording r;
+        add_clip(r, get<0>(clip_data), get<1>(clip_data), get<2>(clip_data));
+        store(r);
+        check_pictures(r, transcode(0, 1950, 10000), 0, 1950);
+
+        // Where a window ends between a picture and the two that are shown ahead of it, those three change places.
+        auto c = transcode(0, 1950, 700);
+        check_pictures(r, c, 0, 1950, 134);
+
+        // Every recorded picture is in the clip, but for those the encoder still held at the end.
+        size_t kept = 0;
+        auto recorded = pictures(r.video_name, r.video_params, r.video);
+        auto shown = pictures("h264", c.video_params, c.video);
+        for(auto& k : recorded)
+            for(auto& s : shown)
+                if(llabs(s.first - k.first) <= 134 && recorded_in(s.second, k.first, k.first, recorded))
+                {
+                    ++kept;
+                    break;
+                }
+        RTF_ASSERT(kept >= 27);
+    }
+}
+
+void test_r_transcode_session::test_a_start_on_a_key_frame()
+{
+    cleanup after;
+    recording r;
+    add_h264(r, 120, 60);
+    store(r);
+    check_pictures(r, transcode(4000, 7000, 10000), 4000, 7000);
+}
+
+void test_r_transcode_session::test_a_start_before_the_first_recorded_frame()
+{
+    cleanup after;
+    recording r;
+    add_h264(r, 60, 60);
+    store(r);
+    check_pictures(r, transcode(-5000, 3000, 10000), 0, 3000);
+}
+
+void test_r_transcode_session::test_windows_join_up_with_sound_in_step()
+{
+    cleanup after;
+    recording r;
+    add_h264(r, 300, 60);
+    add_audio(r, 20000, {4000, 11000, 18000});
+    store(r);
+
+    // Ten windows, few of them starting at a key frame.
+    auto c = transcode(2600, 19500, 1700);
+
+    auto recorded = tones_at(r.audio_params, r.audio, AUDIO_RATE, 1);
+    auto heard = tones_at(c.audio_params, c.audio, OUT_RATE, 2);
+    RTF_ASSERT_EQUAL(recorded.size(), (size_t)3);
+    RTF_ASSERT_EQUAL(heard.size(), (size_t)3);
+    for(size_t i = 0; i < 3; ++i)
+        RTF_ASSERT(llabs(heard[i] - recorded[i]) <= 40);
+    check_pictures(r, c, 2600, 19500);
+}
+
+void test_r_transcode_session::test_a_gap_in_the_recording()
+{
+    // The camera was away from 5 s to 8 s: its last picture holds until it is back, and what follows still plays, with its
+    // sound in step.
+    cleanup after;
+    recording r;
+    add_h264(r, 180, 60);
+    add_audio(r, 12000, {4000, 6000, 10000});
+    r.video.erase(r.video.begin() + 75, r.video.begin() + 120);
+    r.audio.erase(remove_if(r.audio.begin(), r.audio.end(), [](const frame& f) { return f.ts >= T0 + 5000 && f.ts < T0 + 8000; }), r.audio.end());
+    store(r);
+    auto c = transcode(2600, 11000, 3000);
+    auto heard = tones_at(c.audio_params, c.audio, OUT_RATE, 2);
+    RTF_ASSERT_EQUAL(heard.size(), (size_t)2);
+    RTF_ASSERT(llabs(heard[0] - 4000) <= 40 && llabs(heard[1] - 10000) <= 40);
+    RTF_ASSERT(!c.video.empty() && c.video[0].key);
+    auto recorded = pictures(r.video_name, r.video_params, r.video);
+    auto shown = pictures("h264", c.video_params, c.video);
+    RTF_ASSERT_EQUAL(shown.size(), c.video.size());
+    for(auto& s : shown)
+    {
+        auto t = s.first - T0;
+        RTF_ASSERT(recorded_in(s.second, s.first - 67, s.first + 17, recorded) ||
+                   (t > 4933 && t < 8000 && recorded_in(s.second, T0 + 4900, T0 + 4950, recorded)));
+    }
+}

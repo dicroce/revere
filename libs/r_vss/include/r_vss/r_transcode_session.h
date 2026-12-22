@@ -44,6 +44,7 @@ struct r_transcode_session
     int audio_sample_rate = 0;
     int64_t audio_pts = 0;
     int64_t audio_first_ts = -1;  // abs ms timestamp of first audio input packet
+    int64_t audio_last_ts = -1;   // and of the newest
     std::string output_audio_codec_params;
 
     // Target output audio params (0 = use source values)
