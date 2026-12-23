@@ -1,5 +1,8 @@
 #include "test_r_motion_plugin_abi.h"
 #include "r_vss/r_motion_event_plugin_host.h"
+#include "r_vss/r_early_alerts.h"
+#include "r_vss/r_person_tracker.h"
+#include "r_disco/r_camera.h"
 #include <string>
 
 using namespace r_vss;
@@ -45,4 +48,22 @@ void test_r_motion_plugin_abi::test_a_plugin_that_does_not_open_says_why()
     RTF_ASSERT(motion_plugin_load_problem("Failed to load library 'C:\\p.dll'. Windows error code: 126") == "it needs a library this revere doesn't have");
     RTF_ASSERT(motion_plugin_load_problem("Failed to load library 'p.so': libncnn.so.1: cannot open shared object file: No such file or directory") ==
                "it needs libncnn.so.1, which this revere doesn't have");
+}
+
+// The classes a motion plugin shares with revere, as large as they are in this version of the plugin interface. If one
+// changes size and the version doesn't, a plugin built before loads, and revere writes past the end of its objects.
+// So when this fails: raise R_MOTION_PLUGIN_ABI_VERSION (r_motion_plugin.h) and write the new version and sizes here.
+// Sizes depend on the compiler and its standard library, so one platform's stand for all.
+void test_r_motion_plugin_abi::test_a_shared_class_that_changes_size_needs_a_new_version()
+{
+#if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
+    RTF_ASSERT(R_MOTION_PLUGIN_ABI_VERSION == 5);
+    RTF_ASSERT(sizeof(r_disco::r_camera) == 1512);
+    RTF_ASSERT(sizeof(r_detection) == 128);
+    RTF_ASSERT(sizeof(r_early_alerts) == 136);
+    RTF_ASSERT(sizeof(r_person_tracker) == 88);
+    RTF_ASSERT(sizeof(r_motion_event_plugin_host) == 152);
+#else
+    RTF_SKIP("the sizes are kept for 64-bit PCs with Linux");
+#endif
 }
