@@ -19,6 +19,11 @@ public:
       TEST(test_r_storage_ops::test_a_person_is_told_who_else_uses_the_files);
       TEST(test_r_storage_ops::test_remove_says_why_the_files_were_kept);
       TEST(test_r_storage_ops::test_operations_leave_another_cameras_files_alone);
+      TEST(test_r_storage_ops::test_a_move_takes_the_index);
+      TEST(test_r_storage_ops::test_a_move_that_didnt_work_is_undone);
+      TEST(test_r_storage_ops::test_deleting_a_camera_takes_the_index);
+      TEST(test_r_storage_ops::test_an_index_left_behind_comes_back);
+      TEST(test_r_storage_ops::test_an_index_in_use_is_never_replaced);
     RTF_FIXTURE_END();
 
     virtual ~test_r_storage_ops() throw() {}
@@ -41,4 +46,9 @@ public:
     void test_a_person_is_told_who_else_uses_the_files();
     void test_remove_says_why_the_files_were_kept();
     void test_operations_leave_another_cameras_files_alone();
+    void test_a_move_takes_the_index();
+    void test_a_move_that_didnt_work_is_undone();
+    void test_deleting_a_camera_takes_the_index();
+    void test_an_index_left_behind_comes_back();
+    void test_an_index_in_use_is_never_replaced();
 };

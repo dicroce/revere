@@ -10,9 +10,12 @@
 #include "r_storage/r_storage_file_reader.h"
 #include "r_storage/r_ring.h"
 #include "r_storage/r_md_storage_file.h"
+#include "r_db/r_sqlite_conn.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_exception.h"
+#include "r_utils/r_string_utils.h"
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -64,9 +67,17 @@ static void _remove_if_exists(const string& path)
     }
 }
 
-// The main .nts plus the motion ring (.mdb), its sqlite sidecar (.db), and the
-// analytics metadata store (.mdnts/.mdnts.db and its WAL/SHM journals).
-static const char* MOTION_EXTS[] = {".mdb", ".db", ".mdnts", ".mdnts.db", ".mdnts.db-shm", ".mdnts.db-wal"};
+// The motion ring (.mdb) and the analytics metadata store (.mdnts/.mdnts.db and its WAL/SHM journals). The .db of the
+// same name is the recording's index, not theirs (recording_index_files).
+static const char* MOTION_EXTS[] = {".mdb", ".mdnts", ".mdnts.db", ".mdnts.db-shm", ".mdnts.db-wal"};
+
+// A recording and what can't be without it: its index.
+static vector<string> _with_index(const string& nts_path)
+{
+    auto files = r_storage::recording_index_files(nts_path);
+    files.insert(files.begin(), nts_path);
+    return files;
+}
 
 static string _motion_base(const string& top_dir, const r_camera& camera)
 {
@@ -197,10 +208,12 @@ static void _delete_files(const string& top_dir, const r_camera& camera, bool ri
     if(!camera.record_file_path.is_null())
     {
         auto nts = storage_path(top_dir, camera.record_file_path.value());
-        _remove_if_exists(nts);
+        for(const auto& f : _with_index(nts))
+            _remove_if_exists(f);
         // The substream's ring beside it (r_substream_recorder.h).
         if(ring)
-            _remove_if_exists(substream_ring_path(nts));
+            for(const auto& f : _with_index(substream_ring_path(nts)))
+                _remove_if_exists(f);
         // Its thumbnail strip and its event pictures, with their catalogs and journals (r_storage/r_thumb_storage_file.h).
         for(const auto& f : r_storage::camera_picture_files(nts))
             _remove_if_exists(f);
@@ -252,8 +265,8 @@ static vector<string> _file_names(const string& top_dir, const r_camera& camera)
     vector<string> names;
     if(!camera.record_file_path.is_null())
     {
-        names.push_back(storage_path(top_dir, camera.record_file_path.value()));
-        for(const auto& f : r_storage::camera_picture_files(names.front()))
+        names = _with_index(storage_path(top_dir, camera.record_file_path.value()));
+        for(const auto& f : r_storage::camera_picture_files(string(names.front())))
             names.push_back(f);
     }
     if(!camera.motion_detection_file_path.is_null())
@@ -282,12 +295,14 @@ static vector<pair<string, string>> _storage_file_pairs(const string& top_dir, c
     if(!camera.record_file_path.is_null())
     {
         auto p = storage_path(top_dir, camera.record_file_path.value());
-        if(r_fs::file_exists(p))
-            files.push_back({p, std::filesystem::path(p).filename().string()});
+        auto recording = _with_index(p);
         // The substream's ring beside it (r_substream_recorder.h), moved with it.
-        auto ring = substream_ring_path(p);
-        if(with_ring && r_fs::file_exists(ring))
-            files.push_back({ring, std::filesystem::path(ring).filename().string()});
+        if(with_ring)
+            for(const auto& f : _with_index(substream_ring_path(p)))
+                recording.push_back(f);
+        for(const auto& f : recording)
+            if(r_fs::file_exists(f))
+                files.push_back({f, std::filesystem::path(f).filename().string()});
         // Its thumbnail strip and its event pictures, and what nanots keeps beside them, moved with it.
         for(const auto& f : r_storage::camera_picture_files(p))
             if(r_fs::file_exists(f))
@@ -465,6 +480,54 @@ void r_vss::move_storage_files(
     }
 }
 
+bool r_vss::move_camera_files(const string& top_dir, r_camera camera, const string& new_dir, bool with_ring, r_storage_op& op,
+                              const std::function<void(const r_camera&)>& save, const std::function<bool(const string&, const string&)>& try_rename)
+{
+    // What can be recorded to now has to be in the new place too.
+    vector<pair<string, int64_t>> recordings;
+    if(!camera.record_file_path.is_null())
+    {
+        const auto nts = storage_path(top_dir, camera.record_file_path.value());
+        recordings.push_back({nts, recorded_blocks(nts)});
+        if(with_ring)
+            recordings.push_back({substream_ring_path(nts), recorded_blocks(substream_ring_path(nts))});
+    }
+
+    // Listed now that the camera's files are closed: closing them removed SQLite's sidecars (-shm, -wal).
+    const auto files = _storage_file_pairs(top_dir, camera, with_ring);
+    if(files.empty())
+        return false;
+
+    // Where each file goes, and so where the camera will point once they're all there.
+    vector<pair<string, string>> moves;
+    string new_nts_path;
+    string new_mdb_path;
+    for(auto& [src, fn] : files)
+    {
+        auto dst = _join(new_dir, fn);
+        moves.push_back({src, dst});
+        if(!camera.record_file_path.is_null() && src == storage_path(top_dir, camera.record_file_path.value()))
+            new_nts_path = dst;
+        if(!camera.motion_detection_file_path.is_null() && src == storage_path(top_dir, camera.motion_detection_file_path.value()))
+            new_mdb_path = dst;
+    }
+
+    move_storage_files(moves, op, [&]() {
+        for(const auto& [nts, blocks] : recordings)
+        {
+            const auto moved = _join(new_dir, std::filesystem::path(nts).filename().string());
+            if(blocks >= 0 && recorded_blocks(moved) < blocks)
+                throw std::runtime_error("The recording doesn't work in the new folder, so everything was put back: " + moved);
+        }
+        if(!new_nts_path.empty())
+            camera.record_file_path.set_value(new_nts_path);
+        if(!new_mdb_path.empty())
+            camera.motion_detection_file_path.set_value(new_mdb_path);
+        save(camera);
+    }, try_rename);
+    return true;
+}
+
 void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, const string& new_dir, r_storage_op& op)
 {
     bool suspended = false;
@@ -486,11 +549,7 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
         stream_keeper.suspend(camera.id);
         suspended = true;
 
-        // Again, now the camera's files are closed: closing them removes SQLite's sidecars (-shm, -wal), which were
-        // listed above if they were there then.
-        files = _storage_file_pairs(top_dir, camera, with_ring);
-
-        if(files.empty())
+        if(!move_camera_files(top_dir, camera, new_dir, with_ring, op, [&](const r_camera& moved) { devices.save_camera(moved); }))
         {
             op.set_status("No storage files found.");
             op.progress = 1.f;
@@ -500,28 +559,8 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
             return;
         }
 
-        // Where each file goes, and so where the camera will point once they're all there.
-        vector<pair<string, string>> moves;
-        string new_nts_path;
-        string new_mdb_path;
-        for(auto& [src, fn] : files)
-        {
-            auto dst = _join(new_dir, fn);
-            moves.push_back({src, dst});
-            if(!camera.record_file_path.is_null() && src == storage_path(top_dir, camera.record_file_path.value()))
-                new_nts_path = dst;
-            if(!camera.motion_detection_file_path.is_null() && src == storage_path(top_dir, camera.motion_detection_file_path.value()))
-                new_mdb_path = dst;
-        }
-
-        move_storage_files(moves, op, [&]() {
-            if(!new_nts_path.empty())
-                camera.record_file_path.set_value(new_nts_path);
-            if(!new_mdb_path.empty())
-                camera.motion_detection_file_path.set_value(new_mdb_path);
-            devices.save_camera(camera);
-        });
-
+        R_LOG_INFO("Moved the recordings of camera %s from %s to %s.", camera.id.c_str(),
+                   camera.record_file_path.is_null() ? "?" : std::filesystem::path(storage_path(top_dir, camera.record_file_path.value())).parent_path().string().c_str(), new_dir.c_str());
         op.set_status("Move complete. Recording will resume.");
         op.progress = 1.f;
         op.done = true;
@@ -567,6 +606,149 @@ static bool _allocate_picture_file(const string& nts_path, const string& path, u
         R_LOG_WARNING("%s: none made with %s", what, nts_path.c_str());
     }
     return false;
+}
+
+namespace
+{
+// Whether the index has any tables: opening a recording whose index is gone makes an empty one.
+bool _has_tables(const string& db_path)
+{
+    if(!r_fs::file_exists(db_path))
+        return false;
+    r_db::r_sqlite_conn db(db_path, true, false);   // closed as a writer: a reader leaves SQLite's sidecars behind
+    return !db.exec("SELECT name FROM sqlite_master LIMIT 1;").empty();
+}
+
+int64_t _index_number(const string& db_path, const string& what)
+{
+    r_db::r_sqlite_conn db(db_path, true, false);
+    const auto n = r_db::to_scalar(db.exec("SELECT " + what + " AS n FROM segment_blocks;"));
+    return n.is_null() ? 0 : r_string_utils::s_to_int64(n.value());
+}
+
+// Whether the index beside the recording is that recording's: its newest picture is found with it. Each frame is marked
+// with the block it was written to, which the index has to name.
+bool _index_fits(const string& nts_path) noexcept
+{
+    try
+    {
+        r_storage_file_reader reader(nts_path);
+        const auto newest = reader.last_ts();
+        return !newest.is_null() && !reader.query_key(R_STORAGE_MEDIA_TYPE_VIDEO, newest.value()).empty();
+    }
+    catch(const std::exception&) {}
+    return false;
+}
+
+void _remove_quietly(const vector<string>& files)
+{
+    for(const auto& f : files)
+    {
+        std::error_code ec;
+        std::filesystem::remove(f, ec);
+    }
+}
+
+bool _bring_back_index(const string& nts_path, const vector<string>& folders)
+{
+    namespace fs = std::filesystem;
+    const auto files = r_storage::recording_index_files(nts_path);
+    const auto& index = files.front();
+    if(!r_fs::file_exists(nts_path) || _has_tables(index))
+        return false;
+
+    // Those left behind, the one written to last first. One with a recording beside it is that recording's.
+    vector<pair<int64_t, string>> found;
+    for(const auto& folder : folders)
+    {
+        const auto old_nts = _join(folder, fs::path(nts_path).filename().string());
+        const auto old_index = r_storage::recording_index_files(old_nts).front();
+        try
+        {
+            if(!_same_file(old_index, index) && !r_fs::file_exists(old_nts) && _has_tables(old_index))
+                found.push_back({_index_number(old_index, "MAX(id)"), old_index});
+        }
+        catch(const std::exception& e) { R_LOG_WARNING("Couldn't read %s: %s", old_index.c_str(), e.what()); }
+    }
+    std::sort(found.rbegin(), found.rend());
+
+    for(const auto& f : found)
+    {
+        const auto& old_index = f.second;
+        const auto old_files = r_storage::recording_index_files(_join(fs::path(old_index).parent_path().string(), fs::path(nts_path).filename().string()));
+        // Copied whole under another name first: a copy cut short is never taken for an index.
+        const auto part = index + ".part";
+        std::error_code ec;
+        if(r_fs::file_exists(old_files[2]))
+            r_db::r_sqlite_conn(old_index, true, true).exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        fs::copy_file(old_index, part, fs::copy_options::overwrite_existing, ec);
+        if(ec)
+        {
+            R_LOG_WARNING("Couldn't bring back %s: %s", old_index.c_str(), ec.message().c_str());
+            _remove_quietly({part});
+            continue;
+        }
+        _remove_quietly(files);
+        fs::rename(part, index, ec);
+        if(!ec && _index_fits(nts_path) && recorded_blocks(nts_path) >= 0)
+        {
+            R_LOG_INFO("Brought back the index of %s from %s, where a move had left it.", nts_path.c_str(), old_index.c_str());
+            _remove_quietly(old_files);
+            return true;
+        }
+        _remove_quietly(files);
+        _remove_quietly({part});
+    }
+    R_LOG_WARNING("%s is missing, so %s can't be recorded to or played. If these recordings were moved here, close Revere, copy %s from the old folder to this one, and start Revere again.",
+                  index.c_str(), fs::path(nts_path).filename().string().c_str(), fs::path(index).filename().string().c_str());
+    return false;
+}
+}
+
+int64_t r_vss::recorded_blocks(const string& nts_path)
+{
+    try
+    {
+        const auto index = r_storage::recording_index_files(nts_path).front();
+        if(!r_fs::file_exists(nts_path) || !_has_tables(index))
+            return -1;
+        { r_storage_file opened(nts_path); }
+        return _index_number(index, "COUNT(*)");
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_WARNING("%s can't be recorded to: %s", nts_path.c_str(), e.what());
+    }
+    return -1;
+}
+
+size_t r_vss::bring_back_indexes(const string& top_dir, const vector<r_camera>& all) noexcept
+{
+    size_t n = 0;
+    try
+    {
+        vector<string> folders{top_dir + PATH_SLASH + "video"};
+        for(const auto& c : all)
+            for(const auto* f : {&c.record_file_path, &c.motion_detection_file_path})
+                if(!f->is_null() && !f->value().empty())
+                    folders.push_back(std::filesystem::path(storage_path(top_dir, f->value())).parent_path().string());
+        std::sort(folders.begin(), folders.end());
+        folders.erase(std::unique(folders.begin(), folders.end()), folders.end());
+
+        for(const auto& c : all)
+        {
+            if(c.state != "assigned" || c.record_file_path.is_null() || c.record_file_path.value().empty())
+                continue;
+            const auto nts = storage_path(top_dir, c.record_file_path.value());
+            for(const auto& f : {nts, substream_ring_path(nts)})
+            {
+                try { n += _bring_back_index(f, folders) ? 1 : 0; }
+                catch(const std::exception& e) { R_LOG_WARNING("Couldn't look for the index of %s: %s", f.c_str(), e.what()); }
+            }
+        }
+    }
+    catch(const std::exception& e) { R_LOG_WARNING("Couldn't look for the recordings' indexes: %s", e.what()); }
+    return n;
 }
 
 bool r_vss::allocate_camera_strip(const string& nts_path, uint32_t blocks) noexcept
