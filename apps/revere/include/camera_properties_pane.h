@@ -67,6 +67,7 @@ camera_properties_result camera_properties_pane(
     const std::string& transport_status,
     std::string& record_from,
     const std::string& record_file_path,
+    const std::string& record_folder_note,   // who else can open the recordings there, or ""
     streams_state& streams,
     bool can_sync_time,
     STREAMS_CB streams_cb,
@@ -252,6 +253,8 @@ camera_properties_result camera_properties_pane(
                 dialog_frame value(dialog_frame::embedded, d.width() - name_w);
                 if(value.path(record_file_path, "Copy path"))
                     ImGui::SetClipboardText(record_file_path.c_str());
+                if(!record_folder_note.empty())
+                    d.body(record_folder_note);
                 divider(d);
             }
             if(action(d, nullptr, "Move storage", "Move this camera's recording files to another folder or disk."))

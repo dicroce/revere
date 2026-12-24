@@ -52,6 +52,7 @@
 #include <memory>
 #include <functional>
 #include "r_vss/r_audio_policy.h"
+#include "r_vss/r_recording_access.h"
 #include <chrono>
 
 R_THIRD_PARTY_HEADERS_BEGIN
@@ -438,6 +439,11 @@ public:
 
     R_API std::chrono::hours get_retention_hours(const std::string& camera_id);
 
+    // Keeps the recordings in dir to the account Revere runs as, now, and what a person should know when they aren't
+    // (r_recording_access.h); the keeper looks at every camera's folders itself, every 5 minutes.
+    R_API void keep_folder_private(const std::string& dir) { _recording_access.tend({dir}); }
+    R_API std::string recording_folder_note(const r_disco::r_camera& camera) const;
+
     R_API void bounce(const std::string& camera_id);
 
     // Whether each camera's audio is recorded (r_audio_policy.h), as the cloud last said. set_audio_policy keeps it
@@ -566,6 +572,8 @@ private:
     void _update_status_cache();
     void _publish_camera_states(const std::vector<r_stream_status>& status);
     void _update_retention_cache();
+    // Keeps the cameras' recordings to the account Revere runs as: when a stream starts, then every 5 minutes.
+    void _tend_recording_access();
     static void _live_restream_media_configure(GstRTSPMediaFactory* factory, GstRTSPMedia* media, gpointer user_data);
     void _remove_mount(const std::string& mount_path);
     void _stop(const std::string& id);
@@ -684,6 +692,11 @@ private:
     mutable std::mutex _retention_cache_mutex;
     std::map<std::string, std::chrono::hours> _retention_cache;
     std::chrono::steady_clock::time_point _last_retention_update;
+
+    r_recording_access _recording_access;
+    // Only on the keeper's thread.
+    std::chrono::steady_clock::time_point _last_recording_access;
+    bool _recording_access_due{true};
 
     std::thread _rtsp_server_th;
     // The RTSP server thread's loop, published for stop() to quit it.
