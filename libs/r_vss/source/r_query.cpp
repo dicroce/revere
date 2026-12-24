@@ -1190,38 +1190,53 @@ vector<r_vss::motion_event_info> r_vss::motion_events_in_ring(r_ring& ring, std:
     return result;
 }
 
-vector<r_vss::motion_event_info> r_vss::query_get_motion_events(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end)
+static r_ring _motion_ring(const string& top_dir, r_devices& devices, const string& camera_id)
 {
-    vector<motion_event_info> result;
-
-    // An unknown camera is the caller's mistake (404); a known one with no motion recorded yet is no events.
     auto maybe_camera = devices.get_camera_by_id(camera_id);
     if(maybe_camera.is_null())
         R_STHROW(r_not_found_exception, ("Unknown camera id: %s", camera_id.c_str()));
 
+    if(maybe_camera.value().motion_detection_file_path.is_null())
+        R_THROW(("Camera has no motion recording file!"));
+
+    // Handle both full path and legacy filename format for motion files
+    auto motion_path = _get_storage_path(maybe_camera.value().motion_detection_file_path.value(), top_dir);
+
+    if(!r_fs::file_exists(motion_path))
+        R_THROW(("Motion database file does not exist."));
+
+    return r_ring(motion_path, RING_MOTION_FLAG_SIZE);
+}
+
+r_vss::known_motion r_vss::query_get_known_motion(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end)
+{
+    auto r = _motion_ring(top_dir, devices, camera_id);
+    if(r.created() == system_clock::time_point{})
+        R_THROW(("Motion database file doesn't say when it was made."));
+
+    known_motion known;
+    known.events = motion_events_in_ring(r, start, end);
+    known.since = r.oldest();   // after the events: it moves on with the time
+    return known;
+}
+
+vector<r_vss::motion_event_info> r_vss::query_get_motion_events(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end)
+{
+    // An unknown camera is the caller's mistake (404); a known one with no motion recorded yet is no events.
+    if(devices.get_camera_by_id(camera_id).is_null())
+        R_STHROW(r_not_found_exception, ("Unknown camera id: %s", camera_id.c_str()));
+
     try
     {
-        if(maybe_camera.value().motion_detection_file_path.is_null())
-            R_THROW(("Camera has no motion recording file!"));
-
-        auto motion_file_name = maybe_camera.value().motion_detection_file_path.value();
-
-        // Handle both full path and legacy filename format for motion files
-        auto motion_path = _get_storage_path(motion_file_name, top_dir);
-
-        if(!r_fs::file_exists(motion_path))
-            R_THROW(("Motion database file does not exist."));
-
-        r_ring r(motion_path, RING_MOTION_FLAG_SIZE);
-
-        result = motion_events_in_ring(r, start, end);
+        auto r = _motion_ring(top_dir, devices, camera_id);
+        return motion_events_in_ring(r, start, end);
     }
     catch(const std::exception& e)
     {
         R_LOG_ERROR("Error getting motion events: %s", e.what());
     }
 
-    return result;
+    return {};
 }
 
 vector<r_vss::segment> r_vss::query_get_blocks(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start, system_clock::time_point end)

@@ -151,6 +151,12 @@ system_clock::time_point r_ring::oldest()
     return (created > reach) ? created : reach;
 }
 
+system_clock::time_point r_ring::created()
+{
+    r_file_lock_guard g(_lock, false);
+    return _created_at();
+}
+
 void r_ring::allocate(const string& path, size_t element_size, size_t n_elements)
 {
     size_t size = R_RING_HEADER_SIZE + (element_size * n_elements);

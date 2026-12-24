@@ -5,6 +5,7 @@
 #include "r_utils/r_macro.h"
 #include "r_utils/r_nullable.h"
 #include "r_vss/r_ws.h"
+#include "r_vss/r_query.h"
 #include "r_disco/r_camera.h"
 #include <atomic>
 #include <thread>
@@ -26,7 +27,8 @@ struct prune_state
 class r_prune final
 {
 public:
-    R_API r_prune(const std::string& top_dir, r_disco::r_devices& devices);
+    // motion_retry: how long a camera whose motion can't be read is left alone.
+    R_API r_prune(const std::string& top_dir, r_disco::r_devices& devices, std::chrono::milliseconds motion_retry = std::chrono::minutes(1));
     R_API ~r_prune() noexcept;
 
     R_API void start();
@@ -36,7 +38,8 @@ private:
     void _entry_point();
     void _update_cameras();
     void _rotate_cameras();
-    void _prune_audio(const std::string& camera_id, std::chrono::system_clock::time_point oldest, std::chrono::system_clock::time_point cutoff);
+    r_utils::r_nullable<known_motion> _known_motion(const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
+    bool _prune_audio(const std::string& camera_id, std::chrono::system_clock::time_point oldest, std::chrono::system_clock::time_point cutoff);
 
     std::atomic<bool> _running;
     std::thread _prune_th;
@@ -51,6 +54,10 @@ private:
     r_utils::r_nullable<prune_state> _ps;
     std::map<std::string, std::chrono::system_clock::time_point> _prune_hwm;
     std::map<std::string, std::chrono::steady_clock::time_point> _audio_pruned;
+
+    std::chrono::milliseconds _motion_retry;
+    // The cameras whose motion couldn't be read, and when it's tried again.
+    std::map<std::string, std::chrono::steady_clock::time_point> _motion_unreadable;
 };
 
 }
