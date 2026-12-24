@@ -16,14 +16,15 @@ static const chrono::minutes AUDIO_PRUNE_INTERVAL{10};
 // Kept either side of a motion event, as for video.
 static const chrono::seconds MOTION_MARGIN{30};
 
-r_prune::r_prune(const std::string& top_dir, r_disco::r_devices& devices) :
+r_prune::r_prune(const std::string& top_dir, r_disco::r_devices& devices, milliseconds motion_retry) :
     _running(false),
     _prune_th(),
     _top_dir(top_dir),
     _devices(devices),
     _cameras(),
     _last_camera_fetch(system_clock::time_point{}),
-    _ps()
+    _ps(),
+    _motion_retry(motion_retry)
 {
 }
 
@@ -81,7 +82,10 @@ void r_prune::_entry_point()
 
             if(!_cameras.empty())
             {
-                if(_ps.is_null())
+                auto unreadable = _motion_unreadable.find(_cameras.front().id);
+                if(_ps.is_null() && unreadable != _motion_unreadable.end() && steady_clock::now() < unreadable->second)
+                    _rotate_cameras();
+                else if(_ps.is_null())
                 {
                     prune_state ps;
                     ps.camera = _cameras.front();
@@ -90,14 +94,13 @@ void r_prune::_entry_point()
                     auto first_ts = query_get_oldest_media_ts(_top_dir, _devices, ps.camera.id);
                     auto retention_cutoff = now - chrono::hours(ps.camera.min_continuous_recording_hours.value());
 
-                    if(first_ts.is_null() || first_ts.value() >= retention_cutoff)
+                    if(first_ts.is_null() || first_ts.value() >= retention_cutoff ||
+                       !_prune_audio(ps.camera.id, first_ts.value(), retention_cutoff))
                     {
                         _rotate_cameras();
                     }
                     else
                     {
-                        _prune_audio(ps.camera.id, first_ts.value(), retention_cutoff);
-
                         auto it = _prune_hwm.find(ps.camera.id);
                         if(it != _prune_hwm.end())
                             ps.cursor = max(first_ts.value(), it->second - PRUNE_CHUNK_SIZE);
@@ -145,17 +148,30 @@ void r_prune::_entry_point()
                         continue;
                     }
 
-                    auto motion_events = query_get_motion_events(
-                        _top_dir,
-                        _devices,
-                        current_ps.camera.id,
-                        current_ps.cursor - chrono::seconds(30),
-                        chunk_end + chrono::seconds(30)
-                    );
+                    auto known = _known_motion(current_ps.camera.id, current_ps.cursor - MOTION_MARGIN, chunk_end + MOTION_MARGIN);
 
                     if(!_running) break;
 
-                    if(motion_events.empty())
+                    if(known.is_null())
+                    {
+                        // It goes on from here, not behind it.
+                        auto& hwm = _prune_hwm[current_ps.camera.id];
+                        hwm = (std::max)(hwm, current_ps.cursor);
+                        _rotate_cameras();
+                        _ps.clear();
+                        continue;
+                    }
+
+                    // Whether there was motion before that, nobody knows, so that video is kept until its space is needed.
+                    // (A minute more, because the time from which motion is known can move on with the clock.)
+                    if(current_ps.cursor < known.value().since + MOTION_MARGIN)
+                    {
+                        current_ps.cursor = known.value().since + MOTION_MARGIN + chrono::minutes(1);
+                        _ps = current_ps;
+                        continue;
+                    }
+
+                    if(known.value().events.empty())
                     {
                         query_remove_blocks(
                             _top_dir,
@@ -183,12 +199,16 @@ void r_prune::_entry_point()
 // A block is only freed when it lies wholly in the span given, and an audio block lasts far longer than the spans the
 // pass below works in, so audio gets its own pass over everything older than the cutoff. A block goes when no motion
 // falls in it, or when it's older than the oldest video, so there is nothing left to play it with. One holding motion
-// is kept, as that motion's video is.
-void r_prune::_prune_audio(const std::string& camera_id, system_clock::time_point oldest, system_clock::time_point cutoff)
+// is kept, as that motion's video is. False: the camera's motion can't be read, and nothing was freed.
+bool r_prune::_prune_audio(const std::string& camera_id, system_clock::time_point oldest, system_clock::time_point cutoff)
 {
     auto last = _audio_pruned.find(camera_id);
     if(last != _audio_pruned.end() && steady_clock::now() - last->second < AUDIO_PRUNE_INTERVAL)
-        return;
+        return true;
+
+    auto known = _known_motion(camera_id, oldest, cutoff + MOTION_MARGIN);
+    if(known.is_null())
+        return false;
     _audio_pruned[camera_id] = steady_clock::now();
 
     auto remove = [&](system_clock::time_point from, system_clock::time_point to){
@@ -200,27 +220,59 @@ void r_prune::_prune_audio(const std::string& camera_id, system_clock::time_poin
     if(!first_video.is_null())
         remove(oldest, (std::min)(cutoff, first_video.value() - milliseconds(1)));
 
-    // The spans between motion events.
-    auto from = oldest;
-    for(auto& event : query_get_motion_events(_top_dir, _devices, camera_id, oldest, cutoff + MOTION_MARGIN))
+    // The spans between motion events, from when on motion is known.
+    auto from = (std::max)(oldest, known.value().since + MOTION_MARGIN);
+    for(auto& event : known.value().events)
     {
         remove(from, (std::min)(cutoff, event.start - MOTION_MARGIN));
         from = (std::max)(from, event.end + MOTION_MARGIN);
     }
     remove(from, cutoff);
+    return true;
+}
+
+// The camera's motion in that time. Null when it can't be read, which isn't the same as no motion: nothing is freed then,
+// and it's tried again later.
+r_nullable<known_motion> r_prune::_known_motion(const std::string& camera_id, system_clock::time_point start, system_clock::time_point end)
+{
+    r_nullable<known_motion> known;
+    auto unreadable = _motion_unreadable.find(camera_id);
+    try
+    {
+        known.set_value(query_get_known_motion(_top_dir, _devices, camera_id, start, end));
+        if(unreadable != _motion_unreadable.end())
+        {
+            _motion_unreadable.erase(unreadable);
+            R_LOG_INFO("The motion of camera %s can be read again, so its older video without motion is deleted again.", camera_id.c_str());
+        }
+    }
+    catch(const std::exception& e)
+    {
+        // Said once, however long it lasts.
+        if(unreadable == _motion_unreadable.end())
+            R_LOG_ERROR("The motion of camera %s can't be read, so none of its older video is deleted until it can: %s", camera_id.c_str(), e.what());
+        _motion_unreadable[camera_id] = steady_clock::now() + _motion_retry;
+    }
+    return known;
+}
+
+// Without motion detection there is no telling what has motion, and the switch for this is shown as off.
+static bool _prunes(const r_disco::r_camera& c)
+{
+    return c.do_motion_pruning.value() == true && c.do_motion_detection.value() == true && c.state == "assigned";
 }
 
 void r_prune::_update_cameras()
 {
     auto cameras = query_get_cameras(_devices);
 
-    // Remove cameras that are no longer eligible (pruning disabled or unassigned)
+    // Remove cameras that are no longer eligible (pruning or motion detection disabled, or unassigned)
     for(auto it = _cameras.begin(); it != _cameras.end(); )
     {
         bool still_eligible = false;
         for(auto& c : cameras)
         {
-            if(c.id == it->id && c.do_motion_pruning.value() == true && c.state == "assigned")
+            if(c.id == it->id && _prunes(c))
             {
                 *it = c; // refresh in case fields changed
                 still_eligible = true;
@@ -234,6 +286,7 @@ void r_prune::_update_cameras()
                 _ps.clear();
             _prune_hwm.erase(it->id);
             _audio_pruned.erase(it->id);
+            _motion_unreadable.erase(it->id);
             it = _cameras.erase(it);
         }
         else ++it;
@@ -242,7 +295,7 @@ void r_prune::_update_cameras()
     // Add newly eligible cameras not yet in the list
     for(auto& c : cameras)
     {
-        if(c.do_motion_pruning.value() != true || c.state != "assigned")
+        if(!_prunes(c))
             continue;
 
         bool found = false;
