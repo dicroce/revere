@@ -1,5 +1,7 @@
 #include "r_vss/r_plugin_store.h"
+#include "r_vss/r_cloud_install.h"
 #include "r_vss/r_plugin_manifest.h"
+#include "r_utils/r_file.h"
 #include "r_utils/r_logger.h"
 #include <algorithm>
 #include <chrono>
@@ -110,9 +112,18 @@ bool setting_asks_more(const r_setup_setting& was, const r_setup_setting& now)
     return false;
 }
 
+// Whether the cloud can change any of it.
+bool cloud_can_change(const r_setup_setting& s)
+{
+    return s.remote || any_of(s.fields.begin(), s.fields.end(), [](const r_setup_setting& f) { return f.remote; });
 }
 
-bool r_vss::setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup& now)
+constexpr size_t MAX_MANIFEST_BYTES = 64 * 1024;
+constexpr size_t MAX_SIGNATURE_BYTES = 1024;
+
+}
+
+bool r_vss::setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup& now, bool local_settings_may_be_new)
 {
     // The same declaration, word for word: nothing changed, whatever its version.
     if(!was.json.empty() && was.json == now.json && was.api == now.api)
@@ -127,6 +138,8 @@ bool r_vss::setup_asks_for_more(const r_plugin_setup& was, const r_plugin_setup&
     for(const auto& s : now.settings)
     {
         const auto* old = was.find_setting(s.id);
+        if(!old && local_settings_may_be_new && !cloud_can_change(s))
+            continue;
         if(!old || setting_asks_more(*old, s))
             return true;
     }
@@ -159,6 +172,66 @@ bool r_vss::manifest_asks_for_more(const string& installed_manifest_json, const 
     {
         return true;
     }
+}
+
+bool r_vss::cloud_manifest_asks_for_more(const string* installed_manifest_json, const string& new_manifest_json)
+{
+    try
+    {
+        auto now = parse_plugin_manifest(new_manifest_json);
+        // What a copy without a declaration declared: nothing, in the new one's terms.
+        r_plugin_setup was;
+        was.api = now.setup.api;
+        was.understood = true;
+        if(installed_manifest_json)
+        {
+            auto installed = parse_plugin_manifest(*installed_manifest_json);
+            if(installed.has_setup)
+                was = installed.setup;
+        }
+        return now.has_setup && setup_asks_for_more(was, now.setup, true);
+    }
+    catch(const exception&)
+    {
+        return true;
+    }
+}
+
+bool r_vss::catalog_update_asks_for_more(const r_catalog_entry& entry,
+                                         const string& release_version,
+                                         const vector<r_skipped_system_plugin>& skipped,
+                                         const string& user_dir,
+                                         const r_plugin_fetch& fetch,
+                                         const vector<string>& trusted_keys,
+                                         const string& platform,
+                                         const string& arch)
+{
+    auto assets = catalog_entry_assets(release_version, entry);
+    auto manifest_bytes = fetch(assets.manifest_url, MAX_MANIFEST_BYTES);
+    auto signature_bytes = fetch(assets.signature_url, MAX_SIGNATURE_BYTES);
+    string fresh(manifest_bytes.begin(), manifest_bytes.end());
+    r_plugin_manifest manifest;
+    auto check = check_plugin_manifest(fresh, string(signature_bytes.begin(), signature_bytes.end()), entry.file, release_version,
+                                       trusted_keys, platform, arch, manifest);
+    if(!check.ok())
+    {
+        R_LOG_WARNING("Plugin %s: its new manifest failed its check (%s): %s", entry.id.c_str(), plugin_check_name(check.status), check.detail.c_str());
+        return true;
+    }
+
+    auto path = _entry_path(user_dir, entry);
+    for(const auto& sk : skipped)
+    {
+        if(sk.name == _plugin_name(entry) && !sk.path.empty())
+            path = sk.path;
+    }
+    const bool is_revere_cloud = entry.id == REVERE_CLOUD_CATALOG_ID;
+    auto installed_path = plugin_manifest_path(path);
+    if(!r_fs::file_exists(installed_path))
+        return !is_revere_cloud || cloud_manifest_asks_for_more(nullptr, fresh);
+    auto bytes = r_fs::read_file(installed_path);
+    string installed(bytes.begin(), bytes.end());
+    return is_revere_cloud ? cloud_manifest_asks_for_more(&installed, fresh) : manifest_asks_for_more(installed, fresh);
 }
 
 r_plugin_store::r_plugin_store(const deps& d) :
@@ -284,8 +357,18 @@ void r_plugin_store::_run_fetch()
                 lock_guard<mutex> g(_lock);
                 state = _state_of_locked(e, detail);
             }
-            if(state == r_plugin_state::needs_update && _deps.asks_for_more(e, r.release_version))
-                asks_more.push_back(e.id);
+            if(state != r_plugin_state::needs_update)
+                continue;
+            try
+            {
+                if(_deps.asks_for_more(e, r.release_version))
+                    asks_more.push_back(e.id);
+            }
+            catch(const exception& ex)
+            {
+                // Not known now: the page doesn't say that it asks for more.
+                R_LOG_INFO("What the new version of plugin %s asks for isn't known: %s", e.id.c_str(), ex.what());
+            }
         }
     }
 
@@ -718,13 +801,23 @@ void r_plugin_store::_run_auto_update()
                     }
                 }
                 // A new version that asks for more than the installed one had waits too. It may use the network, so it is
-                // asked outside the lock; unknown counts as yes.
+                // asked outside the lock. Not known (a download failed) is neither yes nor no: tried again after the backoff.
                 bool more = false;
-                try { more = _deps.asks_for_more && _deps.asks_for_more(e, c.release_version); } catch(...) { more = true; }
+                string unknown;
+                try { more = _deps.asks_for_more && _deps.asks_for_more(e, c.release_version); }
+                catch(const exception& ex) { unknown = ex.what(); }
+                catch(...) { unknown = "unknown error"; }
                 {
                     lock_guard<mutex> g(_lock);
                     if(_stop)
                         return;
+                    if(!unknown.empty())
+                    {
+                        R_LOG_INFO("Plugin %s needs updating, but what the new version asks for isn't known yet: %s", e.id.c_str(), unknown.c_str());
+                        _auto_left.push_back(e.id);
+                        retry = true;
+                        continue;
+                    }
                     if(more)
                     {
                         if(find(_asks_more.begin(), _asks_more.end(), e.id) == _asks_more.end())
