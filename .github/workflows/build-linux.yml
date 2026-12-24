@@ -41,6 +41,7 @@ jobs:
       - name: Checkout revere
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           path: revere
           fetch-depth: 0
 
@@ -69,6 +70,7 @@ jobs:
       - name: Checkout revere_cloud
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: revere-video/revere_cloud
           ref: ${{ steps.cloudref.outputs.ref }}
           path: revere_cloud
@@ -103,6 +105,7 @@ jobs:
       - name: Checkout revere_homekit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: revere-video/revere_homekit
           ref: ${{ steps.homekitref.outputs.ref }}
           path: revere_homekit
@@ -275,20 +278,38 @@ jobs:
           EOF
           chmod +x AppRun.custom
 
+      # Fixed versions, checked before they run: these make the AppImage, and the
+      # runtime is the first thing that starts in it. To update one, change its
+      # version and its checksum together.
       - name: Download AppImage tooling
+        env:
+          LINUXDEPLOY_VERSION: 1-alpha-20251107-1
+          LINUXDEPLOY_SHA256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+          GST_PLUGIN_COMMIT: 432af639725bc8b99df12351e86bb2e8a6b3585f
+          GST_PLUGIN_SHA256: d1cf90701047aa9583c274bb66dd82db352255374fbfb8f3c4c89a05fe23bce0
+          RUNTIME_VERSION: "20251108"
+          RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
         run: |
           set -euo pipefail
           cd "${GITHUB_WORKSPACE}"
-          base=https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous
-          gst=https://github.com/linuxdeploy/linuxdeploy-plugin-gstreamer/raw/master
-          curl -sSLO "$base/linuxdeploy-x86_64.AppImage"
-          curl -sSLO "$gst/linuxdeploy-plugin-gstreamer.sh"
+          get() {  # url, sha256, file
+            curl -fsSL --retry 3 -o "$3" "$1"
+            echo "$2  $3" | sha256sum -c -
+          }
+          get "https://github.com/linuxdeploy/linuxdeploy/releases/download/${LINUXDEPLOY_VERSION}/linuxdeploy-x86_64.AppImage" \
+            "$LINUXDEPLOY_SHA256" linuxdeploy-x86_64.AppImage
+          get "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gstreamer/${GST_PLUGIN_COMMIT}/linuxdeploy-plugin-gstreamer.sh" \
+            "$GST_PLUGIN_SHA256" linuxdeploy-plugin-gstreamer.sh
+          get "https://github.com/AppImage/type2-runtime/releases/download/${RUNTIME_VERSION}/runtime-x86_64" \
+            "$RUNTIME_SHA256" appimage-runtime-x86_64
           chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gstreamer.sh
 
       - name: Bundle dependencies and build AppImage
         run: |
           set -euo pipefail
           export OUTPUT="Revere-x86_64.AppImage"
+          # Without this, appimagetool downloads the newest runtime itself.
+          export LDAI_RUNTIME_FILE="${GITHUB_WORKSPACE}/appimage-runtime-x86_64"
           # linuxdeploy must find our own libs, which the install put next to the
           # executables in usr/bin. (NCNN is static, inside the yolox plugin.)
           export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/AppDir/usr/bin:${LD_LIBRARY_PATH:-}"
@@ -643,6 +664,7 @@ jobs:
       - name: Checkout revere (its installer script)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           path: revere
 
       - name: Download the plugin and its manifest

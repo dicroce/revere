@@ -81,6 +81,7 @@ jobs:
       - name: Checkout revere
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           path: revere
           fetch-depth: 0
 
@@ -108,6 +109,7 @@ jobs:
       - name: Checkout revere_cloud
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: revere-video/revere_cloud
           ref: ${{ steps.cloudref.outputs.ref }}
           path: revere_cloud
@@ -142,6 +144,7 @@ jobs:
       - name: Checkout revere_homekit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: revere-video/revere_homekit
           ref: ${{ steps.homekitref.outputs.ref }}
           path: revere_homekit
@@ -835,6 +838,7 @@ jobs:
       - name: Checkout revere (its installer script)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           path: revere
 
       - name: Download the plugins and their manifests
