@@ -342,6 +342,32 @@ if(NOT TARGET ffmpeg::ffmpeg)
         target_include_directories(ffmpeg::ffmpeg INTERFACE "${FFMPEG_ROOT}/include")
         target_link_directories(ffmpeg::ffmpeg INTERFACE "${FFMPEG_ROOT}/lib")
 
+        # The version these headers are, which r_av/r_ffmpeg_compat.h checks against the ones the compiler found. The
+        # system can have FFmpeg headers of its own, in a folder searched before this one, and code compiled with
+        # another version's writes to the wrong places in FFmpeg's structures.
+        set(_avcodec_version_header "${FFMPEG_ROOT}/include/libavcodec/version_major.h")
+        if(NOT EXISTS "${_avcodec_version_header}")
+            set(_avcodec_version_header "${FFMPEG_ROOT}/include/libavcodec/version.h")   # before FFmpeg 5.1
+        endif()
+        file(STRINGS "${_avcodec_version_header}" _avcodec_major REGEX "^#define[ \t]+LIBAVCODEC_VERSION_MAJOR[ \t]+[0-9]+")
+        string(REGEX MATCH "[0-9]+" _avcodec_major "${_avcodec_major}")
+        if(NOT _avcodec_major)
+            message(FATAL_ERROR "No libavcodec version found in ${_avcodec_version_header}.")
+        endif()
+        # Read again when that FFmpeg is replaced by another in the same folder.
+        file(TO_CMAKE_PATH "${_avcodec_version_header}" _avcodec_version_header)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_avcodec_version_header}")
+        target_compile_definitions(ffmpeg::ffmpeg INTERFACE R_FFMPEG_AVCODEC_MAJOR=${_avcodec_major})
+
+        if(SNAP_BUILD)
+            # In the Snap these headers share a folder with other libraries', and the system's FFmpeg headers are found
+            # before it. So a copy goes in a folder of its own, which is searched before every library's.
+            foreach(lib avcodec avformat avutil swscale swresample)
+                file(COPY "${FFMPEG_ROOT}/include/lib${lib}" DESTINATION "${CMAKE_BINARY_DIR}/ffmpeg-headers")
+            endforeach()
+            include_directories(BEFORE "${CMAKE_BINARY_DIR}/ffmpeg-headers")
+        endif()
+
         if(CMAKE_SYSTEM_NAME MATCHES "Windows")
             # Link by absolute path: GStreamer's lib dir also contains an
             # avutil.lib (from its bundled FFmpeg), and bare names let the
