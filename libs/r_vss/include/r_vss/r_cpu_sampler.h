@@ -2,6 +2,7 @@
 #define __r_vss_r_cpu_sampler_h
 
 #include "r_utils/r_macro.h"
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 
