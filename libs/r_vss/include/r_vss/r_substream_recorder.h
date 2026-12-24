@@ -8,6 +8,7 @@
 #include "r_vss/r_live_key_frame.h"
 #include "r_pipeline/r_gst_buffer.h"
 #include "r_vss/r_key_interval.h"
+#include "r_vss/r_storage_ops.h"
 #include "r_storage/r_storage_file.h"
 #include "r_utils/r_nullable.h"
 #include "r_utils/r_macro.h"
@@ -31,7 +32,8 @@ class r_live_restream_host;
 class r_live_video_fanout;
 
 // The substream ring: a small storage file of its own beside the camera's recording, kept only for live view.
-// 13 blocks of 10 MiB, about 17 minutes at 1 Mbit/s.
+// 13 blocks of 10 MiB, about 17 minutes at 1 Mbit/s. holds_other_recordings() tells one by these, so if they ever
+// change it has to know the old ones too.
 constexpr size_t SUBSTREAM_RING_BLOCK_SIZE = 10485760;
 constexpr size_t SUBSTREAM_RING_BLOCKS = 13;
 
@@ -319,6 +321,29 @@ private:
 
 // Allocates the ring at ring_path unless a file is already there.
 R_API void ensure_substream_ring(const std::string& ring_path);
+// Whether the file there was made as a camera's recording, not as a ring. False when it can't be told.
+R_API bool holds_other_recordings(const std::string& path);
+
+// Keeps the answers (r_storage_ops.h, substream_file_check) for the keeper, which asks on every pass while a smaller
+// stream isn't running: asked again only for another path or after SUBSTREAM_RESTART_BACKOFF_MS, as it reads the
+// stored cameras. Thread-safe.
+class r_substream_file_guard final
+{
+public:
+    R_API bool may_record(const std::string& camera_id, const std::string& ring, int64_t now_ms, const std::function<substream_file_answer()>& ask);
+    R_API std::string note(const std::string& camera_id) const;
+    R_API void forget(const std::string& camera_id);
+
+private:
+    struct state
+    {
+        std::string ring;
+        int64_t asked_ms {0};
+        substream_file_answer answer;
+    };
+    mutable std::mutex _m;
+    std::map<std::string, state> _cameras;
+};
 
 // A camera's substream (r_camera::sub_*), recorded into its ring. It has its own RTSP session and storage file and
 // records video only, so whatever happens to it, main's recording carries on. It starts on construction and stops on
