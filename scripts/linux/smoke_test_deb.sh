@@ -2,7 +2,8 @@
 #
 # Checks a Revere .deb on a clean system: installs it the way a user would
 # (apt resolves its Depends), runs it headless until the web UI answers, and
-# checks that the FFmpeg it carries is revere's LGPL build.
+# checks that its video parsers load and that the FFmpeg it carries is revere's
+# LGPL build.
 #
 # Usage: smoke_test_deb.sh <path to the .deb>
 #
@@ -70,6 +71,13 @@ case "$rc" in
 esac
 [ "$web" = "200" ] || { echo "::error::web UI did not answer (got $web)"; fail=1; }
 
+# Without an H.264 and an H.265 parser everything above still passes, but no
+# camera records. The tool comes only now, so that it can't bring in a library
+# that the package should have asked for.
+echo "=== video parsers ==="
+apt-get install -y --no-install-recommends gstreamer1.0-tools > /dev/null || { echo "::error::couldn't install gstreamer1.0-tools"; exit 1; }
+bash "$(dirname "$0")/check_video_parsers.sh" /opt/revere/gstreamer_plugins || fail=1
+
 # The .deb must carry exactly one FFmpeg, revere's LGPL build, and must not
 # depend on the distribution's (GPL) FFmpeg or on gst-libav.
 echo "=== FFmpeg ==="
@@ -101,4 +109,4 @@ if find /opt/revere -name 'libgst*.so' | grep -qE '/libgst(libav|x264|x265|faad|
 fi
 
 [ "$fail" -eq 0 ] || { echo "::error::.deb smoke test failed"; exit 1; }
-echo ".deb smoke test OK: installs on a clean system, serves the web UI, one LGPL FFmpeg"
+echo ".deb smoke test OK: installs on a clean system, serves the web UI, loads its video parsers, one LGPL FFmpeg"

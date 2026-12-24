@@ -303,6 +303,14 @@ jobs:
           [ "$web" = "200" ] || { echo "::error::web UI did not answer (got $web)"; exit 1; }
           echo "smoke test OK"
 
+      # Without an H.264 and an H.265 parser the smoke test still passes, but no camera records.
+      - name: Check that the packaged video parsers load
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get install -y --no-install-recommends gstreamer1.0-tools
+          bash revere/scripts/linux/check_video_parsers.sh /opt/revere/gstreamer_plugins
+
       # The .deb must carry exactly one FFmpeg, revere's LGPL build, and must not
       # depend on Debian's (GPL) FFmpeg or on gst-libav.
       - name: Verify the packaged FFmpeg is LGPL
