@@ -3,8 +3,15 @@ name: Test Windows installer
 # Installs RevereSetup.iss, built around stub programs, on a throwaway machine, and checks that it keeps a cloud plugin
 # the user installed (scripts/windows/installer_test/test_installers.ps1). A test only: it uses no secrets, and uploads
 # and publishes nothing. It doesn't test that the plugin loads when Revere starts.
+#
+# By hand, with a real installer picked: installs that one instead, and starts Revere with no other Visual C++ runtime
+# than the installer's (test_start.ps1).
 on:
   workflow_dispatch:
+    inputs:
+      installer:
+        description: 'Start test: a release (v1.2.3), or the ID in the address of a "Build & Release Windows" run. Empty: the test with stubs'
+        default: ''
   pull_request:
     paths:
       - '**.iss'
@@ -17,7 +24,7 @@ permissions:
 jobs:
   test-installer:
     # Never for a tag, not even one picked by hand in "Run workflow".
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.installer }}
     runs-on: windows-latest
     timeout-minutes: 15
 
@@ -49,3 +56,43 @@ jobs:
             -Script "$PWD\revere\RevereSetup.iss" `
             -BeforeScript "$PWD\before\RevereSetup.iss" `
             -Icon "$PWD\revere\apps\revere\R.ico"
+
+  test-start:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.installer }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # To download the installer of another run.
+      actions: read
+
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: revere
+          persist-credentials: false
+
+      - name: Get the installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INSTALLER: ${{ inputs.installer }}
+        run: |
+          if ($env:INSTALLER -match '^v\d+\.\d+\.\d+$') {
+            gh release download $env:INSTALLER --pattern '*-windows-app-setup.exe' --dir setup
+          } elseif ($env:INSTALLER -match '^\d+$') {
+            gh run download $env:INSTALLER --name windows-installers --dir setup
+          } else {
+            throw "neither a release (v1.2.3) nor the ID in a run's address: $env:INSTALLER"
+          }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $setup = @(Get-ChildItem setup -File -Filter '*-windows-app-setup.exe')
+          if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
+          Write-Host "$($setup[0].Name)  sha256 $((Get-FileHash $setup[0].FullName -Algorithm SHA256).Hash.ToLower())"
+          Add-Content $env:GITHUB_ENV "SETUP=$($setup[0].FullName)"
+
+      - name: Start Revere with only the installer's runtime
+        shell: pwsh
+        run: .\revere\scripts\windows\installer_test\test_start.ps1 -Installer $env:SETUP
