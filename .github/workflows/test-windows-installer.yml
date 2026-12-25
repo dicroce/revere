@@ -21,6 +21,9 @@ on:
 permissions:
   contents: read
 
+# Neither read nor written: a branch's code runs here, and release builds restore their libraries from main's cache.
+cache-mode: none
+
 jobs:
   test-installer:
     # Never for a tag, not even one picked by hand in "Run workflow".

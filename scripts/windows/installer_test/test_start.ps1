@@ -69,7 +69,7 @@ function Remove-Runtime {
         $p = Start-Process msiexec.exe -ArgumentList '/x', $e.Id, '/qn', '/norestart', 'IGNOREDEPENDENCIES=ALL' -Wait -PassThru
         Write-Host "Removed $($e.Name): exit $($p.ExitCode)"
     }
-    # A file that a running program has open can't be deleted, but it can be renamed.
+    # The removal can leave files behind. They can be renamed even when a program has them open.
     foreach ($f in @(Get-RuntimeFiles)) {
         & takeown.exe /f $f.FullName /a | Out-Null
         & icacls.exe $f.FullName /grant '*S-1-5-32-544:F' | Out-Null
@@ -146,9 +146,9 @@ if (Test-Page) { throw "something already answers on $page" }
 
 $log = Join-Path $env:RUNNER_TEMP 'revere_setup.log'
 $p = Start-Process $Installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"" -Wait -PassThru
-Get-Content $log | Where-Object { $_ -match 'vc_redist|Process exit code|Need to restart' } | Out-Host
+Get-Content $log -ErrorAction SilentlyContinue | Where-Object { $_ -match 'vc_redist|Process exit code|Need to restart' } | Out-Host
 if ($p.ExitCode -ne 0 -or -not (Test-Path (Join-Path $app 'revere.exe'))) {
-    Get-Content $log -Tail 60 | Out-Host
+    Get-Content $log -Tail 60 -ErrorAction SilentlyContinue | Out-Host
     throw "$(Split-Path $Installer -Leaf) didn't install: exit $($p.ExitCode)"
 }
 if ((Show-Runtime "after Revere's installer") -eq 0) { throw "Revere's installer brought no runtime" }
@@ -187,7 +187,10 @@ if ([version]::new($runtime.Major, $runtime.Minor) -lt $tools) {
 Remove-Runtime
 $without = Start-Revere 30
 $started = $without.Answered -or (Test-Loaded $without)
+# If it ended by itself, it has to be because of the missing file (C0000135). Still running is fine: that's the message.
+$ended = if ($without.Process.HasExited) { '{0:X8}' -f $without.Process.ExitCode }
 Stop-Revere $without
 if ($started) { throw 'Revere also starts without a runtime, so this test shows nothing' }
-Write-Host ('Without a runtime Windows does not load Revere, as expected (exit code 0x{0:X8}).' -f $without.Process.ExitCode)
+if ($ended -and $ended -ne 'C0000135') { throw "Revere ended for another reason than a missing file: exit code 0x$ended" }
+Write-Host "Without a runtime Windows does not load Revere, as expected ($(if ($ended) { "exit code 0x$ended" } else { 'it stayed at a message' }))."
 Write-Host "Passed: Revere starts with only its installer's runtime ($runtime)."
