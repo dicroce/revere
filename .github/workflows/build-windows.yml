@@ -191,20 +191,9 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup --version=6.7.1 --allow-downgrade --no-progress -y
 
-      - name: Download VC++ redistributable
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri https://aka.ms/vs/17/release/vc_redist.x64.exe `
-            -OutFile "${{ github.workspace }}\vc_redist.x64.exe"
-          # Microsoft's link always gives its newest, so there's no checksum to compare. Check who signed it.
-          $sig = Get-AuthenticodeSignature "${{ github.workspace }}\vc_redist.x64.exe"
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
-            throw "vc_redist.x64.exe isn't signed by Microsoft: $($sig.Status) $($sig.SignerCertificate.Subject)"
-          }
-          Write-Host "VC++ redistributable $((Get-Item "${{ github.workspace }}\vc_redist.x64.exe").VersionInfo.ProductVersion), signed by Microsoft"
-
       # The Revere installer only: the cloud installer is packed by package-cloud,
-      # after the sign job has signed its plugin's manifest.
+      # after the sign job has signed its plugin's manifest. The VC++ runtime it brings
+      # comes from this machine's Visual Studio (build_installers.py, find_vc_redist).
       - name: Build installers
         shell: pwsh
         env:
@@ -212,7 +201,6 @@ jobs:
           REVERE_CLOUD_DIR: ${{ github.workspace }}\revere_cloud
           REVERE_HOMEKIT_DIR: ${{ github.workspace }}\revere_homekit
           REVERE_RELEASES_DIR: ${{ github.workspace }}\artifacts
-          VC_REDIST_PATH: ${{ github.workspace }}\vc_redist.x64.exe
           INNO_COMPILER: C:\Program Files (x86)\Inno Setup 6\ISCC.exe
           REVERE_REQUIRE_SIGNED_PLUGINS: ${{ env.REQUIRE_SIGNED_PLUGINS }}
         run: |

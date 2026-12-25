@@ -7,7 +7,8 @@ Installs to a local staging directory (build/stage by default), so no admin
 rights are required. All paths are overridable via environment variables
 (REVERE_DIR, REVERE_CLOUD_DIR, REVERE_HOMEKIT_DIR, REVERE_INSTALL_DIR,
 REVERE_RELEASES_DIR, INNO_COMPILER, VC_REDIST_PATH) for CI use. REVERE_HOMEKIT_DIR
-is optional: when it's set, the Apple Home plugin is built too.
+is optional: when it's set, the Apple Home plugin is built too. So is
+VC_REDIST_PATH: without it, the VC++ runtime comes from Visual Studio itself.
 
 Usage:
     python build_installers.py [options]
@@ -69,7 +70,6 @@ INSTALL_DIR = Path(os.environ.get("REVERE_INSTALL_DIR", str(BUILD_DIR / "stage")
 STAGING_DIR = INSTALL_DIR / "revere"
 INNO_COMPILER = Path(os.environ.get("INNO_COMPILER", r"C:\Program Files (x86)\Inno Setup 6\iscc.exe"))
 OUTPUT_DIR = Path(os.environ.get("REVERE_RELEASES_DIR", r"C:\dev\revere_releases"))
-VC_REDIST = Path(os.environ.get("VC_REDIST_PATH", r"C:\dev\VC_redist.x64.exe"))
 
 
 def run_command(cmd, cwd=None, description=None):
@@ -199,6 +199,57 @@ def configure_cmake():
     cmd.append("..")
 
     run_command(cmd, cwd=BUILD_DIR, description="Configuring CMake")
+
+
+def stop(message):
+    print(f"\nERROR: {message}")
+    sys.exit(1)
+
+
+def file_version(path):
+    """A Windows program's file version, as a tuple of numbers."""
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         # No cmdlets: started from pwsh, Windows PowerShell can fail to load its own modules.
+         "$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:FILE_TO_READ); "
+         "'{0}.{1}.{2}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart"],
+        env={**os.environ, "FILE_TO_READ": str(path)}, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    return tuple(int(n) for n in out.split("."))
+
+
+def find_vc_redist():
+    """The VC++ runtime's setup that the Revere installer brings along.
+
+    Microsoft supports a program only on a runtime at least as new as the build
+    tools that compiled it. So the setup comes from the Visual Studio whose
+    compiler CMake chose, and the build stops if it's missing or older. Called
+    right after the configure step, when that choice is made.
+    """
+    # ".../VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe"
+    found = [re.search(r'set\(CMAKE_CXX_COMPILER "([^"]*)/Tools/MSVC/(\d+)\.(\d+)\.\d+/', f.read_text(encoding="utf-8"))
+             for f in BUILD_DIR.glob("CMakeFiles/*/CMakeCXXCompiler.cmake")]
+    if not any(found):
+        stop(f"can't tell which MSVC compiler CMake chose: none found in {BUILD_DIR / 'CMakeFiles'}.")
+    tools, vc = max(((int(m.group(2)), int(m.group(3))), Path(m.group(1))) for m in found if m)
+
+    if os.environ.get("VC_REDIST_PATH"):
+        setups = [Path(os.environ["VC_REDIST_PATH"])]
+    else:
+        # In a folder per version, and in one named after the toolset (v143).
+        setups = list((vc / "Redist" / "MSVC").glob("*/vc_redist.x64.exe"))
+    setups = [(file_version(s), s) for s in setups if s.is_file()]
+    if not setups:
+        stop("the VC++ runtime's setup isn't there: "
+             f"{os.environ.get('VC_REDIST_PATH') or vc / 'Redist' / 'MSVC' / '*' / 'vc_redist.x64.exe'}")
+
+    # The first two numbers are the release of the build tools; the rest can differ between tools and runtime.
+    version, redist = max(setups)
+    if version[:2] < tools:
+        stop(f"the VC++ runtime is older than the build tools: {'.'.join(map(str, version))} "
+             f"against {tools[0]}.{tools[1]}.\n  {redist}")
+    print(f"VC++ runtime {'.'.join(map(str, version))} for build tools {tools[0]}.{tools[1]}: {redist}")
+    return redist
 
 
 def build_release():
@@ -534,6 +585,9 @@ def main():
     else:
         print("\nSkipping configure step (--skip-configure)")
 
+    # Before the compile step, which takes over an hour in CI.
+    vc_redist = None if args.skip_inno else find_vc_redist()
+
     # Compile step
     if not args.skip_build:
         build_release()
@@ -559,7 +613,7 @@ def main():
     if not args.skip_inno:
         compile_inno_setup(
             "RevereSetup.iss", REVERE_DIR, "Revere",
-            defines={"StagingDir": STAGING_DIR, "VCRedistPath": VC_REDIST,
+            defines={"StagingDir": STAGING_DIR, "VCRedistPath": vc_redist,
                      "ComponentsInclude": write_component_lists(),
                      "MyAppVersion": version},
         )
