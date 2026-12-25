@@ -25,7 +25,7 @@ edit the JSON, not this file.
 | [Inter Tight font](inter-tight-font.txt) | - | OFL-1.1 | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
 | [SQLite](sqlite.txt) | 3.38.5 | blessing | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
 | [Mbed TLS](mbedtls.txt) | 3.6.8 | Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0) | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
-| [libsrt (SRT)](libsrt.txt) | 1.5.x | MPL-2.0 | Windows, macOS |
+| [libsrt (SRT)](libsrt.txt) | 1.5.7 (inside FFmpeg: macOS, Linux, Pi); 1.5.x | MPL-2.0 | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
 | [JSON for Modern C++](nlohmann-json.txt) | 3.7.3 | MIT | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
 | [date (Howard Hinnant)](date.txt) | - | MIT | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
 | [QR Code generator (Nayuki)](qrcodegen.txt) | - | MIT | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
@@ -39,7 +39,7 @@ edit the JSON, not this file.
 
 | Component | Version | Licence | Packages |
 |---|---|---|---|
-| [FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample)](ffmpeg.txt) | n8.1.3 | LGPL-2.1-or-later (Windows build: LGPL-3.0-or-later) | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
+| [FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample)](ffmpeg.txt) | n8.1.3 | LGPL-3.0-or-later | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
 | [OpenH264](openh264.txt) | 2.6.0 (Linux, Pi, Windows: inside FFmpeg); 2.7.0 (macOS) | BSD-2-Clause | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
 | [Opus](opus.txt) | - | BSD-3-Clause | Windows, macOS, Linux AppImage, Raspberry Pi .deb |
 | [libwebp (libwebp, libwebpmux, libsharpyuv)](libwebp.txt) | - | BSD-3-Clause | Windows, macOS, Linux AppImage, Raspberry Pi .deb |

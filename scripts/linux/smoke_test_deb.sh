@@ -9,8 +9,8 @@
 #
 # Run as root in a throwaway container of the oldest release the package
 # should install on, e.g.
-#   docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/scripts/linux:/scripts:ro" \
-#       ubuntu:24.04 bash /scripts/smoke_test_deb.sh /dist/revere-v0.0.51-linux-amd64.deb
+#   docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/scripts:/scripts:ro" \
+#       ubuntu:24.04 bash /scripts/linux/smoke_test_deb.sh /dist/revere-v0.0.51-linux-amd64.deb
 #
 # A build machine has the -dev packages installed, so a dependency missing
 # from the package's Depends only shows up on a system without them.
@@ -94,7 +94,7 @@ echo "libavcodec majors: $majors"
 [ "$majors" = "62 " ] || { echo "::error::libavcodec majors '$majors' in /opt/revere (expected only 62)"; fail=1; }
 for lib in "${avcodec[@]}"; do
     # grep -a on the file, not strings | grep -q (fails under pipefail).
-    grep -aq "LGPL version 2.1 or later" "$lib" || { echo "::error::$lib isn't revere's LGPL build"; fail=1; }
+    grep -aq "LGPL version 3 or later" "$lib" || { echo "::error::$lib isn't revere's LGPL build"; fail=1; }
 done
 # What the installed revere actually loads.
 ldd /opt/revere/revere | grep -E 'lib(av|sw)' || true
@@ -107,6 +107,11 @@ fi
 if find /opt/revere -name 'libgst*.so' | grep -qE '/libgst(libav|x264|x265|faad|mpeg2dec|a52dec|dtsdec|mpeg2enc|mplex|resindvd)\.so'; then
     echo "::error::the .deb carries a GPL GStreamer plugin"; fail=1
 fi
+
+# Live view goes out over SRT. Last: python3 is for this check only.
+echo "=== SRT ==="
+apt-get install -y --no-install-recommends python3 > /dev/null || { echo "::error::couldn't install python3"; exit 1; }
+python3 "$(dirname "$0")/../check_srt.py" /opt/revere || fail=1
 
 [ "$fail" -eq 0 ] || { echo "::error::.deb smoke test failed"; exit 1; }
 echo ".deb smoke test OK: installs on a clean system, serves the web UI, loads its video parsers, one LGPL FFmpeg"
