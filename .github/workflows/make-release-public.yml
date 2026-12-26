@@ -1,0 +1,66 @@
+name: Make a release public
+
+# The last step of a release, by hand. The release builds put every platform's files on a pre-release, which people
+# don't get yet. This checks that the pre-release is complete, takes its "This is a pre-release" quote out of the notes
+# and makes it the normal, latest release: the one the website offers and Revere updates its plugins from.
+#
+# Without the box ticked it only checks, and that job couldn't change anything. With it, the second job waits until one of
+# the reviewers of the environment make-release-public approves it. The owner sets that environment up (Settings ->
+# Environments), without any secret: the reviewers in scripts/release/make_release_public.py, and only the branch main.
+# If it isn't set up like that, the first job stops, so the second never starts: naming an environment that doesn't exist
+# would make GitHub create it without any reviewer. Nothing here uses the signing key.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, for example v1.2.3'
+        required: true
+        type: string
+      go:
+        description: 'Make it public for everyone, once approved. Not ticked: only check'
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  check:
+    name: Check
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the release
+        run: python3 scripts/release/make_release_public.py "$VERSION"
+
+  make-public:
+    name: Make it public
+    needs: check
+    if: ${{ inputs.go }}
+    environment: make-release-public
+    concurrency: make-release-public
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # It checks everything once more right before the change, and that this run was approved.
+      - name: Make it the latest release
+        run: python3 scripts/release/make_release_public.py "$VERSION" --go

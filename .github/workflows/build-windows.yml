@@ -1,7 +1,7 @@
 name: Build & Release Windows
 
 # Two triggers:
-#   - push of a v* tag  -> build AND publish a (draft, prerelease) GitHub Release
+#   - push of a v* tag  -> build AND put the installers on the tag's GitHub pre-release
 #   - workflow_dispatch -> build only (for testing); no release is created
 #
 # NOTE: the in-app "Download Revere Cloud" URL embeds revere_release_version(), which only
@@ -14,8 +14,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
-# NOTE: a v* tag publishes a PUBLIC release immediately (live in-app download
-# links, no human step). A bad tag ships publicly until deleted — push tags
+# NOTE: once its signatures are approved, a v* tag puts its files on a public
+# pre-release, with live in-app download links. The website keeps offering the
+# release before it until somebody runs "Make a release public". Push tags
 # deliberately. The version guard below is the safety net against dead links.
 
 # Read-only by default; only the release job writes (it creates the Release and uploads assets).
@@ -417,8 +418,8 @@ jobs:
           if-no-files-found: error
 
   # Only runs for tag pushes. Gathers the built installers and attaches them to
-  # a PUBLIC GitHub Release on this repo (published immediately — in-app download
-  # links are live the moment this job finishes). The version guard above
+  # a public GitHub pre-release on this repo (in-app download links are live
+  # the moment this job finishes). The version guard above
   # prevents publishing assets whose names don't match the tag.
   release:
     permissions:
@@ -504,19 +505,27 @@ jobs:
             fi
           done
 
-      - name: Create/update public release and upload installers
+      - name: Create/update the pre-release and upload installers
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          # A new release starts as a pre-release. "Make a release public" (make-release-public.yml) turns it into the
+          # normal one when every platform's files are there. A page that exists keeps its state.
           # Create the release if missing. The Linux workflow's release job races
           # us for the same tag, so tolerate "already exists": create may fail
           # because the other job won — then just confirm it now exists.
           if ! gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" --title "$tag" --generate-notes \
+            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" --prerelease --title "$tag" --generate-notes \
               || gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1
+          fi
+          # Never replace the files of a normal release: people have them, with their checksums. Asked right before the
+          # upload, because a signature may have been approved long after the build.
+          if [ "$(gh release view "$tag" --repo "${GITHUB_REPOSITORY}" --json isPrerelease --jq .isPrerelease)" != true ]; then
+            echo "::error::$tag is a normal release already, so its files stay as they are. Making it a pre-release again would allow it, and would give everybody the release before it until the next time it's made public."
+            exit 1
           fi
           # Per-asset upload with --clobber is concurrency-safe (each platform's
           # job uploads distinct filenames).

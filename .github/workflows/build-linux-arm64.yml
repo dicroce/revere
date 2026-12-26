@@ -2,7 +2,7 @@ name: Build & Release Linux arm64
 
 # arm64 Linux (Raspberry Pi 4/5 and other Debian-based boards), as a .deb plus
 # the arm64 cloud .run. Same triggers as the other platforms:
-#   - push of a v* tag  -> build AND attach both to the PUBLIC GitHub Release
+#   - push of a v* tag  -> build AND attach both to the public GitHub pre-release
 #   - workflow_dispatch -> build only (assets named with the short git hash)
 on:
   push:
@@ -490,7 +490,7 @@ jobs:
           if-no-files-found: error
 
   # Only runs for tag pushes. Attaches the .deb, the arm64 cloud .run and the
-  # cloud plugin's assets to the PUBLIC GitHub Release for this tag (shared with
+  # cloud plugin's assets to the public GitHub pre-release for this tag (shared with
   # the other platforms).
   release:
     permissions:
@@ -573,18 +573,26 @@ jobs:
             fi
           done
 
-      - name: Create/update public release and upload Linux arm64 assets
+      - name: Create/update the pre-release and upload Linux arm64 assets
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          # A new release starts as a pre-release. "Make a release public" (make-release-public.yml) turns it into the
+          # normal one when every platform's files are there. A page that exists keeps its state.
           # Create the release if missing. The other platforms' release jobs race
           # us for the same tag, so tolerate "already exists".
           if ! gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" --title "$tag" --generate-notes \
+            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" --prerelease --title "$tag" --generate-notes \
               || gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1
+          fi
+          # Never replace the files of a normal release: people have them, with their checksums. Asked right before the
+          # upload, because a signature may have been approved long after the build.
+          if [ "$(gh release view "$tag" --repo "${GITHUB_REPOSITORY}" --json isPrerelease --jq .isPrerelease)" != true ]; then
+            echo "::error::$tag is a normal release already, so its files stay as they are. Making it a pre-release again would allow it, and would give everybody the release before it until the next time it's made public."
+            exit 1
           fi
           # Distinct filenames per platform → concurrent --clobber uploads are safe.
           gh release upload "$tag" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
