@@ -9,6 +9,7 @@ public:
       TEST(test_r_recording_context::test_the_video_callback_stamps_the_gop_cache);
       TEST(test_r_recording_context::test_audio_off_stops_audio_before_storage_feeds_and_restream);
       TEST(test_r_recording_context::test_route_audio_sample);
+      TEST(test_r_recording_context::test_a_stream_is_dead_by_its_picture_not_its_sound);
     RTF_FIXTURE_END();
 
     virtual ~test_r_recording_context() throw() {}
@@ -21,4 +22,5 @@ public:
     void test_the_video_callback_stamps_the_gop_cache();
     void test_audio_off_stops_audio_before_storage_feeds_and_restream();
     void test_route_audio_sample();
+    void test_a_stream_is_dead_by_its_picture_not_its_sound();
 };

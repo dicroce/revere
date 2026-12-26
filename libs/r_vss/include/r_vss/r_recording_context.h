@@ -243,6 +243,15 @@ private:
 // names the session in logs.
 R_API void live_restream_configure_video_only(r_live_restream_host* sk, GstRTSPMedia* media, const std::string& key, const std::string& name, const r_pipeline::r_gst_caps& caps);
 
+// How long a camera's picture may stay away before its stream counts as dead.
+constexpr std::chrono::seconds STREAM_DEAD_AFTER {20};
+
+// Whether a recording's stream is dead, so the stream keeper starts it again: it `ended` (the camera closed it, or it
+// failed), or no picture has come for longer than STREAM_DEAD_AFTER. Sound that stays away says nothing: some cameras
+// announce sound and send it only while there is some, or never, and starting those again every 20 s left holes in a
+// recording whose picture was fine.
+R_API bool recording_stream_dead(bool ended, std::chrono::system_clock::duration since_video);
+
 class r_recording_context
 {
 public:
@@ -256,7 +265,7 @@ public:
     R_API r_recording_context& operator=(const r_recording_context&) = delete;
     R_API r_recording_context& operator=(r_recording_context&&) noexcept = delete;
 
-    // 20 s without video (or audio, when it has some), the camera ended the stream or it failed, or drop().
+    // 20 s without video, the camera ended the stream or it failed, or drop() (recording_stream_dead).
     R_API bool dead() const;
     // Marks this stream dead now, so the stream keeper ends it (a TEARDOWN, the sockets closed) and starts it again,
     // without waiting for it to go quiet: the network it was on changed.
@@ -357,7 +366,6 @@ private:
     r_utils::r_nullable<r_storage::r_storage_write_context> _maybe_video_storage_write_context;
     r_utils::r_nullable<r_storage::r_storage_write_context> _maybe_audio_storage_write_context;
     std::chrono::system_clock::time_point _last_v_time;
-    std::chrono::system_clock::time_point _last_a_time;
     std::chrono::system_clock::time_point _last_v_write_time; // creation: storage_write_lag_ms() before the first write
     bool _has_audio;
     bool _records_audio {true};

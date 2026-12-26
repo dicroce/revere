@@ -152,7 +152,6 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
     _maybe_video_storage_write_context(),
     _maybe_audio_storage_write_context(),
     _last_v_time(system_clock::now()),
-    _last_a_time(system_clock::now()),
     _last_v_write_time(system_clock::now()),
     _has_audio(false),
     _stream_start_ts(),
@@ -274,7 +273,6 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                 if(!this->_got_first_audio_sample)
                     this->_got_first_audio_sample = true;
 
-                _last_a_time = system_clock::now();
                 _a_bytes_received += sample.size;
                 _record_byte_sample();
 
@@ -706,15 +704,14 @@ int64_t r_recording_context::storage_timeline_lag_ms() const
     return (lag > 0) ? lag : 0;
 }
 
+bool r_vss::recording_stream_dead(bool ended, system_clock::duration since_video)
+{
+    return ended || since_video > STREAM_DEAD_AFTER;
+}
+
 bool r_recording_context::dead() const
 {
-    auto now = system_clock::now();
-    auto video_dead = ((now - _last_v_time) > seconds(20));
-    bool is_dead = (_has_audio)?((now - _last_a_time) > seconds(20))||video_dead:video_dead;
-    if(_die)
-        is_dead = true;
-
-    return is_dead;
+    return recording_stream_dead(_die, system_clock::now() - _last_v_time);
 }
 
 r_camera r_recording_context::camera() const

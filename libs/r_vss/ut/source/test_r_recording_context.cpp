@@ -177,3 +177,29 @@ void test_r_recording_context::test_route_audio_sample()
     RTF_ASSERT(!route_audio_sample(false, sample, sinks));
     RTF_ASSERT(got.empty());
 }
+
+void test_r_recording_context::test_a_stream_is_dead_by_its_picture_not_its_sound()
+{
+    using namespace std::chrono;
+    // The picture alone decides, 20 s after the last one: as soon as before for a camera that's gone, with sound or not.
+    RTF_ASSERT(!recording_stream_dead(false, seconds(0)));
+    RTF_ASSERT(!recording_stream_dead(false, seconds(20)));
+    RTF_ASSERT(recording_stream_dead(false, seconds(20) + milliseconds(1)));
+    // One the camera closed, or that failed, at once.
+    RTF_ASSERT(recording_stream_dead(true, seconds(0)));
+
+    // The wiring, read from the source like the tests above: what dead() asks is that, with the time of the newest
+    // picture. A camera that announces sound and sends it only while there is some was started again after every 20 s
+    // of quiet, though its picture never stopped.
+    std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_recording_context.cpp");
+    RTF_ASSERT(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto src = ss.str();
+    const std::string dead = "bool r_recording_context::dead() const\n{\n    return recording_stream_dead(_die, system_clock::now() - _last_v_time);\n}\n";
+    RTF_ASSERT(src.find(dead) != std::string::npos);
+    // And that time moves with each picture, in the video callback, nowhere else.
+    auto moved = src.find("_last_v_time = system_clock::now();");
+    RTF_ASSERT(moved != std::string::npos && moved > src.find("_source.set_video_sample_cb("));
+    RTF_ASSERT(src.find("_last_v_time = ", moved + 1) == std::string::npos);
+}
