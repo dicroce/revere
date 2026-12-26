@@ -167,7 +167,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ffmpeg-lgpl
-          key: ffmpeg-lgpl-${{ env.FFMPEG_VERSION }}-openh264-${{ env.OPENH264_VERSION }}-ubuntu-24.04-x64-v1
+          key: ffmpeg-lgpl-${{ env.FFMPEG_VERSION }}-openh264-${{ env.OPENH264_VERSION }}-ubuntu-24.04-x64-v2-${{ hashFiles('revere/scripts/build_srt_static.sh') }}
 
       - name: Build FFmpeg (LGPL, cache miss only)
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -450,7 +450,7 @@ jobs:
           [ "$majors" = "62 " ] || { echo "::error::libavcodec majors '$majors' in the AppImage (expected only 62)"; fail=1; }
           for lib in "${avcodec[@]}"; do
             # grep -a on the file, not strings | grep -q (fails under pipefail).
-            grep -aq "LGPL version 2.1 or later" "$lib" || { echo "::error::$lib isn't revere's LGPL build"; fail=1; }
+            grep -aq "LGPL version 3 or later" "$lib" || { echo "::error::$lib isn't revere's LGPL build"; fail=1; }
           done
           if find "$root" -name 'lib*.so*' | grep -qE '/lib(postproc|x264|x265|faad)[.-]'; then
             echo "::error::the AppImage bundles a GPL library"; fail=1
@@ -460,6 +460,12 @@ jobs:
           fi
           [ "$fail" -eq 0 ] || exit 1
           echo "OK: one LGPL FFmpeg, no GPL libraries or plugins"
+
+      - name: Check that the AppImage can send live view over SRT
+        run: |
+          set -euo pipefail
+          lib="$(find squashfs-root -name libavformat.so.62 -print -quit)"
+          python3 revere/scripts/check_srt.py "$(dirname "$lib")"
 
       # Compute the release version: the tag on tag builds (e.g. v0.0.22), else
       # the short git hash (workflow_dispatch test builds). Used to name both the
@@ -511,8 +517,8 @@ jobs:
           deb="$(basename "$(ls dist/revere-*-linux-amd64.deb)")"
           docker run --rm \
             -v "${GITHUB_WORKSPACE}/dist:/dist:ro" \
-            -v "${GITHUB_WORKSPACE}/revere/scripts/linux:/scripts:ro" \
-            ubuntu:24.04 bash /scripts/smoke_test_deb.sh "/dist/${deb}"
+            -v "${GITHUB_WORKSPACE}/revere/scripts:/scripts:ro" \
+            ubuntu:24.04 bash /scripts/linux/smoke_test_deb.sh "/dist/${deb}"
 
       # The cloud plugin .so was built (EXTERNAL_PLUGIN_REPOS set) and CMake copied
       # it to build/system_plugins/; the AppDir prune removed only the AppImage's

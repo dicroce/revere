@@ -2,13 +2,13 @@ libsrt (SRT)
 ============
 
 Licence:   MPL-2.0
-Version:   1.5.x
-Shipped in: Windows, macOS
-Used for:  Sending a live view over SRT with its link statistics (libs/r_av). Optional: a build without it uses FFmpeg's own SRT output and has no statistics. Windows bundles it from SRT_TOP_DIR when that is set; macOS and Linux use the system's (Homebrew's on macOS) when pkg-config finds it.
+Version:   1.5.7 (inside FFmpeg: macOS, Linux, Pi); 1.5.x
+Shipped in: Windows, macOS, Linux AppImage, Raspberry Pi .deb
+Used for:  Sending a live view over SRT. Inside FFmpeg (scripts/build_srt_static.sh, with Mbed TLS for its encryption; BtbN's build on Windows). Also by itself, with link statistics (libs/r_av), where a build has it: Windows bundles it from SRT_TOP_DIR when that is set, macOS uses Homebrew's.
 Source:    https://github.com/Haivision/srt
 
 ------------------------------------------------------------------------------
-From https://raw.githubusercontent.com/Haivision/srt/v1.5.4/LICENSE
+From https://raw.githubusercontent.com/Haivision/srt/v1.5.7/LICENSE
 ------------------------------------------------------------------------------
 
 Mozilla Public License Version 2.0

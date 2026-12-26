@@ -177,7 +177,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ffmpeg-lgpl
-          key: ffmpeg-lgpl-${{ env.FFMPEG_VERSION }}-openh264-${{ env.OPENH264_VERSION }}-bookworm-arm64-v1
+          key: ffmpeg-lgpl-${{ env.FFMPEG_VERSION }}-openh264-${{ env.OPENH264_VERSION }}-bookworm-arm64-v2-${{ hashFiles('revere/scripts/build_srt_static.sh') }}
 
       - name: Build FFmpeg (LGPL, cache miss only)
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -338,7 +338,7 @@ jobs:
           [ "$majors" = "62 " ] || { echo "::error::libavcodec majors '$majors' in /opt/revere (expected only 62)"; fail=1; }
           for lib in "${avcodec[@]}"; do
             # grep -a on the file, not strings | grep -q (fails under pipefail).
-            grep -aq "LGPL version 2.1 or later" "$lib" || { echo "::error::$lib isn't revere's LGPL build"; fail=1; }
+            grep -aq "LGPL version 3 or later" "$lib" || { echo "::error::$lib isn't revere's LGPL build"; fail=1; }
           done
           # What the installed revere actually loads.
           ldd /opt/revere/revere | grep -E 'lib(av|sw)' || true
@@ -347,6 +347,9 @@ jobs:
           fi
           [ "$fail" -eq 0 ] || exit 1
           echo "OK: one LGPL FFmpeg in the .deb, no dependency on Debian's"
+
+      - name: Check that the package can send live view over SRT
+        run: python3 revere/scripts/check_srt.py /opt/revere
 
       - name: Upload Linux arm64 assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

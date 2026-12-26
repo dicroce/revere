@@ -90,11 +90,15 @@ parts:
   # Ubuntu's FFmpeg is a GPL build. Installed to usr/lib like any staged lib.
   ffmpeg:
     plugin: nil
-    source: scripts/linux
+    source: scripts
     source-type: local
     override-build: |
-      bash build_ffmpeg_lgpl.sh "$CRAFT_PART_INSTALL/usr" --enable-vaapi
+      bash linux/build_ffmpeg_lgpl.sh "$CRAFT_PART_INSTALL/usr" --enable-vaapi
+      # Live view goes out over SRT: no snap without it.
+      python3 check_srt.py "$CRAFT_PART_INSTALL/usr/lib"
     build-packages:
+      - cmake
+      - python3
       - g++
       - make
       - git

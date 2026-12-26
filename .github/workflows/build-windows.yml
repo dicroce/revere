@@ -206,6 +206,11 @@ jobs:
         run: |
           python revere\scripts\windows\build_installers.py --clean --no-cloud-installer
 
+      # The folder the installer was packed from. Live view goes out over SRT.
+      - name: Check that the package can send live view over SRT
+        shell: pwsh
+        run: python revere\scripts\check_srt.py revere\build\stage\revere
+
       - name: Upload installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

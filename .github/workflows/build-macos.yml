@@ -215,15 +215,18 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ffmpeg-lgpl
-          key: ffmpeg-lgpl-${{ env.FFMPEG_VERSION }}-macos-${{ matrix.arch }}-min${{ matrix.min_macos }}-v1-${{ env.FFMPEG_DEPS_KEY }}
+          key: ffmpeg-lgpl-${{ env.FFMPEG_VERSION }}-macos-${{ matrix.arch }}-min${{ matrix.min_macos }}-v2-${{ hashFiles('revere/scripts/build_srt_static.sh') }}-${{ env.FFMPEG_DEPS_KEY }}
 
       - name: Build FFmpeg (LGPL, cache miss only)
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          # SRT output, for live view. Linked in, so nothing of it ships by itself.
+          # SRT's Mbed TLS (Apache-2.0) needs --enable-version3.
+          bash revere/scripts/build_srt_static.sh "${GITHUB_WORKSPACE}/srt-static"
           git clone --depth 1 --branch "${FFMPEG_VERSION}" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
           cd ffmpeg-src
-          ./configure \
+          PKG_CONFIG_PATH="${GITHUB_WORKSPACE}/srt-static/lib/pkgconfig:${PKG_CONFIG_PATH}" ./configure \
             --prefix="${GITHUB_WORKSPACE}/ffmpeg-lgpl" \
             --enable-shared --disable-static \
             --disable-programs --disable-doc --disable-debug \
@@ -231,6 +234,7 @@ jobs:
             --disable-sdl2 --disable-xlib --disable-libxcb \
             --enable-videotoolbox --enable-audiotoolbox \
             --enable-libopenh264 --enable-libwebp --enable-libopus \
+            --enable-libsrt --enable-version3 \
             --extra-cflags="-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}" \
             --extra-ldflags="-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
           grep -E "^#define CONFIG_(GPL|NONFREE) 0" config.h | wc -l | grep -q 2 || { echo "::error::FFmpeg configured with GPL or nonfree parts"; exit 1; }
@@ -496,7 +500,7 @@ jobs:
             for lib in "$libdir"/libavcodec*.dylib; do
               # grep -a on the file, not strings | grep -q: with pipefail, grep
               # quitting early fails strings ("failed to flush output").
-              grep -aq "LGPL version 2.1 or later" "$lib" || { echo "::error::$(basename "$lib") isn't revere's LGPL build"; fail=1; }
+              grep -aq "LGPL version 3 or later" "$lib" || { echo "::error::$(basename "$lib") isn't revere's LGPL build"; fail=1; }
             done
             # Nothing may still load Homebrew's FFmpeg by its keg path.
             if find "$app" -type f -name '*.dylib' -exec otool -L {} \; 2>/dev/null | grep -q "/opt/ffmpeg/"; then
@@ -505,6 +509,9 @@ jobs:
           done
           [ "$fail" -eq 0 ] || exit 1
           echo "OK: one LGPL FFmpeg per app bundle, no GPL libraries or plugins"
+
+      - name: Check that the app can send live view over SRT
+        run: python3 revere/scripts/check_srt.py macos-install/Revere.app/Contents/libs
 
       # Every Mach-O in the bundles, and the plugins, must be this build's
       # architecture and need no macOS newer than min_macos: a Homebrew dylib built
