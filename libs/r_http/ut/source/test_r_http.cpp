@@ -1322,7 +1322,7 @@ void test_r_http::test_web_server_https_survives_plaintext_probe()
 // client that never starts its TLS handshake must not hold that thread for the
 // connection's 10 s I/O timeout. It's closed within the 50 ms budget (plus the
 // 503's own), and the accept thread goes on to refuse the next client properly.
-void test_r_http::test_web_server_https_busy_silent_client()
+static void _busy_https_server_refuses(bool part_of_a_hello)
 {
     int port = RTF_NEXT_PORT();
     auto cfg = _test_tls_config();
@@ -1360,6 +1360,52 @@ void test_r_http::test_web_server_https_busy_silent_client()
     queued.connect("127.0.0.1", port);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
+    if(part_of_a_hello)
+    {
+        // Refused, with part of a ClientHello: the budget covers the whole handshake.
+        std::atomic<bool> done {false};
+        std::thread sender([&]() {
+            try
+            {
+                r_socket partial;
+                partial.connect("127.0.0.1", port);
+                const unsigned char header[5] = {22, 3, 1, 0x40, 0x00};
+                partial.send(header, sizeof(header));
+                const unsigned char one = 1;
+                for(int n = 0; n < 300 && !done; ++n)
+                {
+                    if(partial.send(&one, 1) <= 0)
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
+            catch(...) {}
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const auto start = std::chrono::steady_clock::now();
+        std::string outcome;
+        try
+        {
+            r_utils::r_ssl_socket next(false);
+            next.set_io_timeout(10000);
+            next.connect("127.0.0.1", port);
+            r_client_request request("127.0.0.1", port);
+            request.set_uri("/block");
+            request.write_request(next);
+            r_client_response busy;
+            busy.read_response(next);
+            outcome = std::to_string(busy.get_status());
+        }
+        catch(const std::exception& e) { outcome = e.what(); }
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        done = true;
+        sender.join();
+        queued.close();
+        RTF_ASSERT_EQUAL(outcome, std::string("503"));
+        RTF_ASSERT(took < 2000);
+        return;
+    }
+
     // Refused, and silent: no ClientHello, ever.
     auto start = std::chrono::steady_clock::now();
     r_socket silent;
@@ -1383,6 +1429,16 @@ void test_r_http::test_web_server_https_busy_silent_client()
     RTF_ASSERT(busy.get_header("Retry-After") == "1");
 
     queued.close();
+}
+
+void test_r_http::test_web_server_https_busy_silent_client()
+{
+    _busy_https_server_refuses(false);
+}
+
+void test_r_http::test_web_server_https_busy_part_of_a_hello()
+{
+    _busy_https_server_refuses(true);
 }
 
 namespace

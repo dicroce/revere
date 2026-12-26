@@ -3852,6 +3852,160 @@ void test_r_utils::test_ssl_socket_shutdown_wakes_a_read_after_session_tickets()
     RTF_ASSERT(written >= 1);
 }
 
+namespace
+{
+// Sends part of a record, for up to 15 s.
+void _send_part_of_a_record(sock_t sok, unsigned char type, const atomic<bool>& done)
+{
+    const unsigned char header[5] = {type, 3, 3, 0x40, 0x00};
+    const unsigned char one = 0x01;
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    if(::send(sok, (const char*)header, sizeof(header), flags) <= 0)
+        return;
+    for(int i = 0; i < 100 && !done; ++i)
+    {
+        if(::send(sok, (const char*)&one, 1, flags) <= 0)
+            break;
+        this_thread::sleep_for(chrono::milliseconds(150));
+    }
+}
+}
+
+// The timeout covers a whole handshake, and a whole read after it.
+void test_r_utils::test_ssl_server_socket_timeout_covers_the_whole()
+{
+    using namespace std::chrono;
+    auto pems = r_ssl_server_config::generate_self_signed();
+    auto cfg = make_shared<r_ssl_server_config>(pems.first, pems.second);
+
+    for(bool in_the_handshake : {true, false})
+    {
+        const int port = RTF_NEXT_PORT();
+        r_ssl_server_socket listener(cfg);
+        listener.set_io_timeout(1000);
+        listener.bind(port, "127.0.0.1");
+        listener.listen();
+
+        atomic<bool> done{false};
+        thread client([&]() {
+            try
+            {
+                if(in_the_handshake)
+                {
+                    r_raw_socket c;
+                    c.create(AF_INET);
+                    c.connect("127.0.0.1", port, 5000);
+                    _send_part_of_a_record((sock_t)c.get_sok_id(), 22, done);
+                }
+                else
+                {
+                    r_ssl_socket c(false);
+                    c.connect("127.0.0.1", port);
+                    _send_part_of_a_record((sock_t)c.get_sok_id(), 23, done);
+                }
+            }
+            catch(...) {}
+        });
+
+        bool refused = false, handshaken = false;
+        int64_t elapsed = 0;
+        try
+        {
+            auto conn = listener.accept();
+            if(!in_the_handshake)
+            {
+                conn.set_io_timeout(5000);
+                conn.handshake();
+                conn.set_io_timeout(1000);
+            }
+            const auto start = steady_clock::now();
+            char buf[16];
+            refused = conn.recv(buf, sizeof(buf)) < 0;
+            elapsed = duration_cast<milliseconds>(steady_clock::now() - start).count();
+            handshaken = conn.handshake_done();
+        }
+        catch(const std::exception&) {}
+        done = true;
+        client.join();
+        RTF_ASSERT(refused);
+        RTF_ASSERT_EQUAL(handshaken, !in_the_handshake);
+        RTF_ASSERT(elapsed >= 900 && elapsed < 3000);
+    }
+}
+
+// A handshake may have more time as a whole than for one silence: a client whose bytes keep coming gets through, though
+// all of it takes longer than the server would wait for the next one.
+void test_r_utils::test_ssl_server_socket_a_handshake_has_a_limit_of_its_own()
+{
+    using namespace std::chrono;
+    auto pems = r_ssl_server_config::generate_self_signed();
+    auto cfg = make_shared<r_ssl_server_config>(pems.first, pems.second);
+
+    // With 5 s of its own it gets through; without, 400 ms is the limit of all of it.
+    for(bool own_limit : {true, false})
+    {
+        const int port = RTF_NEXT_PORT(), between_port = RTF_NEXT_PORT();
+        r_ssl_server_socket listener(cfg);
+        listener.bind(port, "127.0.0.1");
+        listener.listen();
+        r_raw_socket between;
+        between.bind(between_port, "127.0.0.1");
+        between.listen();
+
+        // Between the two: passes the client's first bytes on in 8 pieces, 100 ms apart, and the rest as it comes.
+        thread passing([&]() {
+            try
+            {
+                auto from = between.accept();
+                r_raw_socket to;
+                to.create(AF_INET);
+                to.connect("127.0.0.1", port, 5000);
+                char buf[8192];
+                int n = from.recv(buf, sizeof(buf));
+                const int piece = n / 8 + 1;
+                for(int at = 0; at < n; at += piece)
+                {
+                    to.send(buf + at, (size_t)min(piece, n - at));
+                    this_thread::sleep_for(milliseconds(100));
+                }
+                const auto until = steady_clock::now() + seconds(10);
+                while(steady_clock::now() < until)
+                {
+                    uint64_t ms = 5;
+                    if(from.wait_till_recv_wont_block(ms)) { if((n = from.recv(buf, sizeof(buf))) <= 0) break; to.send(buf, (size_t)n); }
+                    ms = 5;
+                    if(to.wait_till_recv_wont_block(ms)) { if((n = to.recv(buf, sizeof(buf))) <= 0) break; from.send(buf, (size_t)n); }
+                }
+            }
+            catch(...) {}
+        });
+        thread client([&]() {
+            try
+            {
+                r_ssl_socket c(false);
+                c.set_io_timeout(5000);
+                c.connect("127.0.0.1", between_port);
+            }
+            catch(...) {}
+        });
+
+        bool handshaken = false;
+        {
+            auto conn = listener.accept();
+            conn.set_io_timeout(400, own_limit ? 5000 : 400);
+            try { conn.handshake(); } catch(const std::exception&) {}
+            handshaken = conn.handshake_done();
+        }
+        client.join();
+        passing.join();
+        RTF_ASSERT_EQUAL(handshaken, own_limit);
+    }
+}
+
 void test_r_utils::test_ssl_server_socket_rejects_plaintext_client()
 {
     auto pems = r_ssl_server_config::generate_self_signed();

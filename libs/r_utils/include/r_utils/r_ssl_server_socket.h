@@ -15,6 +15,7 @@ extern "C" {
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 #include <utility>
 
 namespace r_utils
@@ -103,11 +104,14 @@ public:
     R_API void set_config(std::shared_ptr<r_ssl_server_config> cfg) { _cfg = std::move(cfg); }
     R_API std::shared_ptr<r_ssl_server_config> config() const { return _cfg; }
 
-    // The timeout for a handshake, and for each blocking recv()/send() inside it.
+    // The timeout for a handshake, for each recv() as a whole, and for each blocking send().
     // On an accepted connection it takes effect at once: the socket's own receive
     // and send timeouts follow it (r_web_server shortens it for a refused
     // connection, so a silent client can't hold the accept thread).
-    R_API void set_io_timeout(uint64_t ioTimeOut);
+    R_API void set_io_timeout(uint64_t ioTimeOut) { set_io_timeout(ioTimeOut, ioTimeOut); }
+    // The same, with a limit of its own for a handshake as a whole. It still ends once the client has been silent for
+    // ioTimeOut.
+    R_API void set_io_timeout(uint64_t ioTimeOut, uint64_t handshakeTimeOut);
 
     // Listener side.
     R_API void bind(int port, const std::string& ip = "");
@@ -160,7 +164,15 @@ private:
         // Set by peer_closed() around its read: the BIO takes only what has
         // already arrived, and never waits for the rest of a record.
         bool no_wait {false};
+        // When the handshake or the read being made has to be over. The BIO looks at it too: one mbedtls call can read
+        // many times.
+        bool has_deadline {false};
+        std::chrono::steady_clock::time_point deadline;
+        uint64_t longest_silence {0};   // ms: how long one wait inside it may be
+        bool silent {false};            // the last wait ran out
     };
+
+    struct deadline_scope;
 
     static int _bio_send(void* ctx, const unsigned char* buf, size_t len);
     static int _bio_recv(void* ctx, unsigned char* buf, size_t len);
@@ -172,6 +184,7 @@ private:
     std::unique_ptr<tls_state> _st;
     std::shared_ptr<r_ssl_server_config> _cfg;
     uint64_t _ioTimeOut;
+    uint64_t _handshakeTimeOut;
 };
 
 }

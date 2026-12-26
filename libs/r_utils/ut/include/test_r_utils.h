@@ -77,6 +77,8 @@ public:
       TEST(test_r_utils::test_ssl_server_socket_roundtrip);
       TEST(test_r_utils::test_ssl_socket_shutdown_wakes_a_read);
       TEST(test_r_utils::test_ssl_socket_shutdown_wakes_a_read_after_session_tickets);
+      TEST(test_r_utils::test_ssl_server_socket_timeout_covers_the_whole);
+      TEST(test_r_utils::test_ssl_server_socket_a_handshake_has_a_limit_of_its_own);
       TEST(test_r_utils::test_ssl_server_socket_rejects_plaintext_client);
       TEST(test_r_utils::test_ssl_server_socket_threaded_server);
       TEST(test_r_utils::test_ssl_client_sees_server_fingerprint);
@@ -205,6 +207,8 @@ public:
     void test_ssl_server_socket_roundtrip();
     void test_ssl_socket_shutdown_wakes_a_read();
     void test_ssl_socket_shutdown_wakes_a_read_after_session_tickets();
+    void test_ssl_server_socket_timeout_covers_the_whole();
+    void test_ssl_server_socket_a_handshake_has_a_limit_of_its_own();
     void test_ssl_server_socket_rejects_plaintext_client();
     void test_ssl_server_socket_threaded_server();
     void test_ssl_client_sees_server_fingerprint();

@@ -44,6 +44,7 @@ public:
       TEST(test_r_http::test_tls_peer_closed_before_handshake);
       TEST(test_r_http::test_web_server_https_survives_plaintext_probe);
       TEST(test_r_http::test_web_server_https_busy_silent_client);
+      TEST(test_r_http::test_web_server_https_busy_part_of_a_hello);
       TEST(test_r_http::test_client_response_body_limit);
       TEST(test_r_http::test_client_response_total_time_limit);
       TEST(test_r_http::test_client_response_continue_limit);
@@ -93,6 +94,7 @@ public:
     void test_tls_peer_closed_before_handshake();
     void test_web_server_https_survives_plaintext_probe();
     void test_web_server_https_busy_silent_client();
+    void test_web_server_https_busy_part_of_a_hello();
     void test_client_response_body_limit();
     void test_client_response_total_time_limit();
     void test_client_response_continue_limit();
