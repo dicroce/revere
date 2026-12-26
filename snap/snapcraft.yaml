@@ -175,6 +175,16 @@ parts:
       - -usr/lib/*/libdca*
       - -usr/lib/*/libmpeg2encpp*
       - -usr/lib/*/libmplex2*
+      # MIDI, LADSPA and teletext: Revere doesn't use these, and nothing else
+      # needs the libraries (and the MIDI sound font) they bring.
+      - -usr/lib/*/gstreamer-1.0/libgstfluidsynthmidi.so
+      - -usr/lib/*/gstreamer-1.0/libgstladspa.so
+      - -usr/lib/*/gstreamer-1.0/libgstteletext.so
+      - -usr/lib/*/libfluidsynth*
+      - -usr/lib/*/libjack*
+      - -usr/lib/*/liblrdf*
+      - -usr/lib/*/libzvbi*
+      - -usr/share/sounds/sf2
 
   libappindicator:
     plugin: nil
