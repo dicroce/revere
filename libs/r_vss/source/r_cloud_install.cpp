@@ -1,5 +1,6 @@
 
 #include "r_vss/r_cloud_install.h"
+#include "r_utils/r_macro.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_time_utils.h"
@@ -60,6 +61,27 @@ const char* r_vss::cloud_update_check_name(r_cloud_update_check check)
     return "unknown";
 }
 
+bool r_vss::revere_cloud_paired(const string& top_dir)
+{
+    try
+    {
+        auto path = top_dir + PATH_SLASH + "config" + PATH_SLASH + "revere_cloud_cfg.json";
+        if(!r_fs::file_exists(path))
+            return false;
+        auto bytes = r_fs::read_file(path);
+        auto j = nlohmann::json::parse(string(bytes.begin(), bytes.end()), nullptr, false);
+        auto has = [&](const char* key) {
+            return j.is_object() && j.contains(key) && j[key].is_string() && !j[key].get<string>().empty();
+        };
+        return has("revere_cloud_gateway_id") && has("revere_cloud_access_token");
+    }
+    catch(const exception& e)
+    {
+        R_LOG_WARNING("Could not read Revere Cloud's settings: %s", e.what());
+        return false;
+    }
+}
+
 r_cloud_install::r_cloud_install(const deps& d) :
     _deps(d)
 {
@@ -73,10 +95,21 @@ r_cloud_install::r_cloud_install(const deps& d) :
             if(j.is_object() && j.contains("version") && j["version"].is_string())
                 _accepted_terms_version = j["version"].get<string>();
         }
+        else if(!_deps.terms_path.empty() && _deps.paired && _deps.paired())
+        {
+            // When it was paired isn't known, so the record has only when it was made.
+            nlohmann::json j = {{"version", REVERE_CLOUD_TERMS_VERSION_BY_PAIRING},
+                                {"by", "pairing"},
+                                {"recorded_at", r_time_utils::tp_to_iso_8601(chrono::system_clock::now(), true)}};
+            auto text = j.dump(2);
+            r_fs::atomic_write_file(reinterpret_cast<const uint8_t*>(text.data()), text.size(), _deps.terms_path);
+            _accepted_terms_version = REVERE_CLOUD_TERMS_VERSION_BY_PAIRING;
+            R_LOG_INFO("Revere Cloud terms version %s counted as accepted: this recorder is paired", REVERE_CLOUD_TERMS_VERSION_BY_PAIRING);
+        }
     }
     catch(const exception& e)
     {
-        R_LOG_WARNING("Could not read %s: %s", _deps.terms_path.c_str(), e.what());
+        R_LOG_WARNING("Could not read or write %s: %s", _deps.terms_path.c_str(), e.what());
     }
 }
 

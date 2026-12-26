@@ -22,6 +22,10 @@ namespace r_vss
 constexpr const char* REVERE_CLOUD_TERMS_URL = "https://revere.video/terms";
 constexpr const char* REVERE_CLOUD_TERMS_VERSION = "2026-11-07";
 
+// Pairing counts as accepting this version. It stays this one when the one above changes: a later version is only
+// accepted by a person who was asked.
+constexpr const char* REVERE_CLOUD_TERMS_VERSION_BY_PAIRING = "2026-11-07";
+
 // The plugin's name, as get_loaded_plugins() names it.
 constexpr const char* REVERE_CLOUD_PLUGIN_NAME = "revere_cloud_system_plugin";
 
@@ -80,6 +84,10 @@ struct r_cloud_install_status
     bool auto_updating {false};
 };
 
+// Whether this recorder is paired with Revere Cloud: the plugin's own settings, in top_dir, have both a gateway id and
+// an access token. One that was removed from its account has no token, so it isn't.
+R_API bool revere_cloud_paired(const std::string& top_dir);
+
 class r_cloud_install
 {
 public:
@@ -88,6 +96,9 @@ public:
     {
         std::string install_dir;   // the user plugin folder (r_system_plugin_host::user_plugin_dir())
         std::string terms_path;    // where the terms acceptance is kept (a json file in top_dir)
+        // Whether this recorder is paired with Revere Cloud (revere_cloud_paired()); optional. If it is and there is no
+        // terms file, one is written that says so: REVERE_CLOUD_TERMS_VERSION_BY_PAIRING, "by": "pairing".
+        std::function<bool()> paired;
         bool release_build {false};
         std::string revere_version;     // this build's, for a dev build's warning
         std::string dev_base_version;   // a dev build's release_base_version(); empty for a release build
