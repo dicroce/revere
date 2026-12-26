@@ -1049,6 +1049,33 @@ void test_r_ts_discipline::test_sound_that_stays_away_is_noticed_once()
     RTF_ASSERT(w.sound(t) == 11 * MIN);
 }
 
+void test_r_ts_discipline::test_sound_that_breaks_off_is_worth_one_reconnect()
+{
+    // A connection as the recorder sees it: sound for a while with a pause after each part, then none for an hour. How
+    // often it would be dropped.
+    int64_t t = 5 * HOUR;
+    auto drops = [&](int64_t sound_ms, int64_t part_ms, int64_t pause_ms) {
+        r_sound_watch w;
+        int n = 0;
+        const int64_t t0 = t;
+        for(int64_t end = t0 + sound_ms + 1 * HOUR; t < end; t += 100)
+        {
+            n += w.picture(t) && w.broke_off() ? 1 : 0;
+            if(t - t0 < sound_ms && (t - t0) % (part_ms + pause_ms) < part_ms)
+                w.sound(t);
+        }
+        return n;
+    };
+    // Ran for more than an hour and stopped: once. The connection after it, quiet or with a little sound: not again.
+    RTF_ASSERT(drops(61 * MIN, 61 * MIN, 0) == 1);
+    RTF_ASSERT(drops(0, 1, 0) == 0);
+    RTF_ASSERT(drops(59 * MIN, 59 * MIN, 0) == 0);
+    // Pauses a stream has at times don't count, those of a camera that sends only noise do.
+    RTF_ASSERT(drops(3 * HOUR, 10 * MIN, 4 * SEC) == 1);
+    RTF_ASSERT(drops(12 * HOUR, 50 * MIN, 6 * SEC) == 0);
+    RTF_ASSERT(drops(12 * HOUR, 3 * SEC, 2 * MIN) == 0);
+}
+
 void test_r_ts_discipline::test_sound_before_the_first_picture()
 {
     // Nothing to compare with yet, so it keeps its time; and that stays so when the pictures come.

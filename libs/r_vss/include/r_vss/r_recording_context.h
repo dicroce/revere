@@ -281,7 +281,8 @@ public:
     R_API r_recording_context& operator=(const r_recording_context&) = delete;
     R_API r_recording_context& operator=(r_recording_context&&) noexcept = delete;
 
-    // 20 s without video, the camera ended the stream or it failed, or drop() (recording_stream_dead).
+    // 20 s without video, the camera ended the stream or it failed, or drop() (recording_stream_dead). Never because of
+    // sound that is quiet; sound that ran for an hour and broke off is worth one drop() (r_sound_watch).
     R_API bool dead() const;
     // Marks this stream dead now, so the stream keeper ends it (a TEARDOWN, the sockets closed) and starts it again,
     // without waiting for it to go quiet: the network it was on changed.

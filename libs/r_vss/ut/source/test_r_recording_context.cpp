@@ -203,6 +203,14 @@ void test_r_recording_context::test_a_stream_is_dead_by_its_picture_not_its_soun
     auto moved = src.find("_last_v_time = system_clock::now();");
     RTF_ASSERT(moved != std::string::npos && moved > src.find("_source.set_video_sample_cb("));
     RTF_ASSERT(src.find("_last_v_time = ", moved + 1) == std::string::npos);
+
+    // Sound that ran all the time and broke off drops the stream once (r_sound_watch), and nothing else about sound does.
+    const auto watch = src.find("if(_has_audio && _records_audio && _sound_watch.picture(steady_ms))");
+    const auto broke = src.find("if(_sound_watch.broke_off())", watch);
+    const auto drop = src.find("drop();");
+    RTF_ASSERT(watch != std::string::npos && broke != std::string::npos && drop != std::string::npos);
+    RTF_ASSERT(watch < broke && broke < drop && drop < src.find("else R_LOG_INFO(", broke));
+    RTF_ASSERT(src.find("drop();", drop + 1) == std::string::npos);
 }
 
 void test_r_recording_context::test_sound_is_placed_for_storage_feeds_and_restream_alike()

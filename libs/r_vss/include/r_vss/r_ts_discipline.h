@@ -194,16 +194,21 @@ private:
 };
 
 // Notices when the sound a camera announced stays away for long while its picture goes on, for the log: such a camera stays
-// connected (recording_stream_dead), so nothing else tells of it. One per connection. No clock: the caller passes the
-// steady one. Pictures and sound come on two threads.
+// connected (recording_stream_dead), so nothing else tells of it. And whether it looks broken rather than quiet: it ran
+// for STEADY_MS without a pause of more than PAUSE_MS, then stopped. A new connection may bring that back, so it is worth
+// one. Only one: the next connection has a watch of its own, for which the sound has to run that long again.
+// One per connection. No clock: the caller passes the steady one. Pictures and sound come on two threads.
 class r_sound_watch
 {
 public:
-    enum { AWAY_MS = 600000 };
+    enum { AWAY_MS = 600000, STEADY_MS = 3600000, PAUSE_MS = 5000 };
 
     // One picture: true when there has been no sound for AWAY_MS, since the last one or since the first picture. Once for
     // each time it stays away.
     R_API bool picture(int64_t steady_ms);
+
+    // After picture() was true: whether the sound had been running all the time until it stopped. The picture's thread.
+    R_API bool broke_off() const { return _broke_off; }
 
     // One sound packet: how long there was none, in ms, if picture() had said so. Otherwise 0.
     R_API int64_t sound(int64_t steady_ms);
@@ -212,7 +217,10 @@ private:
     std::mutex _lock;
     bool _started {false};
     bool _away {false};
+    bool _heard {false};
+    bool _broke_off {false};
     int64_t _last_ms {0};       // the last sound, or the first picture
+    int64_t _steady_since_ms {0};   // the first sound since which there was no pause
 };
 
 // The warning for a drift of drift_ms over_ms after the anchor: "the camera's

@@ -457,8 +457,17 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
             const auto steady_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
             _sound_place.picture(ts, steady_ms);
             if(_has_audio && _records_audio && _sound_watch.picture(steady_ms))
-                R_LOG_INFO("Camera %s announces sound but has sent none for %d minutes; its picture goes on, so it stays connected",
-                           (_camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value()).c_str(), (int)(r_sound_watch::AWAY_MS / 60000));
+            {
+                const auto name = _camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value();
+                const int minutes = (int)(r_sound_watch::AWAY_MS / 60000);
+                if(_sound_watch.broke_off())
+                {
+                    // Once: the next connection starts with a watch of its own.
+                    R_LOG_WARNING("Camera %s: its sound ran all the time and stopped %d minutes ago; reconnecting once", name.c_str(), minutes);
+                    drop();
+                }
+                else R_LOG_INFO("Camera %s announces sound but has sent none for %d minutes; its picture goes on, so it stays connected", name.c_str(), minutes);
+            }
             if(_ts_discipline.jumped())
             {
                 auto name = _camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value();

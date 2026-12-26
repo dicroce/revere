@@ -147,6 +147,7 @@ bool r_sound_watch::picture(int64_t steady_ms)
     if(_away || steady_ms - _last_ms < AWAY_MS)
         return false;
     _away = true;
+    _broke_off = _heard && _last_ms - _steady_since_ms >= STEADY_MS;
     return true;
 }
 
@@ -154,6 +155,9 @@ int64_t r_sound_watch::sound(int64_t steady_ms)
 {
     lock_guard<mutex> g(_lock);
     const int64_t away_ms = _away ? steady_ms - _last_ms : 0;
+    if(!_heard || steady_ms - _last_ms > PAUSE_MS)
+        _steady_since_ms = steady_ms;
+    _heard = true;
     _started = true;
     _away = false;
     _last_ms = steady_ms;
