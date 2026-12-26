@@ -6,6 +6,7 @@
 #include "r_utils/r_macro.h"
 #include "r_storage/r_storage_file.h"
 #include "r_utils/r_nullable.h"
+#include "r_utils/r_blob_tree.h"
 #include "nanots.h"
 #include <string>
 #include <vector>
@@ -34,6 +35,18 @@ class r_storage_busy_exception : public std::runtime_error
 public:
     explicit r_storage_busy_exception(const std::string& msg) : std::runtime_error(msg) {}
 };
+
+// Which codec a stream of a recording has, followed frame by frame through one or more answers of query().
+struct r_recorded_codec
+{
+    std::string name;
+    std::string parameters;
+};
+
+// Whether the stream (video or audio) has another codec from here on than now says, which then says it. node is an
+// answer of query(), for what it begins with, or one of its frames. A name that is the same with other parameters
+// counts as another codec: the picture's size is in them.
+R_API bool r_next_codec(r_utils::r_blob_tree& node, r_storage_media_type media_type, r_recorded_codec& now);
 
 class r_storage_file_reader final
 {
@@ -68,6 +81,11 @@ public:
     //
     // claim: asked before each frame is loaded, with its size; false stops the query with r_storage_busy_exception
     // (a caller's limit on what all its queries hold at once).
+    //
+    // The codec can change inside the window: a camera set to record its other stream, or whose own settings changed,
+    // goes on in a new piece of the recording. video_codec_name and the like at the top of the answer are those of its
+    // first frame. The frame a change begins at (a key frame) has "codec_name" and "codec_parameters" of its own, which
+    // hold from there on; see r_next_codec().
     R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false,
                                      int64_t max_key_backup_bytes = 0, int64_t extend_to_ts = 0,
                                      const std::function<bool(int64_t)>& claim = {});
@@ -118,6 +136,10 @@ private:
 
     // Helper method to find the closest previous key frame for a given timestamp
     int64_t _find_closest_key_frame(r_storage_media_type media_type, int64_t ts);
+
+    // The codec of the piece of the recording this frame is in: into the frame, when it's not the one of the frame before.
+    void _follow_codec(const std::string& metadata, r_storage_media_type media_type, std::string& last_metadata,
+                       r_recorded_codec& now, frame_data& frame);
 
     // Helper method to extract codec information from nanots metadata
     void _extract_codec_info(const std::string& metadata, 

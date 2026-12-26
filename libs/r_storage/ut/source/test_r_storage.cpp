@@ -53,6 +53,7 @@ static void _whack_files()
                    "first_ts_audio.nts", "first_ts_audio.db", "first_ts_audio.db-wal", "first_ts_audio.db-shm",
                    "first_ts_empty.nts", "first_ts_empty.db", "first_ts_empty.db-wal", "first_ts_empty.db-shm",
                    "av_query_test.nts", "av_query_test.db", "av_query_test.db-wal", "av_query_test.db-shm",
+                   "codec_change_test.nts", "codec_change_test.db", "codec_change_test.db-wal", "codec_change_test.db-shm",
                    "bad_magic_test.nts", "bad_magic_test.db",
                    "gop_past_end_test.nts", "gop_past_end_test.db", "gop_past_end_test.db-wal", "gop_past_end_test.db-shm",
                    "gop_blocks_test.nts", "gop_blocks_test.db", "gop_blocks_test.db-wal", "gop_blocks_test.db-shm",
@@ -323,6 +324,99 @@ void test_r_storage::test_r_storage_file_query_all_has_audio()
     RTF_ASSERT(first_audio >= first_video && first_audio < first_video + 20);
     RTF_ASSERT(n_audio >= 148 && n_audio <= 150);
     RTF_ASSERT(in_order);
+}
+
+// A recording whose codec changes on the way: the answer names the first frame's, and each frame a change begins at its
+// own. A piece that goes on with the same codec isn't marked.
+void test_r_storage::test_r_storage_file_query_codec_changes()
+{
+    r_storage_file::allocate("codec_change_test.nts", 65536, 20);
+    const int64_t base = _wall_now_ms() - 60000;
+    struct piece { const char* video; const char* video_params; const char* audio; const char* audio_params; };
+    const vector<piece> pieces = {
+        {"h265", "main", "pcma", "8000"}, {"h264", "small", "", ""}, {"h264", "small", "", ""},
+        {"h264", "large", "aac", "asc"}, {"h265", "main", "aac", "asc"}};
+    {
+        r_storage_file sf("codec_change_test.nts");
+        for(size_t pi = 0; pi < pieces.size(); ++pi)
+        {
+            // Two seconds each: a picture every 100 ms, a key frame every 10th, sound in between.
+            auto params = [](const char* s) { r_nullable<string> n; n.set_value(string(s)); return n; };
+            auto vwc = sf.create_write_context(pieces[pi].video, params(pieces[pi].video_params), R_STORAGE_MEDIA_TYPE_VIDEO);
+            const bool sound = pieces[pi].audio[0] != 0;
+            r_storage_write_context awc;
+            if(sound)
+                awc = sf.create_write_context(pieces[pi].audio, params(pieces[pi].audio_params), R_STORAGE_MEDIA_TYPE_AUDIO);
+            for(int i = 0; i < 20; ++i)
+            {
+                const int64_t ts = base + (int64_t)pi * 2000 + i * 100;
+                vector<uint8_t> frame(64, (uint8_t)pi);
+                sf.write_frame(vwc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), (i % 10) == 0, ts, i * 100);
+                if(sound)
+                    sf.write_frame(awc, R_STORAGE_MEDIA_TYPE_AUDIO, frame.data(), 16, true, ts + 50, i * 100 + 50);
+            }
+        }
+    }
+
+    r_storage_file_reader sfr("codec_change_test.nts");
+    auto answer = [&](int64_t from, int64_t to) {
+        auto buf = sfr.query(R_STORAGE_MEDIA_TYPE_ALL, base + from, base + to);
+        uint32_t version = 0;
+        return r_blob_tree::deserialize(buf.data(), buf.size(), version);
+    };
+    // Every codec of a stream, at the time it begins, as r_next_codec() follows it.
+    auto followed = [&](r_blob_tree& bt, r_storage_media_type type) {
+        vector<pair<int64_t, string>> all;
+        r_recorded_codec now;
+        if(r_next_codec(bt, type, now))
+            all.push_back({-1, now.name + "/" + now.parameters});
+        for(size_t fi = 0; fi < bt["frames"].size(); ++fi)
+            if(r_next_codec(bt["frames"][fi], type, now))
+                all.push_back({r_string_utils::s_to_int64(bt["frames"][fi]["ts"].get_string()) - base, now.name + "/" + now.parameters});
+        return all;
+    };
+
+    auto all = answer(0, 10000);
+    RTF_ASSERT(all["frames"].size() == 160);
+    RTF_ASSERT(all["video_codec_name"].get_string() == "h265" && all["video_codec_parameters"].get_string() == "main");
+    RTF_ASSERT((followed(all, R_STORAGE_MEDIA_TYPE_VIDEO) == vector<pair<int64_t, string>>{
+        {-1, "h265/main"}, {2000, "h264/small"}, {6000, "h264/large"}, {8000, "h265/main"}}));
+    RTF_ASSERT((followed(all, R_STORAGE_MEDIA_TYPE_AUDIO) == vector<pair<int64_t, string>>{{-1, "pcma/8000"}, {6050, "aac/asc"}}));
+
+    // Within one piece, the last one too: its own codec, and no change.
+    auto within = answer(2300, 3500);
+    RTF_ASSERT((followed(within, R_STORAGE_MEDIA_TYPE_VIDEO) == vector<pair<int64_t, string>>{{-1, "h264/small"}}));
+    RTF_ASSERT(within["has_audio"].get_string() == "false");
+    auto last = answer(8000, 9900);
+    RTF_ASSERT((followed(last, R_STORAGE_MEDIA_TYPE_VIDEO) == vector<pair<int64_t, string>>{{-1, "h265/main"}}));
+
+    // From the middle of a group of pictures just before a change, the answer begins with the older codec.
+    auto edge = answer(1850, 2050);
+    RTF_ASSERT((followed(edge, R_STORAGE_MEDIA_TYPE_VIDEO) == vector<pair<int64_t, string>>{{-1, "h265/main"}, {2000, "h264/small"}}));
+    // From after the older piece's last picture, with the newer.
+    auto after = answer(1950, 2050);
+    RTF_ASSERT((followed(after, R_STORAGE_MEDIA_TYPE_VIDEO) == vector<pair<int64_t, string>>{{-1, "h264/small"}}));
+
+    // Answer after answer, the change is seen once, wherever they join.
+    r_recorded_codec now;
+    int changes = 0;
+    for(int64_t from = 0; from < 10000; from += 700)
+    {
+        auto bt = answer(from, from + 700);
+        if(r_next_codec(bt, R_STORAGE_MEDIA_TYPE_VIDEO, now))
+            ++changes;
+        for(size_t fi = 0; fi < bt["frames"].size(); ++fi)
+            if(r_next_codec(bt["frames"][fi], R_STORAGE_MEDIA_TYPE_VIDEO, now))
+                ++changes;
+    }
+    RTF_ASSERT(changes == 4);   // the first codec, and three changes
+    RTF_ASSERT(now.name == "h265" && now.parameters == "main");
+
+    // An answer without frames is no change, nor is the same codec after it.
+    auto none = answer(20000, 20500);
+    RTF_ASSERT(!none.has_key("frames") || none["frames"].size() == 0);
+    RTF_ASSERT(!r_next_codec(none, R_STORAGE_MEDIA_TYPE_VIDEO, now) && !r_next_codec(none, R_STORAGE_MEDIA_TYPE_AUDIO, now));
+    RTF_ASSERT(!r_next_codec(last, R_STORAGE_MEDIA_TYPE_VIDEO, now) && now.name == "h265");
 }
 
 // One stream's read: a nanots error stops that stream only (false, logged, not thrown); anything else passes through.
