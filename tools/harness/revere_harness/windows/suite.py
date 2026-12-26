@@ -283,4 +283,4 @@ PARTS = {
 
 
 if __name__ == "__main__":
-    sys.exit(suite.main(None, {"setup": Windows}, PARTS, WindowsTest))
+    sys.exit(suite.main(None, {"windows": Windows}, PARTS, WindowsTest))

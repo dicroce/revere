@@ -132,4 +132,4 @@ PARTS = {
 
 
 if __name__ == "__main__":
-    sys.exit(suite.main(None, {"apple": Mac, "intel": IntelMac}, PARTS))
+    sys.exit(suite.main(None, {"mac": Mac, "mac_intel": IntelMac}, PARTS))

@@ -17,7 +17,7 @@ def test_it_refuses_a_computer_somebody_uses(monkeypatch):
         with pytest.raises(NotHere):
             guard()
         with pytest.raises(NotHere):
-            suite.suite.main(["--part", "probe", "--first", "revere-v1.0.0-windows-app-setup.exe", "--mediamtx", "m", "--ffmpeg", "f", "--out", "/nowhere"], {"setup": suite.Windows}, suite.PARTS)
+            suite.suite.main(["--part", "probe", "--first", "revere-v1.0.0-windows-app-setup.exe", "--mediamtx", "m", "--ffmpeg", "f", "--out", "/nowhere"], {"windows": suite.Windows}, suite.PARTS)
 
 
 def test_a_drive_is_only_made_with_sound_values():

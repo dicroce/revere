@@ -45,7 +45,7 @@ class Deb(_Linux):
     """Installed with apt, run by systemd as its own user: our help page's way for a computer that records day and night."""
     package = "-linux-amd64.deb"
     vision_file = "vision"
-    not_tested = ("a restart of the computer", "our apt repository: the package is a downloaded file here", "a Raspberry Pi")
+    not_tested = ("a restart of the computer", "our apt repository: the package is a downloaded file here")
     FOLDER, DATA = pathlib.Path("/opt/revere"), "/var/lib/revere"
 
     def _apt(self, package: pathlib.Path) -> None:
@@ -112,6 +112,12 @@ class Deb(_Linux):
         key.write_text(self._key())
         program = self.FOLDER / "vision"
         return ViewWindow(desk, program, data, camera_id, log_path, env=view_window.linux_env(home, program, self.desk.display_name))
+
+
+class DebArm(Deb):
+    """The Raspberry Pi's package."""
+    package = "-linux-arm64.deb"
+    not_tested = (*Deb.not_tested, "a Raspberry Pi and its Debian: this is a server with Ubuntu")
 
 
 class AppImage(_Linux):
@@ -183,4 +189,4 @@ class AppImage(_Linux):
 if __name__ == "__main__":
     if shutil.which("sudo") is None:
         sys.exit("this needs sudo")
-    sys.exit(suite.main(None, {"deb": Deb, "appimage": AppImage}, suite.PARTS))
+    sys.exit(suite.main(None, {"deb": Deb, "deb_arm": DebArm, "appimage": AppImage}, suite.PARTS))

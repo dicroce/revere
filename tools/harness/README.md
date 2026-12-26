@@ -203,7 +203,7 @@ Each fake camera is its own process in its own network namespace. It joins a bri
 - `pattern.py`, `image.py`: the picture with a code in it, and reading pictures of a screen.
 - `desk/`: a screen, a mouse and a keyboard: a virtual screen on Linux (`xvfb.py`) and the desktop in Windows and on a Mac (`windows.py`, `mac.py`).
 - `view_window.py`, `view_checks.py`, `view_steps.py`, `recorded.py`: operating View, what counts as playing, the steps, and what is in the recording.
-- `release/`: the release test, with the real packages: `suite.py` has the steps every system has, `linux.py` and `mac.py` what differs there. It runs only on GitHub's machines, by hand: `.github/workflows/test-linux-mac-release.yml`.
+- `release/`: the release test, with the real packages: `suite.py` has the steps every system has, `linux.py` and `mac.py` what differs there, and `from_versions.toml` the older releases a new one is updated from: a release adds one entry. It runs only on GitHub's machines, by hand: `.github/workflows/test-linux-mac-release.yml`.
 - `windows/`: the same in Windows, with the parts only Windows has: `.github/workflows/test-windows-release.yml`.
 
 ## Adding a Suite

@@ -1,0 +1,94 @@
+# The older releases a new one is updated from, with the checksums of their packages (versions.py).
+#
+# A release adds one entry at the top: copy the first one, put in the version, the date and the checksums from the release
+# page, and set the one below it to "short". The new version itself isn't here: it's given when the test starts.
+#
+# test = "full"    on every kind of machine
+#        "short"   on one machine for each package
+# A version leaves when no recorder runs it any more. The two newest and the oldest one always stay.
+
+[[from]]
+version = "0.0.58"
+released = 2026-12-07
+test = "full"
+why = "The release before 1.0.0."
+windows = "a775f67ebe131a19771db769c6a1cccfbd66480b236feebcdb5f21a24812b71f"
+mac = "07e6be54b60e3cd039122fa409b5eeeaa28a8e77ce40ef29446386f6ccf772ac"
+mac_intel = "861fc4562c3ccc633f1a543d8fbaac49ba9c24d31a96966c6be89cc284ccde83"
+deb = "41943aef685384eb4dd476b90069ce0b2f6a6425eefc4dd1d0493142c7a26449"
+deb_arm = "268dd71dd31d62925e05fc0c21f21ad2dbe4772bb1aaf2b3d5e0c3d8d51306db"
+appimage = "6c2ac9f6d074c9b359579ed56775039a9917c03ff4f6c54ff6d28b298b94022f"
+
+[[from]]
+version = "0.0.57"
+released = 2026-12-05
+test = "full"
+why = "What apt offered before 1.0.0. The first with a choice between a camera's two streams."
+windows = "86202bdb220eddc6350b09467c26b556389236c5f2de72423b505fe34769e057"
+mac = "c36a5d6c1269bce8060334bf5bdcb988af38c02e285f2659271357131fd823f5"
+mac_intel = "1e3fb0dbb81fd41b33096cdc11e983c6abb58ec09355383a5ccb6822d7d3c6a1"
+deb = "9c3fc06b020471103c2670021c579e3b3ba72e2770ede2e943371728591faf0b"
+deb_arm = "47013dddfa196e342cb1ce42c4607a7e44604b27eb875a145822b19e97a63aa5"
+appimage = "f97ca90243f91d6fa0814619f67aab9d2fb15ae9a77bcef4c9b60fdb2681733c"
+
+[[from]]
+version = "0.0.52"
+released = 2026-12-02
+test = "short"
+why = "The first .deb for Intel and AMD. Only for that."
+deb = "b0f0aba15700e26bbbc2b71f8b86af7338bf021e20490c730951ffef7af21e92"
+
+[[from]]
+version = "0.0.51"
+released = 2026-11-23
+test = "short"
+why = "The last one before the signed list of plugins."
+windows = "acf7c3589efa4eb2b4a72b4b1b4501f8ebfba99e6456fbcd62196b7f49b5f5e5"
+mac = "d7e3b48341a68fb8069c9b4fe1728d779d60dcdcfcbb56a4cc241bc2384687a2"
+mac_intel = "ecfbbb64b22c5399fbf05b63158c6383da0ae0914898a2b1bc4904a2507dada3"
+deb_arm = "95bd98e515ef9d1aee870c88d3a79d5154fc14293fa115d932d17f386b75fd03"
+appimage = "4278a7f3e018dc2a42c20f2ecd3ad1555943398708b7ef6b76032d252da674c4"
+
+[[from]]
+version = "0.0.50"
+released = 2026-11-22
+test = "short"
+why = "Downloaded more than others."
+windows = "2d74fce04ec9bebb6b69f16462664e43d8820e8510ff9550af75a8b8f78dbb59"
+mac = "20f48d0c2f2ec3a23d4b29a3e79ed22059f8c8ef8e73e1d7eb2433712d646b30"
+mac_intel = "c3c10afcbf80264f4e56bea56c11f5ad53f411f90e3816cfb21b299aece48461"
+deb_arm = "280eafe63c9dd5dd0ce24ab3d76e33fb346e08f9482ed77a34144e403e0dd9ea"
+appimage = "bc236fb4e347729effa1130824f0304b0bb94874a12d20cc59f7c44da5c03b5c"
+
+[[from]]
+version = "0.0.49"
+released = 2026-11-21
+test = "short"
+why = "Kept until we know that nobody runs it."
+windows = "c6a240093a1a99af633abd74c10da5f64bfab0c008aabb0f408d1789c527a59d"
+mac = "c9d10aed0c7224bca68b52b51b837e048df697c0e9c622d8275eb3d3546d5857"
+mac_intel = "e62883b9efe0f47dd2b0de683b80f225f8351fb61b0cc94b4ea71c8c34532ea5"
+deb_arm = "b2fedf65eeca2c3fc0d2b120fc285df8bc7e8b1fbe43ce16633c6896ced205c1"
+appimage = "bda9a4bb48c443c532bd729bc2aec935ec6d6cf38e6d8d71ad296e25787d0fee"
+
+[[from]]
+version = "0.0.47"
+released = 2026-11-15
+test = "short"
+why = "The most downloaded one before 0.0.58."
+windows = "a9bf71f6fbf233a3c042ac104fbedba07be8ffe2486e4a14cbb910222b81ec01"
+mac = "e90b584290bb05924035a743eb5e63a8b1ea06692e7e26c0f45746bea4dd276a"
+mac_intel = "248f79778b8e5f6180f7d0b23003ef8c36d1da313fa5444c8cf776ff936a9352"
+deb_arm = "a9b5ed6e7ed34fdd7c14916b77a4d2461b062034bea19d75430e7b7a7ba492b3"
+appimage = "8ec7f92251641fc4674551e1b79af7b4bb52a3c624c825c009502f712c140ace"
+
+[[from]]
+version = "0.0.41"
+released = 2026-11-12
+test = "short"
+why = "The oldest one on the release page."
+windows = "dc5e16665d2ba05561b87a825a1b8b33b0981878b813a864bb428b05af1ccea1"
+mac = "7860ecf96e9194a20b7a925e394bf7fb8c7c8f76956dc8b723ae27e67114071f"
+mac_intel = "d4292e0c53555cb6f3a0f165f218b7cab5238e93ad3fce47d22722fe67b4865f"
+deb_arm = "21d38f6ba2cec32960b71cab8d1a8edead1da00c7642d347f3f940c9dd0d11b5"
+appimage = "0c101babba190dc9eb951cbbcf1ecbdf6424a8bfa4ac08b5577292d88fd8de8d"

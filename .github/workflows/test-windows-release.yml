@@ -16,12 +16,12 @@ on:
         description: 'The version to test: a release (v1.2.3), or the ID in the address of a "Build & Release Windows" run'
         required: true
       first:
-        description: 'The release it updates from'
+        description: 'The release it updates from, for "all"'
         default: 'v0.0.58'
-      parts:
-        description: 'probe: only whether View can draw on these machines. all: the whole list'
+      what:
+        description: 'probe: only whether View can draw on these machines. all: the whole list. updates: from every older release (from_versions.toml)'
         type: choice
-        options: [probe, all]
+        options: [probe, all, updates]
         default: probe
 
 permissions:
@@ -31,22 +31,39 @@ permissions:
 cache-mode: none
 
 jobs:
-  test:
+  plan:
     # Never for a tag, not even one picked by hand in "Run workflow".
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    name: ${{ matrix.part }} on ${{ matrix.os }}
+    runs-on: ubuntu-24.04
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/harness
+
+      # Which machine tests which package, from which older release: tools/harness/revere_harness/release/versions.py.
+      - name: Plan
+        id: plan
+        working-directory: tools/harness
+        env:
+          WHAT: ${{ inputs.what || 'probe' }}
+          NEW: ${{ inputs.new || 'v1.0.0' }}
+          FIRST: ${{ inputs.first || 'v0.0.58' }}
+        run: |
+          set -euo pipefail
+          jobs="$(python3 -m revere_harness.release.versions jobs --system windows --what "$WHAT" --new "$NEW" --first "$FIRST")"
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: plan
+    name: ${{ matrix.name }}, ${{ matrix.kind }} on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # windows-2025 is Windows Server on x64. windows-11-arm is Windows 11, where our x64 programs are translated: it
-        # shows the installer, the windows and the files, not the speed.
-        os: [windows-2025, windows-11-arm]
-        part: ${{ fromJSON(inputs.parts == 'all' && '["view", "update", "settings", "account", "signin", "uninstall"]' || '["probe"]') }}
-        exclude:
-          - { os: windows-11-arm, part: settings }
-          - { os: windows-11-arm, part: account }
-          # Windows 11 allows one session at a time.
-          - { os: windows-11-arm, part: signin }
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -61,29 +78,27 @@ jobs:
           persist-credentials: false
           sparse-checkout: tools/harness
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+
       - name: Get the installers
         shell: pwsh
+        working-directory: tools/harness
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          FIRST: ${{ inputs.first || 'v0.0.58' }}
-          NEW: ${{ inputs.new || 'v1.0.0' }}
+          FIRST: ${{ matrix.first }}
+          NEW: ${{ matrix.new }}
         run: |
           foreach ($which in 'FIRST', 'NEW') {
-            $from = [Environment]::GetEnvironmentVariable($which)
-            $to = Join-Path $env:RUNNER_TEMP $which.ToLower()
-            if ($from -match '^v\d+\.\d+\.\d+$') {
-              gh release download $from --pattern '*-windows-app-setup.exe' --dir $to
-            } elseif ($from -match '^\d+$') {
-              gh run download $from --name windows-installers --dir $to
-            } else {
-              throw "neither a release (v1.2.3) nor the ID in a run's address: $from"
-            }
+            $version = [Environment]::GetEnvironmentVariable($which)
+            if (-not $version) { continue }
+            $setup = python -m revere_harness.release.versions get --kind windows --version $version --dir (Join-Path $env:RUNNER_TEMP $which.ToLower())
             if ($LASTEXITCODE -ne 0) { exit 1 }
-            $setup = @(Get-ChildItem $to -File -Filter '*-windows-app-setup.exe')
-            if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
-            Write-Host "$which  $($setup[0].Name)  sha256 $((Get-FileHash $setup[0].FullName -Algorithm SHA256).Hash.ToLower())"
-            Add-Content $env:GITHUB_ENV "$($which)_SETUP=$($setup[0].FullName)"
+            Add-Content $env:GITHUB_ENV "$($which)_SETUP=$setup"
           }
 
       # The simulated cameras: MediaMTX serves what ffmpeg encodes. Fixed versions, and nothing runs with another checksum.
@@ -107,12 +122,6 @@ jobs:
             Add-Content $env:GITHUB_ENV "$($name.ToUpper())=$($program[0].FullName)"
           }
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
-          architecture: x64
-
       # These machines run in world time, where a mistake with time zones can't be seen. Newfoundland is 3.5 hours behind.
       - name: Another time zone, and a screen of 1920x1080
         shell: pwsh
@@ -130,8 +139,8 @@ jobs:
           PART: ${{ matrix.part }}
           PYTHONUTF8: '1'
         run: |
-          # Only these two begin with the older release. The others are about the version to test alone.
-          $versions = if ($env:PART -in 'update', 'account') { '--first', $env:FIRST_SETUP, '--new', $env:NEW_SETUP } else { '--first', $env:NEW_SETUP }
+          $versions = @('--first', $env:FIRST_SETUP)
+          if ($env:NEW_SETUP) { $versions += '--new', $env:NEW_SETUP }
           python -m revere_harness.windows.suite --part $env:PART @versions `
             --mediamtx $env:MEDIAMTX --ffmpeg $env:FFMPEG --out (Join-Path $env:RUNNER_TEMP 'report')
           exit $LASTEXITCODE
@@ -148,7 +157,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.part }}-${{ matrix.os }}
+          name: ${{ matrix.part }}-${{ matrix.first }}-${{ matrix.os }}
           retention-days: 30
           # Not the recorder's own folder: it holds this throwaway recorder's keys.
           path: |

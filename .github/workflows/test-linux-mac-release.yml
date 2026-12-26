@@ -12,13 +12,17 @@ on:
         description: 'The release to test (v1.2.3)'
         required: true
       first:
-        description: 'The release it updates from'
+        description: 'The release it updates from, for "all"'
         default: 'v0.0.58'
-      parts:
-        description: 'probe: only whether View can draw on these machines. all: the whole list'
+      what:
+        description: 'probe: only whether View can draw on these machines. all: the whole list. updates: from every older release (from_versions.toml)'
         type: choice
-        options: [probe, all]
+        options: [probe, all, updates]
         default: probe
+      system:
+        type: choice
+        options: [both, linux, mac]
+        default: both
 
 permissions:
   contents: read
@@ -27,30 +31,41 @@ permissions:
 cache-mode: none
 
 jobs:
-  test:
+  plan:
     # Never for a tag, not even one picked by hand in "Run workflow".
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    name: ${{ matrix.part }}, ${{ matrix.kind }} on ${{ matrix.os }}
+    runs-on: ubuntu-24.04
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/harness
+
+      # Which machine tests which package, from which older release: tools/harness/revere_harness/release/versions.py.
+      - name: Plan
+        id: plan
+        working-directory: tools/harness
+        env:
+          SYSTEM: ${{ inputs.system || 'both' }}
+          WHAT: ${{ inputs.what || 'probe' }}
+          NEW: ${{ inputs.new || 'v1.0.0' }}
+          FIRST: ${{ inputs.first || 'v0.0.58' }}
+        run: |
+          set -euo pipefail
+          if [ "$SYSTEM" = both ]; then systems=(--system linux --system mac); else systems=(--system "$SYSTEM"); fi
+          jobs="$(python3 -m revere_harness.release.versions jobs "${systems[@]}" --what "$WHAT" --new "$NEW" --first "$FIRST")"
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: plan
+    name: ${{ matrix.name }}, ${{ matrix.kind }} on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, macos-26, macos-15-intel]
-        kind: [deb, appimage, apple, intel]
-        part: ${{ fromJSON(inputs.parts == 'all' && '["view", "update", "denied"]' || '["probe"]') }}
-        exclude:
-          - { os: ubuntu-24.04, kind: apple }
-          - { os: ubuntu-24.04, kind: intel }
-          # Only macOS asks before a program may use the local network.
-          - { os: ubuntu-24.04, part: denied }
-          - { os: macos-15, kind: deb }
-          - { os: macos-15, kind: appimage }
-          - { os: macos-15, kind: intel }
-          - { os: macos-26, kind: deb }
-          - { os: macos-26, kind: appimage }
-          - { os: macos-26, kind: intel }
-          - { os: macos-15-intel, kind: deb }
-          - { os: macos-15-intel, kind: appimage }
-          - { os: macos-15-intel, kind: apple }
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
 
@@ -61,36 +76,30 @@ jobs:
           persist-credentials: false
           sparse-checkout: tools/harness
 
-      - name: Get the packages
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          KIND: ${{ matrix.kind }}
-          FIRST: ${{ inputs.first || 'v0.0.58' }}
-          NEW: ${{ inputs.new || 'v1.0.0' }}
-        run: |
-          set -euo pipefail
-          case "$KIND" in
-            deb) ending=-linux-amd64.deb ;;
-            appimage) ending=-linux-app.AppImage ;;
-            apple) ending=-macos-app.dmg ;;
-            intel) ending=-macos-intel-app.dmg ;;
-          esac
-          for which in FIRST NEW; do
-            from="${!which}"
-            [[ "$from" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a release (v1.2.3): $from"; exit 1; }
-            # Both in one folder, as in a person's downloads.
-            gh release download "$from" --pattern "revere-$from$ending" --dir "$RUNNER_TEMP/downloads"
-            file="$RUNNER_TEMP/downloads/revere-$from$ending"
-            echo "$which  $(basename "$file")  sha256 $(shasum -a 256 "$file" | cut -d' ' -f1)"
-            echo "${which}_PACKAGE=$file" >> "$GITHUB_ENV"
-          done
-
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+
+      - name: Get the packages
+        shell: bash
+        working-directory: tools/harness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KIND: ${{ matrix.kind }}
+          FIRST: ${{ matrix.first }}
+          NEW: ${{ matrix.new }}
+        run: |
+          set -euo pipefail
+          # Both in one folder, as in a person's downloads.
+          get() { python -m revere_harness.release.versions get --kind "$KIND" --version "$1" --dir "$RUNNER_TEMP/downloads"; }
+          first="$(get "$FIRST")"
+          echo "FIRST_PACKAGE=$first" >> "$GITHUB_ENV"
+          if [ -n "$NEW" ]; then
+            new="$(get "$NEW")"
+            echo "NEW_PACKAGE=$new" >> "$GITHUB_ENV"
+          fi
 
       # The simulated cameras: MediaMTX serves what ffmpeg encodes. Fixed versions, and nothing runs with another checksum.
       - name: Get what the cameras need
@@ -99,6 +108,7 @@ jobs:
           set -euo pipefail
           python -m pip install --disable-pip-version-check --only-binary :all: rich==15.0.0 psutil==7.2.2
           case "$(uname -s)-$(uname -m)" in
+            Linux-aarch64) build=linux_arm64 sum=012019f4a4b63f3b6a0fded157ec849b0731e16a650e074ce0111f6769dbb8ef ;;
             Linux-x86_64) build=linux_amd64 sum=cd82c51ba450f2a495a54e3a2780c63cfe06fc2686ef453171b71759f1c30bbc ;;
             Darwin-arm64) build=darwin_arm64 sum=b1de2d7b13fa7c902c1bbd484f8ac90ff2b53cade58b1b893192aa734914b80a ;;
             Darwin-x86_64) build=darwin_amd64 sum=f40ff91d5ca13bc8e121e34b9f4c9bb77a813fbed42d00df801e195c7b5eb10d ;;
@@ -149,8 +159,8 @@ jobs:
           else
             run=(python -m revere_harness.release.mac)
           fi
-          # Only the update begins with the older release. The others are about the version to test alone.
-          if [ "$PART" = update ]; then versions=(--first "$FIRST_PACKAGE" --new "$NEW_PACKAGE"); else versions=(--first "$NEW_PACKAGE"); fi
+          versions=(--first "$FIRST_PACKAGE")
+          if [ -n "${NEW_PACKAGE:-}" ]; then versions+=(--new "$NEW_PACKAGE"); fi
           "${run[@]}" --kind "$KIND" --part "$PART" "${versions[@]}" --mediamtx "$MEDIAMTX" --ffmpeg "$FFMPEG" --out "$RUNNER_TEMP/report"
 
       - name: Show the report
@@ -164,7 +174,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.part }}-${{ matrix.kind }}-${{ matrix.os }}
+          name: ${{ matrix.part }}-${{ matrix.first }}-${{ matrix.kind }}-${{ matrix.os }}
           retention-days: 30
           # Not the recorder's own folder: it holds this throwaway recorder's keys.
           path: |
