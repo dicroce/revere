@@ -6,6 +6,10 @@ name: Test a Linux and Mac release
 #
 # Everything a run shows and keeps can be read by everybody. The pictures are of the simulated cameras.
 on:
+  # TAKE OUT BEFORE THE MERGE: the short trial on every push to this one branch, because GitHub offers "Run workflow" only
+  # for a file that is on main.
+  push:
+    branches: [feat/release-test-linux-mac]
   workflow_dispatch:
     inputs:
       new:
