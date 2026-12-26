@@ -24,6 +24,11 @@ public:
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_the_index);
       TEST(test_r_storage_ops::test_an_index_left_behind_comes_back);
       TEST(test_r_storage_ops::test_an_index_in_use_is_never_replaced);
+      TEST(test_r_storage_ops::test_a_new_name_clashes_with_no_camera);
+      TEST(test_r_storage_ops::test_a_smaller_stream_is_kept_out_of_other_recordings);
+      TEST(test_r_storage_ops::test_whether_it_may_record_is_asked_now_and_then);
+      TEST(test_r_storage_ops::test_a_file_in_use_is_not_taken_by_another_camera);
+      TEST(test_r_storage_ops::test_another_cameras_video_is_not_played_as_the_smaller_stream);
     RTF_FIXTURE_END();
 
     virtual ~test_r_storage_ops() throw() {}
@@ -51,4 +56,9 @@ public:
     void test_deleting_a_camera_takes_the_index();
     void test_an_index_left_behind_comes_back();
     void test_an_index_in_use_is_never_replaced();
+    void test_a_new_name_clashes_with_no_camera();
+    void test_a_smaller_stream_is_kept_out_of_other_recordings();
+    void test_whether_it_may_record_is_asked_now_and_then();
+    void test_a_file_in_use_is_not_taken_by_another_camera();
+    void test_another_cameras_video_is_not_played_as_the_smaller_stream();
 };

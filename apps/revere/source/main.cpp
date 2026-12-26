@@ -380,10 +380,12 @@ void _assign_camera(revere::assignment_state& as, r_disco::r_devices& devices)
     devices.assign_camera(c);
 }
 
-static string _make_file_name(string name)
+// The name suggested for a new camera's recording file: the camera's, or that with a number when it is taken.
+static string _new_file_name(const revere::assignment_state& as, r_disco::r_devices& devices)
 {
-    replace(begin(name), end(name), ' ', '_');
-    return name + ".nts";
+    auto stem = as.camera_friendly_name;
+    replace(begin(stem), end(stem), ' ', '_');
+    return r_vss::free_recording_name(as.storage_dir.empty() ? revere::sub_dir("video") : as.storage_dir, stem, devices.get_assigned_cameras(), as.camera.value().id);
 }
 
 // Resolution and framerate from a camera's recording file (the same reading
@@ -827,9 +829,18 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     }
 
     // A file another camera records to, even one gone from the disk, is not for this camera too.
-    if(r_disco::record_file_owner(devices.get_assigned_cameras(), storage_path, c.id))
+    const auto assigned = devices.get_assigned_cameras();
+    if(r_disco::record_file_owner(assigned, storage_path, c.id))
     {
         as.error_message = "Another camera already uses this storage file";
+        camera_setup_wizard.next("error_modal");
+        return;
+    }
+
+    // Nor is one that either camera would keep its smaller stream in ("Front door" and "Front door sub").
+    if(r_disco::new_record_file_clash(assigned, storage_path, c.id) || r_fs::file_exists(r_vss::substream_ring_path(storage_path)))
+    {
+        as.error_message = "This name is too close to another recording's: a camera's smaller stream is kept in a file with _sub at the end of its name. Choose another name.";
         camera_setup_wizard.next("error_modal");
         return;
     }
@@ -1566,7 +1577,7 @@ void configure_camera_setup_wizard(
     );
     camera_setup_wizard.add_step(
         "retention",
-        [&as, &camera_setup_wizard](){
+        [&as, &camera_setup_wizard, &devices](){
             as.wizard_step = as.wizard_total_steps - 1;
             auto title = as.step_title("Configure retention");
             ImGui::OpenPopup(title.c_str());
@@ -1574,7 +1585,11 @@ void configure_camera_setup_wizard(
                 GImGui,
                 title,
                 as,
-                [&](){camera_setup_wizard.next("new_file_name");},
+                [&](){
+                    // Once, as this step is left: the next one is drawn every frame, and keeps what a person types.
+                    as.file_name = _new_file_name(as, devices);
+                    camera_setup_wizard.next("new_file_name");
+                },
                 [&](){camera_setup_wizard.cancel();}
             );
         }
@@ -1583,7 +1598,6 @@ void configure_camera_setup_wizard(
         "new_file_name",
         [&as, &camera_setup_wizard, &devices, &ui_state, &stream_keeper](){
             as.wizard_step = as.wizard_total_steps;
-            as.file_name = _make_file_name(as.camera_friendly_name);
             auto title = as.step_title("New file name");
             ImGui::OpenPopup(title.c_str());
             revere::new_file_name_modal(
@@ -4134,8 +4148,11 @@ int main(int argc, char** argv)
         }
         ui_state.rtsp_transport = (!camera.rtsp_transport.is_null() && camera.rtsp_transport.value() == "UDP") ? "UDP" : "TCP";
         ui_state.rtsp_transport_status.clear();
+        string sub_file_note;
         for(const auto& st : streamKeeper.fetch_stream_status())
         {
+            if(st.camera.id == camera.id)
+                sub_file_note = st.sub_file_note;
             if(st.camera.id == camera.id && st.rtsp_transport_fallback)
                 ui_state.rtsp_transport_status = "This camera wouldn't stream over TCP, so Revere is receiving it over UDP. "
                                                  "Choose UDP to keep it that way, or Save with TCP to try TCP again.";
@@ -4161,6 +4178,7 @@ int main(int argc, char** argv)
                 streams.list_failed = false;
                 streams.sub = r_disco::r_camera();
                 r_disco::substream_copy(camera, streams.sub);
+                streams.file_note = sub_file_note;
                 streams.changed = false;
                 streams.working = false;
                 streams.set_up_for_record = false;

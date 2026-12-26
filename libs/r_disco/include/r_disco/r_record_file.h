@@ -72,6 +72,47 @@ inline const r_camera* record_file_owner(const std::vector<r_camera>& assigned, 
     return nullptr;
 }
 
+// The file a camera that records to `path` keeps its smaller stream in: "front_door_sub.nts" beside "front_door.nts".
+inline std::string substream_file_path(const std::string& path)
+{
+    auto slash = path.find_last_of("/\\");
+    auto dot = path.rfind('.');
+    if(dot == std::string::npos || (slash != std::string::npos && dot < slash))
+        return path + "_sub";
+    return path.substr(0, dot) + "_sub" + path.substr(dot);
+}
+
+// The camera in `assigned`, other than `except_id`, that keeps its smaller stream in `path` (nullptr when none does).
+inline const r_camera* substream_file_owner(const std::vector<r_camera>& assigned, const std::string& path, const std::string& except_id)
+{
+    for(const auto& c : assigned)
+    {
+        if(c.id == except_id || c.state != "assigned" || c.record_file_path.is_null() || !substream_on(c))
+            continue;
+        if(same_record_file(substream_file_path(c.record_file_path.value()), path))
+            return &c;
+    }
+    return nullptr;
+}
+
+// The camera in `assigned`, other than `except_id`, that a new recording at `path` would clash with (nullptr when none):
+// it records there, or one of the two would keep its smaller stream in the other's recording, now or once that is
+// turned on. "Front door" and "Front door sub" are such a pair.
+inline const r_camera* new_record_file_clash(const std::vector<r_camera>& assigned, const std::string& path, const std::string& except_id)
+{
+    if(auto owner = record_file_owner(assigned, path, except_id))
+        return owner;
+    for(const auto& c : assigned)
+    {
+        if(c.id == except_id || c.state != "assigned" || c.record_file_path.is_null())
+            continue;
+        if(same_record_file(substream_file_path(c.record_file_path.value()), path) ||
+           same_record_file(c.record_file_path.value(), substream_file_path(path)))
+            return &c;
+    }
+    return nullptr;
+}
+
 // The running camera that keeps `camera` from starting: another assigned camera on the same file that is_running
 // (nullptr when none; two cameras on one file block the second only while the first runs).
 inline const r_camera* record_file_blocked_by(const std::vector<r_camera>& assigned, const r_camera& camera, const std::function<bool(const std::string&)>& is_running)

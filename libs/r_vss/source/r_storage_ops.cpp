@@ -99,6 +99,11 @@ static string _resolved(const string& path)
     return record_file_detail::normalized((ec ? p.lexically_normal() : whole).string());
 }
 
+static string _join(const string& dir, const string& file_name)
+{
+    return dir + PATH_SLASH + file_name;
+}
+
 static bool _same_file(const string& a, const string& b)
 {
     if(a.empty() || b.empty())
@@ -147,21 +152,28 @@ storage_sharing r_vss::files_shared_with(const string& top_dir, const vector<r_c
         if(!found.is_null())
             continue;
         const auto theirs = _key_files(top_dir, c);
-        if(_same_file(mine.recording, theirs.recording) || _same_file(mine.motion, theirs.motion) ||
-           (live && substream_wanted(c) && _same_file(mine.recording, theirs.ring)))
+        if(_same_file(mine.recording, theirs.recording) || _same_file(mine.motion, theirs.motion))
             found.set_value(c);
     }
     return shared;
 }
 
-// Whether the camera's smaller stream's ring is another entry's recording ("Front door" and a camera "Front door sub").
-static bool _ring_is_a_recording(const string& top_dir, const vector<r_camera>& all, const r_camera& camera)
+// The entry whose recording is the file the camera's smaller stream would be kept in ("Front door" and a camera "Front
+// door sub"), an added one first; null when there is none.
+static r_nullable<r_camera> _ring_is_recording_of(const string& top_dir, const vector<r_camera>& all, const r_camera& camera)
 {
+    r_nullable<r_camera> found;
     const auto ring = _key_files(top_dir, camera).ring;
     for(const auto& c : all)
-        if(c.id != camera.id && _same_file(ring, _key_files(top_dir, c).recording))
-            return true;
-    return false;
+        if(c.id != camera.id && (found.is_null() || c.state == "assigned") && _same_file(ring, _key_files(top_dir, c).recording))
+            found.set_value(c);
+    return found;
+}
+
+// Whether the file at the ring's path isn't the camera's to move or delete.
+static bool _ring_is_a_recording(const string& top_dir, const vector<r_camera>& all, const r_camera& camera)
+{
+    return !_ring_is_recording_of(top_dir, all, camera).is_null() || holds_other_recordings(_key_files(top_dir, camera).ring);
 }
 
 // "Garage" (192.168.1.20): two entries of one camera often have one name, so the address goes with it.
@@ -200,6 +212,49 @@ static bool _has_entry(const vector<r_camera>& all, const string& id)
         if(c.id == id)
             return true;
     return false;
+}
+
+string r_vss::free_recording_name(const string& dir, const string& stem, const vector<r_camera>& assigned, const string& camera_id)
+{
+    auto taken = [&](const string& name) {
+        const auto path = _join(dir, name);
+        return r_fs::file_exists(path) || r_fs::file_exists(substream_ring_path(path)) || r_disco::new_record_file_clash(assigned, path, camera_id) != nullptr;
+    };
+    auto name = stem + ".nts";
+    for(int n = 1; taken(name); ++n)
+        name = stem + "_" + std::to_string(n) + ".nts";
+    return name;
+}
+
+bool r_vss::recording_file_geometry(const string& path, uint32_t& block_size, uint32_t& blocks)
+{
+    // From the nanots header (see nanots.h): "NTS\0", then at 8 the block size and at 12 the number of blocks.
+    std::ifstream in(path, std::ios::binary);
+    char hdr[16] = {0};
+    if(!in.read(hdr, sizeof(hdr)) || memcmp(hdr, "NTS", 4) != 0)
+        return false;
+    memcpy(&block_size, hdr + 8, 4);
+    memcpy(&blocks, hdr + 12, 4);
+    return true;
+}
+
+substream_file_answer r_vss::substream_file_check(const string& top_dir, const vector<r_camera>& all, const r_camera& camera)
+{
+    if(!_has_entry(all, camera.id))
+        return {false, string()};
+    const auto ring = _key_files(top_dir, camera).ring;
+    const auto name = std::filesystem::path(ring).filename().string();
+    const auto owner = _ring_is_recording_of(top_dir, all, camera);
+    if(!owner.is_null())
+    {
+        const auto whose = (owner.value().state == "assigned" ? "the recording of the camera " : "the recording of an old entry, ") + _entry_label(owner.value());
+        return {false, "This camera's smaller stream isn't recorded: the file it needs, " + name + ", is " + whose +
+                       ". To record both, move this camera's recordings to another folder."};
+    }
+    if(holds_other_recordings(ring))
+        return {false, "This camera's smaller stream isn't recorded: the file it needs, " + name +
+                       ", has other recordings in it. Move that file somewhere else, or move this camera's recordings to another folder."};
+    return {true, string()};
 }
 
 // Every file of the camera's, but its ring only when `ring`. Only for callers that have asked who shares them.
@@ -252,11 +307,6 @@ static vector<r_camera> _entries_unless_shared(const string& top_dir, r_devices&
     if(!shared.live.is_null())
         throw std::runtime_error(files_deleted_note(shared));
     return all;
-}
-
-static string _join(const string& dir, const string& file_name)
-{
-    return dir + PATH_SLASH + file_name;
 }
 
 // What storage_reset makes for the camera, where it is now: its recording and motion files and what's named after them.
@@ -863,11 +913,24 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
 // any later reset use the real ring size, reuses a sibling .mdb if one exists
 // (creates one otherwise when motion detection is on), then repoints the
 // camera.
-void r_vss::storage_locate(const string&, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, const string& nts_path, r_storage_op& op)
+void r_vss::storage_locate(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, const string& nts_path, r_storage_op& op)
 {
+    bool suspended = false;
     try
     {
+        for(const auto& c : devices.get_assigned_cameras())
+        {
+            if(c.id == camera.id)
+                continue;
+            const auto theirs = _key_files(top_dir, c);
+            if(_same_file(nts_path, theirs.recording))
+                throw std::runtime_error("The camera " + _entry_label(c) + " records to that file. Choose this camera's own.");
+            if(substream_on(c) && _same_file(nts_path, theirs.ring))
+                throw std::runtime_error("The camera " + _entry_label(c) + " keeps its smaller stream in that file. Choose this camera's own.");
+        }
+
         stream_keeper.suspend(camera.id);
+        suspended = true;
 
         op.set_status("Checking recording file...");
         {
@@ -877,18 +940,8 @@ void r_vss::storage_locate(const string&, r_stream_keeper& stream_keeper, r_devi
         }
         op.progress = 0.4f;
 
-        // Geometry straight from the nanots header (see nanots.h):
-        //   8: block_size (u32)   12: n_blocks (u32)
         uint32_t block_size = 0, n_blocks = 0;
-        {
-            std::ifstream in(nts_path, std::ios::binary);
-            char hdr[16] = {0};
-            if(!in.read(hdr, sizeof(hdr)))
-                R_THROW(("Unable to read header of %s", nts_path.c_str()));
-            memcpy(&block_size, hdr + 8, 4);
-            memcpy(&n_blocks, hdr + 12, 4);
-        }
-        if(block_size == 0)
+        if(!recording_file_geometry(nts_path, block_size, n_blocks) || block_size == 0)
             R_THROW(("%s does not look like a nanots recording file.", nts_path.c_str()));
         op.progress = 0.6f;
 
@@ -922,7 +975,8 @@ void r_vss::storage_locate(const string&, r_stream_keeper& stream_keeper, r_devi
         op.set_status(string("Error: ") + e.what());
         op.error = true;
         op.running = false;
-        stream_keeper.resume(camera.id);
+        if(suspended)
+            stream_keeper.resume(camera.id);
     }
 }
 

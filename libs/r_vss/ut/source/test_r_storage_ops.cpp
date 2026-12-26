@@ -166,6 +166,7 @@ void test_r_storage_ops::test_cancel_partway_puts_everything_back()
     // the recording, already renamed, must come back, and nothing is saved.
     for(bool copy_first : {false, true})
     {
+        teardown();
         setup();
         auto moves = _camera_files();
         r_storage_op op;
@@ -219,6 +220,7 @@ void test_r_storage_ops::test_failed_save_puts_everything_back()
     // Renamed and copied alike: a save that throws leaves the files where the camera says they are.
     for(bool copy : {false, true})
     {
+        teardown();
         setup();
         auto moves = _camera_files();
         r_storage_op op;
@@ -450,15 +452,11 @@ void test_r_storage_ops::test_a_ring_that_is_another_cameras_recording_is_kept()
     RTF_ASSERT_EQUAL(_files_left(_from, "Front_door"), (size_t)2);
     RTF_ASSERT(fs::exists(sub_nts) && fs::exists(_from / "Front_door_sub.db"));
 
-    // Removing the other while the first records its smaller stream to it: kept. Without that stream it's only its own.
+    // The other's files are its own, whether or not the first has a smaller stream: that is never recorded there.
     door.sub_mode.set_value("on");
     door.sub_status.set_value("ok");
     door.sub_rtsp_url.set_value("rtsp://127.0.0.1:1/sub");
     RTF_ASSERT(substream_wanted(door));
-    RTF_ASSERT(!delete_camera_files(_root.string(), {door, named_sub}, named_sub).empty());
-    RTF_ASSERT(fs::exists(sub_nts));
-    door.sub_mode.set_value("off");
-    RTF_ASSERT(!substream_wanted(door));
     RTF_ASSERT_EQUAL(delete_camera_files(_root.string(), {door, named_sub}, named_sub), string());
     RTF_ASSERT(!fs::exists(sub_nts));
 }
@@ -504,7 +502,8 @@ struct ops_rig
     {
         gst_init(nullptr, nullptr);
         devices.start();
-        sk = make_unique<r_stream_keeper>(devices, agent, top, RTF_NEXT_PORT());   // never bound: the keeper isn't started
+        // The keeper isn't started, but its web server is, on Revere's own ports: where they're taken it goes without.
+        sk = make_unique<r_stream_keeper>(devices, agent, top, RTF_NEXT_PORT());
     }
     ~ops_rig()
     {
@@ -709,6 +708,7 @@ void test_r_storage_ops::test_a_move_that_didnt_work_is_undone()
 void test_r_storage_ops::test_deleting_a_camera_takes_the_index()
 {
     _record(_from / "Garage.nts", AN_HOUR_AGO);
+    ensure_substream_ring((_from / "Garage_sub.nts").string());
     _record(_from / "Garage_sub.nts", AN_HOUR_AGO);
     _write(_from / "Garage_2.db", "another's");
     const auto camera = _entry("garage", "assigned", (_from / "Garage.nts").string());
@@ -796,4 +796,168 @@ void test_r_storage_ops::test_an_index_in_use_is_never_replaced()
     _write(_to / "Garage.db", string(5000, 'x'));
     RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, porch}), (size_t)0);
     RTF_ASSERT(_read(_to / "Garage.db") == string(5000, 'x'));
+}
+
+// "Front door" keeps its smaller stream in Front_door_sub.nts, which is what a camera named "Front door sub" records to.
+static r_disco::r_camera _with_smaller_stream(r_disco::r_camera c)
+{
+    c.sub_mode.set_value("on");
+    c.sub_status.set_value("ok");
+    c.sub_rtsp_url.set_value("rtsp://127.0.0.1:1/sub");
+    return c;
+}
+
+void test_r_storage_ops::test_a_new_name_clashes_with_no_camera()
+{
+    const auto dir = _from.string();
+    const auto door = _entry("door", "assigned", (_from / "Front_door.nts").string());
+    const auto sub = _entry("sub", "assigned", (_from / "Front_door_sub.nts").string());
+
+    RTF_ASSERT_EQUAL(free_recording_name(dir, "Garage", {door, sub}, "new"), string("Garage.nts"));
+    // Either way round, with the smaller stream off: it may be turned on later.
+    RTF_ASSERT_EQUAL(free_recording_name(dir, "Front_door_sub", {door}, "new"), string("Front_door_sub_1.nts"));
+    RTF_ASSERT_EQUAL(free_recording_name(dir, "Front_door", {sub}, "new"), string("Front_door_1.nts"));
+    // Not with itself, nor with a camera that records in another folder.
+    RTF_ASSERT_EQUAL(free_recording_name(dir, "Front_door", {door}, "door"), string("Front_door.nts"));
+    RTF_ASSERT_EQUAL(free_recording_name(_to.string(), "Front_door_sub", {door}, "new"), string("Front_door_sub.nts"));
+
+    // Files that are there without a camera count too, also where the smaller stream would go.
+    _write(_from / "Garage.nts", "x");
+    _write(_from / "Garage_1_sub.nts", "x");
+    RTF_ASSERT_EQUAL(free_recording_name(dir, "Garage", {}, "new"), string("Garage_2.nts"));
+}
+
+void test_r_storage_ops::test_a_smaller_stream_is_kept_out_of_other_recordings()
+{
+    const auto top = _root.string();
+    const auto ring = (_from / "Front_door_sub.nts").string();
+    const auto door = _with_smaller_stream(_entry("door", "assigned", (_from / "Front_door.nts").string()));
+    auto sub = _entry("sub", "assigned", ring);
+    sub.friendly_name.set_value("Front door sub");
+    sub.ipv4.set_value("192.0.2.7");
+
+    RTF_ASSERT(substream_file_check(top, {door}, door).ok);
+    RTF_ASSERT(substream_file_check(top, {door}, door).note.empty());
+
+    // An added camera's, whichever order they come in; the note says whose, and what to do.
+    for(const auto& all : {vector<r_disco::r_camera>{door, sub}, vector<r_disco::r_camera>{sub, door}})
+    {
+        const auto answer = substream_file_check(top, all, door);
+        RTF_ASSERT(!answer.ok);
+        RTF_ASSERT(answer.note.find("Front_door_sub.nts, is the recording of the camera \"Front door sub\" (192.0.2.7)") != string::npos);
+        RTF_ASSERT(answer.note.find("move this camera's recordings to another folder") != string::npos);
+    }
+    // One that was removed, with its recordings kept.
+    sub.state = "discovered";
+    RTF_ASSERT(substream_file_check(top, {door, sub}, door).note.find("the recording of an old entry, \"Front door sub\"") != string::npos);
+
+    // Its entry forgotten too: a recording is told from a smaller stream's file by how it was made.
+    r_storage::r_storage_file::allocate(ring, 65536, 4);
+    uint32_t block_size = 0, blocks = 0;
+    RTF_ASSERT(recording_file_geometry(ring, block_size, blocks));
+    RTF_ASSERT_EQUAL(block_size, (uint32_t)65536);
+    RTF_ASSERT_EQUAL(blocks, (uint32_t)4);
+    RTF_ASSERT(!substream_file_check(top, {door}, door).ok);
+    RTF_ASSERT(substream_file_check(top, {door}, door).note.find("has other recordings in it") != string::npos);
+    // It isn't this camera's to delete either.
+    RTF_ASSERT_EQUAL(delete_camera_files(top, {door}, door), string());
+    RTF_ASSERT(fs::exists(ring));
+
+    // Its own is, from the last time it ran.
+    fs::remove(ring);
+    ensure_substream_ring(ring);
+    RTF_ASSERT(substream_file_check(top, {door}, door).ok);
+    // One that can't be read isn't taken for someone's recording.
+    fs::remove(ring);
+    _write(ring, "x");
+    RTF_ASSERT(!recording_file_geometry(ring, block_size, blocks));
+    RTF_ASSERT(substream_file_check(top, {door}, door).ok);
+
+    // A list without the camera wasn't read: not now, and nothing to say.
+    RTF_ASSERT(!substream_file_check(top, {}, door).ok);
+    RTF_ASSERT(substream_file_check(top, {}, door).note.empty());
+}
+
+void test_r_storage_ops::test_whether_it_may_record_is_asked_now_and_then()
+{
+    r_substream_file_guard guard;
+    int asked = 0;
+    substream_file_answer answer {false, "it is another camera's"};
+    auto ask = [&]() { ++asked; return answer; };
+    RTF_ASSERT(guard.note("door").empty());
+    RTF_ASSERT(!guard.may_record("door", "a", 1000, ask));
+    RTF_ASSERT_EQUAL(guard.note("door"), answer.note);
+    RTF_ASSERT(guard.note("other").empty());
+    // Not again on the next pass, though the answer would be another now.
+    answer = {true, string()};
+    RTF_ASSERT(!guard.may_record("door", "a", 1000 + SUBSTREAM_RESTART_BACKOFF_MS - 1, ask));
+    RTF_ASSERT_EQUAL(asked, 1);
+    RTF_ASSERT(guard.may_record("door", "a", 1000 + SUBSTREAM_RESTART_BACKOFF_MS, ask));
+    RTF_ASSERT(guard.note("door").empty());
+    RTF_ASSERT_EQUAL(asked, 2);
+    // At once for another file: the camera was moved.
+    answer = {false, "again"};
+    RTF_ASSERT(!guard.may_record("door", "b", 1001 + SUBSTREAM_RESTART_BACKOFF_MS, ask));
+    RTF_ASSERT_EQUAL(guard.note("door"), string("again"));
+    guard.forget("door");
+    RTF_ASSERT(guard.note("door").empty());
+}
+
+void test_r_storage_ops::test_a_file_in_use_is_not_taken_by_another_camera()
+{
+    ops_rig rig(_root.string());
+    const auto nts = (_from / "Garage.nts").string(), ring = (_from / "Garage_sub.nts").string();
+    r_storage::r_storage_file::allocate(nts, 65536, 4);
+    r_storage::r_storage_file::allocate(ring, 65536, 4);
+    auto garage = _with_smaller_stream(_entry("garage", "assigned", nts));
+    auto porch = _entry("porch", "assigned", (_from / "Porch.nts").string());
+    rig.devices.save_camera(garage);
+    rig.devices.save_camera(porch);
+
+    // Repair, with a file another camera records to, or keeps its smaller stream in; also spelled otherwise.
+    auto refused = [&](const string& path, const string& why) {
+        r_storage_op op;
+        storage_locate(rig.top, *rig.sk, rig.devices, porch, path, op);
+        return op.error && !op.running && op.get_status() == "Error: The camera \"garage name\" " + why + " that file. Choose this camera's own." &&
+               rig.devices.get_camera_by_id("porch").value().record_file_path.value() == (_from / "Porch.nts").string();
+    };
+    RTF_ASSERT(refused(nts, "records to"));
+    RTF_ASSERT(refused((_from / ".." / _from.filename() / "Garage.nts").string(), "records to"));
+    RTF_ASSERT(refused(ring, "keeps its smaller stream in"));
+
+    // Set up on such a file ("Existing recording file").
+    auto taken = [&](const string& path) {
+        auto c = _entry("new", "discovered", path);
+        try { rig.devices.assign_camera(c); }
+        catch(const r_utils::r_invalid_argument_exception&) { return true; }
+        return false;
+    };
+    RTF_ASSERT(taken(nts));
+    RTF_ASSERT(taken(ring));
+    // With the smaller stream off, that file is nobody's.
+    garage.sub_mode.set_value("off");
+    rig.devices.save_camera(garage);
+    RTF_ASSERT(!taken(ring));
+}
+
+void test_r_storage_ops::test_another_cameras_video_is_not_played_as_the_smaller_stream()
+{
+    ops_rig rig(_root.string());
+    const auto nts = (_from / "Front_door.nts").string(), ring = (_from / "Front_door_sub.nts").string();
+    const auto door = _with_smaller_stream(_entry("door", "assigned", nts));
+    rig.devices.save_camera(door);
+    auto played = [&]() {
+        try { query_get_video(rig.top, rig.devices, "door", std::chrono::system_clock::now() - std::chrono::minutes(1), std::chrono::system_clock::now(), true); }
+        catch(const r_utils::r_not_found_exception&) { return false; }
+        catch(const std::exception&) { return true; }   // opened: there is no video in it
+        return true;
+    };
+    RTF_ASSERT(!played());
+    ensure_substream_ring(ring);
+    RTF_ASSERT(played());
+    fs::remove(ring);
+    fs::remove(_from / "Front_door_sub.db");
+    r_storage::r_storage_file::allocate(ring, 65536, 4);
+    rig.devices.save_camera(_entry("sub", "assigned", ring));
+    RTF_ASSERT(!played());
 }
