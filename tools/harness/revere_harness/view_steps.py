@@ -1,4 +1,4 @@
-"""The steps that show whether View plays what it should, apart from how View is started (suites/view.py).
+"""The steps that show whether View plays what it should, the same on Linux (suites/view.py) and in Windows (windows/).
 
 A camera sends pictures with a code in them (pattern.py): which camera, which stream, and the time to the tenth of a second.
 View is operated with the mouse. Every look is ten pictures within two seconds, at uneven intervals, and each has to show

@@ -201,8 +201,9 @@ Each fake camera is its own process in its own network namespace. It joins a bri
 - `web.py` and `web_page.html`: The control page.
 - `redact.py`: Masks credentials in everything written to the terminal, the event log and the reports.
 - `pattern.py`, `image.py`: the picture with a code in it, and reading pictures of a screen.
-- `desk/`: a screen, a mouse and a keyboard: a virtual screen on Linux (`xvfb.py`).
+- `desk/`: a screen, a mouse and a keyboard: a virtual screen on Linux (`xvfb.py`) and the desktop in Windows (`windows.py`).
 - `view_window.py`, `view_checks.py`, `view_steps.py`, `recorded.py`: operating View, what counts as playing, the steps, and what is in the recording.
+- `windows/`: the release test in Windows, with the real installer. It runs only on GitHub's machines, by hand: `.github/workflows/test-windows-release.yml`.
 
 ## Adding a Suite
 

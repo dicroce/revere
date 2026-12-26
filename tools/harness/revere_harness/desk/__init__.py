@@ -1,6 +1,6 @@
 """A screen, a mouse and a keyboard for a test, whichever computer they are on.
 
-xvfb.py is a virtual screen on Linux.
+Two kinds: a virtual screen on Linux (xvfb.py), and the desktop the test itself runs on in Windows (windows.py).
 """
 from __future__ import annotations
 

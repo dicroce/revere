@@ -1,0 +1,156 @@
+name: Test a Windows release
+
+# Installs a released Revere on throwaway machines, updates it to the version to test, and checks with simulated cameras
+# and pictures of View's window what it really records and plays (tools/harness/revere_harness/windows). By hand only.
+# A test only: it uses no secrets, publishes nothing, and doesn't connect to Revere Cloud.
+#
+# Everything a run shows and keeps can be read by everybody. The pictures are of the simulated cameras.
+on:
+  workflow_dispatch:
+    inputs:
+      new:
+        description: 'The version to test: a release (v1.2.3), or the ID in the address of a "Build & Release Windows" run'
+        required: true
+      first:
+        description: 'The release it updates from'
+        default: 'v0.0.58'
+      parts:
+        description: 'probe: only whether View can draw on these machines. all: the whole list'
+        type: choice
+        options: [probe, all]
+        default: probe
+
+permissions:
+  contents: read
+
+# Neither read nor written: a branch's code runs here, and release builds restore their libraries from main's cache.
+cache-mode: none
+
+jobs:
+  test:
+    # Never for a tag, not even one picked by hand in "Run workflow".
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    name: ${{ matrix.part }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # windows-2025 is Windows Server on x64. windows-11-arm is Windows 11, where our x64 programs are translated: it
+        # shows the installer, the windows and the files, not the speed.
+        os: [windows-2025, windows-11-arm]
+        part: ${{ fromJSON(inputs.parts == 'all' && '["view", "update", "settings", "account", "signin", "uninstall"]' || '["probe"]') }}
+        exclude:
+          - { os: windows-11-arm, part: settings }
+          - { os: windows-11-arm, part: account }
+          # Windows 11 allows one session at a time.
+          - { os: windows-11-arm, part: signin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # To download the installer of another run.
+      actions: read
+
+    steps:
+      - name: Checkout revere
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/harness
+
+      - name: Get the installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FIRST: ${{ inputs.first }}
+          NEW: ${{ inputs.new }}
+        run: |
+          foreach ($which in 'FIRST', 'NEW') {
+            $from = [Environment]::GetEnvironmentVariable($which)
+            $to = Join-Path $env:RUNNER_TEMP $which.ToLower()
+            if ($from -match '^v\d+\.\d+\.\d+$') {
+              gh release download $from --pattern '*-windows-app-setup.exe' --dir $to
+            } elseif ($from -match '^\d+$') {
+              gh run download $from --name windows-installers --dir $to
+            } else {
+              throw "neither a release (v1.2.3) nor the ID in a run's address: $from"
+            }
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $setup = @(Get-ChildItem $to -File -Filter '*-windows-app-setup.exe')
+            if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
+            Write-Host "$which  $($setup[0].Name)  sha256 $((Get-FileHash $setup[0].FullName -Algorithm SHA256).Hash.ToLower())"
+            Add-Content $env:GITHUB_ENV "$($which)_SETUP=$($setup[0].FullName)"
+          }
+
+      # The simulated cameras: MediaMTX serves what ffmpeg encodes. Fixed versions, and nothing runs with another checksum.
+      - name: Get what the cameras need
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'tools'
+          foreach ($t in @(
+            @{ Url = 'https://github.com/bluenviron/mediamtx/releases/download/v1.23.0/mediamtx_v1.23.0_windows_amd64.zip'; Sha = '4bd2a2d5347c9644faa1479aacfb6bd7d376870f4b27a60de829ac8d3c5a1534' },
+            @{ Url = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'; Sha = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd' }
+          )) {
+            $zip = Join-Path $env:RUNNER_TEMP (Split-Path $t.Url -Leaf)
+            Invoke-WebRequest $t.Url -OutFile $zip
+            $sum = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($sum -ne $t.Sha) { throw "$($t.Url) has the checksum $sum" }
+            Expand-Archive $zip $tools
+          }
+          foreach ($name in 'mediamtx', 'ffmpeg') {
+            $program = @(Get-ChildItem $tools -Recurse -Filter "$name.exe")
+            if ($program.Count -ne 1) { throw "expected one $name.exe, found $($program.Count)" }
+            Add-Content $env:GITHUB_ENV "$($name.ToUpper())=$($program[0].FullName)"
+          }
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+
+      # These machines run in world time, where a mistake with time zones can't be seen. Newfoundland is 3.5 hours behind.
+      - name: Another time zone, and a screen of 1920x1080
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary :all: rich==15.0.0 psutil==7.2.2
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Set-TimeZone -Id 'Newfoundland Standard Time'
+          # Only Windows Server has this command. On a smaller screen the test makes View's window smaller.
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "the screen stays as it is: $_" }
+
+      - name: Test
+        shell: pwsh
+        working-directory: tools/harness
+        env:
+          PART: ${{ matrix.part }}
+          PYTHONUTF8: '1'
+        run: |
+          # Only these two begin with the older release. The others are about the version to test alone.
+          $versions = if ($env:PART -in 'update', 'account') { '--first', $env:FIRST_SETUP, '--new', $env:NEW_SETUP } else { '--first', $env:NEW_SETUP }
+          python -m revere_harness.windows.suite --part $env:PART @versions `
+            --mediamtx $env:MEDIAMTX --ffmpeg $env:FFMPEG --out (Join-Path $env:RUNNER_TEMP 'report')
+          exit $LASTEXITCODE
+
+      - name: Show the report
+        if: always()
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'report\report.md'
+          if (-not (Test-Path $report)) { throw 'there is no report' }
+          Get-Content $report -Raw | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep the report and the pictures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.part }}-${{ matrix.os }}
+          retention-days: 30
+          # Not the recorder's own folder: it holds this throwaway recorder's keys.
+          path: |
+            ${{ runner.temp }}/report/*.md
+            ${{ runner.temp }}/report/*.json
+            ${{ runner.temp }}/report/*.csv
+            ${{ runner.temp }}/report/*.log
+            ${{ runner.temp }}/report/view/*.png
+            ${{ runner.temp }}/report/cameras/*.log
