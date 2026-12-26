@@ -79,8 +79,26 @@ R_API std::string delete_camera_files(const std::string& top_dir, const std::vec
 // All or nothing: the camera is saved only once every file is in place, a
 // copied file's source is deleted only after that save, and a cancel or a
 // failure before it puts every file back where it was (move_storage_files).
+// Before the save, what could be recorded to in the old folder has to be, with all its blocks, in the new one.
 // Refused, as storage_reset and storage_change_retention are, while another added camera uses the files.
 R_API void storage_move(const std::string& top_dir, r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, const std::string& new_dir, r_storage_op& op);
+
+// storage_move, from when the camera has stopped recording until it may again: the moves, the check and the save. False
+// when it has no files. Throws, with everything put back, when a move, the check or the save fails.
+R_API bool move_camera_files(const std::string& top_dir, r_disco::r_camera camera, const std::string& new_dir, bool with_ring, r_storage_op& op,
+                             const std::function<void(const r_disco::r_camera&)>& save,
+                             const std::function<bool(const std::string&, const std::string&)>& try_rename = {});
+
+// How many blocks a recording has in its index, or -1 when it can't be recorded to where it is: opened as the recorder
+// opens it, with no camera needed.
+R_API int64_t recorded_blocks(const std::string& nts_path);
+
+// Up to 0.0.58 a move left the index of a recording behind (recording_index_files): a camera's own when it had no motion
+// file, and its smaller stream's always. For each camera whose recording has none, this looks in the folders the other
+// entries record to and in Revere's own, and brings the index back when it is that recording's: its newest picture is
+// read with it. An index that has anything in it is never replaced. Returns how many came back. For before the cameras
+// start to record.
+R_API size_t bring_back_indexes(const std::string& top_dir, const std::vector<r_disco::r_camera>& all) noexcept;
 
 // The file moves under storage_move, on their own so they can be tested.
 // Each (src, dst) pair is renamed, or, when rename fails (another filesystem),

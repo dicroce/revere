@@ -317,6 +317,8 @@ Storage requirements vary based on number of cameras, resolution, bitrate, and r
 - 4K camera at 8-15 Mbps: ~4-7 GB per hour per camera
 - Consider SSD for better performance with multiple concurrent recordings
 
+**Moving recordings.** To put a camera's recordings in another folder, use *Move* in its Properties. Each recording (`Garage.nts`) has an index beside it (`Garage.db`), and neither works without the other. Up to version 0.0.58, a move could leave the index in the old folder, and the camera or its smaller stream (`Garage_sub.nts`) then stopped recording. Revere brings such an index back when it starts, if it is in Revere's own video folder or in one that another camera uses. If the log says that an index is missing, close Revere, copy that file from the old folder to the new one, and start Revere again.
+
 ## Camera Compatibility
 
 Revere supports ONVIF-compliant cameras with the following features:
