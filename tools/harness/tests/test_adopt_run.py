@@ -1,4 +1,5 @@
 import json
+import pathlib
 import signal
 import subprocess
 import sys
@@ -17,6 +18,10 @@ def _fake_run(runs_dir, name, code=SLEEP, out=None, finished=False, record=True,
     folder.mkdir(parents=True)
     proc = subprocess.Popen([sys.executable, "-c", code, "revere_harness", "--out", str(out or folder)],
                             start_new_session=True)
+    # For a moment after its start a process has no command line yet, and by that the page knows a run.
+    deadline = time.monotonic() + 10
+    while b"revere_harness" not in pathlib.Path(f"/proc/{proc.pid}/cmdline").read_bytes() and time.monotonic() < deadline:
+        time.sleep(0.01)
     if record:
         start = ticks if ticks is not None else web._State._start_ticks(proc.pid)
         (folder / "run.json").write_text(json.dumps({"pid": proc.pid, "started": 1234.5, "start_ticks": start}))
