@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import pytest
 
 from revere_harness import view_steps
-from revere_harness.release import NotHere, camera, recorder, suite
+from revere_harness.release import NotHere, camera, linux, recorder, suite
 from revere_harness.release.computer import Computer
 from revere_harness.steps import Run, StepResult
 from revere_harness.windows import suite as windows_suite
@@ -17,8 +17,8 @@ from revere_harness.windows.computer import Windows
 
 SETTINGS = suite.Settings(pathlib.Path("a"), pathlib.Path("revere-v1.0.0-linux-app.AppImage"), "0.0.58", "1.0.0", pathlib.Path("m"), "ffmpeg")
 # Which computers, their parts and their packages' names.
-KINDS = {Windows: windows_suite.PARTS}
-NAMES = {Windows: "windows-app-setup.exe"}
+KINDS = {Windows: windows_suite.PARTS, linux.Deb: suite.PARTS, linux.AppImage: suite.PARTS}
+NAMES = {Windows: "windows-app-setup.exe", linux.Deb: "linux-amd64.deb", linux.AppImage: "linux-app.AppImage"}
 OTHERS = ["windows-app-setup.exe", "linux-amd64.deb", "linux-app.AppImage", "macos-app.dmg", "macos-intel-app.dmg", "windows-cloud-setup.exe"]
 CASES = [(kind, part) for kind, parts in KINDS.items() for part in parts]
 
