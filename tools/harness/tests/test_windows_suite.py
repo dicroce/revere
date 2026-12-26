@@ -35,12 +35,13 @@ def test_every_part_has_a_list_and_every_list_a_part():
 
 
 def test_every_step_of_a_part_is_in_its_list_and_the_other_way_round():
-    shared = {"files_are_the_installers": suite.files_are_the_installers, "test.begin": suite.WindowsTest.begin, "ready": view_steps.smaller_stream_ready,
+    shared = {"files_are_the_installers": suite.files_are_the_installers, "ready": view_steps.smaller_stream_ready,
+              "test.record_two_cameras": suite.WindowsTest.record_two_cameras,
               "start_cameras": suite.WindowsTest.start_cameras, "add_cameras": suite.WindowsTest.add_cameras}
     for part, function in suite.PARTS.items():
         source = inspect.getsource(function)
         for name, more in shared.items():
-            if f"{name}(" in source or (name == "ready" and "test.begin(" in source):
+            if f"{name}(" in source or (name in ("ready", "test.record_two_cameras") and "test.begin(" in source):
                 source += inspect.getsource(more)
         written = set()
         for name in re.findall(r'run\.step\(f?"((?:[^"\\]|\\.)*)"\)', source):

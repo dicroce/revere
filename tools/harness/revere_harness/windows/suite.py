@@ -37,14 +37,15 @@ NOT_TESTED = (
     "more than two cameras",
 )
 
-_BEGIN = ["the desktop can be seen", "{first} installs", "Revere starts and says it is {first}", "camera cam1 starts", "camera cam2 starts",
-          "Revere records cam1", "Revere records cam2", "the smaller stream is ready"]
+_RECORDS = ["the desktop can be seen", "{first} installs", "Revere starts and says it is {first}", "camera cam1 starts", "camera cam2 starts",
+            "Revere records cam1", "Revere records cam2"]
+_BEGIN = [*_RECORDS, "the smaller stream is ready"]
 _PROBE = ["View opens and shows a picture"]
 STEPS: dict[str, list[str]] = {
     "probe": [*_BEGIN, *_PROBE, "the picture in View is right"],
     # The View steps name themselves (view_steps.py); view_step_names() adds them.
     "view": [*_BEGIN],
-    "update": [*_BEGIN, "video is recorded before the update", *_PROBE, "the new version installs while Revere records and View is open",
+    "update": [*_RECORDS, "video is recorded before the update", *_PROBE, "the new version installs while Revere records and View is open",
                "Revere had quit by itself", "Revere starts and says it is {new}", "every camera records again", "video from before the update plays",
                "new video plays", "View closes", "Vision was updated too", "quitting and starting again keeps everything",
                "every program file is the installer's", "an update that changed nothing would be noticed"],
@@ -148,7 +149,11 @@ class WindowsTest(ViewTest):
         self.ctx.reporter.note(f"Revere {found.get('version')}, commit {found.get('git_revision')}")
         self.run.check(found.get("version") == wanted, f"it says {found.get('version')!r} instead of {wanted!r}")
 
-    def begin(self, sub_video: str = "h264") -> None:
+    def begin(self) -> None:
+        self.record_two_cameras()
+        view_steps.smaller_stream_ready(self.run, self)
+
+    def record_two_cameras(self, sub_video: str = "h264") -> None:
         run, settings = self.run, self.settings
         with run.step("the desktop can be seen"):
             self.see_desktop()
@@ -159,7 +164,6 @@ class WindowsTest(ViewTest):
             self.api = revere.api()
         self.start_cameras(sub_video)
         self.add_cameras()
-        view_steps.smaller_stream_ready(run, self)
 
     def start_cameras(self, sub_video: str = "h264") -> None:
         for spec in (CodeSpec(CHANGED, 1, video="h265", sub_video=sub_video), CodeSpec(UNTOUCHED, 2)):
@@ -230,7 +234,8 @@ def view(test: WindowsTest) -> None:
 
 def update(test: WindowsTest) -> None:
     run, settings = test.run, test.settings
-    test.begin()
+    # Without a smaller stream: releases before 0.0.57 have no choice between the two.
+    test.record_two_cameras(sub_video="")
     with run.step("video is recorded before the update"):
         test.record("before the update", "main", view_steps.RECORD_S)
     with run.step("View opens and shows a picture"):
