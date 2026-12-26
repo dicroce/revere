@@ -5,7 +5,7 @@
 #include "r_pipeline/r_gst_source.h"
 #include "r_utils/r_work_q.h"
 #include "r_utils/r_nullable.h"
-#include "r_av/r_video_decoder.h"
+#include "r_av/r_format_decoder.h"
 #include "r_av/r_audio_decoder.h"
 #include <SDL.h>
 #include <atomic>
@@ -172,14 +172,16 @@ private:
     std::thread _process_th;
     r_utils::r_work_q<sample, bool> _process_q;
     r_utils::r_nullable<sample> _last_video_sample;
-    // Makes _video_decoder, once, with the parameter sets in codec_parameters (an SDP's fmtp, or the recording's
-    // as revere stores them) as Annex-B extradata. Called by whichever comes first: a video sample from the source
-    // (live or playback), or a still from the timeline (control_bar), which a camera that has never sent this pane
-    // video needs. _decoder_lok covers making it; the decode thread uses it only for samples posted after it exists.
-    void _make_video_decoder(r_pipeline::r_encoding encoding, const std::string& codec_parameters);
-    std::mutex _decoder_lok;
-    std::atomic<bool> _have_video_decoder {false};
-    r_utils::r_nullable<r_av::r_video_decoder> _video_decoder;
+    // The decode thread's alone. Live and the recording can differ in their codec, and so can two parts of the
+    // recording (the camera's main and smaller stream), so each sample says what it is (sample::format).
+    r_av::r_format_decoder _video_decoder;
+    // Before a sample is decoded: false when there's no decoder for it.
+    bool _choose_video_decoder(const sample& s);
+    std::shared_ptr<const r_av::r_video_format> _no_decoder_for;
+    // The format of the stream the source plays, made again when its SDP says something else. The video callback's alone.
+    std::shared_ptr<const r_av::r_video_format> _stream_format;
+    r_pipeline::r_encoding _stream_encoding {};
+    std::string _stream_codec_parameters;
     r_utils::r_nullable<r_av::r_audio_decoder> _audio_decoder;
     SDL_AudioDeviceID _sdl_audio_device;
     std::atomic<float> _volume_gain;
