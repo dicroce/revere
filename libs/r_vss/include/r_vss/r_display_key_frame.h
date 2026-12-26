@@ -4,6 +4,7 @@
 #include "r_utils/r_macro.h"
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 // Kept apart from r_query.h, which brings in nanots, so a UI can include it.
@@ -27,6 +28,10 @@ struct r_display_key_frame
 };
 
 R_API r_display_key_frame decode_key_frame_reply(const std::vector<uint8_t>& reply, bool nv12, uint16_t w, uint16_t h);
+
+// The codec a GET /key_frame reply names for its frame, as r_pipeline::encoding_to_str() writes it ("h264", "h265").
+// Empty when the reply holds no frame or doesn't say.
+R_API std::string key_frame_reply_codec(const std::vector<uint8_t>& reply);
 
 }
 

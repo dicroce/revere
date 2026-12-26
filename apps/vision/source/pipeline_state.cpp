@@ -275,6 +275,7 @@ pipeline_state::pipeline_state(const stream_info& si, pipeline_host* ph, uint16_
             _stream_format = _make_video_format(video_encoding, video_codec_parameters);
             _stream_encoding = video_encoding;
             _stream_codec_parameters = video_codec_parameters;
+            _playing_encoding = video_encoding;
         }
 
         if(_live)
@@ -538,6 +539,7 @@ void pipeline_state::play(const system_clock::time_point& start, const system_cl
     R_LOG_INFO("  Playback URL: %s", url.c_str());
 
     _last_play_time = steady_clock::now();
+    _last_picture_ms.store(duration_cast<milliseconds>(_last_play_time.time_since_epoch()).count());
     _live = false;
 
     vector<r_arg> arguments;
@@ -547,6 +549,15 @@ void pipeline_state::play(const system_clock::time_point& start, const system_cl
     _source.set_args(arguments);
 
     _source.play();
+}
+
+bool pipeline_state::codec_check_due()
+{
+    auto now = steady_clock::now();
+    if(now - _last_codec_check < milliseconds(PLAYBACK_END_STALL_MS))
+        return false;
+    _last_codec_check = now;
+    return true;
 }
 
 void pipeline_state::stop()
@@ -704,6 +715,7 @@ void pipeline_state::_entry_point()
                     if(decode_state == r_av::R_CODEC_STATE_HAS_OUTPUT)
                     {
                         tries = 0;
+                        _last_picture_ms.store(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 
                         // If we are behind, drop the frame here (stills always display)
                         const auto& s = maybe_sample.raw().first;

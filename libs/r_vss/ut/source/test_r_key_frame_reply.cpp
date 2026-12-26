@@ -146,3 +146,30 @@ void test_r_key_frame_reply::test_not_a_reply()
     auto reply = r_storage_file_reader(REC).query_key(R_STORAGE_MEDIA_TYPE_VIDEO, newest);
     RTF_ASSERT(decode_key_frame_reply(reply, false, 0, 0).pixels == nullptr);
 }
+
+void test_r_key_frame_reply::test_codec_at_a_time()
+{
+    // The camera's other stream is recorded from 5 s after the last frame on, in H.265. What the frame holds doesn't
+    // matter here: the codec is the recording's word for it.
+    auto newest = _record();
+    const int64_t change = newest + 5000;
+    {
+        r_storage_file sf(REC);
+        r_nullable<string> vp;
+        vp.set_value(string(""));
+        auto wc = sf.create_write_context("H265", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
+        vector<uint8_t> frame(100, 1);
+        sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), true, change, 0);
+    }
+
+    auto codec_at = [](int64_t ts) { return key_frame_reply_codec(r_storage_file_reader(REC).query_key(R_STORAGE_MEDIA_TYPE_VIDEO, ts)); };
+    RTF_ASSERT(codec_at(newest) == "h264");
+    // Between the two, still the one before; from the first frame of the new one, that one.
+    RTF_ASSERT(codec_at(change - 1) == "h264");
+    RTF_ASSERT(codec_at(change) == "h265");
+
+    // No frame, or no reply at all: no codec, which must not pass for another one.
+    RTF_ASSERT(codec_at(change + 6 * 60000).empty());
+    RTF_ASSERT(key_frame_reply_codec({}).empty());
+    RTF_ASSERT(key_frame_reply_codec(vector<uint8_t>(64, 7)).empty());
+}

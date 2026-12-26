@@ -64,6 +64,21 @@ public:
         return std::chrono::milliseconds(now_ms - _last_v_arrival_ms.load());
     }
 
+    // Time since a picture was last decoded, or since play() if none was yet. It goes on growing when frames arrive that
+    // can't be decoded.
+    inline std::chrono::milliseconds since_last_picture() const
+    {
+        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        return std::chrono::milliseconds(now_ms - _last_picture_ms.load());
+    }
+
+    // The codec of the stream the source plays, as its SDP gives it.
+    inline r_pipeline::r_encoding playing_encoding() const {return _playing_encoding.load();}
+
+    // For pipeline_host, under its lock: true once in PLAYBACK_END_STALL_MS, so what it asks the recorder about frames
+    // that can't be decoded isn't asked at every look.
+    bool codec_check_due();
+
     // Gap-skip bookkeeping (pipeline_host, under its lock): consecutive
     // auto-advances that made no progress, and where the last one started.
     inline int auto_advance_streak() const {return _auto_advance_streak;}
@@ -182,6 +197,7 @@ private:
     std::shared_ptr<const r_av::r_video_format> _stream_format;
     r_pipeline::r_encoding _stream_encoding {};
     std::string _stream_codec_parameters;
+    std::atomic<r_pipeline::r_encoding> _playing_encoding {r_pipeline::H264_ENCODING};
     r_utils::r_nullable<r_av::r_audio_decoder> _audio_decoder;
     SDL_AudioDeviceID _sdl_audio_device;
     std::atomic<float> _volume_gain;
@@ -223,6 +239,8 @@ private:
     uint32_t _play_generation {0};
     std::atomic<uint32_t> _frames_since_play {0};
     std::atomic<int64_t> _last_v_arrival_ms {0}; // steady_clock ms, video callback thread
+    std::atomic<int64_t> _last_picture_ms {0};   // steady_clock ms, decode thread and play()
+    std::chrono::steady_clock::time_point _last_codec_check;
     int _auto_advance_streak {0};
     std::chrono::system_clock::time_point _last_auto_advance_pos;
 
