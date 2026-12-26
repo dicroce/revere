@@ -1,0 +1,376 @@
+"""The steps of the release test that every system has, in parts that each run on a fresh machine.
+
+Every part has a fixed list of steps. One without a result at the end is a failure, not a gap in the report.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import pathlib
+import platform
+import time
+from typing import Callable
+
+from revere_harness import recorded, view_steps
+from revere_harness.release import guard, recorder
+from revere_harness.release.camera import CodeCamera, CodeSpec, Relay
+from revere_harness.release.computer import Computer
+from revere_harness.report import write_reports
+from revere_harness.reporter import Reporter
+from revere_harness.sampler import Sampler
+from revere_harness.steps import Run, StepResult
+from revere_harness.view_steps import CHANGED, UNTOUCHED, ViewTest
+from revere_harness.view_window import ViewWindow
+
+BACK_AFTER_UPDATE_S = 90.0      # from Revere's start until every camera has new video
+QUIT_S = 30.0
+QUESTION_S = 30.0               # how long the system may take to ask
+NOT_TESTED = (
+    "a real camera and a real graphics card",
+    "Revere's own windows: this test sets everything through the local interface, and only View is operated with the mouse",
+    "Revere Cloud",
+    "more than two cameras",
+)
+
+# Steps that only some systems have, and what in Computer says so.
+ASKED_FIRST, ASKED_UPDATED = "the questions after the first start are answered", "the questions after the update are answered"
+LOGIN_ON, LOGIN_NEW = "start at login is switched on", "start at login starts the new version"
+ONLY = {ASKED_FIRST: "asks", ASKED_UPDATED: "asks", LOGIN_ON: "new_file", LOGIN_NEW: "new_file"}
+
+RECORDS = ["the desktop can be seen", "{first} installs", "Revere starts and says it is {first}", "camera cam1 starts", "camera cam2 starts",
+           ASKED_FIRST, "Revere records cam1", "Revere records cam2"]
+BEGIN = [*RECORDS, "the smaller stream is ready"]
+SEE_VIEW = "View opens and shows a picture"
+
+
+@dataclasses.dataclass
+class Settings:
+    first: pathlib.Path          # the package the part begins with
+    new: pathlib.Path | None     # and the one it updates to
+    first_version: str
+    new_version: str
+    mediamtx: pathlib.Path
+    ffmpeg: str
+
+
+@dataclasses.dataclass
+class Context:
+    out_dir: pathlib.Path
+    reporter: Reporter
+    sampler: Sampler
+
+
+@dataclasses.dataclass(frozen=True)
+class Part:
+    steps: list[str]
+    run: Callable
+    updates: bool = False       # it needs both packages
+
+
+def view_step_names() -> list[str]:
+    """The names play_steps gives its steps, by going through it with nothing behind them."""
+    names: list[str] = []
+
+    class Nothing:
+        def __enter__(self): ...
+        def __exit__(self, *_): return True
+
+    class Names:
+        def step(self, name: str) -> Nothing:
+            names.append(name)
+            return Nothing()
+
+    class Test:
+        def __init__(self) -> None:
+            self.periods: list = []     # the names depend on what has been recorded
+
+        def record(self, name: str, stream: str, seconds: float) -> None:
+            self.periods.append(view_steps.Period(name, stream, 0.0))
+
+        cameras = {CHANGED: None, UNTOUCHED: None}
+
+        def __getattr__(self, name: str) -> object:
+            raise RuntimeError("only the names are wanted")
+
+    view_steps.play_steps(Names(), Test())
+    return names
+
+
+def expected(part: Part, computer: type[Computer] | Computer, settings: Settings) -> list[str]:
+    names = [s.format(first=settings.first_version, new=settings.new_version) for s in part.steps if s not in ONLY or getattr(computer, ONLY[s])]
+    # The View steps name themselves (view_steps.py).
+    return names + (view_step_names() if part.run is view else [])
+
+
+def missing(name: str, wanted: list[str], results: list[StepResult]) -> list[StepResult]:
+    """A failure for every step of the part that has no result, or didn't run."""
+    seen = {r.name for r in results}
+    return [StepResult(suite=name, name=step, status="failed", seconds=0.0, detail="this step has no result") for step in wanted if step not in seen]
+
+
+class ReleaseTest(ViewTest):
+    def __init__(self, run: Run, ctx: Context, settings: Settings, computer: Computer) -> None:
+        super().__init__(run, ctx)
+        self.settings, self.computer = settings, computer
+        self.relay: Relay | None = None
+        self.asked: list[str] = []      # what the system asked, for the report
+        self.questions = 0
+
+    def make_view(self, camera_id: str) -> ViewWindow:
+        return self.computer.view(self.desk, camera_id, self.ctx.out_dir / "view.log")
+
+    # --- the steps every part begins with
+
+    def see_desktop(self) -> None:
+        self.desk = self.computer.make_desk()
+        picture = self.desk.picture()
+        picture.save(self.ctx.out_dir / "view" / "desktop.png")
+        self.ctx.reporter.note(f"the desktop is {picture.width}x{picture.height}")
+
+    def install(self, package: pathlib.Path) -> None:
+        started = time.monotonic()
+        self.computer.install(package)
+        self.ctx.reporter.note(f"installed in {time.monotonic() - started:.0f} s")
+
+    def is_version(self, found: dict, wanted: str) -> None:
+        self.ctx.reporter.note(f"Revere {found.get('version')}, commit {found.get('git_revision')}")
+        self.run.check(found.get("version") == wanted, f"it says {found.get('version')!r} instead of {wanted!r}")
+
+    def begin(self) -> None:
+        self.record_two_cameras()
+        view_steps.smaller_stream_ready(self.run, self)
+
+    def record_two_cameras(self, sub_video: str = "h264") -> None:
+        run, settings = self.run, self.settings
+        with run.step("the desktop can be seen"):
+            self.see_desktop()
+        with run.step(f"{settings.first_version} installs"):
+            self.install(settings.first)
+        with run.step(f"Revere starts and says it is {settings.first_version}"):
+            self.is_version(self.computer.start(), settings.first_version)
+            self.api = self.computer.api()
+        self.start_cameras(sub_video)
+        if self.computer.asks:
+            with run.step(ASKED_FIRST):
+                self.answer("after the first start")
+        self.add_cameras()
+
+    def start_cameras(self, sub_video: str = "h264") -> None:
+        for spec in (CodeSpec(CHANGED, 1, video="h265", sub_video=sub_video), CodeSpec(UNTOUCHED, 2)):
+            with self.run.step(f"camera {spec.name} starts"):
+                if self.relay is None:
+                    self.relay = Relay(self.settings.mediamtx, self.ctx.out_dir / "cameras", spec.username, spec.password)
+                    self.relay.start()
+                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras")
+                self.cameras[spec.name] = camera
+                camera.start()
+
+    def add_cameras(self) -> None:
+        for name, camera in self.cameras.items():
+            with self.run.step(f"Revere records {name}"):
+                if self.api is None:
+                    self.run.skip("Revere didn't start")
+                self.ids[name] = self.api.add_camera(name, camera.spec.username, camera.spec.password, retention_days=view_steps.RETENTION_DAYS, motion=False)["camera_id"]
+
+    def answer(self, when: str) -> None:
+        """Say yes to what the system asks. Whether it asked at all is a result, not a failure."""
+        for words in self.computer.answer_questions(QUESTION_S, self.see_question) or ["nothing"]:
+            self.asked.append(f"{when}: {words}")
+            self.ctx.reporter.note(f"{when}, the system asked: {words}")
+
+    def see_question(self) -> None:
+        self.questions += 1
+        self.desk.picture().save(self.ctx.out_dir / "view" / f"question-{self.questions}.png")
+
+    # --- what several parts check
+
+    def cameras_are_well(self) -> None:
+        problems = [p for p in (camera.problem() for camera in self.cameras.values()) if p]
+        self.run.check(not problems, "; ".join(problems))
+
+    def record_again(self, since: float) -> None:
+        """Every camera has new video: read back, not taken from the word "recording"."""
+        deadline = since + BACK_AFTER_UPDATE_S
+        for name in self.cameras:
+            while True:
+                found = recorded.picture_times(self.api, self.ids[name], view_steps.utc(since), view_steps.utc(time.time()))
+                if found:
+                    break
+                self.run.check(time.time() < deadline, f"{name} has no new video {BACK_AFTER_UPDATE_S:.0f} s after Revere's start")
+                time.sleep(2.0)
+            self.ctx.reporter.note(f"{name} records again {found[0].timestamp() - since:.0f} s after Revere's start")
+        time.sleep(view_steps.LAST_SECONDS + 5.0)
+        for name in self.cameras:
+            self.last_seconds_are_there(name, "main")
+        self.cameras_are_well()
+
+    def old_video_plays(self) -> None:
+        for period in self.periods[:3]:
+            self.expect_recorded(period)
+
+    def closing(self) -> list[Callable[[], object]]:
+        return ([self.view.close] if self.view else []) + [c.stop for c in self.cameras.values()] + ([self.relay.stop] if self.relay else [])
+
+    def close(self) -> None:
+        for stop in self.closing() + ([self.desk.close] if self.desk else []):
+            try:
+                stop()
+            except Exception as error:
+                self.ctx.reporter.note(f"while cleaning up: {error}")
+
+
+# --- the parts -------------------------------------------------------------------------------------------------------
+
+def probe(test: ReleaseTest) -> None:
+    """Can View draw on this machine at all? Whatever the answer, the report has a picture and what View's log says."""
+    test.begin()
+    with test.run.step("View opens and shows a picture"):
+        test.open_view()
+    with test.run.step("the picture in View is right"):
+        test.expect_live("main")
+
+
+def view(test: ReleaseTest) -> None:
+    test.begin()
+    view_steps.play_steps(test.run, test)
+
+
+def update(test: ReleaseTest) -> None:
+    run, settings, computer = test.run, test.settings, test.computer
+    # Without a smaller stream: releases before 0.0.57 have no choice between the two.
+    test.record_two_cameras(sub_video="")
+    with run.step("video is recorded before the update"):
+        test.record("before the update", "main", view_steps.RECORD_S)
+    with run.step("View opens and shows a picture"):
+        test.open_view()
+    if computer.new_file:
+        with run.step(LOGIN_ON):
+            computer.set_login_entry()
+            run.check(computer.login_entry() != "", "the entry can't be read back")
+    before: dict[str, str] = {}
+    old_log = ""
+    with run.step("the new version is installed as the help page says"):
+        run.check(bool(recorder.running()), "Revere isn't running, so this wouldn't be the case to test")
+        before, old_log = computer.program_files(), computer.newest_log()
+        updating = time.monotonic()
+        computer.update(settings.new)
+        test.ctx.reporter.note(f"installed in {time.monotonic() - updating:.0f} s")
+    with run.step("Revere had quit by itself"):
+        run.check(old_log != "", "the old Revere had no log")
+        run.check("Shutdown complete" in computer.read_log(old_log), "its log doesn't end with \"Shutdown complete\": it was ended by force")
+    started = time.time()
+    with run.step(f"Revere starts and says it is {settings.new_version}"):
+        test.is_version(computer.start_updated(), settings.new_version)
+        run.check(len(recorder.running()) == 1, f"{len(recorder.running())} Reveres are running")
+        test.api = computer.api()
+    if computer.asks:
+        with run.step(ASKED_UPDATED):
+            test.answer("after the update")
+    with run.step("every camera records again"):
+        test.need_recording()
+        test.record_again(started)
+        last = test.periods[-1].end if test.periods else started
+        gap = recorded.longest_gap(*test.span(test.ids[UNTOUCHED], last, time.time() - 2.0))
+        test.ctx.reporter.note(f"the update left {gap.seconds:.0f} s without video")
+    with run.step("video from before the update plays"):
+        if test.view is not None and test.view.running:
+            test.view.close()
+        test.open_view()
+        run.check(bool(test.periods), "nothing was recorded before the update")
+        test.old_video_plays()
+    with run.step("new video plays"):
+        test.expect_live("main")
+    with run.step("View closes"):
+        test.close_view()
+    after: dict[str, str] = {}
+    with run.step("Vision was updated too"):
+        after = computer.program_files()
+        run.check(computer.vision_file in after, f"there is no {computer.vision_file}")
+        run.check(before.get(computer.vision_file) != after[computer.vision_file], f"{computer.vision_file} is the same file as before")
+    if computer.new_file:
+        with run.step(LOGIN_NEW):
+            run.check(settings.new.name in computer.login_entry(), f"it starts {computer.login_entry()}")
+    with run.step("quitting and starting again keeps everything"):
+        seconds = computer.quit()
+        run.check(seconds <= QUIT_S, f"it took {seconds:.0f} s to quit")
+        test.ctx.reporter.note(f"Revere quit in {seconds:.1f} s")
+        started = time.time()
+        test.is_version(computer.start_updated(), settings.new_version)
+        test.api = computer.api()
+        names = {c.get("camera_name") for c in test.api.cameras()}
+        run.check(names >= set(test.cameras), f"it knows only {sorted(n for n in names if n)}")
+        test.record_again(started)
+    files_are_the_installers(test, after)
+    with run.step("an update that changed nothing would be noticed"):
+        # The check above, on the files from before the update: it has to complain.
+        run.check(bool(before) and bool(recorder.differences(after, before)), "it says that the old program files are the new ones")
+
+
+def files_are_the_installers(test: ReleaseTest, found: dict[str, str]) -> None:
+    """Compare what the update left with what the package itself brings."""
+    with test.run.step("every program file is the installer's"):
+        wrong = recorder.differences(test.computer.package_files(test.settings.new), found)
+        test.run.check(bool(found) and not wrong, "; ".join(wrong[:12]) or "there were no program files")
+
+
+PARTS = {
+    "probe": Part([*BEGIN, SEE_VIEW, "the picture in View is right"], probe),
+    "view": Part([*BEGIN], view),
+    "update": Part([*RECORDS, "video is recorded before the update", SEE_VIEW, LOGIN_ON, "the new version is installed as the help page says",
+                    "Revere had quit by itself", "Revere starts and says it is {new}", ASKED_UPDATED, "every camera records again",
+                    "video from before the update plays", "new video plays", "View closes", "Vision was updated too", LOGIN_NEW,
+                    "quitting and starting again keeps everything", "every program file is the installer's",
+                    "an update that changed nothing would be noticed"], update, updates=True),
+}
+
+
+def main(argv: list[str] | None, kinds: dict[str, type[Computer]], parts: dict[str, Part], test_class: type[ReleaseTest] = ReleaseTest) -> int:
+    parser = argparse.ArgumentParser(description="Revere's release test")
+    parser.add_argument("--part", required=True, choices=sorted(parts))
+    parser.add_argument("--kind", choices=sorted(kinds), default=next(iter(kinds)), help="which of Revere's packages")
+    parser.add_argument("--first", required=True, type=pathlib.Path, help="the package the part begins with")
+    parser.add_argument("--new", type=pathlib.Path, help="the package it updates to")
+    parser.add_argument("--mediamtx", required=True, type=pathlib.Path)
+    parser.add_argument("--ffmpeg", required=True)
+    parser.add_argument("--out", required=True, type=pathlib.Path)
+    args = parser.parse_args(argv)
+    guard()
+    part, kind = parts[args.part], kinds[args.kind]
+    if part.updates and args.new is None:
+        parser.error(f"{args.part} needs --new")
+    chosen = Settings(args.first.resolve(), args.new.resolve() if args.new else None, kind.version_of(args.first), kind.version_of(args.new) if args.new else "",
+                      args.mediamtx, args.ffmpeg)
+    if chosen.new_version == chosen.first_version:
+        parser.error("both packages have the same version: an update between them would show nothing")
+
+    recorded.FFMPEG = args.ffmpeg
+    out = args.out.resolve()
+    (out / "view").mkdir(parents=True, exist_ok=True)
+    computer = kind(out, args.ffmpeg)
+    reporter = Reporter(events_path=out / "events.jsonl")
+    sampler = Sampler(out / "samples.csv")
+    run = Run(args.part, reporter)
+    reporter.run_started(args.part, out)
+    sampler.start()
+    test = test_class(run, Context(out, reporter, sampler), chosen, computer)
+    started = time.time()
+    meta = {"system": platform.platform(), "machine": platform.machine(), "first": args.first.name, "new": args.new.name if args.new else ""}
+    try:
+        part.run(test)
+    except Exception as error:
+        # The steps that did run are worth a report; those that didn't are failures in it.
+        meta["suite_error"] = f"{type(error).__name__}: {error}"
+    finally:
+        test.close()
+        sampler.stop()
+        run.results += missing(args.part, expected(part, computer, chosen), run.results)
+        meta["minutes"] = round((time.time() - started) / 60, 1)
+        report = write_reports(out, args.part, run.results, meta, sampler.summary())
+        with open(report, "a", encoding="utf-8") as f:
+            if test.asked:
+                f.write("\n## What the system asked\n\n" + "".join(f"- {line}\n" for line in test.asked))
+            f.write("\n## Never tested here\n\n" + "".join(f"- {line}\n" for line in (*computer.not_tested, *NOT_TESTED)))
+        reporter.run_finished(run.results, report)
+        reporter.close()
+    # A step that couldn't run says nothing about Revere: that's no pass.
+    return 1 if "suite_error" in meta or any(r.status != "passed" for r in run.results) else 0

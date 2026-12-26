@@ -1,303 +1,36 @@
 """The release test in Windows, in parts that each run on a fresh machine: python -m revere_harness.windows.suite --part view ...
 
-Every part has a fixed list of steps (STEPS). One without a result at the end is a failure, not a gap in the report.
+The steps every system has are in release/suite.py. Here are the parts that only Windows has.
 """
 from __future__ import annotations
 
-import argparse
-import dataclasses
 import os
 import pathlib
-import platform
-import shutil
 import sys
 import time
+from typing import Callable
 
 from revere_harness import recorded, view_steps
-from revere_harness.report import write_reports
-from revere_harness.reporter import Reporter
-from revere_harness.sampler import Sampler
-from revere_harness.steps import Run, StepResult
-from revere_harness.view_steps import CHANGED, UNTOUCHED, ViewTest
-from revere_harness.view_window import ViewWindow
-from revere_harness.windows import guard, revere
+from revere_harness.release import suite
+from revere_harness.release.suite import BEGIN, SEE_VIEW, Part, ReleaseTest, files_are_the_installers
+from revere_harness.view_steps import CHANGED, UNTOUCHED
+from revere_harness.windows import revere
 from revere_harness.windows.account import StandardAccount
-from revere_harness.windows.camera import CodeCamera, CodeSpec, Relay
+from revere_harness.windows.computer import Windows
 from revere_harness.windows.disk import VirtualDisk
 from revere_harness.windows.session import SecondSession, is_server
 
-BACK_AFTER_UPDATE_S = 90.0      # from Revere's start until every camera has new video
-QUIT_S = 30.0
-NOT_TESTED = (
-    "a real camera and a real graphics card",
-    "Windows' permission question and the Smart Screen warning",
-    "a restart, pulling the plug, and signing out and in on Windows 11 (on Windows Server the part \"signin\" does it)",
-    "Revere's own windows: this test sets everything through the local interface, and only View is operated with the mouse",
-    "Revere Cloud",
-    "more than two cameras",
-)
 
-_RECORDS = ["the desktop can be seen", "{first} installs", "Revere starts and says it is {first}", "camera cam1 starts", "camera cam2 starts",
-            "Revere records cam1", "Revere records cam2"]
-_BEGIN = [*_RECORDS, "the smaller stream is ready"]
-_PROBE = ["View opens and shows a picture"]
-STEPS: dict[str, list[str]] = {
-    "probe": [*_BEGIN, *_PROBE, "the picture in View is right"],
-    # The View steps name themselves (view_steps.py); view_step_names() adds them.
-    "view": [*_BEGIN],
-    "update": [*_RECORDS, "video is recorded before the update", *_PROBE, "the new version installs while Revere records and View is open",
-               "Revere had quit by itself", "Revere starts and says it is {new}", "every camera records again", "video from before the update plays",
-               "new video plays", "View closes", "Vision was updated too", "quitting and starting again keeps everything",
-               "every program file is the installer's", "an update that changed nothing would be noticed"],
-    "settings": [*_BEGIN, "video is recorded before the changes", *_PROBE, "motion detection is switched on", "video from before still plays, motion detection on",
-                 "motion detection is switched off", "video from before still plays, motion detection off", "motion marks from before are still there",
-                 "the recordings move to a second drive", "new video is written on the second drive", "the old files are gone",
-                 "video from before still plays, moved", "a restart of Revere keeps the second drive", "View closes",
-                 "a full recording drops its oldest video and keeps the newest"],
-    "account": ["the desktop can be seen", "{first} installs", "a standard account is made", "Revere starts in the standard account",
-                "the new version installs from the administrator's account", "Revere had quit by itself", "no old Revere is left running",
-                "Revere starts again in the standard account and says it is {new}", "every program file is the installer's"],
-    "signin": ["the desktop can be seen", "{first} installs", "a standard account may sign in", "camera cam1 starts", "camera cam2 starts",
-               "Revere is set to start at login", "Revere starts by itself when the account signs in", "Revere records cam1", "Revere records cam2",
-               "video is recorded before signing out", "the account signs out", "Revere had quit by itself", "Revere starts by itself again",
-               "every camera records again", "the last seconds before signing out are in the recording"],
-    "uninstall": [*_BEGIN, "a little video is recorded", "Revere is set to start at login", "Revere uninstalls while it runs", "Revere no longer runs",
-                  "the program files are gone", "the firewall rules are gone", "the start entry is gone", "the recordings are still there"],
-}
-
-
-@dataclasses.dataclass
-class Settings:
-    first: pathlib.Path          # the installer the part begins with
-    new: pathlib.Path | None     # and the one it updates to
-    first_version: str
-    new_version: str
-    mediamtx: pathlib.Path
-    ffmpeg: str
-
-
-@dataclasses.dataclass
-class Context:
-    out_dir: pathlib.Path
-    reporter: Reporter
-    sampler: Sampler
-
-
-def view_step_names() -> list[str]:
-    """The names play_steps gives its steps, by going through it with nothing behind them."""
-    names: list[str] = []
-
-    class Nothing:
-        def __enter__(self): ...
-        def __exit__(self, *_): return True
-
-    class Names:
-        def step(self, name: str) -> Nothing:
-            names.append(name)
-            return Nothing()
-
-    class Test:
-        def __init__(self) -> None:
-            self.periods: list = []     # the names depend on what has been recorded
-
-        def record(self, name: str, stream: str, seconds: float) -> None:
-            self.periods.append(view_steps.Period(name, stream, 0.0))
-
-        cameras = {CHANGED: None, UNTOUCHED: None}
-
-        def __getattr__(self, name: str) -> object:
-            raise RuntimeError("only the names are wanted")
-
-    view_steps.play_steps(Names(), Test())
-    return names
-
-
-def expected(part: str, settings: Settings) -> list[str]:
-    names = [s.format(first=settings.first_version, new=settings.new_version) for s in STEPS[part]]
-    return names + (view_step_names() if part == "view" else [])
-
-
-def missing(part: str, settings: Settings, results: list[StepResult]) -> list[StepResult]:
-    """A failure for every step of the part that has no result, or didn't run."""
-    seen = {r.name for r in results}
-    return [StepResult(suite=part, name=name, status="failed", seconds=0.0, detail="this step has no result") for name in expected(part, settings) if name not in seen]
-
-
-class WindowsTest(ViewTest):
-    def __init__(self, run: Run, ctx: Context, settings: Settings) -> None:
-        super().__init__(run, ctx)
-        self.settings = settings
-        self.relay: Relay | None = None
+class WindowsTest(ReleaseTest):
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args)
         self.disks: list[VirtualDisk] = []
 
-    def make_view(self, camera_id: str) -> ViewWindow:
-        return ViewWindow(self.desk, revere.app_dir() / "vision.exe", revere.data_dir(), camera_id, self.ctx.out_dir / "view.log")
-
-    # --- the steps every part begins with
-
-    def see_desktop(self) -> None:
-        from revere_harness.desk.windows import WindowsDesk
-        self.desk = WindowsDesk()
-        picture = self.desk.picture()
-        picture.save(self.ctx.out_dir / "view" / "desktop.png")
-        self.ctx.reporter.note(f"the desktop is {picture.width}x{picture.height}")
-
-    def install(self, installer: pathlib.Path, name: str) -> None:
-        self.ctx.reporter.note(f"installed in {revere.install(installer, self.ctx.out_dir / f'setup-{name}.log'):.0f} s")
-
-    def is_version(self, found: dict, wanted: str) -> None:
-        self.ctx.reporter.note(f"Revere {found.get('version')}, commit {found.get('git_revision')}")
-        self.run.check(found.get("version") == wanted, f"it says {found.get('version')!r} instead of {wanted!r}")
-
-    def begin(self) -> None:
-        self.record_two_cameras()
-        view_steps.smaller_stream_ready(self.run, self)
-
-    def record_two_cameras(self, sub_video: str = "h264") -> None:
-        run, settings = self.run, self.settings
-        with run.step("the desktop can be seen"):
-            self.see_desktop()
-        with run.step(f"{settings.first_version} installs"):
-            self.install(settings.first, settings.first_version)
-        with run.step(f"Revere starts and says it is {settings.first_version}"):
-            self.is_version(revere.start(), settings.first_version)
-            self.api = revere.api()
-        self.start_cameras(sub_video)
-        self.add_cameras()
-
-    def start_cameras(self, sub_video: str = "h264") -> None:
-        for spec in (CodeSpec(CHANGED, 1, video="h265", sub_video=sub_video), CodeSpec(UNTOUCHED, 2)):
-            with self.run.step(f"camera {spec.name} starts"):
-                if self.relay is None:
-                    self.relay = Relay(self.settings.mediamtx, self.ctx.out_dir / "cameras", spec.username, spec.password)
-                    self.relay.start()
-                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras")
-                self.cameras[spec.name] = camera
-                camera.start()
-
-    def add_cameras(self) -> None:
-        for name, camera in self.cameras.items():
-            with self.run.step(f"Revere records {name}"):
-                if self.api is None:
-                    self.run.skip("Revere didn't start")
-                self.ids[name] = self.api.add_camera(name, camera.spec.username, camera.spec.password, retention_days=view_steps.RETENTION_DAYS, motion=False)["camera_id"]
-
-    # --- what several parts check
-
-    def cameras_are_well(self) -> None:
-        problems = [p for p in (camera.problem() for camera in self.cameras.values()) if p]
-        self.run.check(not problems, "; ".join(problems))
-
-    def record_again(self, since: float) -> None:
-        """Every camera has new video: read back, not taken from the word "recording"."""
-        deadline = since + BACK_AFTER_UPDATE_S
-        for name in self.cameras:
-            while True:
-                found = recorded.picture_times(self.api, self.ids[name], view_steps.utc(since), view_steps.utc(time.time()))
-                if found:
-                    break
-                self.run.check(time.time() < deadline, f"{name} has no new video {BACK_AFTER_UPDATE_S:.0f} s after Revere's start")
-                time.sleep(2.0)
-            self.ctx.reporter.note(f"{name} records again {found[0].timestamp() - since:.0f} s after Revere's start")
-        time.sleep(view_steps.LAST_SECONDS + 5.0)
-        for name in self.cameras:
-            self.last_seconds_are_there(name, "main")
-        self.cameras_are_well()
-
-    def old_video_plays(self) -> None:
-        for period in self.periods[:3]:
-            self.expect_recorded(period)
-
-    def close(self) -> None:
-        for stop in ([self.view.close] if self.view else []) + [c.stop for c in self.cameras.values()] + ([self.relay.stop] if self.relay else []) + [d.detach for d in self.disks]:
-            try:
-                stop()
-            except Exception as error:
-                self.ctx.reporter.note(f"while cleaning up: {error}")
+    def closing(self) -> list[Callable[[], object]]:
+        return super().closing() + [d.detach for d in self.disks]
 
 
 # --- the parts -------------------------------------------------------------------------------------------------------
-
-def probe(test: WindowsTest) -> None:
-    """Can View draw on this machine at all? Whatever the answer, the report has a picture and what View's log says."""
-    test.begin()
-    with test.run.step("View opens and shows a picture"):
-        test.open_view()
-    with test.run.step("the picture in View is right"):
-        test.expect_live("main")
-
-
-def view(test: WindowsTest) -> None:
-    test.begin()
-    view_steps.play_steps(test.run, test)
-
-
-def update(test: WindowsTest) -> None:
-    run, settings = test.run, test.settings
-    # Without a smaller stream: releases before 0.0.57 have no choice between the two.
-    test.record_two_cameras(sub_video="")
-    with run.step("video is recorded before the update"):
-        test.record("before the update", "main", view_steps.RECORD_S)
-    with run.step("View opens and shows a picture"):
-        test.open_view()
-    before = revere.program_files()
-    with run.step("the new version installs while Revere records and View is open"):
-        run.check(bool(revere.running()), "Revere isn't running, so this wouldn't be the case to test")
-        test.install(settings.new, settings.new_version)
-    with run.step("Revere had quit by itself"):
-        run.check("Shutdown complete" in revere.newest_log(), "its log doesn't end with \"Shutdown complete\": it was ended by force")
-    started = time.time()
-    with run.step(f"Revere starts and says it is {settings.new_version}"):
-        # The installer starts it only when a person clicks through its pages.
-        test.is_version(revere.start(), settings.new_version)
-        test.api = revere.api()
-    with run.step("every camera records again"):
-        test.need_recording()
-        test.record_again(started)
-        last = test.periods[-1].end if test.periods else started
-        gap = recorded.longest_gap(*test.span(test.ids[UNTOUCHED], last, time.time() - 2.0))
-        test.ctx.reporter.note(f"the update left {gap.seconds:.0f} s without video")
-    with run.step("video from before the update plays"):
-        if test.view is not None and test.view.running:
-            test.view.close()
-        test.open_view()
-        run.check(bool(test.periods), "nothing was recorded before the update")
-        test.old_video_plays()
-    with run.step("new video plays"):
-        test.expect_live("main")
-    with run.step("View closes"):
-        test.close_view()
-    after = revere.program_files()
-    with run.step("Vision was updated too"):
-        run.check(before.get("vision.exe") != after.get("vision.exe"), "vision.exe is the same file as before")
-    with run.step("quitting and starting again keeps everything"):
-        seconds = revere.quit()
-        run.check(seconds <= QUIT_S, f"it took {seconds:.0f} s to quit")
-        started = time.time()
-        test.is_version(revere.start(), settings.new_version)
-        test.api = revere.api()
-        names = {c.get("camera_name") for c in test.api.cameras()}
-        run.check(names >= set(test.cameras), f"it knows only {sorted(n for n in names if n)}")
-        test.record_again(started)
-    files_are_the_installers(test, after)
-    with run.step("an update that changed nothing would be noticed"):
-        # The check above, on the files from before the update: it has to complain.
-        run.check(bool(before) and bool(revere.differences(revere.program_files(), before)), "it says that the old program files are the new ones")
-
-
-def files_are_the_installers(test: WindowsTest, found: dict[str, str]) -> None:
-    """Compare what the update left with a fresh install of the same version, made at the very end."""
-    with test.run.step("every program file is the installer's"):
-        if revere.running():
-            revere.quit()
-        revere.uninstall(test.ctx.out_dir / "uninstall-to-compare.log")
-        # Whatever the uninstaller leaves (one of the "uninstall" part's checks) must not hide a difference here.
-        shutil.rmtree(revere.app_dir(), ignore_errors=True)
-        test.run.check(not revere.app_dir().exists(), f"{revere.app_dir()} can't be removed, so this compares nothing")
-        test.install(test.settings.new, "to-compare")
-        wrong = revere.differences(revere.program_files(), found)
-        test.run.check(bool(found) and not wrong, "; ".join(wrong[:12]) or "there were no program files")
-
 
 def settings(test: WindowsTest) -> None:
     run = test.run
@@ -392,7 +125,7 @@ def account(test: WindowsTest) -> None:
     with run.step("the desktop can be seen"):
         test.see_desktop()
     with run.step(f"{settings.first_version} installs"):
-        test.install(settings.first, settings.first_version)
+        test.install(settings.first)
     user = StandardAccount()
     ready = False
     with run.step("a standard account is made"):
@@ -410,7 +143,7 @@ def account(test: WindowsTest) -> None:
     with run.step("the new version installs from the administrator's account"):
         if not old:
             run.skip("Revere isn't running in the standard account")
-        test.install(settings.new, settings.new_version)
+        test.install(settings.new)
     with run.step("Revere had quit by itself"):
         if not old:
             run.skip("Revere wasn't running")
@@ -441,7 +174,7 @@ def signin(test: WindowsTest) -> None:
     with run.step("the desktop can be seen"):
         test.see_desktop()
     with run.step(f"{settings.first_version} installs"):
-        test.install(settings.first, settings.first_version)
+        test.install(settings.first)
     user = StandardAccount()
     session = SecondSession(user, test.ctx.out_dir)
     data = revere.data_dir(user.local_app_data)
@@ -528,63 +261,26 @@ def uninstall(test: WindowsTest) -> None:
         run.check(file.name != "" and file.is_file() and file.stat().st_size > 0, f"{file} is gone")
 
 
-PARTS = {"probe": probe, "view": view, "update": update, "settings": settings, "account": account, "signin": signin, "uninstall": uninstall}
-
-
-def version_of(installer: pathlib.Path) -> str:
-    """The version in an installer's name: revere-v1.0.0-windows-app-setup.exe."""
-    name = installer.name
-    if not (name.startswith("revere-v") and name.endswith("-windows-app-setup.exe")):
-        raise ValueError(f"{name} isn't named like one of Revere's installers")
-    return name[len("revere-v"):-len("-windows-app-setup.exe")]
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Revere's release test in Windows")
-    parser.add_argument("--part", required=True, choices=sorted(PARTS))
-    parser.add_argument("--first", required=True, type=pathlib.Path, help="the installer the part begins with")
-    parser.add_argument("--new", type=pathlib.Path, help="the installer it updates to")
-    parser.add_argument("--mediamtx", required=True, type=pathlib.Path)
-    parser.add_argument("--ffmpeg", required=True)
-    parser.add_argument("--out", required=True, type=pathlib.Path)
-    args = parser.parse_args(argv)
-    guard()
-    if args.part in ("update", "account") and args.new is None:
-        parser.error(f"{args.part} needs --new")
-    chosen = Settings(args.first, args.new, version_of(args.first), version_of(args.new) if args.new else "", args.mediamtx, args.ffmpeg)
-    if chosen.new_version == chosen.first_version:
-        parser.error("both installers have the same version: an update between them would show nothing")
-
-    recorded.FFMPEG = args.ffmpeg
-    out = args.out.resolve()
-    (out / "view").mkdir(parents=True, exist_ok=True)
-    reporter = Reporter(events_path=out / "events.jsonl")
-    sampler = Sampler(out / "samples.csv")
-    run = Run(args.part, reporter)
-    reporter.run_started(args.part, out)
-    sampler.start()
-    test = WindowsTest(run, Context(out, reporter, sampler), chosen)
-    started = time.time()
-    meta = {"windows": platform.platform(), "machine": platform.machine(), "first": args.first.name, "new": args.new.name if args.new else ""}
-    try:
-        PARTS[args.part](test)
-    except Exception as error:
-        # The steps that did run are worth a report; those that didn't are failures in it.
-        meta["suite_error"] = f"{type(error).__name__}: {error}"
-    finally:
-        test.close()
-        sampler.stop()
-        for result in missing(args.part, chosen, run.results):
-            run.results.append(result)
-        meta["minutes"] = round((time.time() - started) / 60, 1)
-        report = write_reports(out, args.part, run.results, meta, sampler.summary())
-        with open(report, "a", encoding="utf-8") as f:
-            f.write("\n## Never tested here\n\n" + "".join(f"- {line}\n" for line in NOT_TESTED))
-        reporter.run_finished(run.results, report)
-        reporter.close()
-    # A step that couldn't run says nothing about Revere: that's no pass.
-    return 1 if "suite_error" in meta or any(r.status != "passed" for r in run.results) else 0
+PARTS = {
+    **suite.PARTS,
+    "settings": Part([*BEGIN, "video is recorded before the changes", SEE_VIEW, "motion detection is switched on",
+                      "video from before still plays, motion detection on", "motion detection is switched off",
+                      "video from before still plays, motion detection off", "motion marks from before are still there",
+                      "the recordings move to a second drive", "new video is written on the second drive", "the old files are gone",
+                      "video from before still plays, moved", "a restart of Revere keeps the second drive", "View closes",
+                      "a full recording drops its oldest video and keeps the newest"], settings),
+    "account": Part(["the desktop can be seen", "{first} installs", "a standard account is made", "Revere starts in the standard account",
+                     "the new version installs from the administrator's account", "Revere had quit by itself", "no old Revere is left running",
+                     "Revere starts again in the standard account and says it is {new}", "every program file is the installer's"], account, updates=True),
+    "signin": Part(["the desktop can be seen", "{first} installs", "a standard account may sign in", "camera cam1 starts", "camera cam2 starts",
+                    "Revere is set to start at login", "Revere starts by itself when the account signs in", "Revere records cam1",
+                    "Revere records cam2", "video is recorded before signing out", "the account signs out", "Revere had quit by itself",
+                    "Revere starts by itself again", "every camera records again", "the last seconds before signing out are in the recording"], signin),
+    "uninstall": Part([*BEGIN, "a little video is recorded", "Revere is set to start at login", "Revere uninstalls while it runs",
+                       "Revere no longer runs", "the program files are gone", "the firewall rules are gone", "the start entry is gone",
+                       "the recordings are still there"], uninstall),
+}
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(suite.main(None, {"setup": Windows}, PARTS, WindowsTest))

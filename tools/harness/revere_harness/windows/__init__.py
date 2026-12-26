@@ -1,18 +1,8 @@
-"""The release test in Windows: the real installer, the real Revere and Vision, simulated cameras, the real mouse.
+"""What the release test needs in Windows: the real installer, a second account, a second session, a second drive.
 
-It installs, updates and uninstalls Revere, adds a user account and fills drives, so it runs only on a throwaway
-GitHub Actions machine (guard). What it can't do there: a restart, Windows' permission question, a real camera, a
-real graphics card. suite.py says so in every report.
+What it can't do on GitHub's machines: a restart, Windows' permission question, a real camera, a real graphics card.
+computer.py says so in every report.
 """
-from __future__ import annotations
+from revere_harness.release import NotHere, guard
 
-import os
-
-
-class NotHere(RuntimeError):
-    pass
-
-
-def guard() -> None:
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-        raise NotHere("this installs and removes Revere, adds an account and fills drives: it runs only on a GitHub-hosted machine")
+__all__ = ["NotHere", "guard"]
