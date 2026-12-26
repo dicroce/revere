@@ -4,6 +4,7 @@
 #include "r_pipeline/r_stream_info.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
+#include "r_utils/r_logger.h"
 #include "r_utils/r_string_utils.h"
 #include "stream_probe_clips.h"
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <map>
 #include <tuple>
+#include <utility>
 
 using namespace r_vss;
 using namespace r_av;
@@ -39,6 +41,7 @@ struct recording
 {
     string video_name, video_params, audio_params;
     vector<frame> video, audio;
+    string audio_name = "mpeg4-generic";
 };
 
 // Frame n of the test picture: a bright square that is somewhere else in each frame, on a grain that never changes. (With
@@ -154,7 +157,7 @@ void store(const recording& r)
         sf.write_frame(v, R_STORAGE_MEDIA_TYPE_VIDEO, f.data.data(), f.data.size(), f.key, f.ts, f.ts - T0);
     if(r.audio.empty())
         return;
-    auto a = sf.create_write_context("mpeg4-generic", r_nullable<string>(r.audio_params), R_STORAGE_MEDIA_TYPE_AUDIO);
+    auto a = sf.create_write_context(r.audio_name, r_nullable<string>(r.audio_params), R_STORAGE_MEDIA_TYPE_AUDIO);
     for(auto& f : r.audio)
         sf.write_frame(a, R_STORAGE_MEDIA_TYPE_AUDIO, f.data.data(), f.data.size(), f.key, f.ts, f.ts - T0);
 }
@@ -449,18 +452,20 @@ void test_r_transcode_session::test_an_encoder_that_holds_pictures_back()
 void test_r_transcode_session::test_a_gap_in_the_recording()
 {
     // The camera was away from 5 s to 8 s: its last picture holds until it is back, and what follows still plays, with its
-    // sound in step.
+    // sound in step. What was heard as it went isn't heard again when it is back.
     cleanup after;
     recording r;
     add_h264(r, 180, 60);
-    add_audio(r, 12000, {4000, 6000, 10000});
+    add_audio(r, 12000, {4000, 4900, 6000, 10000});
     r.video.erase(r.video.begin() + 75, r.video.begin() + 120);
     r.audio.erase(remove_if(r.audio.begin(), r.audio.end(), [](const frame& f) { return f.ts >= T0 + 5000 && f.ts < T0 + 8000; }), r.audio.end());
     store(r);
     auto c = transcode(2600, 11000, 3000);
     auto heard = tones_at(c.audio_params, c.audio, OUT_RATE, 2);
-    RTF_ASSERT_EQUAL(heard.size(), (size_t)2);
-    RTF_ASSERT(llabs(heard[0] - 4000) <= 40 && llabs(heard[1] - 10000) <= 40);
+    RTF_ASSERT_EQUAL(heard.size(), (size_t)3);
+    RTF_ASSERT(llabs(heard[0] - 4000) <= 40 && llabs(heard[1] - 4900) <= 40 && llabs(heard[2] - 10000) <= 40);
+    for(auto& f : c.audio)
+        RTF_ASSERT(f.ts - T0 < 5000 + 64 || f.ts - T0 >= 8000 - 64);
     RTF_ASSERT(!c.video.empty() && c.video[0].key);
     auto recorded = pictures(r.video_name, r.video_params, r.video);
     auto shown = pictures("h264", c.video_params, c.video);
@@ -470,5 +475,30 @@ void test_r_transcode_session::test_a_gap_in_the_recording()
         auto t = s.first - T0;
         RTF_ASSERT(recorded_in(s.second, s.first - 67, s.first + 17, recorded) ||
                    (t > 4933 && t < 8000 && recorded_in(s.second, T0 + 4900, T0 + 4950, recorded)));
+    }
+}
+
+void test_r_transcode_session::test_sound_that_cant_be_converted_costs_no_picture()
+{
+    // A codec there's no decoder for, AAC whose decoder can't be opened, and sound that only begins later: whether there is
+    // any is settled where the pictures begin. The log says so once.
+    cleanup after;
+    struct listener { ~listener() { r_logger::clear_log_callback(); } } listens;
+    int said = 0;
+    r_logger::set_log_callback([&](r_logger::LOG_LEVEL, const string& msg) { said += msg.find("Without the recording's sound") != string::npos; });
+    recording good, strange, broken, late;
+    add_h264(good, 60, 15);
+    add_audio(good, 4000, {1000, 3000});
+    strange = broken = late = good;
+    strange.audio_name = "strange";
+    broken.audio_params = r_pipeline::build_audio_codec_params(bytes{0xff, 0xff}, AUDIO_RATE, 1);
+    late.audio.erase(remove_if(late.audio.begin(), late.audio.end(), [](const frame& f) { return f.ts < T0 + 2000; }), late.audio.end());
+    for(auto& t : vector<pair<recording, int64_t>>{{strange, 4000}, {strange, 700}, {broken, 4000}, {broken, 700}, {late, 700}})
+    {
+        store(t.first);
+        auto c = transcode(0, 3900, t.second);
+        check_pictures(t.first, c, 0, 3900);
+        RTF_ASSERT(c.audio.empty());
+        RTF_ASSERT_EQUAL(exchange(said, 0), 1);
     }
 }

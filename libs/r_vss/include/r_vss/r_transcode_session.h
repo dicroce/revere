@@ -9,6 +9,7 @@
 #include "r_utils/r_macro.h"
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -42,10 +43,13 @@ struct r_transcode_session
     std::string output_video_codec_params;
 
     // Audio transcoding state
+    std::string audio_codec_name;        // the recording's
+    std::string audio_codec_params;
     std::unique_ptr<r_av::r_audio_decoder> audio_decoder;
     std::unique_ptr<r_av::r_audio_encoder> audio_encoder;
     std::vector<std::vector<float>> audio_channel_buffers; // per-channel sample accumulation
-    bool audio_initialized = false;
+    bool audio_initialized = false;      // settled by the first window that has a recording: with its sound, or without any
+    bool sound_left_out = false;         // the log says so
     int audio_channels = 0;
     int audio_sample_rate = 0;
     int64_t audio_pts = 0;
@@ -75,6 +79,10 @@ struct r_transcode_session
     R_API r_utils::r_blob_tree transcode(r_utils::r_blob_tree& in_bt, int64_t start_ms, const std::function<void()>& check);
 
     std::unique_ptr<r_av::r_video_encoder> open_encoder() const;
+
+    // Sound never costs the pictures: what can't be converted is left out.
+    void open_audio_decoder();
+    void leave_sound_out(const std::exception& why);
 };
 
 // The first NAL unit of a type in an Annex-B H.264 bitstream, with its start code. Empty if there is none.
