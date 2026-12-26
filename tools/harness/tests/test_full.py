@@ -9,7 +9,7 @@ from revere_harness import catalog, full
 def test_the_full_check_lists_every_part_and_defaults_to_all_of_them():
     suite = catalog.get("full")
     names = [p["name"] for p in catalog.FULL_PARTS]
-    assert names == ["smoke", "cameras", "discovery", "recording", "liveview", "many_cameras", "reconnect_storm", "add_remove",
+    assert names == ["smoke", "cameras", "discovery", "recording", "liveview", "view", "many_cameras", "reconnect_storm", "add_remove",
                      "api_hammer", "soak", "disk_full"]
     # Smoke is covered by the others; the soak and the full disk are opt-in.
     assert catalog.validate("full", {})["parts"] == "cameras,discovery,recording,liveview,many_cameras,reconnect_storm,add_remove,api_hammer"

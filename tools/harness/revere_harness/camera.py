@@ -30,6 +30,8 @@ class CameraSpec:
     video: str = "h264"
     audio: str = "none"
     substream: bool = False
+    # The smaller stream's codec, when it isn't the main one's.
+    sub_video: str = ""
     username: str = "admin"
     password: str = "harness-pw"
     # Run natively: 1280x720 at 15 fps, 1500 kbps. In the container (REVERE_HARNESS_CONTAINER=1): 640x360 at 10 fps, 500 kbps,
@@ -41,6 +43,8 @@ class CameraSpec:
     scene: str = "moving"
     # A recorded clip the camera plays on a loop (scene "clip"); the path of a file from clips.py, or "".
     clip: str = ""
+    # Seconds from one full picture to the next. A recorder or viewer that shows only full pictures looks right at 1.
+    keyframe_s: float = 1.0
 
     @property
     def ip(self) -> str:
@@ -101,6 +105,9 @@ class FakeCamera:
             "substream": self.spec.substream,
             "scene": self.spec.scene,
             "clip": self.spec.clip,
+            "sub_video": self.spec.sub_video,
+            "keyframe_s": self.spec.keyframe_s,
+            "number": self.spec.index,
         }
 
         cmd = [
@@ -282,6 +289,11 @@ class FakeCamera:
     def scene(self, name: str) -> None:
         """Switch the picture: "moving" (motion in the scene) or "static" (no motion)."""
         self.command("scene", name=name)
+
+    def fault(self, name: str) -> None:
+        """A camera with the scene "code" only: send a wrong picture on purpose (pattern.FAULTS), or "none"."""
+        self.command("fault", name=name)
+        self._fault(f"fault {name}")
 
     def requests_seen(self) -> list[str]:
         resp = self.command("seen")

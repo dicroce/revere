@@ -299,3 +299,20 @@ def bind_over(path: str | os.PathLike, source: str | os.PathLike) -> None:
         subprocess.run(["mount", "--bind", str(source), str(path)], check=True)
     except subprocess.CalledProcessError as e:
         raise SandboxError(f"failed to bind {source} over {path}: {e}")
+
+
+def hide_graphics() -> None:
+    """Hides every graphics card for the rest of this run, so that View draws and decodes with the processor and leaves the
+    card to whoever uses the computer. Refused outside the sandbox."""
+    if not in_sandbox():
+        raise SandboxError("hide_graphics is only for use inside the sandbox")
+    if os.path.isdir("/dev/dri"):
+        try:
+            subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/dev/dri"], check=True)
+        except subprocess.CalledProcessError as e:
+            raise SandboxError(f"failed to hide /dev/dri: {e}")
+    for device in sorted(pathlib.Path("/dev").glob("nvidia*")):
+        if device.is_char_device():
+            bind_over(device, "/dev/null")
+    if os.path.isdir("/dev/dri") and os.listdir("/dev/dri"):
+        raise SandboxError("a graphics card is still visible")

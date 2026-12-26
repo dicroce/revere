@@ -50,6 +50,8 @@ RUN apt-get update && \
         gstreamer1.0-x \
         # the desktop app offscreen
         libgtk-3-bin \
+        # the view suite's virtual screen, its mouse, and drawing without a graphics card
+        xvfb libxtst6 libgl1-mesa-dri \
         # the libraries the recorder was linked against
         $(cat /tmp/runtime-packages.txt) && \
     rm -rf /var/lib/apt/lists/* /tmp/runtime-packages.txt

@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import threading
+import time
+
 import gi
 
 gi.require_version("Gst", "1.0")
 gi.require_version("GstRtspServer", "1.0")
 from gi.repository import GLib, Gst, GstRtspServer  # noqa: E402
 
+from revere_harness import pattern  # noqa: E402
+
 
 SELECTOR = "sel"
 CLIP_DECODER = "clipdec"
 CLIP_PACER = "clippace"
+CODE_SOURCE = "code"
 SCENES = {"moving": "sink_0", "static": "sink_1", "scrolling": "sink_2", "noise": "sink_3", "clip": "sink_4"}
 
 
@@ -22,9 +28,11 @@ def launch_string(
     bitrate_kbps: int,
     scene: str,
     clip: str | None = None,
+    keyframe_s: float = 1.0,
 ) -> str:
-    """Build a GStreamer launch string for the fake camera stream."""
+    """Build a GStreamer launch string for the fake camera stream. `keyframe_s`: seconds from one full picture to the next."""
     bits_per_second = bitrate_kbps * 1000
+    gop = max(1, round(fps * keyframe_s))
 
     # Both pictures feed a selector, so the scene can change while clients stay connected.
     caps = f"video/x-raw,width={width},height={height},framerate={fps}/1"
@@ -40,21 +48,31 @@ def launch_string(
     ]
     if clip:
         pipeline_parts.append(clip_branch(clip, caps))
-    pipeline_parts += [
-        f"input-selector name={SELECTOR} sync-streams=false",
-        # The running-time stamp is small and changes every frame; tests read it back from recordings.
-        "! timeoverlay halignment=left valignment=top font-desc=\"Sans 10\"",
-        "! videoconvert ! video/x-raw,format=I420",
-    ]
+    if scene == CODE_SOURCE:
+        # The picture with a code in it, made by pattern.py. Nothing is drawn over it: a test compares the whole picture.
+        pipeline_parts = [
+            f"appsrc name={CODE_SOURCE} is-live=true do-timestamp=true format=time max-buffers=4 leaky-type=downstream "
+            f"caps=video/x-raw,format=I420,width={width},height={height},framerate={fps}/1,interlace-mode=progressive ! queue",
+        ]
+    else:
+        pipeline_parts += [
+            f"input-selector name={SELECTOR} sync-streams=false",
+            # The running-time stamp is small and changes every frame; tests read it back from recordings.
+            "! timeoverlay halignment=left valignment=top font-desc=\"Sans 10\"",
+            "! videoconvert ! video/x-raw,format=I420",
+        ]
 
+    # With more than a second between full pictures, the encoders must not add some of their own where the picture changes.
+    h264_only = "" if gop == fps else "scene-change-detection=false "
+    h265_only = "" if gop == fps else 'option-string="scenecut=0:open-gop=0" '
     if video == "h264":
         pipeline_parts.append(
-            f"! openh264enc bitrate={bits_per_second} gop-size={fps} complexity=low "
+            f"! openh264enc bitrate={bits_per_second} gop-size={gop} {h264_only}complexity=low "
             f"! h264parse config-interval=-1 ! rtph264pay name=pay0 pt=96"
         )
     elif video == "h265":
         pipeline_parts.append(
-            f"! x265enc bitrate={bitrate_kbps} key-int-max={fps} tune=zerolatency "
+            f"! x265enc bitrate={bitrate_kbps} key-int-max={gop} {h265_only}tune=zerolatency "
             f"speed-preset=ultrafast ! h265parse config-interval=-1 ! rtph265pay name=pay0 pt=96"
         )
 
@@ -82,6 +100,35 @@ def clip_branch(clip: str, caps: str) -> str:
     )
 
 
+class CodeFeed:
+    """Makes a stream's pictures (pattern.py) at its rate and hands them to its encoder, while the stream is up."""
+
+    def __init__(self, source: pattern.Source, fps: int) -> None:
+        self.source, self.fps = source, fps
+        self._running: threading.Event | None = None
+
+    def start(self, appsrc: Gst.Element) -> None:
+        self.stop()
+        self._running = threading.Event()
+        self._running.set()
+        threading.Thread(target=self._feed, args=(appsrc, self._running), daemon=True).start()
+
+    def stop(self, *_: object) -> None:
+        if self._running is not None:
+            self._running.clear()
+            self._running = None
+
+    def _feed(self, appsrc: Gst.Element, running: threading.Event) -> None:
+        due = time.monotonic()
+        while running.is_set():
+            flow = appsrc.emit("push-buffer", Gst.Buffer.new_wrapped(self.source.next()))
+            if flow not in (Gst.FlowReturn.OK, Gst.FlowReturn.FLUSHING):
+                return
+            # Late, on a busy computer: go on from now rather than send a burst of old pictures.
+            due = max(due + 1 / self.fps, time.monotonic())
+            time.sleep(max(0.0, due - time.monotonic()))
+
+
 class RtspServer:
     """One GStreamer RTSP server: a shared encoder per stream, optional basic auth."""
 
@@ -95,6 +142,7 @@ class RtspServer:
         self._server.set_service(str(port))
         self._source_id: int | None = None
         self._medias: list[GstRtspServer.RTSPMedia] = []
+        self._feeds: dict[str, CodeFeed] = {}
         self._scene = "moving"
         if username:
             token = GstRtspServer.RTSPToken.new()
@@ -103,7 +151,10 @@ class RtspServer:
             auth.add_basic(GstRtspServer.RTSPAuth.make_basic(username, password), token)
             self._server.set_auth(auth)
 
-    def add_stream(self, path: str, launch: str) -> None:
+    def add_stream(self, path: str, launch: str, feed: CodeFeed | None = None) -> None:
+        """`feed` makes the pictures of a stream whose scene is the code."""
+        if feed is not None:
+            self._feeds[path] = feed
         factory = GstRtspServer.RTSPMediaFactory.new()
         factory.set_launch(launch)
         # Shared: one encoder per stream however many clients connect.
@@ -114,7 +165,7 @@ class RtspServer:
             perms.add_permission_for_role(self.ROLE, "media.factory.access", True)
             perms.add_permission_for_role(self.ROLE, "media.factory.construct", True)
             factory.set_permissions(perms)
-        factory.connect("media-configure", self._on_media_configure)
+        factory.connect("media-configure", self._on_media_configure, feed)
         self._server.get_mount_points().add_factory(path, factory)
 
     def start(self) -> None:
@@ -135,11 +186,22 @@ class RtspServer:
 
     def set_scene(self, scene: str) -> None:
         """Switch every stream, now and for later clients, to "moving" or "static"."""
+        if self._feeds:
+            if scene != CODE_SOURCE:
+                raise ValueError("a camera that sends the code has no other scene")
+            return
         if scene not in SCENES:
             raise ValueError(f"unknown scene {scene!r}; expected one of {sorted(SCENES)}")
         self._scene = scene
         for media in list(self._medias):
             self._apply_scene(media)
+
+    def set_fault(self, name: str) -> None:
+        """Make the pictures wrong on purpose (pattern.FAULTS), or right again ("none")."""
+        if not self._feeds:
+            raise ValueError("only a camera that sends the code can send a wrong one")
+        for feed in self._feeds.values():
+            feed.source.set_fault(name)
 
     def _apply_scene(self, media: GstRtspServer.RTSPMedia) -> None:
         selector = media.get_element().get_by_name(SELECTOR)
@@ -148,8 +210,13 @@ class RtspServer:
             if pad is not None:  # the "clip" scene has an input only on a camera given a clip
                 selector.set_property("active-pad", pad)
 
-    def _on_media_configure(self, factory: GstRtspServer.RTSPMediaFactory, media: GstRtspServer.RTSPMedia) -> None:
+    def _on_media_configure(self, factory: GstRtspServer.RTSPMediaFactory, media: GstRtspServer.RTSPMedia, feed: CodeFeed | None) -> None:
         self._medias.append(media)
+        if feed is not None:
+            media.connect("unprepared", feed.stop)
+            feed.start(media.get_element().get_by_name(CODE_SOURCE))
+            media.connect("unprepared", self._on_unprepared)
+            return
         self._apply_scene(media)
         self._loop_clip(media)
         media.connect("unprepared", self._on_unprepared)

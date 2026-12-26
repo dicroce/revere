@@ -7,7 +7,8 @@ gi.require_version("Gst", "1.0")
 
 from gi.repository import GLib, Gst
 
-from revere_harness.fakecam.rtsp import RtspServer, launch_string
+from revere_harness import pattern
+from revere_harness.fakecam.rtsp import CODE_SOURCE, CodeFeed, RtspServer, launch_string
 from revere_harness.fakecam.onvif import OnvifConfig, OnvifResponder
 
 
@@ -32,6 +33,11 @@ def main() -> None:
     substream = cfg.get("substream", False)
     scene = cfg.get("scene", "moving")
     clip = cfg.get("clip") or None
+    sub_video_codec = cfg.get("sub_video") or video_codec
+    sub_fps = 30
+    if scene == CODE_SOURCE:
+        # As on most cameras, and enough for a picture that changes ten times a second.
+        sub_fps = fps
 
     profiles = []
     main_profile = {
@@ -49,11 +55,11 @@ def main() -> None:
         sub_profile = {
             "token": "sub",
             "path": "/sub",
-            "encoding": video_codec.upper(),
+            "encoding": sub_video_codec.upper(),
             "width": 640,
             "height": 360,
-            "fps": 30,
-            "bitrate_kbps": 300,
+            "fps": sub_fps,
+            "bitrate_kbps": 1000 if scene == CODE_SOURCE else 300,
         }
         profiles.append(sub_profile)
 
@@ -77,10 +83,13 @@ def main() -> None:
         # may do its motion detection on the substream.
         stream_audio = audio_codec if p["token"] == "main" else "none"
         launch = launch_string(
-            video_codec, stream_audio, p["width"], p["height"], p["fps"], p["bitrate_kbps"], scene,
-            clip=clip,
+            p["encoding"].lower(), stream_audio, p["width"], p["height"], p["fps"], p["bitrate_kbps"], scene,
+            clip=clip, keyframe_s=cfg.get("keyframe_s", 1.0),
         )
-        rtsp_server.add_stream(p["path"], launch)
+        feed = None
+        if scene == CODE_SOURCE:
+            feed = CodeFeed(pattern.Source(cfg["number"], p["token"], p["width"], p["height"]), p["fps"])
+        rtsp_server.add_stream(p["path"], launch, feed)
 
     rtsp_server.set_scene(scene)
 
@@ -128,6 +137,9 @@ def main() -> None:
             elif cmd == "scene":
                 rtsp_server.set_scene(cmd_obj.get("name", "moving"))
                 reply = {"ok": True, "cmd": "scene"}
+            elif cmd == "fault":
+                rtsp_server.set_fault(cmd_obj.get("name", "none"))
+                reply = {"ok": True, "cmd": "fault"}
             elif cmd == "seen":
                 reply = {"ok": True, "cmd": "seen", "requests": onvif_responder.requests_seen}
             elif cmd == "quit":

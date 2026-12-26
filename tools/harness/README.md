@@ -140,6 +140,8 @@ Every fake camera encodes its own video, so many cameras cost the host CPU as we
 
 The liveview suite (about 4 minutes) records four fake cameras for two minutes, then asks the recorder for what the web live view asks for: `/transcode_fmp4` with `passthrough=1`. Checks: a few seconds at the live edge answer 200 with fMP4 data; twelve requests at once, three rounds, are all answered 200 and the recorder's memory stays bounded; a window of ten minutes comes back no larger than a clamped (30 second) window. It stops itself if the host has under 4 GB of memory available.
 
+The view suite (about 20 minutes) shows whether View plays what it should. Two fake cameras send pictures with a code in them (`pattern.py`): camera, stream, and the time to the tenth of a second, with a full picture only every four seconds. View runs on a virtual screen (Xvfb, `REVERE_HARNESS_XVFB` can name the program) and is operated with the mouse. Each look is ten pictures of its window within two seconds: they have to show the right camera, stream and moment, move on, and be right all over. The camera is switched to its smaller stream and back, and after each change the moments from before are played again. Pictures that are wrong on purpose (frozen, another stream, an hour off, smeared, green) and 15 seconds without video each have to be noticed. `--param same_codec=1` sends H.264 on both streams instead of H.265 on the main one. The graphics card is hidden: View draws and decodes with the processor.
+
 ### Full check
 
 `tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording, liveview) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
@@ -198,6 +200,9 @@ Each fake camera is its own process in its own network namespace. It joins a bri
 - `suites/stress.py`: Stress suite definition.
 - `web.py` and `web_page.html`: The control page.
 - `redact.py`: Masks credentials in everything written to the terminal, the event log and the reports.
+- `pattern.py`, `image.py`: the picture with a code in it, and reading pictures of a screen.
+- `desk/`: a screen, a mouse and a keyboard: a virtual screen on Linux (`xvfb.py`).
+- `view_window.py`, `view_checks.py`, `view_steps.py`, `recorded.py`: operating View, what counts as playing, the steps, and what is in the recording.
 
 ## Adding a Suite
 

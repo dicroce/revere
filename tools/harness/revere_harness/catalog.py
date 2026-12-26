@@ -150,6 +150,22 @@ SUITES.append({
 })
 
 
+SUITES.append({
+    "name": "view",
+    "title": "View",
+    "description": "Opens View on a virtual screen (needs Xvfb) and reads from pictures of its window which camera, stream and moment it plays, live and recorded, "
+                   "before and after the camera is switched to its smaller stream and back. About 12 minutes.",
+    "params": [
+        {"name": "record_s", "label": "Recorded before and after each change", "unit": "s", "type": "float", "default": 60, "min": 45, "max": 180,
+         "help": "How long each of the three stretches is that View has to play afterwards.",
+         "recommended": {"value": 60, "why": "a look takes about 10 seconds and has to stay inside the stretch."}},
+        {"name": "same_codec", "label": "The same codec on both streams", "type": "bool", "default": False,
+         "help": "The camera sends H.264 on both streams, instead of H.265 on the main one and H.264 on the smaller one."},
+        {"name": "faults", "label": "Wrong pictures on purpose", "type": "bool", "default": True,
+         "help": "The camera also sends a frozen, a wrong, a smeared and a green picture, and nothing for 15 seconds, and each has to be noticed."},
+    ],
+})
+
 # What a full check offers, in order: each part is a suite (with fixed parameters) and about how long it takes. The
 # ones marked "default" are what the Full check ticks; smoke is covered by the others, and the soak and the full disk
 # are opt-in (a soak is long by nature).
@@ -164,6 +180,8 @@ FULL_PARTS: list[dict] = [
      "help": "Recordings grow and stay continuous, each drop shows as a gap, motion is detected."},
     {"name": "liveview", "suite": "liveview", "params": {}, "title": "Live view", "minutes": 4, "default": True,
      "help": "The web live view's requests answer, stay bounded in memory and are clamped."},
+    {"name": "view", "suite": "view", "params": {}, "title": "View", "minutes": 12, "default": False,
+     "help": "View plays the right camera, stream and moment, live and recorded. Needs Xvfb."},
     {"name": "many_cameras", "suite": "stress", "params": {"scenario": "many_cameras"}, "title": "Load: many cameras", "minutes": 6, "default": True,
      "help": "Eight cameras at once for a few minutes."},
     {"name": "reconnect_storm", "suite": "stress", "params": {"scenario": "reconnect_storm"}, "title": "Load: reconnect storm", "minutes": 7, "default": True,
