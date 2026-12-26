@@ -218,7 +218,10 @@ void test_r_recording_context::test_sound_is_placed_for_storage_feeds_and_restre
     RTF_ASSERT(audio != std::string::npos && video != std::string::npos && audio < video);
 
     // Each picture is told as it is stored, by its arrival; the picture's own time is not touched by the sound's.
-    auto told = src.find("_sound_place.picture(ts, duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());");
+    auto told = src.find("_sound_place.picture(ts, steady_ms);");
+    // By the steady clock, in both callbacks: the wall clock can be set.
+    const std::string steady = "const auto steady_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();";
+    RTF_ASSERT(src.find(steady, video) < told && src.find(steady, audio) < src.find("_sound_place.sound(camera_ts, now_ms, steady_ms)"));
     RTF_ASSERT(told != std::string::npos && told > video);
     RTF_ASSERT(told > src.find("const auto ts = raw_ts + _ts_discipline.video_frame(raw_ts, arrived,"));
     RTF_ASSERT(src.find("_sound_place.sound(", video) == std::string::npos);

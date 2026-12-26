@@ -1023,6 +1023,32 @@ void test_r_ts_discipline::test_our_own_clock_steps_with_sound_that_was_moved()
     RTF_ASSERT(llabs(f.stored_sound - (f.start + f.v_pts + f.d.correction_ms())) <= 200);
 }
 
+void test_r_ts_discipline::test_sound_that_stays_away_is_noticed_once()
+{
+    // Said once for each time the sound stays away for ten minutes, and its return with how long that was.
+    r_sound_watch w;
+    int64_t t = 5 * HOUR;
+    int said = 0;
+    auto pictures = [&](int64_t ms) { for(int64_t to = t + ms; t < to; t += 100) said += w.picture(t) ? 1 : 0; };
+    pictures(r_sound_watch::AWAY_MS - SEC);     // from the first picture on: the sound never came yet
+    RTF_ASSERT(said == 0);
+    pictures(3 * HOUR);
+    RTF_ASSERT(said == 1);
+    RTF_ASSERT(w.sound(t) == r_sound_watch::AWAY_MS - SEC + 3 * HOUR);
+    RTF_ASSERT(w.sound(t + 20) == 0);
+    // Short pauses say nothing, however many.
+    for(int i = 0; i < 30; ++i)
+    {
+        pictures(9 * MIN);
+        RTF_ASSERT(w.sound(t) == 0);
+    }
+    RTF_ASSERT(said == 1);
+    // A second time.
+    pictures(11 * MIN);
+    RTF_ASSERT(said == 2);
+    RTF_ASSERT(w.sound(t) == 11 * MIN);
+}
+
 void test_r_ts_discipline::test_sound_before_the_first_picture()
 {
     // Nothing to compare with yet, so it keeps its time; and that stays so when the pictures come.

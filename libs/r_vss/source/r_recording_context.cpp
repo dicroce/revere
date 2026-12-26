@@ -227,6 +227,9 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                 R_LOG_WARNING("recording time[%s]: the sound's own time can't be right; it is stored with the picture (moved by %lld ms)",
                               (_camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value()).c_str(), (long long)moved);
             }
+            if(const auto away_ms = _records_audio ? _sound_watch.sound(steady_ms) : 0)
+                R_LOG_INFO("Camera %s: sound again, after %lld minutes without any",
+                           (_camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value()).c_str(), (long long)(away_ms / 60000));
             const r_audio_sample sample {mi.data(), mi.size(), key, camera_ts + moved, pts};
             r_audio_sinks sinks;
 
@@ -451,7 +454,11 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
             // the camera's clock, so it mustn't pull the timeline later.
             const auto arrived = duration_cast<milliseconds>(_last_v_time.time_since_epoch()).count();
             const auto ts = raw_ts + _ts_discipline.video_frame(raw_ts, arrived, ingest_lag_ms > r_lag_watchdog::LAG_MS);
-            _sound_place.picture(ts, duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+            const auto steady_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+            _sound_place.picture(ts, steady_ms);
+            if(_has_audio && _records_audio && _sound_watch.picture(steady_ms))
+                R_LOG_INFO("Camera %s announces sound but has sent none for %d minutes; its picture goes on, so it stays connected",
+                           (_camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value()).c_str(), (int)(r_sound_watch::AWAY_MS / 60000));
             if(_ts_discipline.jumped())
             {
                 auto name = _camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value();
