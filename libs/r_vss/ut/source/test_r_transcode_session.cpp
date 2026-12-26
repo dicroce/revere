@@ -647,6 +647,33 @@ void test_r_transcode_session::test_the_codec_changes_on_the_way()
     }
 }
 
+void test_r_transcode_session::test_a_change_keeps_the_last_pictures_before_it()
+{
+    // With B-frames a decoder holds its last pictures back until it's told there are no more.
+    cleanup after;
+    recording first, second;
+    add_clip(first, "h265", sp_h265_b2_h265, sp_h265_b2_h265_len);
+    first.video.resize(26);   // the last picture is unlike the one before
+    add_h264(second, 30, 15);
+    store({first, later(second, 3000)});
+    auto before = pictures(first.video_name, first.video_params, first.video);
+    auto c = transcode(0, 4950, 10000);
+    auto shown = pictures("h264", c.video_params, c.video);
+    RTF_ASSERT_EQUAL(shown.size(), c.video.size());
+    // The very last one is what holds until the recording goes on.
+    const auto& last = before.back().second;
+    RTF_ASSERT(difference(last, before[before.size() - 2].second) > 0.5);
+    size_t held = 0;
+    for(auto& s : shown)
+    {
+        if(s.first - T0 < 1700 || s.first - T0 >= 2990)
+            continue;
+        ++held;
+        RTF_ASSERT(difference(s.second, last) < difference(s.second, before[before.size() - 2].second));
+    }
+    RTF_ASSERT(held >= 37);
+}
+
 void test_r_transcode_session::test_a_piece_that_cant_be_decoded_costs_no_other()
 {
     // The middle piece is of a codec there's no decoder for.
