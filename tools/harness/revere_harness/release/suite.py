@@ -32,6 +32,11 @@ NOT_TESTED = (
     "more than two cameras",
 )
 
+# What /cameras says about a camera and only a person changes. An older release may know fewer of them.
+KEPT = ("camera_name", "friendly_name", "do_motion_detection", "do_motion_pruning", "min_continuous_recording_hours", "motion_tier_setting",
+        "sub_mode", "onvif_profile", "record_file_path")
+HOURS = 37                      # a value nobody has by default
+
 # Steps that only some systems have, and what in Computer says so.
 ASKED_FIRST, ASKED_UPDATED = "the questions after the first start are answered", "the questions after the update are answered"
 LOGIN_ON, LOGIN_NEW = "start at login is switched on", "start at login starts the new version"
@@ -172,6 +177,27 @@ class ReleaseTest(ViewTest):
                     self.run.skip("Revere didn't start")
                 self.ids[name] = self.api.add_camera(name, camera.spec.username, camera.spec.password, retention_days=view_steps.RETENTION_DAYS, motion=False)["camera_id"]
 
+    def change_settings(self) -> str:
+        """Give a camera and the web page values of their own, so that an update that brings back the defaults is seen.
+        Returns the web password."""
+        api = self.need_recording()
+        answer = api.post_json("/update_camera_properties", {"camera_id": self.ids[UNTOUCHED], "do_motion_detection": False, "do_motion_pruning": False,
+                                                             "min_continuous_recording_hours": HOURS})
+        self.run.check(isinstance(answer, dict) and not answer.get("error"), f"Revere answered {answer}")
+        found = api.camera(UNTOUCHED).get("min_continuous_recording_hours")
+        self.run.check(found == HOURS, f"it says {found} instead of {HOURS}")
+        api.sign_in()
+        return api.web_password
+
+    def settings_now(self) -> dict[str, object]:
+        api = self.need_recording()
+        out: dict[str, object] = {"open to other computers": ", ".join(recorder.open_to_others()) or "nowhere"}
+        for name in self.cameras:
+            entry = api.camera(name) or {}
+            out |= {f"{name}, {key}": entry[key] for key in KEPT if key in entry}
+            out[f"{name}, days kept"] = round(api.get_json("/storage_info", camera_id=self.ids[name])["retention_days"], 3)
+        return out
+
     def answer(self, when: str) -> None:
         """Say yes to what the system asks. Whether it asked at all is a result, not a failure."""
         for words in self.computer.answer_questions(QUESTION_S, self.see_question) or ["nothing"]:
@@ -239,6 +265,11 @@ def update(test: ReleaseTest) -> None:
     run, settings, computer = test.run, test.settings, test.computer
     # Without a smaller stream: releases before 0.0.57 have no choice between the two.
     test.record_two_cameras(sub_video="")
+    password = ""
+    kept: dict[str, object] = {}
+    with run.step("settings are changed"):
+        password = test.change_settings()
+        kept = test.settings_now()
     with run.step("video is recorded before the update"):
         test.record("before the update", "main", view_steps.RECORD_S)
     with run.step("View opens and shows a picture"):
@@ -272,6 +303,13 @@ def update(test: ReleaseTest) -> None:
         last = test.periods[-1].end if test.periods else started
         gap = recorded.longest_gap(*test.span(test.ids[UNTOUCHED], last, time.time() - 2.0))
         test.ctx.reporter.note(f"the update left {gap.seconds:.0f} s without video")
+    with run.step("the settings are as before"):
+        run.check(bool(kept), "they weren't read before the update")
+        now = test.settings_now()
+        wrong = [f"{name}: {value!r} before, {now.get(name)!r} now" for name, value in kept.items() if now.get(name) != value]
+        run.check(not wrong, "; ".join(wrong))
+        answer = test.need_recording().post_json("/login", {"password": password})
+        run.check(isinstance(answer, dict) and bool(answer.get("token")), "the web password from before isn't taken")
     with run.step("video from before the update plays"):
         if test.view is not None and test.view.running:
             test.view.close()
@@ -316,9 +354,9 @@ def files_are_the_installers(test: ReleaseTest, found: dict[str, str]) -> None:
 PARTS = {
     "probe": Part([*BEGIN, SEE_VIEW, "the picture in View is right"], probe),
     "view": Part([*BEGIN], view),
-    "update": Part([*RECORDS, "video is recorded before the update", SEE_VIEW, LOGIN_ON, "the new version is installed as the help page says",
+    "update": Part([*RECORDS, "settings are changed", "video is recorded before the update", SEE_VIEW, LOGIN_ON, "the new version is installed as the help page says",
                     "Revere had quit by itself", "Revere starts and says it is {new}", ASKED_UPDATED, "every camera records again",
-                    "video from before the update plays", "new video plays", "View closes", "Vision was updated too", LOGIN_NEW,
+                    "the settings are as before", "video from before the update plays", "new video plays", "View closes", "Vision was updated too", LOGIN_NEW,
                     "quitting and starting again keeps everything", "every program file is the installer's",
                     "an update that changed nothing would be noticed"], update, updates=True),
 }

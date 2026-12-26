@@ -115,6 +115,7 @@ class MadeUp(Computer):
         self.says, self.files, self.log, self.entry, self.reveres, self.took = "0.0.58", {"revere": "1", "vision": "1"}, "Shutdown complete", "", 1, 2.0
         self.after = {"says": "1.0.0", "files": {"revere": "2", "vision": "2"}, "entry": "/x/revere-v1.0.0-linux-app.AppImage --start_minimized"}
         self.in_package = {"revere": "2", "vision": "2"}
+        self.hours, self.days, self.password, self.web_password, self.open = 24, 0.05, "", "", []
 
     def make_desk(self): ...
     def install(self, package): ...
@@ -122,7 +123,17 @@ class MadeUp(Computer):
     def start(self): return {"version": self.says}
     def quit(self, timeout=40.0): return self.took
     def api(self): return self
-    def cameras(self): return [{"camera_name": "cam1"}, {"camera_name": "cam2"}]
+    def cameras(self): return [self.camera("cam1"), self.camera("cam2")]
+    def camera(self, name): return {"camera_name": name, "do_motion_detection": False, "min_continuous_recording_hours": self.hours, "state": self.says}
+    def sign_in(self): self.password = self.web_password = "from before"
+    def get_json(self, path, **query): return {"retention_days": self.days}
+
+    def post_json(self, path, body):
+        if path == "/login":
+            return {"token": "t"} if body["password"] == self.password else {}
+        self.hours = body["min_continuous_recording_hours"]
+        return {"ok": True}
+
     def newest_log(self): return "revere_log_1"
     def read_log(self, name): return self.log
     def program_files(self): return dict(self.files)
@@ -153,6 +164,7 @@ class MadeUpTest(suite.ReleaseTest):
 def _update(monkeypatch, computer: MadeUp) -> list[str]:
     """Runs the update part and returns the steps that didn't pass."""
     monkeypatch.setattr(recorder, "running", lambda: [None] * computer.reveres)
+    monkeypatch.setattr(recorder, "open_to_others", lambda: computer.open)
     run = Run("update", Quiet())
     suite.update(MadeUpTest(run, suite.Context(pathlib.Path("/nowhere"), Quiet(), Quiet()), SETTINGS, computer))
     assert {r.name for r in run.results} == set(suite.expected(suite.PARTS["update"], computer, SETTINGS))
@@ -164,6 +176,7 @@ def test_a_good_update_passes(monkeypatch):
 
 
 START = "Revere starts and says it is 1.0.0"
+SETTINGS_KEPT = "the settings are as before"
 FILES = "every program file is the installer's"
 
 
@@ -176,9 +189,18 @@ FILES = "every program file is the installer's"
     (lambda c: c.after.update(entry="/x/revere-v0.0.58-linux-app.AppImage --start_minimized"), {suite.LOGIN_NEW}),
     (lambda c: setattr(c, "log", "stopped in the middle"), {"Revere had quit by itself"}),
     (lambda c: setattr(c, "reveres", 2), {START}),
+    (lambda c: c.after.update(hours=24), {SETTINGS_KEPT}),
+    (lambda c: c.after.update(days=30.0), {SETTINGS_KEPT}),
+    (lambda c: c.after.update(password=""), {SETTINGS_KEPT}),
+    (lambda c: c.after.update(open=["port 8443"]), {SETTINGS_KEPT}),
+    (lambda c: setattr(c, "post_json", lambda path, body: {"error": "no"}), {"settings are changed", SETTINGS_KEPT}),
+    (lambda c: setattr(c, "post_json", lambda path, body: {"token": "t"}), {"settings are changed", SETTINGS_KEPT}),
+    (lambda c: (setattr(c, "days", None), c.after.update(days=0.05)), {"settings are changed", SETTINGS_KEPT}),
     (lambda c: setattr(c, "took", 31.0), {"quitting and starting again keeps everything"}),
-    (lambda c: setattr(c, "cameras", lambda: [{"camera_name": "cam1"}]), {"quitting and starting again keeps everything"}),
+    (lambda c: setattr(c, "cameras", lambda: [c.camera("cam1")]), {"quitting and starting again keeps everything"}),
 ], ids=["the old version still runs", "nothing changed", "the old Vision", "a file left over", "no Vision", "login starts the old file", "ended by force", "two Reveres",
+        "a setting is the default again", "other days kept", "the web password is gone", "open to other computers", "settings can't be changed",
+        "a change that isn't one", "settings that can't be read before the update",
         "slow to quit", "a camera is gone"])
 def test_an_update_gone_wrong_is_noticed(monkeypatch, fault, noticed):
     computer = MadeUp()

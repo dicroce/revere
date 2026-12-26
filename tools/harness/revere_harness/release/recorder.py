@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+import socket
 import time
 import urllib.request
 
@@ -12,6 +13,7 @@ import psutil
 from revere_harness.api import Api
 
 PAGE = "http://127.0.0.1:8088"
+PORTS = (8088, 8443)            # the page, and the same over HTTPS
 
 
 def running() -> list[psutil.Process]:
@@ -60,6 +62,18 @@ def api(data: pathlib.Path, timeout: float = 30.0) -> Api:
 def logs(data: pathlib.Path) -> list[pathlib.Path]:
     """Its log files, the newest last."""
     return sorted((data / "logs").glob("revere_log_*"), key=lambda f: f.stat().st_mtime)
+
+
+def open_to_others() -> list[str]:
+    """Where Revere's page answers to other computers. Without remote access it does so nowhere: only this computer sees it."""
+    out = []
+    for address in sorted({a.address for found in psutil.net_if_addrs().values() for a in found if a.family == socket.AF_INET and not a.address.startswith("127.")}):
+        for port in PORTS:
+            with socket.socket() as s:
+                s.settimeout(1.0)
+                if s.connect_ex((address, port)) == 0:
+                    out.append(f"port {port}")
+    return sorted(set(out))
 
 
 def files_in(root: pathlib.Path) -> dict[str, str]:
