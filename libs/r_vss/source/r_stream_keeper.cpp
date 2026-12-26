@@ -402,6 +402,9 @@ void r_stream_keeper::start()
     if(_running)
         R_THROW(("Stream keeper already started!"));
 
+    if((avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR)
+        R_LOG_ERROR("FFmpeg: built for libavcodec %d, but running with %u; pictures and exports can fail or crash", LIBAVCODEC_VERSION_MAJOR, avcodec_version() >> 16);
+
     _running = true;
     _stopping = false;
 
