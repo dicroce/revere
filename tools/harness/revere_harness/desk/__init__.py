@@ -1,6 +1,6 @@
 """A screen, a mouse and a keyboard for a test, whichever computer they are on.
 
-Two kinds: a virtual screen on Linux (xvfb.py), and the desktop the test itself runs on in Windows (windows.py).
+Two kinds: a virtual screen on Linux (xvfb.py), and the desktop the test itself runs on in Windows and on a Mac (windows.py, mac.py).
 """
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ class DeskError(RuntimeError):
 class Desk(abc.ABC):
     width: int
     height: int
+    # How much of the top belongs to the system, which draws over every window there.
+    top: int = 0
 
     @abc.abstractmethod
     def picture(self) -> Picture:

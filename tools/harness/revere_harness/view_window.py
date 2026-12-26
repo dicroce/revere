@@ -89,11 +89,11 @@ class Layout:
         return end - RANGE_S + RANGE_S * thousandths / 1000
 
 
-def window_for(width: int, height: int) -> Rect:
+def window_for(width: int, height: int, top: int = 0) -> Rect:
     """The largest View window, of the sizes the code strip reads well in, that leaves room beside it for the mouse."""
     for w, h in ((1280, 720), (960, 540)):
-        if w + 40 <= width and h + 60 <= height:
-            return Rect(10, 10, w, h)
+        if w + 40 <= width and top + h + 60 <= height:
+            return Rect(10, top + 10, w, h)
     raise ValueError(f"a screen of {width}x{height} is too small for View and the mouse beside it")
 
 
@@ -103,7 +103,7 @@ class ViewWindow:
         """`data_dir` is the folder Vision keeps its settings and logs in, and finds the recorder's key in."""
         self.desk, self.program, self.data_dir, self.camera_id = desk, program, data_dir, camera_id
         self.recorder, self.log_path, self.env = recorder, log_path, env
-        self.layout = Layout(window_for(desk.width, desk.height))
+        self.layout = Layout(window_for(desk.width, desk.height, desk.top))
         self.proc: subprocess.Popen | None = None
         self._end: float | None = None  # where the timeline ends since live was left; None while live
 

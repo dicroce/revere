@@ -6,6 +6,7 @@ import hmac
 import re
 import socket
 import socketserver
+import sys
 import threading
 import time
 import uuid
@@ -97,6 +98,9 @@ class OnvifResponder:
     def _start_discovery(self) -> None:
         self._discovery_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._discovery_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if sys.platform == "darwin":
+            # Two cameras listen on one port. A Mac wants this said as well.
+            self._discovery_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         self._discovery_sock.bind(("", 3702))
         # A short timeout lets the loop notice stop() and rejoin the group after an address change.
         self._discovery_sock.settimeout(1.0)
