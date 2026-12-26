@@ -18,6 +18,7 @@
 #include "r_vss/r_export_output.h"
 #include "r_vss/r_export_pieces.h"
 #include "r_vss/r_export_audio.h"
+#include "r_vss/r_export_convert.h"
 #include "r_vss/r_recap.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_rtsp_address.h"
@@ -1544,6 +1545,15 @@ r_http::r_server_response r_ws::_get_export(r_utils::r_socket_base&, const r_htt
 
 void r_ws::_export(export_job& job)
 {
+    r_copied_format format;
+    if(!_copy_export(job, format))
+        _convert_export(job, format);
+}
+
+// The camera's own frames, as recorded. False, with no file written, when the recording goes on in a format one file can't
+// hold (see r_copied_format).
+bool r_ws::_copy_export(export_job& job, r_copied_format& format)
+{
     r_export_output output(job.exports_path, job.file_name);   // before the muxer: see r_export_output
 
     r_muxer muxer(output.temp_path());
@@ -1579,6 +1589,9 @@ void r_ws::_export(export_job& job)
             // No frames: a gap in the recording. Nothing to write, and nothing went wrong.
             if(!bt.has_key("frames"))
                 continue;
+
+            if(!format.holds(bt))
+                return false;
 
             _check_timestamps(bt);
 
@@ -1661,6 +1674,9 @@ void r_ws::_export(export_job& job)
                 if(!bt["frames"][fi].has_key("stream_id"))
                     R_THROW(("Blob tree missing stream id."));
 
+                if(!format.holds(bt["frames"][fi]))
+                    return false;
+
                 auto sid = bt["frames"][fi]["stream_id"].get_value<int>();
 
                 if(!bt["frames"][fi].has_key("key"))
@@ -1705,6 +1721,57 @@ void r_ws::_export(export_job& job)
         audio->flush(muxer);
 
     output.finish(muxer);
+    return true;
+}
+
+// The same recording from the start again, converted: one format all through, at the size of its largest picture.
+void r_ws::_convert_export(export_job& job, const r_copied_format& format)
+{
+    if(format.width() < 2 || format.height() < 2)
+        R_THROW(("Export failed: the recording changes its format on the way, and its picture size isn't known."));
+    const auto width = (uint16_t)(format.width() & ~1), height = (uint16_t)(format.height() & ~1);
+    const auto fps = (uint32_t)(min)((max)(lround(format.framerate() > 0.f ? format.framerate() : 15.f), 1L), 60L);
+    R_LOG_INFO("[EXPORT] Job %s: the recording changes its format on the way; converting the export to H.264 at %ux%u.",
+               job.id.c_str(), (unsigned)width, (unsigned)height);
+
+    r_converted_export converted(job.exports_path, job.file_name, width, height, export_bitrate(width, height, (float)fps), fps, 1, "h264");
+
+    r_export_pieces pieces(job.start_time, job.end_time);
+    system_clock::time_point rs, re;
+    while(pieces.next(rs, re))
+    {
+        auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
+        _set_export_percent(job.id, pieces.percent_done());
+
+        try
+        {
+            uint32_t version = 0;
+            auto bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
+            qr_buffer = vector<uint8_t>();
+
+            // No frames: a gap in the recording.
+            if(!bt.has_key("frames"))
+                continue;
+
+            converted.add(bt, r_time_utils::tp_to_epoch_millis(rs), [this]() {
+                if(!_export_running.load(std::memory_order_acquire))
+                    R_THROW(("Export aborted: server shutting down."));
+            });
+        }
+        catch(const exception& ex)
+        {
+            if(!_export_running.load(std::memory_order_acquire))
+                throw;
+            R_LOG_WARNING("_convert_export(): skipping piece [%s -> %s]: %s",
+                r_time_utils::tp_to_iso_8601(rs, false).c_str(),
+                r_time_utils::tp_to_iso_8601(re, false).c_str(),
+                ex.what()
+            );
+            converted.skipped(ex.what());
+        }
+    }
+
+    converted.finish();
 }
 
 r_http::r_server_response r_ws::_get_analytics(r_utils::r_socket_base&, const r_http::r_server_request& request)

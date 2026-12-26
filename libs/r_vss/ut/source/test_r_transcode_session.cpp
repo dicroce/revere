@@ -1,5 +1,6 @@
 #include "test_r_transcode_session.h"
 #include "r_vss/r_transcode_session.h"
+#include "r_vss/r_export_convert.h"
 #include "r_av/r_demuxer.h"
 #include "r_av/r_hw_accel.h"
 #include "r_av/r_muxer.h"
@@ -769,4 +770,154 @@ void test_r_transcode_session::test_a_streams_input_changes_on_the_way()
     RTF_ASSERT(any_of(shown.begin(), shown.end(), [&](const pair<int64_t, bytes>& s) { return difference(s.second, before.back().second) < 0.5; }));
     // The decoder may still hold a few at the end.
     RTF_ASSERT(found(second) >= 30 - thread::hardware_concurrency() && at > before.size());
+}
+
+void test_r_transcode_session::test_what_a_copied_export_holds()
+{
+    cleanup after;
+    recording small, other;
+    add_h264(small, 30, 15);
+    add_clip(other, "h264", sp_h264_b_h264, sp_h264_b_h264_len);   // another encoder's: other parameter sets
+
+    auto asked = [](const vector<recording>& pieces) {   // how many answers and frames a copy takes before one it can't hold
+        store(pieces);
+        r_storage_file_reader reader(REC);
+        r_copied_format f;
+        int n = 0;
+        for(int64_t from = 0; from < 9000; from += 3000)
+        {
+            auto answer = reader.query(R_STORAGE_MEDIA_TYPE_ALL, T0 + from, T0 + from + 3000);
+            uint32_t version = 0;
+            auto bt = r_blob_tree::deserialize(answer.data(), answer.size(), version);
+            if(!bt.has_key("frames"))
+                continue;
+            if(!f.holds(bt))
+                return n;
+            ++n;
+            for(size_t i = 0; i < bt["frames"].size(); ++i, ++n)
+                if(!f.holds(bt["frames"][i]))
+                    return n;
+        }
+        return -1;   // all of it
+    };
+
+    // The camera connected again: another measured frame rate, and nothing a decoder would notice.
+    auto again = later(small, 3000);
+    again.video_params = small.video_params.substr(0, small.video_params.find("sc_framerate")) + "sc_framerate=14.71";
+    RTF_ASSERT_EQUAL(asked({small, again}), -1);
+    // Parameters that aren't in the recording.
+    auto unknown = later(small, 3000);
+    unknown.video_params = "sc_framerate=15";
+    RTF_ASSERT_EQUAL(asked({small, unknown, later(small, 6000)}), -1);
+    // Another stream of the same codec, another codec, other sound.
+    RTF_ASSERT_EQUAL(asked({small, later(other, 3000)}), 31);
+    recording h265;
+    add_clip(h265, "h265", sp_h265_b0_h265, sp_h265_b0_h265_len);
+    RTF_ASSERT_EQUAL(asked({small, later(h265, 3000)}), 31);
+    auto with_aac = small, with_g711 = later(small, 3000);
+    add_audio(with_aac, 2000, {1000});
+    recording sound;
+    add_g711(sound, 2000, {1000});
+    with_g711.audio = later(sound, 3000).audio;
+    with_g711.audio_name = sound.audio_name;
+    with_g711.audio_params = sound.audio_params;
+    RTF_ASSERT(asked({with_aac, with_g711}) > 31);
+
+    // What to convert to: the largest picture and the highest rate, from either side of the change.
+    r_copied_format f;
+    store(vector<recording>{small, later(h265, 3000)});
+    r_storage_file_reader reader(REC);
+    auto answer = reader.query(R_STORAGE_MEDIA_TYPE_ALL, T0, T0 + 6000);
+    uint32_t version = 0;
+    auto bt = r_blob_tree::deserialize(answer.data(), answer.size(), version);
+    f.holds(bt);
+    for(size_t i = 0; i < bt["frames"].size(); ++i)
+        f.holds(bt["frames"][i]);
+    RTF_ASSERT_EQUAL((int)f.width(), W);
+    RTF_ASSERT_EQUAL((int)f.height(), H);
+    RTF_ASSERT(f.framerate() > 14.9f && f.framerate() < 15.1f);
+
+    RTF_ASSERT_EQUAL(export_bitrate(640, 360, 15.f), 1000000u);
+    RTF_ASSERT_EQUAL(export_bitrate(2560, 1440, 20.f), 7372800u);
+    RTF_ASSERT_EQUAL(export_bitrate(3840, 2160, 30.f), 12000000u);
+}
+
+void test_r_transcode_session::test_a_converted_export_keeps_every_picture_at_its_time()
+{
+    // Two formats with a second between them, at 15 pictures a second where 20 are asked for, in pieces that begin
+    // anywhere, one of them exactly at the change: a file with each picture once, at the time it was recorded at.
+    cleanup after;
+    recording first, second;
+    add_clip(first, "h265", sp_h265_b0_h265, sp_h265_b0_h265_len);
+    add_audio(first, 2000, {1000});
+    add_h264(second, 30, 15, 2);
+    add_g711(second, 2000, {1000});
+    for(bool b_frames_first : {false, true})
+    for(int64_t piece : {10000, 3000, 1300, 700})
+    {
+        const auto pieces = b_frames_first ? vector<recording>{second, later(first, 3000)} : vector<recording>{first, later(second, 3000)};
+        store(pieces);
+        vector<pair<int64_t, bytes>> recorded;
+        for(auto& r : pieces)
+            for(auto& p : pictures(r.video_name, r.video_params, r.video))
+                recorded.push_back(p);
+        {
+            r_converted_export e(DIR, "clip.mp4", W, H, 2000000, 20, 1, "h264");
+            r_storage_file_reader reader(REC);
+            for(int64_t from = 0; from < 6000; from += piece)
+            {
+                auto answer = reader.query(R_STORAGE_MEDIA_TYPE_ALL, T0 + from, T0 + from + piece);
+                uint32_t version = 0;
+                auto bt = r_blob_tree::deserialize(answer.data(), answer.size(), version);
+                if(bt.has_key("frames"))
+                    e.add(bt, T0 + from, []() {});
+            }
+            e.finish();
+        }
+        r_demuxer d(DIR + "/clip.mp4");
+        const auto v = d.get_video_stream_index();
+        const auto tb = d.get_stream_info(v).time_base;
+        vector<frame> out;
+        size_t sounds = 0;
+        while(d.read_frame())
+        {
+            auto f = d.get_frame_info();
+            if(f.index == v)
+                out.push_back({(int64_t)llround((double)f.pts * 1000.0 * tb.num / tb.den), f.key, bytes(f.data, f.data + f.size)});
+            else
+                ++sounds;
+        }
+        RTF_ASSERT_EQUAL(out.size(), recorded.size());
+        RTF_ASSERT(out[0].key && sounds > 100);
+        const auto ed = d.get_extradata(v);
+        r_video_decoder dec(AV_CODEC_ID_H264);
+        dec.set_extradata(ed);
+        size_t n = 0;
+        auto take = [&](r_codec_state s) {
+            if(s != R_CODEC_STATE_HAS_OUTPUT && s != R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+                return false;
+            RTF_ASSERT(n < recorded.size());
+            RTF_ASSERT(difference(*dec.get(AV_PIX_FMT_YUV420P, W, H, 1), recorded[n].second) < 6.0);
+            RTF_ASSERT(llabs(out[n].ts - out[0].ts - (recorded[n].first - T0)) <= 1);
+            ++n;
+            return true;
+        };
+        for(auto& f : out)
+        {
+            dec.attach_buffer(f.data.data(), f.data.size());
+            while(take(dec.decode()));
+        }
+        while(take(dec.flush()));
+        RTF_ASSERT_EQUAL(n, recorded.size());
+    }
+
+    // Nothing recorded: no file, and it says so.
+    bool threw = false;
+    try
+    {
+        r_converted_export e(DIR, "none.mp4", W, H, 2000000, 20, 1, "h264");
+        e.finish();
+    }
+    catch(const exception&) { threw = true; }
+    RTF_ASSERT(threw && !filesystem::exists(DIR + "/none.mp4"));
 }

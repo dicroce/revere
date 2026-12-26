@@ -18,6 +18,8 @@ public:
       TEST(test_r_transcode_session::test_a_change_keeps_the_last_pictures_before_it);
       TEST(test_r_transcode_session::test_a_piece_that_cant_be_decoded_costs_no_other);
       TEST(test_r_transcode_session::test_a_streams_input_changes_on_the_way);
+      TEST(test_r_transcode_session::test_what_a_copied_export_holds);
+      TEST(test_r_transcode_session::test_a_converted_export_keeps_every_picture_at_its_time);
     RTF_FIXTURE_END();
 
     virtual ~test_r_transcode_session() throw() {}
@@ -39,4 +41,6 @@ public:
     void test_a_change_keeps_the_last_pictures_before_it();
     void test_a_piece_that_cant_be_decoded_costs_no_other();
     void test_a_streams_input_changes_on_the_way();
+    void test_what_a_copied_export_holds();
+    void test_a_converted_export_keeps_every_picture_at_its_time();
 };

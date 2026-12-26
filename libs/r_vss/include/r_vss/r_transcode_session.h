@@ -10,10 +10,13 @@
 #include "r_utils/r_macro.h"
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,6 +34,12 @@ struct r_transcode_session
     uint32_t framerate_den;
 
     std::string output_codec_name;
+
+    // For an export, whose windows are all asked for, one after the other: each picture once, at the time it was recorded
+    // at, and finish() for the last ones. Decoder and encoder run on from window to window, so that pictures recorded in
+    // another order than they're shown in stay in order where two windows meet.
+    // Otherwise every window stands alone, with framerate_num / framerate_den pictures a second, some dropped or repeated.
+    bool as_recorded = false;
 
     // What the recording has at the point the session has reached, and the decoder for it. Both change on the way when
     // the camera went on with its other stream, say; what comes out stays one stream.
@@ -71,6 +80,17 @@ struct r_transcode_session
     // Framerate resampling state (persists across chunked transcode calls)
     int64_t next_pts = -1;        // current position in encoder timebase units
     int64_t first_ts = -1;        // ms timestamp of first video frame (for relative PTS)
+    std::map<int64_t, int64_t> recorded_ts; // as_recorded: the times of the pictures the encoder has, by their place in the clip
+    int64_t newest_ts = -1;       // as_recorded: of the newest picture given to the encoder
+    int64_t newest_in = -1;       // as_recorded: of the newest video frame given to the decoder
+    int64_t begins_ms = -1;       // as_recorded: where the first window begins
+    bool partway = false;         // the last window failed: the next begins with a new decoder
+    size_t video_in = 0;          // frames given to the decoder and pictures it gave, for transcode_mostly_failed():
+    size_t video_decoded = 0;     // of the window, or as_recorded of all of them
+
+    // Pictures the decoder gave, and the times they were recorded at: see transcode().
+    std::deque<std::shared_ptr<std::vector<uint8_t>>> waiting;
+    std::multiset<int64_t> waiting_times;
     std::shared_ptr<std::vector<uint8_t>> last_decoded_frame; // last YUV frame for duplication
 
     // Held for a whole /transcode of this session, so its decoder and encoder
@@ -83,6 +103,9 @@ struct r_transcode_session
     // can come with the next window.
     R_API r_utils::r_blob_tree transcode(r_utils::r_blob_tree& in_bt, int64_t start_ms, const std::function<void()>& check);
 
+    // as_recorded: the pictures and the sound still held after the last window.
+    R_API r_utils::r_blob_tree finish();
+
     std::unique_ptr<r_av::r_video_encoder> open_encoder() const;
 
     // For video_codec and audio_codec as they are now. A decoder that can't be opened leaves none, and throws: the next
@@ -94,6 +117,8 @@ struct r_transcode_session
     // on with other sound.
     void change_sound();
     void leave_sound_out(const std::exception& why);
+
+    r_utils::r_blob_tree _transcode(r_utils::r_blob_tree& in_bt, int64_t start_ms, const std::function<void()>& check, bool last);
 };
 
 // The first NAL unit of a type in an Annex-B H.264 bitstream, with its start code. Empty if there is none.
