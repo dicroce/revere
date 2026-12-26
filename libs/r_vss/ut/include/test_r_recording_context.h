@@ -10,6 +10,7 @@ public:
       TEST(test_r_recording_context::test_audio_off_stops_audio_before_storage_feeds_and_restream);
       TEST(test_r_recording_context::test_route_audio_sample);
       TEST(test_r_recording_context::test_a_stream_is_dead_by_its_picture_not_its_sound);
+      TEST(test_r_recording_context::test_sound_is_placed_for_storage_feeds_and_restream_alike);
     RTF_FIXTURE_END();
 
     virtual ~test_r_recording_context() throw() {}
@@ -23,4 +24,5 @@ public:
     void test_audio_off_stops_audio_before_storage_feeds_and_restream();
     void test_route_audio_sample();
     void test_a_stream_is_dead_by_its_picture_not_its_sound();
+    void test_sound_is_placed_for_storage_feeds_and_restream_alike();
 };

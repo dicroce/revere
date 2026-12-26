@@ -114,7 +114,7 @@ void test_r_recording_context::test_audio_off_stops_audio_before_storage_feeds_a
     ss << in.rdbuf();
     auto src = ss.str();
     auto taken = src.find("_records_audio = sk ? sk->records_audio(camera.id) : true;");
-    auto cb = src.find("_source.set_audio_sample_cb([this](const sample_context& sc, const r_gst_buffer& buffer, bool key, int64_t pts){");
+    auto cb = src.find("_source.set_audio_sample_cb([this](");
     RTF_ASSERT(taken != std::string::npos && cb != std::string::npos && taken < cb);
     auto next_cb = src.find("_source.set_video_sample_cb(", cb);
     RTF_ASSERT(next_cb != std::string::npos);
@@ -202,4 +202,36 @@ void test_r_recording_context::test_a_stream_is_dead_by_its_picture_not_its_soun
     auto moved = src.find("_last_v_time = system_clock::now();");
     RTF_ASSERT(moved != std::string::npos && moved > src.find("_source.set_video_sample_cb("));
     RTF_ASSERT(src.find("_last_v_time = ", moved + 1) == std::string::npos);
+}
+
+void test_r_recording_context::test_sound_is_placed_for_storage_feeds_and_restream_alike()
+{
+    // The wiring of r_sound_place, read from the source like the tests above (its rules: test_r_ts_discipline).
+    std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_recording_context.cpp");
+    RTF_ASSERT(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto src = ss.str();
+    const auto audio = src.find("_source.set_audio_sample_cb(");
+    const auto video = src.find("_source.set_video_sample_cb(");
+    RTF_ASSERT(audio != std::string::npos && video != std::string::npos && audio < video);
+
+    // Each picture is told as it is stored, by its arrival; the picture's own time is not touched by the sound's.
+    auto told = src.find("_sound_place.picture(ts, arrived);");
+    RTF_ASSERT(told != std::string::npos && told > video);
+    RTF_ASSERT(told > src.find("const auto ts = raw_ts + _ts_discipline.video_frame(raw_ts, arrived,"));
+    RTF_ASSERT(src.find("_sound_place.sound(", video) == std::string::npos);
+
+    // In the sound callback the camera's own pts goes into the stored time and into the moved pts, and nowhere else:
+    // storage and the feeds take the sample's, the restream the moved one. An old use of it would play sound at another
+    // moment live than in the recording.
+    const auto cb = src.substr(audio, video - audio);
+    RTF_ASSERT(cb.find("bool key, int64_t camera_pts){") != std::string::npos);
+    RTF_ASSERT(cb.find("const auto camera_ts = (sc.stream_start_ts() + camera_pts) + _ts_discipline.correction_ms();") != std::string::npos);
+    RTF_ASSERT(cb.find("const auto pts = camera_pts + moved;") != std::string::npos);
+    RTF_ASSERT(cb.find("const r_audio_sample sample {mi.data(), mi.size(), key, camera_ts + moved, pts};") != std::string::npos);
+    size_t uses = 0;
+    for(auto at = cb.find("camera_pts"); at != std::string::npos; at = cb.find("camera_pts", at + 1))
+        ++uses;
+    RTF_ASSERT(uses == 3);
 }

@@ -396,6 +396,9 @@ private:
     // Keeps the recorded timeline on the wall clock. Fed from the video sample
     // callback; the audio callback reads its correction.
     r_ts_discipline _ts_discipline;
+    // Where sound belongs whose own time can't be right: told of each picture, asked for each sound packet.
+    r_sound_place _sound_place;
+    int64_t _sound_placed_said_ms {0};   // the sound callback's
     mutable std::deque<std::pair<std::chrono::system_clock::time_point, uint64_t>> _byte_rate_samples;
 
     void _record_byte_sample();

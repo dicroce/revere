@@ -22,6 +22,17 @@ public:
       TEST(test_r_ts_discipline::test_drift_after_jump);
       TEST(test_r_ts_discipline::test_drift_message);
       TEST(test_r_ts_discipline::test_recording_clock_json);
+      TEST(test_r_ts_discipline::test_sound_of_a_normal_camera_is_untouched);
+      TEST(test_r_ts_discipline::test_first_sound_late);
+      TEST(test_r_ts_discipline::test_sound_after_a_very_long_quiet);
+      TEST(test_r_ts_discipline::test_sound_whose_clock_stood_still);
+      TEST(test_r_ts_discipline::test_clock_jumps_back_with_sound);
+      TEST(test_r_ts_discipline::test_picture_pauses_sound_goes_on);
+      TEST(test_r_ts_discipline::test_sound_after_a_stall);
+      TEST(test_r_ts_discipline::test_sound_back_after_a_quiet_but_late);
+      TEST(test_r_ts_discipline::test_storage_goes_along_with_sound_that_is_moved);
+      TEST(test_r_ts_discipline::test_our_own_clock_goes_back);
+      TEST(test_r_ts_discipline::test_sound_before_the_first_picture);
     RTF_FIXTURE_END();
 
     virtual ~test_r_ts_discipline() throw() {}
@@ -47,4 +58,15 @@ public:
     void test_drift_after_jump();
     void test_drift_message();
     void test_recording_clock_json();
+    void test_sound_of_a_normal_camera_is_untouched();
+    void test_first_sound_late();
+    void test_sound_after_a_very_long_quiet();
+    void test_sound_whose_clock_stood_still();
+    void test_clock_jumps_back_with_sound();
+    void test_picture_pauses_sound_goes_on();
+    void test_sound_after_a_stall();
+    void test_sound_back_after_a_quiet_but_late();
+    void test_storage_goes_along_with_sound_that_is_moved();
+    void test_our_own_clock_goes_back();
+    void test_sound_before_the_first_picture();
 };

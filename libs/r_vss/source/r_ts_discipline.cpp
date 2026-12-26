@@ -88,6 +88,54 @@ int64_t r_ts_discipline::video_frame(int64_t raw_ts_ms, int64_t now_ms, bool bac
     return correction;
 }
 
+void r_sound_place::picture(int64_t ts_ms, int64_t now_ms)
+{
+    lock_guard<mutex> g(_lock);
+    if(_has_picture)
+        _quiet_ms += (std::max)((int64_t)0, (std::min)(now_ms - _picture_now_ms, (int64_t)HOP_MS));
+    _has_picture = true;
+    _picture_ts_ms = ts_ms;
+    _picture_now_ms = now_ms;
+}
+
+int64_t r_sound_place::sound(int64_t ts_ms, int64_t now_ms)
+{
+    lock_guard<mutex> g(_lock);
+    _placed = false;
+    const bool after_quiet = _quiet_ms >= FAR_MS;
+    _quiet_ms = 0;
+    if(_has_picture)
+    {
+        // Where the picture has got to by now: its newest frame's time, and what has passed since that arrived.
+        const int64_t picture_ms = _picture_ts_ms + (std::max)((int64_t)0, now_ms - _picture_now_ms);
+        const int64_t latest = (std::max)(now_ms, picture_ms) + BACK_MS;
+        int64_t earliest = (std::min)(now_ms, _picture_ts_ms) - (after_quiet ? FAR_MS : STALE_MS);
+        int64_t place = picture_ms;
+        // Not further back than the storage goes along with, unless our own clock went back: that step is the storage's.
+        const int64_t back = _last_ms - BACK_MS;
+        if(back <= latest)
+        {
+            earliest = (std::max)(earliest, back);
+            place = (std::max)(place, back);
+        }
+
+        const auto fits = [&](int64_t at) { return at <= latest && at >= earliest; };
+        const auto off = [&](int64_t at) { return at > picture_ms ? at - picture_ms : picture_ms - at; };
+        const int64_t kept = ts_ms + _shift_ms;
+        if(fits(ts_ms) && (!fits(kept) || off(ts_ms) < off(kept)))
+            _shift_ms = 0;   // its own time is right again: after a clock jump, once the picture's correction has followed
+        else if(!fits(kept))
+        {
+            _shift_ms = place - ts_ms;
+            _placed = true;
+        }
+    }
+
+    const int64_t at = ts_ms + _shift_ms;
+    _last_ms = at >= _last_ms - BACK_MS ? (std::max)(_last_ms, at) : at;
+    return _shift_ms;
+}
+
 string r_vss::drift_message(int64_t drift_ms, int64_t over_ms)
 {
     const double secs = (double)(drift_ms < 0 ? -drift_ms : drift_ms) / 1000.0;

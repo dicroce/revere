@@ -206,14 +206,27 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
     if(!_records_audio)
         R_LOG_INFO("Camera %s: audio is off, so its audio isn't recorded or restreamed", camera.id.c_str());
 
-    _source.set_audio_sample_cb([this](const sample_context& sc, const r_gst_buffer& buffer, bool key, int64_t pts){
+    _source.set_audio_sample_cb([this](const sample_context& sc, const r_gst_buffer& buffer, bool key, int64_t camera_pts){
 
         try
         {
             auto mi = buffer.map(r_gst_buffer::MT_READ);
             // With the video's wall-clock correction (r_ts_discipline), so sound
-            // and picture stay as far apart as the camera sent them.
-            const r_audio_sample sample {mi.data(), mi.size(), key, (sc.stream_start_ts() + pts) + _ts_discipline.correction_ms(), pts};
+            // and picture stay as far apart as the camera sent them. Moved to the
+            // picture's time where the sound's own can't be right (r_sound_place),
+            // its pts with it: the restream times sound by that.
+            const auto camera_ts = (sc.stream_start_ts() + camera_pts) + _ts_discipline.correction_ms();
+            const auto now_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+            const auto moved = _records_audio ? _sound_place.sound(camera_ts, now_ms) : 0;
+            const auto pts = camera_pts + moved;
+            // Said once a minute at most: a camera whose sound has no usable clock at all is placed again and again.
+            if(_records_audio && _sound_place.placed() && now_ms - _sound_placed_said_ms >= 60000)
+            {
+                _sound_placed_said_ms = now_ms;
+                R_LOG_WARNING("recording time[%s]: the sound's own time can't be right; it is stored with the picture (moved by %lld ms)",
+                              (_camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value()).c_str(), (long long)moved);
+            }
+            const r_audio_sample sample {mi.data(), mi.size(), key, camera_ts + moved, pts};
             r_audio_sinks sinks;
 
             // The first kept sample's setup, and the session's counts.
@@ -436,9 +449,9 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
             const auto raw_ts = (sc.stream_start_ts() + pts);
             // While frames reach us behind live, their lateness is ours, not
             // the camera's clock, so it mustn't pull the timeline later.
-            const auto ts = raw_ts + _ts_discipline.video_frame(
-                raw_ts, duration_cast<milliseconds>(_last_v_time.time_since_epoch()).count(),
-                ingest_lag_ms > r_lag_watchdog::LAG_MS);
+            const auto arrived = duration_cast<milliseconds>(_last_v_time.time_since_epoch()).count();
+            const auto ts = raw_ts + _ts_discipline.video_frame(raw_ts, arrived, ingest_lag_ms > r_lag_watchdog::LAG_MS);
+            _sound_place.picture(ts, arrived);
             if(_ts_discipline.jumped())
             {
                 auto name = _camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value();
