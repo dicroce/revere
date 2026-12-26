@@ -47,6 +47,7 @@ jobs:
       - name: Checkout revere
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           path: revere
           # Full history + tags so CMake's `git describe` version detection works.
           fetch-depth: 0
@@ -80,6 +81,7 @@ jobs:
       - name: Checkout revere_cloud
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: revere-video/revere_cloud
           ref: ${{ steps.cloudref.outputs.ref }}
           path: revere_cloud
@@ -119,6 +121,7 @@ jobs:
       - name: Checkout revere_homekit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: revere-video/revere_homekit
           ref: ${{ steps.homekitref.outputs.ref }}
           path: revere_homekit
@@ -129,6 +132,7 @@ jobs:
       - name: Checkout revere-deps (manifest only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: ${{ env.DEPS_REPO }}
           path: revere-deps
 
@@ -185,13 +189,19 @@ jobs:
           arch: x64
 
       - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
+        run: choco install innosetup --version=6.7.1 --allow-downgrade --no-progress -y
 
       - name: Download VC++ redistributable
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri https://aka.ms/vs/17/release/vc_redist.x64.exe `
             -OutFile "${{ github.workspace }}\vc_redist.x64.exe"
+          # Microsoft's link always gives its newest, so there's no checksum to compare. Check who signed it.
+          $sig = Get-AuthenticodeSignature "${{ github.workspace }}\vc_redist.x64.exe"
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw "vc_redist.x64.exe isn't signed by Microsoft: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          }
+          Write-Host "VC++ redistributable $((Get-Item "${{ github.workspace }}\vc_redist.x64.exe").VersionInfo.ProductVersion), signed by Microsoft"
 
       # The Revere installer only: the cloud installer is packed by package-cloud,
       # after the sign job has signed its plugin's manifest.
@@ -358,13 +368,14 @@ jobs:
       - name: Checkout revere_cloud (its installer script)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: revere-video/revere_cloud
           ref: ${{ needs.build-windows.outputs.cloud_ref }}
           path: revere_cloud
           token: ${{ secrets.REVERE_CLOUD_TOKEN }}
 
       - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
+        run: choco install innosetup --version=6.7.1 --allow-downgrade --no-progress -y
 
       - name: Download the plugin and its manifest
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

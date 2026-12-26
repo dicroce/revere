@@ -21,7 +21,7 @@ endif()
 FetchContent_Declare(
     traypp
     GIT_REPOSITORY https://github.com/dicroce/traypp
-    GIT_TAG master
+    GIT_TAG 8522fd64395ac444c8fe859e5fd1c24972cf8b22  # a fixed commit, as for nanots (libs/r_storage)
 )
 
 FetchContent_MakeAvailable(traypp)
