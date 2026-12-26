@@ -5,6 +5,7 @@
 #include "r_av/r_video_encoder.h"
 #include "r_av/r_audio_decoder.h"
 #include "r_av/r_audio_encoder.h"
+#include "r_storage/r_storage_file_reader.h"
 #include "r_utils/r_blob_tree.h"
 #include "r_utils/r_macro.h"
 #include <chrono>
@@ -31,6 +32,9 @@ struct r_transcode_session
 
     std::string output_codec_name;
 
+    // What the recording has at the point the session has reached, and the decoder for it. Both change on the way when
+    // the camera went on with its other stream, say; what comes out stays one stream.
+    r_storage::r_recorded_codec video_codec;
     std::unique_ptr<r_av::r_video_decoder> decoder;
     std::unique_ptr<r_av::r_video_encoder> encoder;
     // Given to this encoder, and got from it: some hold their last pictures back.
@@ -43,8 +47,7 @@ struct r_transcode_session
     std::string output_video_codec_params;
 
     // Audio transcoding state
-    std::string audio_codec_name;        // the recording's
-    std::string audio_codec_params;
+    r_storage::r_recorded_codec audio_codec;
     std::unique_ptr<r_av::r_audio_decoder> audio_decoder;
     std::unique_ptr<r_av::r_audio_encoder> audio_encoder;
     std::vector<std::vector<float>> audio_channel_buffers; // per-channel sample accumulation
@@ -82,8 +85,14 @@ struct r_transcode_session
 
     std::unique_ptr<r_av::r_video_encoder> open_encoder() const;
 
-    // Sound never costs the pictures: what can't be converted is left out.
+    // For video_codec and audio_codec as they are now. A decoder that can't be opened leaves none, and throws: the next
+    // window tries again, rather than going on with the one for the codec before.
+    void open_video_decoder();
     void open_audio_decoder();
+
+    // The same, but sound never costs the pictures: what can't be converted is left out, up to where the recording goes
+    // on with other sound.
+    void change_sound();
     void leave_sound_out(const std::exception& why);
 };
 

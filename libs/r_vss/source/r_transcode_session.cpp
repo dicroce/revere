@@ -85,14 +85,25 @@ unique_ptr<r_video_encoder> r_transcode_session::open_encoder() const
     );
 }
 
+void r_transcode_session::open_video_decoder()
+{
+    decoder.reset();
+    auto codec_id = r_av::encoding_to_av_codec_id(video_codec.name);
+    auto extradata = r_pipeline::get_video_codec_extradata(video_codec.name, video_codec.parameters);
+    auto next = make_unique<r_video_decoder>(codec_id, r_av::r_find_best_hw_accel(codec_id));
+    if(!extradata.empty())
+        next->set_extradata(extradata);
+    decoder = std::move(next);
+}
+
 void r_transcode_session::open_audio_decoder()
 {
     audio_decoder.reset();
-    auto codec_id = r_av::encoding_to_av_codec_id(audio_codec_name);
+    auto codec_id = r_av::encoding_to_av_codec_id(audio_codec.name);
 
     // Parse sample rate and channel count from stored codec parameters.
     r_nullable<int> source_rate, source_channels;
-    for(auto& part : r_string_utils::split(audio_codec_params, ","))
+    for(auto& part : r_string_utils::split(audio_codec.parameters, ","))
     {
         auto kv = r_string_utils::split(part, "=");
         if(kv.size() != 2) continue;
@@ -116,7 +127,7 @@ void r_transcode_session::open_audio_decoder()
     }
 
     auto next = make_unique<r_audio_decoder>(codec_id);
-    auto input_asc = r_pipeline::get_audio_codec_extradata(audio_codec_params);
+    auto input_asc = r_pipeline::get_audio_codec_extradata(audio_codec.parameters);
     if(!input_asc.empty())
         next->set_extradata(input_asc);
     // PCM codecs have no extradata; sample_rate and channels must be set explicitly.
@@ -129,7 +140,13 @@ void r_transcode_session::leave_sound_out(const exception& why)
 {
     audio_decoder.reset();
     sound_left_out = true;
-    R_LOG_WARNING("[TRANSCODE] Without the recording's sound (%s) from here on: %s", audio_codec_name.c_str(), why.what());
+    R_LOG_WARNING("[TRANSCODE] Without the recording's sound (%s) from here on: %s", audio_codec.name.c_str(), why.what());
+}
+
+void r_transcode_session::change_sound()
+{
+    try { open_audio_decoder(); }
+    catch(const exception& ex) { leave_sound_out(ex); }
 }
 
 r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms, const function<void()>& check)
@@ -144,16 +161,8 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         if(!in_bt.has_key("video_codec_parameters"))
             R_THROW(("Blob tree missing video_codec_parameters."));
 
-        auto video_codec_name   = in_bt["video_codec_name"].get_string();
-        auto video_codec_params = in_bt["video_codec_parameters"].get_string();
-
-        auto codec_id = r_av::encoding_to_av_codec_id(video_codec_name);
-
-        auto extradata = r_pipeline::get_video_codec_extradata(video_codec_name, video_codec_params);
-
-        decoder = make_unique<r_video_decoder>(codec_id, r_av::r_find_best_hw_accel(codec_id));
-        if(!extradata.empty())
-            decoder->set_extradata(extradata);
+        r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_VIDEO, video_codec);
+        open_video_decoder();
 
         encoder = open_encoder();
         encoder_header = encoder->get_extradata();
@@ -176,8 +185,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         {
             try
             {
-                audio_codec_name   = in_bt["audio_codec_name"].get_string();
-                audio_codec_params = in_bt["audio_codec_parameters"].get_string();
+                r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_AUDIO, audio_codec);
                 open_audio_decoder();
 
                 // Always transcode to AAC; bitrate scales with channel count.
@@ -199,7 +207,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
 
                 audio_initialized = true;
                 R_LOG_INFO("[TRANSCODE] Audio initialized: %s -> aac, rate=%d, channels=%d, frame_size=%d",
-                           audio_codec_name.c_str(), audio_sample_rate,
+                           audio_codec.name.c_str(), audio_sample_rate,
                            audio_channels, audio_encoder->get_frame_size());
             }
             catch(const exception& ex) { leave_sound_out(ex); }
@@ -354,8 +362,14 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     // window begins just after it, the sound from in between hasn't been in either.
     const int64_t sound_from = (audio_last_ts == -1) ? start_ms : start_ms - 500LL * framerate_den / framerate_num - 1;
 
-    // The last window left the decoder emptied, or partway if it failed. This one begins at a key frame of its own.
-    decoder->restart();
+    // The last window left the decoder emptied, or partway if it failed. This one begins at a key frame of its own, which
+    // can be from before a change of codec that the last window went past.
+    if(r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_VIDEO, video_codec) || !decoder)
+        open_video_decoder();
+    else
+        decoder->restart();
+    if(audio_initialized && r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_AUDIO, audio_codec))
+        change_sound();
 
     for(size_t fi = 0; fi < n_frames; ++fi)
     {
@@ -366,6 +380,17 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         auto sid = in_bt["frames"][fi]["stream_id"].get_value<int>();
         auto ts  = in_bt["frames"][fi]["ts"].get_value<int64_t>();
         auto& frame_data = in_bt["frames"][fi]["data"].get_blob();
+
+        // From here on the recording has another codec. The pictures from before come out first.
+        if(sid == R_STORAGE_MEDIA_TYPE_VIDEO && r_next_codec(in_bt["frames"][fi], R_STORAGE_MEDIA_TYPE_VIDEO, video_codec))
+        {
+            while(has_picture(decoder->flush()))
+                take_picture();
+            R_LOG_INFO("[TRANSCODE] The recording goes on as %s", video_codec.name.c_str());
+            open_video_decoder();
+        }
+        else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio_initialized && r_next_codec(in_bt["frames"][fi], R_STORAGE_MEDIA_TYPE_AUDIO, audio_codec))
+            change_sound();
 
         if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
         {
