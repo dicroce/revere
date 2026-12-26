@@ -7,15 +7,16 @@
 The release workflows put each platform's files on a pre-release. People don't get it yet: the website and the README
 offer the latest normal release, and Revere looks only at normal ones. This checks that the pre-release is complete:
 
-- the environment the workflow waits for has the right reviewers, and is only for main;
+- the environment the workflow waits for has the right reviewers, nobody can skip them, and it's only for main;
 - its tag exists, and the newest run of every release workflow for that tag has passed;
 - it's newer than the latest release;
 - it has every platform's installers and plugin catalog, and every file the catalogs name, signatures included;
-- each plugin is the file its .json describes.
+- each plugin is the file its .json describes;
+- the notes don't say "This is a pre-release", apart from one quote. It prints them as they'll be published.
 
-With --go it runs in that workflow only, and one of the reviewers must have approved the run. Then one request takes a
-"This is a pre-release" quote out of the notes and makes it the latest release. It uses the gh command, for the
-repository in GITHUB_REPOSITORY, and no signing key: it doesn't check the signatures themselves.
+With --go it runs in that workflow only, and one of the reviewers must have approved the run. Then one request takes that
+quote out of the notes and makes it the latest release. It uses the gh command, for the repository in GITHUB_REPOSITORY,
+and no signing key: it doesn't check the signatures themselves.
 """
 
 import argparse
@@ -69,18 +70,20 @@ def number(tag):
 
 
 def without_prerelease_quote(notes):
-    """The notes without a quote ("> ...") that starts with "This is a pre-release", and how many of them there were."""
+    """The notes without a quote ("> ...") whose first line starts with "This is a pre-release", and how many there were."""
     out, lines, i, quotes = [], notes.splitlines(), 0, 0
     while i < len(lines):
-        if re.match(r">[\s*_]*This is a pre-?release(?![a-z])", lines[i], re.IGNORECASE):
+        end = i
+        while end < len(lines) and lines[end].startswith(">"):
+            end += 1
+        if end > i and re.match(r">[\s*_]*This is a pre-?release(?![a-z])", lines[i], re.IGNORECASE):
             quotes += 1
-            while i < len(lines) and lines[i].startswith(">"):
-                i += 1
-            while i < len(lines) and not lines[i].strip():
-                i += 1
+            while end < len(lines) and not lines[end].strip():
+                end += 1
         else:
-            out.append(lines[i])
-            i += 1
+            end = max(end, i + 1)
+            out += lines[i:end]
+        i = end
     return "\n".join(out).strip() + "\n", quotes
 
 
@@ -103,6 +106,11 @@ def check_environment(c):
     reviewers = {(r["reviewer"].get("login") or r["type"]) for rule in env["protection_rules"] for r in rule.get("reviewers") or []}
     c.say(reviewers == RELEASERS, f"it waits for {' or '.join(sorted(RELEASERS))}",
           f"the environment {ENVIRONMENT} has other reviewers: {', '.join(sorted(reviewers)) or 'none'}")
+    # Not in GitHub's documentation, but in its answer. New environments start with it on.
+    bypass = env.get("can_admins_bypass")
+    c.say(bypass is False, "administrators can't skip that",
+          f"administrators can skip the approval in the environment {ENVIRONMENT}" if bypass else
+          "GitHub doesn't say whether administrators can skip the approval")
     branches = []
     if (env.get("deployment_branch_policy") or {}).get("custom_branch_policies"):
         branches = [(b["type"], b["name"]) for b in get(f"environments/{ENVIRONMENT}/deployment-branch-policies")["branch_policies"]]
@@ -111,6 +119,9 @@ def check_environment(c):
 
 def check_approval(c):
     run = os.environ.get("GITHUB_RUN_ID") or sys.exit("STOP: --go is only for the workflow \"Make a release public\"")
+    # The approvals don't say which attempt they were for, so one for an earlier attempt would count.
+    if os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+        sys.exit("STOP: this run was started again. Please start a new one, which needs its own approval. Nothing was changed.")
     who = [a["user"]["login"] for a in get(f"actions/runs/{run}/approvals")
            if a["state"] == "approved" and ENVIRONMENT in [e["name"] for e in a["environments"]]]
     c.say(bool(RELEASERS & set(who)), f"approved by {', '.join(who)}", f"nobody of {', '.join(sorted(RELEASERS))} has approved this run")
@@ -206,8 +217,12 @@ def main():
         print("     The quote that says this is a pre-release will be taken out.")
     elif quotes:
         c.say(False, "", f"{quotes} quotes in the notes say this is a pre-release: please look, and leave one at most")
-    if re.search(r"pre-?release", notes, re.IGNORECASE):
+    if re.search(r"this is an? pre[- ]?release", re.sub(r"[\s>*_`\[]+", " ", notes), re.IGNORECASE):
+        c.say(False, "", "the notes still say that this is a pre-release: only a quote that starts with it is taken out")
+    elif re.search(r"pre-?release", notes, re.IGNORECASE):
         print("     Please look: they still say \"pre-release\" somewhere.")
+
+    print("\nThe notes as they'll be published:\n" + "\n".join("  | " + line for line in notes.splitlines()))
 
     if c.problems:
         sys.exit(f"\n{tag} isn't ready: {c.problems} of the points above. Nothing was changed.")

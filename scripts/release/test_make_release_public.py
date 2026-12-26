@@ -51,6 +51,8 @@ def answer(state, args, body):
     if args[:2] == ["release", "view"]:
         if not release or state.pop("late", False):
             return 1, "", "release not found"
+        if "isPrerelease" in args and state.get("broken"):
+            return 1, "", "gh: HTTP 502"
         return 0, str(release["prerelease"]).lower() + "\n" if "isPrerelease" in args else "", ""
     if args[:2] == ["release", "create"]:
         if release:
@@ -119,7 +121,7 @@ class MakePublic(Fake):
             self.asset(f"revere-{TAG}-{platform}-plugins.json.sig", "signature")
         self.state["release"] = {"id": 5, "tag_name": TAG, "prerelease": True, "body": "# Revere 1.0.0\n\n" + QUOTE + "\nNew things.\n",
                                  "html_url": "https://github.com/x"}
-        self.reviewers = ["dicroce", "hypexr"]
+        self.reviewers, self.bypass = ["dicroce", "hypexr"], False
         self.state["answers"] = {
             f"git/ref/tags/{TAG}": {}, f"commits/tags/{TAG}": {"sha": COMMIT},
             f"actions/runs?branch={TAG}&event=push&per_page=100": {"workflow_runs": [self.run_of(w, i) for i, w in enumerate(BUILDS)]},
@@ -140,14 +142,15 @@ class MakePublic(Fake):
     def runs(self):
         return self.state["answers"][f"actions/runs?branch={TAG}&event=push&per_page=100"]["workflow_runs"]
 
-    def go(self, *args, tag=TAG, run="77"):
+    def go(self, *args, tag=TAG, run="77", attempt="1"):
         self.prepare()
         def gh(command, input=None, **_):
             code, out, error = answer(self.state, command[1:], input)
             return subprocess.CompletedProcess(command, code, out.encode(), error.encode())
         out = io.StringIO()
         with mock.patch.object(make_release_public, "subprocess", mock.Mock(run=gh)), contextlib.redirect_stdout(out), \
-                mock.patch.object(sys, "argv", ["make_release_public.py", tag, *args]), mock.patch.dict(os.environ, GITHUB_RUN_ID=run):
+                mock.patch.object(sys, "argv", ["make_release_public.py", tag, *args]), \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID=run, GITHUB_RUN_ATTEMPT=attempt):
             try:
                 make_release_public.main()
                 return 0, out.getvalue()
@@ -159,7 +162,7 @@ class MakePublic(Fake):
             self.state["release"]["assets"] = list(self.assets.values())
         if self.reviewers is not None:
             self.state["answers"]["environments/make-release-public"] = {
-                "deployment_branch_policy": {"custom_branch_policies": True},
+                "can_admins_bypass": self.bypass, "deployment_branch_policy": {"custom_branch_policies": True},
                 "protection_rules": [{"type": "required_reviewers", "reviewers": [{"type": "User", "reviewer": {"login": n}} for n in self.reviewers]},
                                      {"type": "branch_policy"}]}
 
@@ -199,6 +202,9 @@ class MakePublic(Fake):
             self.reviewers = reviewers
             self.refused("has other reviewers")
         self.reviewers = ["hypexr", "dicroce"]
+        for self.bypass, why in ((True, "administrators can skip the approval in"), (None, "GitHub doesn't say")):
+            self.refused(why)
+        self.bypass = False
         policies = self.state["answers"]["environments/make-release-public/deployment-branch-policies"]["branch_policies"]
         policies.append({"type": "branch", "name": "*"})
         self.refused("isn't only for the branch main")
@@ -224,6 +230,14 @@ class MakePublic(Fake):
             self.assertEqual(self.go()[0], 0)   # a check needs none
         approvals[:] = [{**good, "user": {"login": "dicroce"}}]
         self.assertEqual(self.go("--go")[0], 0)
+
+    def test_a_run_started_again_needs_a_new_approval(self):
+        for attempt in ("2", "11", ""):
+            code, out = self.go("--go", attempt=attempt)   # GitHub still lists the approval of the first attempt
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("Please start a new one", out)
+            self.assertEqual(self.state["changes"], [])
+            self.assertEqual(self.go(attempt=attempt)[0], 0)
 
     def test_the_tag_and_the_page(self):
         self.refused("isn't a version", tag="1.0.0")
@@ -290,10 +304,19 @@ class MakePublic(Fake):
         self.state["changes"], self.state["latest"] = [], "v0.0.58"
         release.update(body=QUOTE + "\nNew things.\n\n" + QUOTE, prerelease=True)
         self.refused("2 quotes in the notes")
+        for still in ("This is a pre-release.\n\nNew things.", "> [!WARNING]\n> This is a pre-release.\n\nNew things.",
+                      "New things.\n\nThis is a\n**pre-release**.", QUOTE + "\nNew things.\n\nthis is a [Prerelease](url)"):
+            release["body"] = still
+            self.refused("the notes still say that this is a pre-release")
         release["body"] = QUOTE
         self.refused("there are no notes")
         release["body"] = None
         self.refused("there are no notes")
+
+    def test_the_check_shows_the_notes_that_will_be_published(self):
+        self.state["release"]["body"] += "\n::error::no command\n"
+        out = self.go()[1]
+        self.assertIn("published:\n  | # Revere 1.0.0\n  | \n  | New things.\n  | \n  | ::error::no command\n\nv1.0.0 is ready", out)
 
     def test_github_does_not_answer(self):
         self.state["broken"] = True
@@ -309,9 +332,46 @@ class MakePublic(Fake):
     def test_as_the_workflow_runs_it(self):
         self.prepare()
         for args, changes in (((), 0), (("--go",), 1)):
-            code, out = self.start([sys.executable, SCRIPT, TAG, *args], GITHUB_RUN_ID="77")
+            code, out = self.start([sys.executable, SCRIPT, TAG, *args], GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="1")
             self.assertEqual(code, 0, out)
             self.assertEqual(len(self.state["changes"]), changes, out)
+
+
+class Workflow(unittest.TestCase):
+    """make-release-public.yml, which can't be tried before it's on main. Without its comments, and read as text."""
+
+    def setUp(self):
+        with open(os.path.join(WORKFLOWS, "make-release-public.yml")) as f:
+            lines = [line.rstrip() for line in f if line.strip() and not line.lstrip().startswith("#")]
+        self.text = "\n".join(lines)
+        self.top, jobs = self.text.split("\njobs:\n")
+        self.jobs = dict(re.findall(r"^  ([\w-]+):\n((?:    .*\n?)+)", jobs, re.M))
+
+    def head(self, job):
+        return [line.strip() for line in self.jobs[job].split("    steps:\n")[0].splitlines()]
+
+    def test_started_by_hand_and_only_checks_by_default(self):
+        self.assertRegex(self.top, r"\non:\n  workflow_dispatch:\n    inputs:\n")
+        self.assertEqual(re.findall(r"^  (\S+):$", self.top.split("\non:\n")[1].split("\npermissions:")[0], re.M), ["workflow_dispatch"])
+        self.assertRegex(self.top, r"\n      go:\n        description: .*\n        type: boolean\n        default: false\n")
+        self.assertIn("\npermissions: {}\n", self.top)
+
+    def test_the_first_job_can_only_read(self):
+        self.assertEqual(list(self.jobs), ["check", "make-public"])
+        self.assertEqual(self.head("check"), ["name: Check", "permissions:", "contents: read", "actions: read", "runs-on: ubuntu-latest", "timeout-minutes: 10"])
+
+    def test_the_second_job_waits_for_the_check_and_the_approval(self):
+        self.assertEqual(self.head("make-public"), [
+            "name: Make it public", "needs: check", "if: ${{ inputs.go }}", f"environment: {make_release_public.ENVIRONMENT}",
+            "concurrency: make-release-public", "permissions:", "contents: write", "actions: read", "runs-on: ubuntu-latest", "timeout-minutes: 10"])
+
+    def test_what_they_run(self):
+        script = 'python3 scripts/release/make_release_public.py "$VERSION"'
+        for job, command in (("check", script), ("make-public", script + " --go")):
+            self.assertEqual(re.findall(r"^ +run: (.*)$", self.jobs[job], re.M), [command])
+            self.assertNotIn("continue-on-error", self.jobs[job])
+        # The version is typed by a person, so it never becomes part of a command. And no key.
+        self.assertEqual(re.findall(r"\$\{\{ *(.*?) *\}\}", self.text), ["github.token", "inputs.version", "inputs.go"])
 
 
 class BuildsUpload(Fake):
@@ -347,6 +407,15 @@ class BuildsUpload(Fake):
             self.assertNotEqual(code, 0, workflow)
             self.assertIn("::error::v1.0.0 is a normal release already", out)
             self.assertEqual((self.state["uploads"], self.state["release"]["prerelease"]), ([], False))
+
+    def test_github_does_not_answer(self):
+        for workflow in BUILDS:
+            self.state.update(release={"tag_name": TAG, "prerelease": True}, broken=True)
+            code, out = self.upload(workflow)
+            self.assertNotEqual(code, 0, workflow)
+            self.assertIn("HTTP 502", out)
+            self.assertNotIn("normal release", out)
+            self.assertEqual(self.state["uploads"], [])
 
 
 if __name__ == "__main__":

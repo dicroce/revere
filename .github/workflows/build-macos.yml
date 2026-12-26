@@ -977,7 +977,8 @@ jobs:
           fi
           # Never replace the files of a normal release: people have them, with their checksums. Asked right before the
           # upload, because a signature may have been approved long after the build.
-          if [ "$(gh release view "$tag" --repo "${GITHUB_REPOSITORY}" --json isPrerelease --jq .isPrerelease)" != true ]; then
+          prerelease="$(gh release view "$tag" --repo "${GITHUB_REPOSITORY}" --json isPrerelease --jq .isPrerelease)"
+          if [ "$prerelease" != true ]; then
             echo "::error::$tag is a normal release already, so its files stay as they are. Making it a pre-release again would allow it, and would give everybody the release before it until the next time it's made public."
             exit 1
           fi
