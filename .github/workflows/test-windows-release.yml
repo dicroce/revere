@@ -6,6 +6,10 @@ name: Test a Windows release
 #
 # Everything a run shows and keeps can be read by everybody. The pictures are of the simulated cameras.
 on:
+  # TAKE OUT BEFORE THE MERGE: the short trial on every push to this one branch, because GitHub offers "Run workflow" only
+  # for a file that is on main.
+  push:
+    branches: [feat/windows-release-test]
   workflow_dispatch:
     inputs:
       new:
@@ -62,8 +66,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          FIRST: ${{ inputs.first }}
-          NEW: ${{ inputs.new }}
+          FIRST: ${{ inputs.first || 'v0.0.58' }}
+          NEW: ${{ inputs.new || 'v1.0.0' }}
         run: |
           foreach ($which in 'FIRST', 'NEW') {
             $from = [Environment]::GetEnvironmentVariable($which)
