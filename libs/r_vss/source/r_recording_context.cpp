@@ -217,7 +217,8 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
             // its pts with it: the restream times sound by that.
             const auto camera_ts = (sc.stream_start_ts() + camera_pts) + _ts_discipline.correction_ms();
             const auto now_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-            const auto moved = _records_audio ? _sound_place.sound(camera_ts, now_ms) : 0;
+            const auto steady_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+            const auto moved = _records_audio ? _sound_place.sound(camera_ts, now_ms, steady_ms) : 0;
             const auto pts = camera_pts + moved;
             // Said once a minute at most: a camera whose sound has no usable clock at all is placed again and again.
             if(_records_audio && _sound_place.placed() && now_ms - _sound_placed_said_ms >= 60000)
@@ -450,7 +451,7 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
             // the camera's clock, so it mustn't pull the timeline later.
             const auto arrived = duration_cast<milliseconds>(_last_v_time.time_since_epoch()).count();
             const auto ts = raw_ts + _ts_discipline.video_frame(raw_ts, arrived, ingest_lag_ms > r_lag_watchdog::LAG_MS);
-            _sound_place.picture(ts, arrived);
+            _sound_place.picture(ts, duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
             if(_ts_discipline.jumped())
             {
                 auto name = _camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value();
@@ -872,14 +873,14 @@ void r_live_video_fanout::post(int64_t pts, bool key, const r_pipeline::r_gst_bu
 
         if(lrs.live_restream_key_sent || key)
         {
-            lrs.live_restream_key_sent = true;
-
             if(!lrs.first_restream_v_times_set)
             {
                 lrs.first_restream_v_times_set = true;
                 lrs.first_restream_v_pts = pts * 1000000;
                 lrs.first_restream_v_dts = pts * 1000000;
             }
+            // Only now: the sound's thread counts from those times once it sees this.
+            lrs.live_restream_key_sent = true;
 
             // Live-edge catch-up: while this viewer's standing queue is
             // deep, grow the skew by CATCHUP_RATE of each source frame

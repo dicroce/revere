@@ -144,9 +144,10 @@ private:
 // times, and not always together:
 //  - not later than BACK_MS after the wall clock, or after where the picture has got to if that's ahead of it (a camera
 //    may send its first seconds faster than real time);
-//  - not earlier than FAR_MS before the newest picture's time, or before the wall clock if that's behind it. This only
-//    counts after FAR_MS of pictures without sound: sound that came all along and is late has been held up here, and
-//    is right as it is. Past STALE_MS it isn't that any more, whatever came before.
+//  - not earlier than FAR_MS before the newest picture's time, whatever the wall clock says: when that was set back, the
+//    picture's timeline stays ahead of it for hours. This only counts after FAR_MS of pictures without sound: sound that
+//    came all along and is late has been held up here, and is right as it is. Past STALE_MS it isn't that any more,
+//    whatever came before.
 //  - not further back than BACK_MS from the last sound.
 // A camera whose sound clock runs faster than its picture's leaves that range every few hours or days. Its sound is then
 // moved back once, by BACK_MS at most, and the storage squeezes the packets that overlap.
@@ -154,7 +155,9 @@ private:
 // Pictures without sound are counted by the pictures, HOP_MS at most for each: when nothing comes at all (a network
 // that stalls, a recorder that was suspended) that is no quiet, and what arrives afterwards keeps its time.
 //
-// No clock: the caller passes the wall clock. Pictures and sound come on two threads.
+// No clocks: the caller passes them. The wall clock is what the timeline follows; how long ago the last picture came is
+// measured by the steady one, since the wall clock can be set, and the picture's timeline doesn't jump along with it.
+// Pictures and sound come on two threads.
 class r_sound_place
 {
 public:
@@ -168,12 +171,13 @@ public:
         BACK_MS = 4000
     };
 
-    // One picture, stored at ts_ms, that arrived at now_ms.
-    R_API void picture(int64_t ts_ms, int64_t now_ms);
+    // One picture, stored at ts_ms, that arrived at steady_ms.
+    R_API void picture(int64_t ts_ms, int64_t steady_ms);
 
-    // One sound packet, which would be stored at ts_ms: the ms to add to that, and to its pts. 0 for sound whose own
-    // time can be right and that never had to be placed. Before the first picture there is nothing to go by: as last time.
-    R_API int64_t sound(int64_t ts_ms, int64_t now_ms);
+    // One sound packet, which would be stored at ts_ms and arrived at now_ms by the wall clock: the ms to add to that, and
+    // to its pts. 0 for sound whose own time can be right and that never had to be placed. Before the first picture there
+    // is nothing to go by: as last time.
+    R_API int64_t sound(int64_t ts_ms, int64_t now_ms, int64_t steady_ms);
 
     // True when the last sound() placed it anew: the caller logs it. The sound's thread.
     R_API bool placed() const { return _placed; }
@@ -182,7 +186,7 @@ private:
     std::mutex _lock;
     bool _has_picture {false};
     int64_t _picture_ts_ms {0};
-    int64_t _picture_now_ms {0};
+    int64_t _picture_steady_ms {0};
     int64_t _quiet_ms {0};      // of pictures since the last sound
     int64_t _shift_ms {0};
     int64_t _last_ms {0};       // the furthest the sound has got, as given out

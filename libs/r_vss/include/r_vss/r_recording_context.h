@@ -197,7 +197,9 @@ struct live_restreaming_state
     r_restream_track_gate audio_gate;
     bool audio_unread {false}; // source thread only: audio is being left out
     std::chrono::steady_clock::time_point created_at {std::chrono::steady_clock::now()};
-    bool live_restream_key_sent {false};
+    // The viewer has its first picture, and the times it is counted from (first_restream_v_*) are set. The sound's thread
+    // reads them once this is true, hence atomic and set after them.
+    std::atomic<bool> live_restream_key_sent {false};
     // Set true at LRS creation; the source thread drains the recording
     // context's GOP cache into this LRS on the next video frame, then clears
     // the flag. This lets a new viewer get frames immediately instead of

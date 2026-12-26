@@ -572,6 +572,7 @@ struct av_stream
     D d;
     r_sound_place p;
     int64_t now {1795000000000};
+    int64_t clock_set {0};         // by how much our own clock was set, all in all: the steady one doesn't go along
     int64_t start {1795000000000};
     int64_t v_pts {0};
     int64_t a_pts {0};
@@ -588,18 +589,19 @@ struct av_stream
     void picture()
     {
         const int64_t raw = start + v_pts;
-        p.picture(raw + d.video_frame(raw, now) - v_late, now);
+        p.picture(raw + d.video_frame(raw, now) - v_late, now - clock_set);
     }
     void sound()
     {
         const int64_t ts = start + a_pts + (int64_t)a_gained + d.correction_ms();
-        shift = p.sound(ts, now);
+        shift = p.sound(ts, now, now - clock_set);
         moved += p.placed() ? 1 : 0;
         stored_sound = ts + shift;
         worst_sound = (std::max)(worst_sound, (int64_t)llabs(stored_sound - now));
         if(store)
             undone = store(stored_sound) - stored_sound;
     }
+    void set_clock(int64_t by) { now += by; clock_set += by; }
     // ms of real time, both clocks of the camera running; what is sent of the two.
     void run(int64_t ms, bool pictures = true, bool sounds = true)
     {
@@ -946,25 +948,79 @@ void test_r_ts_discipline::test_our_own_clock_goes_back()
     // back slowly. The sound stays with it, on its own time.
     av_stream s;
     s.run(10 * MIN);
-    s.now -= 1 * HOUR;
+    s.set_clock(-1 * HOUR);
     s.run(5 * MIN);
     RTF_ASSERT(s.moved == 0 && s.shift == 0);
     // And if the picture's time does go back, here by a minute, the sound follows it at once. It doesn't stand still at
     // the newest time given out before, nor is it held there when the clock gets to that time again.
-    int64_t now = s.now, last = 0;
+    int64_t now = s.now, last = 0, steady = 1 * HOUR;
     r_sound_place p;
-    p.picture(now, now);
-    RTF_ASSERT(p.sound(now, now) == 0);
+    p.picture(now, steady);
+    RTF_ASSERT(p.sound(now, now, steady) == 0);
     now -= 1 * MIN;
     for(int i = 0; i < 6000; ++i)
     {
-        now += 20;
+        now += 20; steady += 20;
         if(i % 5 == 0)
-            p.picture(now, now);
-        const int64_t at = now + p.sound(now, now);
+            p.picture(now, steady);
+        const int64_t at = now + p.sound(now, now, steady);
         RTF_ASSERT(llabs(at - now) <= 200 && at > last);
         last = at;
     }
+}
+
+void test_r_ts_discipline::test_our_own_clock_steps_with_sound_that_was_moved()
+{
+    // Our clock is set forward (a time server answers at last), and a sound packet comes before the next picture. The
+    // picture's timeline doesn't jump along, it follows slowly, so the sound mustn't either. 60 s, and as much as the sound
+    // had been moved, where its own time looks right by the clock.
+    for(int64_t step : {60 * SEC, 12 * SEC})
+        for(int64_t ahead : {12 * SEC, -12 * SEC})
+        {
+            av_stream s;
+            s.run(1 * MIN);
+            // The sound's clock gets 12 s ahead of the picture's, or behind it, bit by bit, and the sound is moved.
+            s.a_fast = (double)ahead / (double)(20 * MIN);
+            s.run(20 * MIN);
+            s.a_fast = 0;
+            if(ahead < 0)
+                s.run(10 * SEC, true, false);   // so far behind it is only judged after a quiet
+            s.run(1 * MIN);
+            const auto shift = s.shift;
+            RTF_ASSERT(llabs(shift) >= 7000);
+            const auto moved = s.moved;
+            // How far the sound is stored from the picture's timeline.
+            const int64_t off = s.stored_sound - (s.start + s.v_pts + s.d.correction_ms());
+            s.set_clock(step);
+            s.now += 20; s.v_pts += 20; s.a_pts += 20;
+            s.sound();
+            s.run(10 * MIN);
+            RTF_ASSERT(s.moved == moved && s.shift == shift);
+            const int64_t off_now = s.stored_sound - (s.start + s.v_pts + s.d.correction_ms());
+            RTF_ASSERT(llabs(off_now - off) <= 100);
+        }
+    // Set back by a minute, the picture's timeline is ahead of the clock for hours. A first sound that is 30 s late then,
+    // or a sound clock that stood still for 30 s, is still judged by the picture.
+    for(bool first : {true, false})
+    {
+        av_stream b;
+        b.run(1 * MIN, true, !first);
+        b.set_clock(-60 * SEC);
+        const int64_t last = b.a_pts;
+        b.run(30 * SEC, true, false);
+        b.a_pts = (first ? b.v_pts - 30 * SEC : last) - 20;
+        b.run(1 * MIN);
+        RTF_ASSERT(b.moved == 1);
+        RTF_ASSERT(llabs(b.stored_sound - (b.start + b.v_pts + b.d.correction_ms())) <= 200);
+    }
+    // The first sound of a connection, late, comes in that moment: placed with the picture, not at the clock.
+    av_stream f;
+    f.run(10 * MIN, true, false);
+    f.set_clock(60 * SEC);
+    f.a_pts = 0;
+    f.sound();
+    RTF_ASSERT(f.moved == 1);
+    RTF_ASSERT(llabs(f.stored_sound - (f.start + f.v_pts + f.d.correction_ms())) <= 200);
 }
 
 void test_r_ts_discipline::test_sound_before_the_first_picture()

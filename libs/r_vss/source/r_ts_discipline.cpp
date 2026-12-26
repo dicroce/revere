@@ -88,17 +88,17 @@ int64_t r_ts_discipline::video_frame(int64_t raw_ts_ms, int64_t now_ms, bool bac
     return correction;
 }
 
-void r_sound_place::picture(int64_t ts_ms, int64_t now_ms)
+void r_sound_place::picture(int64_t ts_ms, int64_t steady_ms)
 {
     lock_guard<mutex> g(_lock);
     if(_has_picture)
-        _quiet_ms += (std::max)((int64_t)0, (std::min)(now_ms - _picture_now_ms, (int64_t)HOP_MS));
+        _quiet_ms += (std::max)((int64_t)0, (std::min)(steady_ms - _picture_steady_ms, (int64_t)HOP_MS));
     _has_picture = true;
     _picture_ts_ms = ts_ms;
-    _picture_now_ms = now_ms;
+    _picture_steady_ms = steady_ms;
 }
 
-int64_t r_sound_place::sound(int64_t ts_ms, int64_t now_ms)
+int64_t r_sound_place::sound(int64_t ts_ms, int64_t now_ms, int64_t steady_ms)
 {
     lock_guard<mutex> g(_lock);
     _placed = false;
@@ -107,9 +107,9 @@ int64_t r_sound_place::sound(int64_t ts_ms, int64_t now_ms)
     if(_has_picture)
     {
         // Where the picture has got to by now: its newest frame's time, and what has passed since that arrived.
-        const int64_t picture_ms = _picture_ts_ms + (std::max)((int64_t)0, now_ms - _picture_now_ms);
+        const int64_t picture_ms = _picture_ts_ms + (std::max)((int64_t)0, steady_ms - _picture_steady_ms);
         const int64_t latest = (std::max)(now_ms, picture_ms) + BACK_MS;
-        int64_t earliest = (std::min)(now_ms, _picture_ts_ms) - (after_quiet ? FAR_MS : STALE_MS);
+        int64_t earliest = _picture_ts_ms - (after_quiet ? FAR_MS : STALE_MS);
         int64_t place = picture_ms;
         // Not further back than the storage goes along with, unless our own clock went back: that step is the storage's.
         const int64_t back = _last_ms - BACK_MS;

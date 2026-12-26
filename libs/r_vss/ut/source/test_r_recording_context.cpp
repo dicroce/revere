@@ -8,6 +8,7 @@
 #include <deque>
 #include <fstream>
 #include <sstream>
+#include <type_traits>
 #include <vector>
 
 using namespace std;
@@ -217,7 +218,7 @@ void test_r_recording_context::test_sound_is_placed_for_storage_feeds_and_restre
     RTF_ASSERT(audio != std::string::npos && video != std::string::npos && audio < video);
 
     // Each picture is told as it is stored, by its arrival; the picture's own time is not touched by the sound's.
-    auto told = src.find("_sound_place.picture(ts, arrived);");
+    auto told = src.find("_sound_place.picture(ts, duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());");
     RTF_ASSERT(told != std::string::npos && told > video);
     RTF_ASSERT(told > src.find("const auto ts = raw_ts + _ts_discipline.video_frame(raw_ts, arrived,"));
     RTF_ASSERT(src.find("_sound_place.sound(", video) == std::string::npos);
@@ -264,4 +265,23 @@ void test_r_recording_context::test_a_viewers_sound_starts_with_its_picture()
     RTF_ASSERT(src.find("lrs.first_restream_a_dts = restream_sound_base(pts * 1000000, skew_at_set, lrs.first_restream_v_dts);") != std::string::npos);
     RTF_ASSERT(src.find("fc.gst_pts = restream_sound_time(pts * 1000000, lrs.first_restream_a_pts, skew);") != std::string::npos);
     RTF_ASSERT(src.find("fc.gst_dts = restream_sound_time(pts * 1000000, lrs.first_restream_a_dts, skew);") != std::string::npos);
+
+    // The sound comes on a thread of its own and reads the picture's start once it sees live_restream_key_sent, so that
+    // is set after every one of those times, both for a viewer that gets the kept pictures and for one that waits for a
+    // key frame. Before them, its sound would be late by the whole time the camera has been connected.
+    const auto post = src.find("void r_live_video_fanout::post(");
+    RTF_ASSERT(post != std::string::npos);
+    const auto fanout = src.substr(post, src.find("\n}\n", post) - post);
+    const std::string sent = "live_restream_key_sent = true;", v_pts = "lrs.first_restream_v_pts = ", v_dts = "lrs.first_restream_v_dts = ";
+    size_t from = 0;
+    for(int path = 0; path < 2; ++path)
+    {
+        const auto at = fanout.find(sent, from);
+        RTF_ASSERT(at != std::string::npos);
+        const auto p = fanout.find(v_pts, from), d = fanout.find(v_dts, from);
+        RTF_ASSERT(p < at && d < at);
+        from = at + 1;
+    }
+    RTF_ASSERT(fanout.find(sent, from) == std::string::npos && fanout.find(v_pts, from) == std::string::npos && fanout.find(v_dts, from) == std::string::npos);
+    RTF_ASSERT((std::is_same<decltype(live_restreaming_state::live_restream_key_sent), std::atomic<bool>>::value));
 }

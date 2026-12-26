@@ -32,6 +32,7 @@ public:
       TEST(test_r_ts_discipline::test_sound_back_after_a_quiet_but_late);
       TEST(test_r_ts_discipline::test_storage_goes_along_with_sound_that_is_moved);
       TEST(test_r_ts_discipline::test_our_own_clock_goes_back);
+      TEST(test_r_ts_discipline::test_our_own_clock_steps_with_sound_that_was_moved);
       TEST(test_r_ts_discipline::test_sound_before_the_first_picture);
     RTF_FIXTURE_END();
 
@@ -68,5 +69,6 @@ public:
     void test_sound_back_after_a_quiet_but_late();
     void test_storage_goes_along_with_sound_that_is_moved();
     void test_our_own_clock_goes_back();
+    void test_our_own_clock_steps_with_sound_that_was_moved();
     void test_sound_before_the_first_picture();
 };
