@@ -191,6 +191,21 @@ To change an option, add a drop-in with `sudo systemctl edit revere`. A service 
 
 The AppImage and the Snap can't install the service: build from source (or use the arm64 `.deb`) and run `--install-service` from there.
 
+#### Who can open the recordings
+
+Revere keeps recordings to the account it runs as, on Linux, macOS and Windows, in the desktop app and as a service: other accounts on the computer can't open the files, and a folder with nothing but recordings in it is closed to them too. This goes for folders you were already recording to as well. Other files in the folder are left as they are. When the service records in a folder in your home folder, you can still open the files, as long as other accounts can't get into your home folder. If they can (its mode is 755, as on older Ubuntu and Debian systems), join Revere's group to open them: `sudo usermod -aG revere $USER`, then sign in again.
+
+To let someone else open them (a backup program under another account, say), share the folder on purpose, and Revere leaves it that way:
+
+- **Linux:** add the person to Revere's group, or name them: `sudo setfacl -R -m u:them:rX,d:u:them:rX /mnt/recordings`.
+- **Windows:** add them under the folder's *Properties → Security*. If there are other files in the folder too, recordings that are already there need it as well: `icacls "D:\Recordings\*" /grant "them:RX"`. This also covers the other files there.
+
+A camera's **Properties** page says when others can open its recordings: because the folder is shared, or because the disk can't keep files to one account (FAT32, exFAT and some network shares).
+
+If you move the disk to another computer, or reinstall Windows, the recordings are still kept to the old account, and Revere can't open them until an administrator gives the new account access. On Windows, in a Command Prompt opened with *Run as administrator*: `icacls "D:\Recordings" /grant "YourAccount:(OI)(CI)F"`, then `icacls "D:\Recordings\*" /grant "YourAccount:F"`. On Linux, for a folder with nothing but recordings in it: `sudo chown -R youraccount: /mnt/recordings` (`revere` instead of your account for the service).
+
+To undo it on Windows, for example before you go back to an older version of Revere, run `icacls "D:\Recordings" /reset /t` in the same kind of Command Prompt while Revere is closed. The files then get the drive's permissions again, and anything you shared yourself is taken off too. This version closes them again when it starts.
+
 #### Reaching the web UI from another computer
 
 The web UI (http://localhost:8088/) listens on the machine Revere runs on and nowhere else. On a server with no screen, open an SSH tunnel from the computer you're using:

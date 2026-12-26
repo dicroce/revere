@@ -154,6 +154,8 @@ add_executable(
     source/test_r_storage_ops.cpp
     include/test_r_storage_folder.h
     source/test_r_storage_folder.cpp
+    include/test_r_recording_access.h
+    source/test_r_recording_access.cpp
     include/test_r_camera_reboots.h
     source/test_r_camera_reboots.cpp
     include/test_r_teardown_queue.h

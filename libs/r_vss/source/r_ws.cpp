@@ -5103,6 +5103,9 @@ r_http::r_server_response r_ws::_get_storage_info(r_utils::r_socket_base&, const
         j["files_kept_note"] = files_kept_note(shared);
         j["files_deleted_note"] = files_deleted_note(shared);
 
+        // Who else can open the recordings where they are, when that isn't nobody ("" otherwise).
+        j["folder_note"] = _stream_keeper.recording_folder_note(camera);
+
         // With days: the file size Change retention would make, for the dialog.
         if(args.find("days") != args.end())
         {
