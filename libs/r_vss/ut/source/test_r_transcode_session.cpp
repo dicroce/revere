@@ -1,7 +1,9 @@
 #include "test_r_transcode_session.h"
 #include "r_vss/r_transcode_session.h"
+#include "r_av/r_demuxer.h"
 #include "r_av/r_hw_accel.h"
 #include "r_av/r_muxer.h"
+#include "r_av/r_transcoder.h"
 #include "r_pipeline/r_stream_info.h"
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
@@ -15,6 +17,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -69,16 +72,17 @@ bytes picture(int n)
     return yuv;
 }
 
-// H.264 at 15 frames a second with a key frame every gop frames.
-void add_h264(recording& r, int n_frames, int gop)
+// H.264 at 15 frames a second with a key frame every gop frames. With B-frames they are in the order they're decoded in, and
+// a decoder holds its last pictures back.
+void add_h264(recording& r, int n_frames, int gop, int b_frames = 0)
 {
-    r_video_encoder enc(AV_CODEC_ID_H264, 1500000, W, H, AVRational{15, 1}, AV_PIX_FMT_YUV420P, 0, (uint16_t)gop,
-                        AV_PROFILE_H264_MAIN, 41, "veryfast", "zerolatency");
+    r_video_encoder enc(AV_CODEC_ID_H264, 1500000, W, H, AVRational{15, 1}, AV_PIX_FMT_YUV420P, (uint8_t)b_frames, (uint16_t)gop,
+                        AV_PROFILE_H264_MAIN, 41, "veryfast", b_frames ? "" : "zerolatency");
     auto take = [&](r_codec_state s) {
         if(s != R_CODEC_STATE_HAS_OUTPUT)
             return false;
         auto pi = enc.get();
-        r.video.push_back({T0 + pi.pts * 1000 / 15, pi.key, bytes(pi.data, pi.data + pi.size)});
+        r.video.push_back({T0 + (int64_t)r.video.size() * 1000 / 15, pi.key, bytes(pi.data, pi.data + pi.size)});
         return true;
     };
     for(int n = 0; n < n_frames; ++n)
@@ -705,4 +709,64 @@ void test_r_transcode_session::test_a_piece_that_cant_be_decoded_costs_no_other(
     RTF_ASSERT_THROWS(window(4000, 4950), std::exception);
     // The last picture from before holds until the recording can be decoded again.
     RTF_ASSERT(window(6000, 7950) >= 30);
+}
+
+void test_r_transcode_session::test_a_streams_input_changes_on_the_way()
+{
+    // The same change in a recording that is being played over SRT: one output, with every picture from either side in it.
+    cleanup after;
+    filesystem::create_directories(DIR);
+    recording first, second;
+    add_h264(first, 30, 15, 2);
+    const auto before = pictures(first.video_name, first.video_params, first.video);
+    RTF_ASSERT_EQUAL(before.size(), (size_t)30);
+    add_clip(second, "h265", sp_h265_b0_h265, sp_h265_b0_h265_len);
+    second = later(second, 3000);
+    const auto path = DIR + "/out.ts";
+    {
+        auto input = [](const recording& r) { return r_pipeline::get_video_codec_extradata(r.video_name, r.video_params); };
+        r_transcoder t(path, "mpegts", AV_CODEC_ID_H264, input(first), {1, 1000}, W, H, {15, 1}, 2000000, 2000000, 2000000, false);
+        t.start();
+        for(auto& f : first.video)
+            t.write_frame(f.data.data(), f.data.size(), f.ts - T0);
+        t.set_input(AV_CODEC_ID_HEVC, input(second));
+        for(auto& f : second.video)
+            t.write_frame(f.data.data(), f.data.size(), f.ts - T0);
+        this_thread::sleep_for(chrono::seconds(2));   // stop() doesn't wait for what's queued
+        RTF_ASSERT(!t.failed());
+        t.stop();
+    }
+
+    vector<frame> out;
+    r_demuxer d(path);
+    const auto v = d.get_video_stream_index();
+    while(d.read_frame())
+    {
+        auto f = d.get_frame_info();
+        if(f.index == v)
+            out.push_back({(int64_t)out.size(), f.key, bytes(f.data, f.data + f.size)});
+    }
+    auto shown = pictures("h264", "", out);
+
+    // In order: how many of a piece's pictures are found from `at` on.
+    size_t at = 0;
+    auto found = [&](const recording& r) {
+        size_t n = 0;
+        for(auto& p : pictures(r.video_name, r.video_params, r.video))
+        {
+            auto i = at;
+            while(i < shown.size() && difference(shown[i].second, p.second) > 2.0)
+                ++i;
+            if(i < shown.size())
+            {
+                ++n;
+                at = i;
+            }
+        }
+        return n;
+    };
+    RTF_ASSERT(found(first) >= before.size() - 1);
+    RTF_ASSERT(any_of(shown.begin(), shown.end(), [&](const pair<int64_t, bytes>& s) { return difference(s.second, before.back().second) < 0.5; }));
+    // The decoder may still hold a few at the end.
+    RTF_ASSERT(found(second) >= 30 - thread::hardware_concurrency() && at > before.size());
 }

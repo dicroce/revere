@@ -17,6 +17,7 @@ public:
       TEST(test_r_transcode_session::test_the_codec_changes_on_the_way);
       TEST(test_r_transcode_session::test_a_change_keeps_the_last_pictures_before_it);
       TEST(test_r_transcode_session::test_a_piece_that_cant_be_decoded_costs_no_other);
+      TEST(test_r_transcode_session::test_a_streams_input_changes_on_the_way);
     RTF_FIXTURE_END();
 
     virtual ~test_r_transcode_session() throw() {}
@@ -37,4 +38,5 @@ public:
     void test_the_codec_changes_on_the_way();
     void test_a_change_keeps_the_last_pictures_before_it();
     void test_a_piece_that_cant_be_decoded_costs_no_other();
+    void test_a_streams_input_changes_on_the_way();
 };
