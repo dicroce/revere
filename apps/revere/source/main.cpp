@@ -3807,6 +3807,7 @@ int main(int argc, char** argv)
         };
 
         string record_path;
+        string record_folder_note;
         bool can_sync_time = false;
         {
             auto camera_opt = devices.get_camera_by_id(camera_id.value());
@@ -3815,6 +3816,7 @@ int main(int argc, char** argv)
                 const auto& c = camera_opt.value();
                 if(!c.record_file_path.is_null())
                     record_path = _get_storage_path(c.record_file_path.value());
+                record_folder_note = streamKeeper.recording_folder_note(c);
                 can_sync_time = !c.ipv4.is_null() && !c.xaddrs.is_null();
             }
         }
@@ -4027,6 +4029,7 @@ int main(int argc, char** argv)
             ui_state.rtsp_transport_status,
             ui_state.record_from,
             record_path,
+            record_folder_note,
             streams,
             can_sync_time,
             streams_click,

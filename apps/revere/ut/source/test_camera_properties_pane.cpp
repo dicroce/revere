@@ -56,7 +56,7 @@ struct pane_ui
         ImGui::SetNextWindowSize(ImVec2(1100.0f, 700.0f));
         ImGui::Begin("pane", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
         camera_properties_pane(session, doorbell, press_source, door, motion, prune, hours, tier, tier_status, transport, transport_status, record_from,
-                               "/tmp/cam.nts", streams, false, [this](const string& op, const string& token) { clicks.push_back(op + " " + token); }, []() {}, []() {}, []() {}, []() {}, []() {});
+                               "/tmp/cam.nts", "", streams, false, [this](const string& op, const string& token) { clicks.push_back(op + " " + token); }, []() {}, []() {}, []() {}, []() {}, []() {});
         ImGui::End();
         ImGui::Render();
     }
