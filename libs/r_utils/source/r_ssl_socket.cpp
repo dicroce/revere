@@ -25,6 +25,27 @@
 
 using namespace r_utils;
 
+// The signatures a connection that doesn't check the certificate accepts from the server in the handshake: Mbed TLS's
+// own list, in its order, and SHA-1. Some older cameras sign with SHA-1 whatever they are offered, and Mbed TLS ends
+// the handshake for a signature that isn't in this list. Accepting it gives nothing up here: the signature only proves
+// that the server holds its certificate's key, and this connection doesn't check whose certificate that is. A connection
+// that does check keeps Mbed TLS's own list. What is sent to the server doesn't change: Mbed TLS leaves SHA-1 out of the
+// list it offers.
+static const uint16_t UNVERIFIED_SIG_ALGS[] = {
+    MBEDTLS_TLS1_3_SIG_ECDSA_SECP256R1_SHA256,
+    MBEDTLS_TLS1_3_SIG_ECDSA_SECP384R1_SHA384,
+    MBEDTLS_TLS1_3_SIG_ECDSA_SECP521R1_SHA512,
+    MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA512,
+    MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA384,
+    MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA256,
+    MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA512,
+    MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA384,
+    MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA256,
+    MBEDTLS_TLS1_3_SIG_ECDSA_SHA1,
+    MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA1,
+    MBEDTLS_TLS1_3_SIG_NONE
+};
+
 bool r_ssl_socket::accepts_verify_result(uint32_t flags, const std::function<bool()>& os_trusts)
 {
     if (flags == 0)
@@ -269,6 +290,7 @@ r_ssl_socket::r_ssl_socket(bool enable_auth) :
     else
     {
         mbedtls_ssl_conf_authmode(&_conf, MBEDTLS_SSL_VERIFY_NONE);
+        mbedtls_ssl_conf_sig_algs(&_conf, UNVERIFIED_SIG_ALGS);
     }
 
     if (mbedtls_ssl_setup(&_ssl, &_conf) != 0)

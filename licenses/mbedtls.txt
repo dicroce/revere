@@ -2,13 +2,13 @@ Mbed TLS
 ========
 
 Licence:   Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0)
-Version:   3.6.3
+Version:   3.6.8
 Shipped in: Windows, macOS, Linux AppImage, Raspberry Pi .deb
 Used for:  TLS for the web server (libs/r_utils)
 Source:    https://github.com/Mbed-TLS/mbedtls
 
 ------------------------------------------------------------------------------
-From https://raw.githubusercontent.com/Mbed-TLS/mbedtls/v3.6.3/LICENSE
+From https://raw.githubusercontent.com/Mbed-TLS/mbedtls/v3.6.8/LICENSE
 ------------------------------------------------------------------------------
 
 Mbed TLS files are provided under a dual [Apache-2.0](https://spdx.org/licenses/Apache-2.0.html)
