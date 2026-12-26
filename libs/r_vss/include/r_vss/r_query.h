@@ -165,6 +165,18 @@ R_API std::vector<r_disco::r_camera> query_get_cameras(r_disco::r_devices& devic
 // that starts before what the ring holds (r_ring::oldest()) reads from there: it used to come back empty.
 R_API std::vector<motion_event_info> motion_events_in_ring(r_storage::r_ring& ring, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 
+struct known_motion
+{
+    std::vector<motion_event_info> events;
+    // Nothing is known about the time before this: the camera's motion file was made then, or goes back no further.
+    std::chrono::system_clock::time_point since;
+};
+
+// For whoever deletes what has no motion, and so has to know that there was none: it throws when that can't be read,
+// or when the file doesn't say since when it has been there.
+R_API known_motion query_get_known_motion(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
+
+// The same for showing: what can't be read is logged, and is no events.
 R_API std::vector<motion_event_info> query_get_motion_events(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 
 R_API std::vector<segment> query_get_blocks(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start = {}, std::chrono::system_clock::time_point end = {});

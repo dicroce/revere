@@ -40,6 +40,9 @@ public:
     // start time is too old"; callers clamp to this instead.
     R_API std::chrono::system_clock::time_point oldest();
 
+    // When the ring was made. The epoch means it isn't known: the power went before that reached the disk.
+    R_API std::chrono::system_clock::time_point created();
+
     template<typename CB>
     void query(const std::chrono::system_clock::time_point& qs, const std::chrono::system_clock::time_point& qe, CB cb)
     {
