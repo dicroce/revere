@@ -150,8 +150,8 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Componen
 Name: "{autoprograms}\Vision"; Filename: "{app}\vision.exe"
 
 [Run]
-; Install Visual C++ 2022 Redistributable (required for application to run)
-Filename: "{tmp}\{#ExtractFileName(VCRedistPath)}"; Parameters: "/quiet /norestart"; StatusMsg: "Installing Visual C++ 2022 Runtime..."; Flags: waituntilterminated
+; Install the Visual C++ runtime (required for application to run). Always run: it leaves a newer one alone.
+Filename: "{tmp}\{#ExtractFileName(VCRedistPath)}"; Parameters: "/quiet /norestart"; StatusMsg: "Installing the Visual C++ runtime..."; Flags: waituntilterminated
 ; Local-network ports for Revere's plugins: an inbound rule per protocol for revere.exe, TCP and UDP 51830-51929, from the
 ; private-range addresses only (10/8, 172.16/12, 192.168/16), on Private and Domain networks (never Public). Not a rule for
 ; the program alone, which would also open its other listeners. Every existing inbound rule for revere.exe is removed
