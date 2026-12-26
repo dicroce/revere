@@ -2044,18 +2044,18 @@ void test_r_utils::test_udp_test_shutdown_closed_while_blocked()
     for( int ii=0; ii<2; ++ii )
     {
         auto recvAddress = r_socket_address::get_address_family( addrs[ii] ) == AF_INET ? ip4_addr_any : ip6_addr_any;
-        int val = 0;
+        auto ended = make_shared<atomic<bool>>(false);
 
         auto receiver = make_shared<r_udp_receiver>( 8989, DEFAULT_UDP_RECV_BUF_SIZE, addrs[ii] );
 
-        thread t([&](){
+        thread t([receiver, ended](){
             vector<uint8_t> buffer(1600);
 
             int destinationPort = 0;
 
             receiver->receive( destinationPort, buffer );
 
-            val = 1234;
+            *ended = true;
         });
 
         std::this_thread::sleep_for(std::chrono::microseconds(1000000));
@@ -2063,11 +2063,18 @@ void test_r_utils::test_udp_test_shutdown_closed_while_blocked()
         receiver->shutdown();
         receiver->close();
 
-        std::this_thread::sleep_for(std::chrono::microseconds(100000));
+        // receive() waits up to 250 ms at a time, and on macOS closing the socket doesn't end that wait. The thread is let
+        // go before the check: a failed one would otherwise end the whole program, with the thread still running.
+        const auto closed = std::chrono::steady_clock::now();
+        while( !*ended && std::chrono::steady_clock::now() - closed < std::chrono::seconds(5) )
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool in_time = *ended;
+        if( in_time )
+            t.join();
+        else
+            t.detach();
 
-        RTF_ASSERT( val == 1234 );
-
-        t.join();
+        RTF_ASSERT( in_time );
     }
 }
 
