@@ -235,3 +235,33 @@ void test_r_recording_context::test_sound_is_placed_for_storage_feeds_and_restre
         ++uses;
     RTF_ASSERT(uses == 3);
 }
+
+void test_r_recording_context::test_a_viewers_sound_starts_with_its_picture()
+{
+    const uint64_t MS = 1000000, start = 5000 * MS;
+    // The time a viewer gets for its first sound.
+    auto first = [&](uint64_t pts, uint64_t skew) { return restream_sound_time(pts, restream_sound_base(pts, skew, start), skew); };
+    // Ten minutes after the picture's start: heard there, not at the start.
+    RTF_ASSERT_EQUAL(first(start + 600000 * MS, 0), 600000 * MS);
+    RTF_ASSERT_EQUAL(first(start + 600000 * MS, 700 * MS), 599300 * MS);   // as much earlier as the picture by then
+    RTF_ASSERT_EQUAL(first(start, 0), (uint64_t)0);
+    // From just before the picture, or later by less than the skew: at 0, not at the far end of the unsigned range.
+    RTF_ASSERT_EQUAL(first(start - 40 * MS, 0), (uint64_t)0);
+    RTF_ASSERT_EQUAL(first(start + 300 * MS, 700 * MS), (uint64_t)0);
+    RTF_ASSERT_EQUAL(first(100 * MS, 700 * MS), (uint64_t)0);
+    // Moved back by 4 s one second into the session: at 0 until it has caught up, then in step again.
+    RTF_ASSERT_EQUAL(restream_sound_time(start - 3000 * MS, start, 0), (uint64_t)0);
+    RTF_ASSERT_EQUAL(restream_sound_time(start + 500 * MS, start, 700 * MS), (uint64_t)0);
+    RTF_ASSERT_EQUAL(restream_sound_time(start + 20 * MS, start, 0), 20 * MS);
+
+    // And it's what the audio callback uses, for pts and dts.
+    std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_recording_context.cpp");
+    RTF_ASSERT(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto src = ss.str();
+    RTF_ASSERT(src.find("lrs.first_restream_a_pts = restream_sound_base(pts * 1000000, skew_at_set, lrs.first_restream_v_pts);") != std::string::npos);
+    RTF_ASSERT(src.find("lrs.first_restream_a_dts = restream_sound_base(pts * 1000000, skew_at_set, lrs.first_restream_v_dts);") != std::string::npos);
+    RTF_ASSERT(src.find("fc.gst_pts = restream_sound_time(pts * 1000000, lrs.first_restream_a_pts, skew);") != std::string::npos);
+    RTF_ASSERT(src.find("fc.gst_dts = restream_sound_time(pts * 1000000, lrs.first_restream_a_dts, skew);") != std::string::npos);
+}

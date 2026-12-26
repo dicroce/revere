@@ -162,6 +162,20 @@ R_API void stamp_newest_gop_frame(std::deque<_gop_cache_entry>& cache, int64_t s
 // which must outlive the result. A frame never stamped is marked not stored.
 R_API std::vector<r_gop_frame> gop_for_feeds(const std::deque<_gop_cache_entry>& cache, std::vector<r_pipeline::r_gst_buffer::r_map_info>& maps);
 
+// What a viewer's sound is counted from (taken off its pts), asked with the first sound it gets: the viewer's picture, so
+// that sound which begins later is as far behind the picture as it was sent, not at its start. Sound from before the
+// picture began, or less than the skew after it, starts at 0 as it comes: the times are unsigned.
+inline uint64_t restream_sound_base(uint64_t pts_ns, uint64_t skew_ns, uint64_t picture_base_ns)
+{
+    return pts_ns >= picture_base_ns + skew_ns ? picture_base_ns : pts_ns - skew_ns;
+}
+// The time a viewer gets for its sound at pts_ns. Never below 0: sound from before the picture's start, or moved back
+// (r_sound_place) in a viewer's first seconds.
+inline uint64_t restream_sound_time(uint64_t pts_ns, uint64_t base_ns, uint64_t skew_ns)
+{
+    return pts_ns > base_ns + skew_ns ? pts_ns - base_ns - skew_ns : 0;
+}
+
 struct live_restreaming_state
 {
     r_recording_context* rc {nullptr};

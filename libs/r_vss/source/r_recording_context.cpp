@@ -357,12 +357,11 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                         if(!lrs.first_restream_a_times_set)
                         {
                             lrs.first_restream_a_times_set = true;
-                            // Fold any skew that accumulated before the first audio
-                            // frame into the base, so the first outgoing audio pts
-                            // is 0 (not 0 - skew, which would wrap unsigned).
+                            // From the picture's start, with the skew so far: a camera that
+                            // was quiet until now is heard where it is, not at the start.
                             auto skew_at_set = lrs.catchup_skew_ns.load(std::memory_order_relaxed);
-                            lrs.first_restream_a_pts = pts * 1000000 - skew_at_set;
-                            lrs.first_restream_a_dts = pts * 1000000 - skew_at_set;
+                            lrs.first_restream_a_pts = restream_sound_base(pts * 1000000, skew_at_set, lrs.first_restream_v_pts);
+                            lrs.first_restream_a_dts = restream_sound_base(pts * 1000000, skew_at_set, lrs.first_restream_v_dts);
                         }
 
                         // Apply the video-driven catch-up skew (see the video post
@@ -372,8 +371,8 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                         // audio frame interval, so audio pts stay monotonic.
                         auto skew = lrs.catchup_skew_ns.load(std::memory_order_relaxed);
                         _frame_context fc;
-                        fc.gst_pts = (pts * 1000000) - lrs.first_restream_a_pts - skew;
-                        fc.gst_dts = (pts * 1000000) - lrs.first_restream_a_dts - skew;
+                        fc.gst_pts = restream_sound_time(pts * 1000000, lrs.first_restream_a_pts, skew);
+                        fc.gst_dts = restream_sound_time(pts * 1000000, lrs.first_restream_a_dts, skew);
 
                         fc.key = key;
                         if(lrs.pcm_decoder)
