@@ -203,6 +203,7 @@ clip transcode(int64_t start, int64_t end, int64_t window, const string& codec =
         for(size_t i = 0; out.has_key("frames") && i < out["frames"].size(); ++i)
         {
             auto& f = out["frames"][i];
+            RTF_ASSERT(f["ts"].get_value<int64_t>() >= newest);   // in the order of their times
             newest = f["ts"].get_value<int64_t>();
             const bool is_video = f["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO;
             // No picture from before the window, but for the rounding to 1/30 s.
@@ -426,6 +427,26 @@ void test_r_transcode_session::test_windows_join_up_with_sound_in_step()
     auto first = find_if(r.audio.begin(), r.audio.end(), [](const frame& f) { return f.ts >= T0 + 2600; });
     RTF_ASSERT_EQUAL(c.audio[0].ts, first->ts);
     check_pictures(r, c, 2600, 19500);
+}
+
+void test_r_transcode_session::test_the_sound_between_two_windows()
+{
+    // The last picture before 3 s is recorded at 2985 ms, and shown at 3000: the next window begins at 3001. The sound
+    // recorded at 3000 is in the clip all the same, so what follows isn't heard too early.
+    cleanup after;
+    recording r;
+    add_h264(r, 90, 60);
+    add_audio(r, 6000, {4000});
+    r.video[44].ts = T0 + 2985;
+    for(auto& f : r.audio)
+        f.ts += 56;   // 47 packets of 64 ms, and 56 ms: 3000
+    RTF_ASSERT(count_if(r.audio.begin(), r.audio.end(), [](const frame& f) { return f.ts == T0 + 3000; }) == 1);
+    store(r);
+    auto c = transcode(0, 5900, 3000);
+    RTF_ASSERT(count_if(c.video.begin(), c.video.end(), [](const frame& f) { return f.ts == T0 + 3000; }) == 1);
+    auto heard = tones_at(c.audio_params, c.audio, OUT_RATE, 2);
+    RTF_ASSERT_EQUAL(heard.size(), (size_t)1);
+    RTF_ASSERT(llabs(heard[0] - 4056) <= 30);
 }
 
 void test_r_transcode_session::test_an_encoder_that_holds_pictures_back()

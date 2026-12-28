@@ -75,7 +75,8 @@ struct r_transcode_session
 
     // Transcodes one window: in_bt is r_storage_file_reader::query()'s answer for it, which begins at the key frame at
     // or before start_ms. Returns the same kind of blob tree. check is called before each frame, and may throw to stop.
-    // Every picture of the window is in it. The last sound, less than 0.1 s, can come with the next window.
+    // Every picture of the window is in it, with the sound, in the order of their times. The last sound, less than 0.1 s,
+    // can come with the next window.
     R_API r_utils::r_blob_tree transcode(r_utils::r_blob_tree& in_bt, int64_t start_ms, const std::function<void()>& check);
 
     std::unique_ptr<r_av::r_video_encoder> open_encoder() const;
