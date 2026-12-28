@@ -14,6 +14,7 @@ public:
       TEST(test_r_transcode_session::test_an_encoder_that_holds_pictures_back);
       TEST(test_r_transcode_session::test_a_gap_in_the_recording);
       TEST(test_r_transcode_session::test_sound_that_cant_be_converted_costs_no_picture);
+      TEST(test_r_transcode_session::test_sound_after_the_cameras_clock_went_back);
       TEST(test_r_transcode_session::test_the_codec_changes_on_the_way);
       TEST(test_r_transcode_session::test_a_change_keeps_the_last_pictures_before_it);
       TEST(test_r_transcode_session::test_a_piece_that_cant_be_decoded_costs_no_other);
@@ -37,6 +38,7 @@ public:
     void test_an_encoder_that_holds_pictures_back();
     void test_a_gap_in_the_recording();
     void test_sound_that_cant_be_converted_costs_no_picture();
+    void test_sound_after_the_cameras_clock_went_back();
     void test_the_codec_changes_on_the_way();
     void test_a_change_keeps_the_last_pictures_before_it();
     void test_a_piece_that_cant_be_decoded_costs_no_other();

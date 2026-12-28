@@ -599,6 +599,33 @@ void test_r_transcode_session::test_sound_that_cant_be_converted_costs_no_pictur
     }
 }
 
+void test_r_transcode_session::test_sound_after_the_cameras_clock_went_back()
+{
+    // At 6 s the clock of the camera's sound goes back by 4 s. The 200 packets it sends until it is there again are stored
+    // 1 ms apart: 4 s of sound in 0.2 s. What follows is heard at its own time all the same, and what was too much isn't.
+    cleanup after;
+    recording r, more;
+    add_h264(r, 180, 60);
+    add_g711(r, 12000, {5000, 8000, 11000});
+    add_g711(more, 4000, {2000});
+    r.audio.erase(remove_if(r.audio.begin(), r.audio.end(), [](const frame& f) { return f.ts >= T0 + 6000 && f.ts < T0 + 6200; }), r.audio.end());
+    const auto back = find_if(r.audio.begin(), r.audio.end(), [](const frame& f) { return f.ts >= T0 + 6200; });
+    for(size_t i = 0; i < more.audio.size(); ++i)
+        more.audio[i].ts = T0 + 5981 + (int64_t)i;
+    r.audio.insert(back, more.audio.begin(), more.audio.end());
+    store(r);
+    // In one piece, in the cloud plugin's pieces, and with pieces that end where the clock went back.
+    for(auto window : {11900, 3000, 610})
+    {
+        auto c = transcode(0, 11900, window);
+        check_pictures(r, c, 0, 11900);
+        auto heard = tones_at(c.audio_params, c.audio, OUT_RATE, 2);
+        RTF_ASSERT_EQUAL(heard.size(), (size_t)3);
+        RTF_ASSERT(llabs(heard[0] - 5000) <= 40 && llabs(heard[1] - 8000) <= 40 && llabs(heard[2] - 11000) <= 40);
+        RTF_ASSERT(c.audio.back().ts - T0 <= 11900);
+    }
+}
+
 void test_r_transcode_session::test_the_codec_changes_on_the_way()
 {
     // A camera that went on with its other stream, and back: H.265, H.264, H.265, with a second between them and other

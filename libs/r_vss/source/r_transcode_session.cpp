@@ -479,6 +479,10 @@ r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms
             const int64_t due = (ts - audio_first_ts) * audio_sample_rate / 1000;
             const int64_t counted = audio_pts + (int64_t)audio_channel_buffers[0].size();
             const bool gap = due - counted > audio_sample_rate * AUDIO_GAP_MS / 1000;
+            // And the other way round: where a camera's sound clock went back, more of it was recorded than the time it was
+            // recorded in. What is too much is left out, or all that follows would play as much too late.
+            if(counted - due > audio_sample_rate * AUDIO_GAP_MS / 1000)
+                audio_too_much = true;
             if(gap)
             {
                 // The last samples from before it stay there.
@@ -506,10 +510,16 @@ r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms
             {
                 int nb_samples = (int)(decoded->size() / (audio_channels * sizeof(float)));
                 const float* src = reinterpret_cast<const float*>(decoded->data());
+                int skip = 0;
+                if(audio_too_much)
+                {
+                    skip = (int)(max)((int64_t)0, (min)((int64_t)nb_samples, counted - due));
+                    audio_too_much = skip == nb_samples;
+                }
                 for(int ch = 0; ch < audio_channels; ++ch)
                 {
                     auto& chbuf = audio_channel_buffers[ch];
-                    chbuf.insert(chbuf.end(), src + ch * nb_samples, src + ch * nb_samples + nb_samples);
+                    chbuf.insert(chbuf.end(), src + ch * nb_samples + skip, src + (ch + 1) * nb_samples);
                 }
 
                 encode_sound();

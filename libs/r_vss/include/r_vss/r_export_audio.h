@@ -56,6 +56,7 @@ private:
     std::vector<std::vector<float>> _pending;   // decoded samples not yet encoded, per channel
     bool _anchored {false};
     int64_t _next_sample {0};                   // the next pending sample's time, in samples from the export's start
+    bool _too_much {false};                     // sound is being left out until the export is back in time
 };
 
 // Whether the container a file name's extension picks can hold codec_id: 1 yes, 0 no, -1 not known.
