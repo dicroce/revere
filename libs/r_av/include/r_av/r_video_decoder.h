@@ -141,7 +141,7 @@ private:
     // IDR (or decode in software if none comes soon). See r_video_decoder.cpp.
     struct gap_guard;
     std::unique_ptr<gap_guard> _gaps;
-    void _gap_after_send(const uint8_t* data, size_t size);
+    void _gap_after_send(const uint8_t* data, size_t size, int64_t pts);
     bool _gap_take_output();
     r_codec_state _flush_receive();
 };
