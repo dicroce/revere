@@ -4374,7 +4374,13 @@ void test_r_utils::test_local_ip_for()
     {
         RTF_ASSERT(ip.compare(0, 4, "127.") != 0);
         RTF_ASSERT(ip != "0.0.0.0");
+        RTF_ASSERT(r_networking::r_is_own_ip(ip));
     }
+    RTF_ASSERT(r_networking::r_is_own_ip("127.0.0.1"));
+    // An address for documentation, never a computer's own (RFC 5737).
+    RTF_ASSERT(!r_networking::r_is_own_ip("192.0.2.1"));
+    RTF_ASSERT(!r_networking::r_is_own_ip("not an address"));
+    RTF_ASSERT(!r_networking::r_is_own_ip(""));
 }
 
 void test_r_utils::test_tm_conversions()

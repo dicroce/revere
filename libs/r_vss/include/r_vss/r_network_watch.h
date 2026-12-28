@@ -4,7 +4,6 @@
 #include "r_disco/r_camera.h"
 #include "r_utils/r_macro.h"
 #include <chrono>
-#include <iterator>
 #include <map>
 #include <string>
 
@@ -67,47 +66,69 @@ private:
 };
 
 // The IPv4 address a camera's stream comes from: the one in its RTSP URL, or its stored one when the URL has a host name.
-// Empty when neither is one.
+// Empty when neither is one that way_to can look up.
 R_API std::string stream_address(const r_disco::r_camera& camera);
 
-// What the watch compares for a camera whose stream comes from `address`: this computer's own address on the way there
-// (empty with no way), so an adapter the camera isn't reached over (a container's or a virtual machine's network, a
-// phone plugged in) is no change. With no address to look up, all of the computer's network addresses
-// (r_network_signature).
+// This computer's own address that a new session with a camera at `address` would use; empty with no way there. With no
+// address to look up, all it may use, separated by commas: those of the computer's networks (r_network_signature_of's,
+// without VPNs and virtual machines).
 R_API std::string way_to(const std::string& address);
 
-// A watch for each camera with a stream. When the way to a camera has changed (Wi-Fi to Ethernet, a new address), its
-// RTSP session rides a connection the camera may no longer be able to answer on, so the keeper ends it cleanly
-// (TEARDOWN, sockets closed) and connects again, instead of waiting for it to go quiet. The other cameras' sessions stay.
+// Whether one of the addresses in a way_to() answer is still this computer's.
+R_API bool any_still_here(const std::string& way);
+
+// A watch for each camera's stream, on this computer's own address its RTSP session was made from. Once that address is
+// gone (Wi-Fi to Ethernet, a new lease) the camera can't answer the session any more, so the keeper ends it cleanly
+// (TEARDOWN, sockets closed) and connects again, instead of waiting for it to go quiet.
+//
+// When in doubt, a recording is left alone. While video comes, another way to the camera (a VPN that takes over the route,
+// a second adapter) is no reason to end the session: Windows and macOS keep an open connection on the adapter that has its
+// address, and one that does break is found by its missing video (r_recording_context::dead()). A stream that has no video
+// yet has nothing to lose, and any change of the way ends it, so that a camera is back soon after an outage.
 class r_camera_network_watches
 {
 public:
     using clock = r_network_watch::clock;
 
-    // The keeper's pass: marks each stream dead whose camera's way has changed (its own teardown and reconnect follow, in
-    // the keeper's loop). Returns how many. `address` (a callable: a stream to its camera's address) and `way` (an address
-    // to this computer's own on the way there) are called only when a check is due.
-    template <class Streams, class Address, class Way>
-    size_t drop_changed(clock::time_point now, Streams& streams, Address address, Way way)
+    // A stream is about to be made for this camera. `way` is way_to, or a test's own.
+    template <class Way>
+    void starting(clock::time_point now, const std::string& id, const std::string& address, Way way)
+    {
+        _cameras[id] = _camera(now, address, way(address));
+    }
+
+    // The keeper's pass: marks each stream dead whose session can't go on (its own teardown and reconnect follow, in the
+    // keeper's loop). Returns how many. `way` and `still_here` (way_to and any_still_here) are called only when a check is
+    // due, `way` once for each address.
+    template <class Streams, class Way, class Still_here>
+    size_t drop_changed(clock::time_point now, Streams& streams, Way way, Still_here still_here)
     {
         if(_started && now - _checked < r_network_watch::CHECK_EVERY)
             return 0;
         _started = true;
         _checked = now;
 
-        // A camera with no stream has no session to end: its next one starts over the way there is then.
-        for(auto it = _cameras.begin(); it != _cameras.end();)
-            it = (streams.find(it->first) == streams.end()) ? _cameras.erase(it) : std::next(it);
-
+        std::map<std::string, std::string> ways;
         size_t n = 0;
         for(auto& s : streams)
         {
-            const std::string to = address(*s.second);
-            auto& camera = _cameras[s.first];
-            // A camera that moved to another address: its stream was made again for that.
-            if(camera.address != to)
-                camera = _camera {to, {}};
-            if(camera.watch.poll(now, [&](){ return way(to); }))
+            auto found = _cameras.find(s.first);
+            if(found == _cameras.end())
+                continue;
+            auto& camera = found->second;
+            auto looked_up = ways.find(camera.address);
+            if(looked_up == ways.end())
+                looked_up = ways.emplace(camera.address, way(camera.address)).first;
+            auto to = looked_up->second;
+            if(s.second->receiving_video())
+            {
+                // Its way came up just after the stream was made.
+                if(camera.from.empty())
+                    camera = _camera(now, camera.address, to);
+                if(to != camera.from && still_here(camera.from))
+                    to = camera.from;
+            }
+            if(camera.watch.poll(now, [&](){ return to; }))
             {
                 s.second->drop();
                 ++n;
@@ -119,12 +140,18 @@ public:
 private:
     struct _camera
     {
-        std::string address;
+        _camera() = default;
+        _camera(clock::time_point now, const std::string& a, const std::string& f) : address(a), from(f)
+        {
+            watch.poll(now, [&](){ return from; });     // the starting point
+        }
+        std::string address;        // the camera's
+        std::string from;           // this computer's own, as the stream was made
         r_network_watch watch;
     };
     bool _started {false};
     clock::time_point _checked {};
-    std::map<std::string, _camera> _cameras;
+    std::map<std::string, _camera> _cameras;        // one that has no stream now is looked at again when it starts
 };
 
 }

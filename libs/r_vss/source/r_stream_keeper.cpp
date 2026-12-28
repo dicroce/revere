@@ -2353,15 +2353,13 @@ void r_stream_keeper::_entry_point()
             // A tapped camera that stopped sending frames is never reaped by its own posts.
             _frame_taps.reap();
 
-            // The network changed on the way to a camera (Wi-Fi to Ethernet, a new address): its session was made over what
-            // is gone. Mark those dead here, so the pass below ends each one properly (TEARDOWN, sockets closed, each
-            // bounded) and the next pass connects again once its teardown is done. An adapter that no camera is reached
-            // over ends none.
+            // The address of this computer that a camera's session was made from is gone (Wi-Fi to Ethernet, a new lease).
+            // Mark those dead here, so the pass below ends each one properly (TEARDOWN, sockets closed, each bounded) and
+            // the next pass connects again once its teardown is done. The others record on (r_camera_network_watches).
             if(!_stopping)
             {
                 std::lock_guard<std::mutex> lock(_streams_mutex);
-                auto dropped = _network_watches.drop_changed(std::chrono::steady_clock::now(), _streams,
-                                                             [](const r_recording_context& rc){ return stream_address(rc.camera()); }, way_to);
+                auto dropped = _network_watches.drop_changed(std::chrono::steady_clock::now(), _streams, way_to, any_still_here);
                 if(dropped > 0)
                     R_LOG_WARNING("The network changed on the way to %d of %d cameras: ending their sessions to connect again",
                                   (int)dropped, (int)_streams.size());
@@ -2856,6 +2854,7 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
             // stand in for main's, and main is not opened.
             const bool sub_away = _sub_record_governor.away(camera.id, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
             const bool from_sub = recording_from_sub(camera, sub_away);
+            _network_watches.starting(now, camera.id, stream_address(recording_camera(camera, sub_away)), way_to);
             _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols, &_md_writers);
             _recording_from_sub[camera.id] = from_sub;
             _recording_access_due = true;

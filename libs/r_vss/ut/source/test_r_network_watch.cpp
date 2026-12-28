@@ -1,8 +1,10 @@
 #include "test_r_network_watch.h"
 #include "r_vss/r_network_watch.h"
 #include "r_utils/r_socket.h"
+#include "r_utils/r_string_utils.h"
 #include <map>
 #include <memory>
+#include <set>
 
 using namespace std;
 using namespace std::chrono;
@@ -23,11 +25,12 @@ struct fake_network
     string operator()() { ++looked; return sig; }
 };
 
-// A stream that only knows its camera's address and that it was dropped.
+// A stream that only knows whether its video comes and that it was dropped.
 struct fake_stream
 {
-    string address;
+    bool video {true};
     int drops {0};
+    bool receiving_video() const { return video; }
     void drop() { ++drops; }
 };
 }
@@ -115,26 +118,34 @@ void test_r_network_watch::test_polls_between_checks_do_not_look_at_the_network(
 
 namespace
 {
-// The keeper's pass over fake streams once a second, with this computer's own address on the way to each camera.
+// The keeper's pass over fake streams once a second, on a computer with these addresses of its own.
 struct fake_keeper
 {
     map<string, shared_ptr<fake_stream>> streams;
-    map<string, string> ways;       // a camera's address -> this computer's own on the way there
-    int asked {0};                  // for a camera's address
+    set<string> own;                // this computer's addresses
+    map<string, string> ways;       // a camera's address -> the one of them on the way there
     int looked {0};                 // up a way
     r_camera_network_watches watches;
     int ms {0};
 
-    void camera(const string& id, const string& address, const string& way)
+    string way(const string& address) { ++looked; return ways[address]; }
+    bool here(const string& from) const
     {
+        for(auto& ip : r_utils::r_string_utils::split(from, ','))
+            if(own.count(ip) > 0)
+                return true;
+        return false;
+    }
+    // As the keeper does: the watch first, then the stream.
+    void start(const string& id, const string& address, bool video = true)
+    {
+        watches.starting(at(ms), id, address, [this](const string& a){ return way(a); });
         streams[id] = make_shared<fake_stream>();
-        streams[id]->address = address;
-        ways[address] = way;
+        streams[id]->video = video;
     }
     size_t pass()
     {
-        return watches.drop_changed(at(ms), streams, [&](const fake_stream& s){ ++asked; return s.address; },
-                                    [&](const string& address){ ++looked; return ways[address]; });
+        return watches.drop_changed(at(ms), streams, [this](const string& a){ return way(a); }, [this](const string& f){ return here(f); });
     }
     size_t run(int seconds)
     {
@@ -146,15 +157,18 @@ struct fake_keeper
 };
 }
 
-void test_r_network_watch::test_only_the_cameras_whose_way_changed_are_dropped()
+void test_r_network_watch::test_only_the_cameras_whose_address_went_are_dropped()
 {
     // Two cameras over Wi-Fi, one over a cable of its own. The Wi-Fi gets a new address.
     fake_keeper k;
-    k.camera("a", "192.168.1.20", "192.168.1.5");
-    k.camera("b", "192.168.1.21", "192.168.1.5");
-    k.camera("c", "10.0.0.20", "10.0.0.1");
+    k.own = {"192.168.1.5", "10.0.0.1"};
+    k.ways = {{"192.168.1.20", "192.168.1.5"}, {"192.168.1.21", "192.168.1.5"}, {"10.0.0.20", "10.0.0.1"}};
+    k.start("a", "192.168.1.20");
+    k.start("b", "192.168.1.21");
+    k.start("c", "10.0.0.20");
     RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
 
+    k.own = {"192.168.1.9", "10.0.0.1"};
     k.ways["192.168.1.20"] = k.ways["192.168.1.21"] = "192.168.1.9";
     RTF_ASSERT_EQUAL(k.run(3), (size_t)0);          // seen, held 1 s, held 2 s
     RTF_ASSERT_EQUAL(k.run(1), (size_t)2);          // held 3 s
@@ -164,58 +178,168 @@ void test_r_network_watch::test_only_the_cameras_whose_way_changed_are_dropped()
     RTF_ASSERT_EQUAL(k.streams["c"]->drops, 0);
 }
 
-void test_r_network_watch::test_a_way_that_was_gone_counts_once_it_has_held()
+void test_r_network_watch::test_an_address_that_was_gone_counts_once_it_has_held()
 {
-    // Gone for a second and back: nothing. Gone for 5 s, and the same address back: the session is made again.
+    // Gone for a second and back: nothing. Gone for longer: the session is made again.
     fake_keeper k;
-    k.camera("a", "192.168.1.20", "192.168.1.5");
+    k.own = {"192.168.1.5"};
+    k.ways["192.168.1.20"] = "192.168.1.5";
+    k.start("a", "192.168.1.20");
     RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
 
+    k.own.clear();
     k.ways["192.168.1.20"] = "";
     RTF_ASSERT_EQUAL(k.run(1), (size_t)0);
+    k.own = {"192.168.1.5"};
     k.ways["192.168.1.20"] = "192.168.1.5";
     RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
 
+    k.own.clear();
     k.ways["192.168.1.20"] = "";
-    RTF_ASSERT_EQUAL(k.run(5), (size_t)1);
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+    RTF_ASSERT_EQUAL(k.run(1), (size_t)1);
+}
+
+void test_r_network_watch::test_a_vpn_or_a_second_adapter_ends_no_recording()
+{
+    fake_keeper k;
+    k.own = {"192.168.1.5"};
     k.ways["192.168.1.20"] = "192.168.1.5";
-    RTF_ASSERT_EQUAL(k.run(10), (size_t)1);
+    k.start("a", "192.168.1.20");
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+
+    // A VPN takes over the way to the camera, and goes away again.
+    k.own.insert("10.8.0.6");
+    k.ways["192.168.1.20"] = "10.8.0.6";
+    RTF_ASSERT_EQUAL(k.run(60), (size_t)0);
+    k.own.erase("10.8.0.6");
+    k.ways["192.168.1.20"] = "192.168.1.5";
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+
+    // A cable next to the Wi-Fi: the recording goes on over the Wi-Fi, until that goes.
+    k.own.insert("192.168.1.9");
+    k.ways["192.168.1.20"] = "192.168.1.9";
+    RTF_ASSERT_EQUAL(k.run(60), (size_t)0);
+    k.own.erase("192.168.1.5");
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+    RTF_ASSERT_EQUAL(k.run(1), (size_t)1);
 }
 
-void test_r_network_watch::test_a_new_stream_starts_over_the_way_there_is()
+void test_r_network_watch::test_a_camera_behind_a_vpn()
 {
-    // While a camera has no stream its way changes: its next stream is made over the new one and isn't dropped for it.
+    // The VPN gets a new address: the old one is gone, and the camera's session with it.
     fake_keeper k;
-    k.camera("a", "192.168.1.20", "192.168.1.5");
-    k.camera("b", "192.168.1.21", "192.168.1.5");
+    k.own = {"192.168.1.5", "10.8.0.6"};
+    k.ways["10.20.0.20"] = "10.8.0.6";
+    k.start("a", "10.20.0.20");
     RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+    k.own = {"192.168.1.5", "10.8.0.7"};
+    k.ways["10.20.0.20"] = "10.8.0.7";
+    RTF_ASSERT_EQUAL(k.run(4), (size_t)1);
+}
+
+void test_r_network_watch::test_a_change_right_after_the_start_counts()
+{
+    // Between two checks a stream is made, and its address goes before the next one.
+    fake_keeper k;
+    k.own = {"192.168.1.5"};
+    k.ways["192.168.1.20"] = "192.168.1.5";
+    k.start("a", "192.168.1.20");
+    k.pass();
+    k.ms += 200;
+    k.start("a", "192.168.1.20");
+    k.own = {"192.168.1.9"};
+    k.ways["192.168.1.20"] = "192.168.1.9";
+    k.ms += 800;
+    RTF_ASSERT_EQUAL(k.run(6), (size_t)1);
+
+    // The stream made after that starts from the new address, whatever the one before it had pending.
+    k.start("a", "192.168.1.20");
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+
+    // While it has no stream, its address changes once more: nothing to end, and the next stream starts from that one.
     k.streams.erase("a");
-    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
-    k.camera("a", "192.168.1.20", "192.168.1.9");
+    k.own = {"192.168.1.7"};
+    k.ways["192.168.1.20"] = "192.168.1.7";
+    RTF_ASSERT_EQUAL(k.run(5), (size_t)0);
+    k.start("a", "192.168.1.20");
     RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
-
-    // And a camera that moved to an address in another network is on a stream made for that.
-    k.camera("b", "10.0.0.21", "10.0.0.1");
-    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
-    // From there on its own way counts.
-    k.ways["10.0.0.21"] = "10.0.0.7";
-    RTF_ASSERT_EQUAL(k.run(10), (size_t)1);
-    RTF_ASSERT_EQUAL(k.streams["b"]->drops, 1);
 }
 
-void test_r_network_watch::test_passes_between_checks_do_not_look_up_the_ways()
+void test_r_network_watch::test_without_video_any_other_way_counts()
 {
-    // The keeper's loop wakes for every command: ten passes within a second ask for each camera's address, and look up the
-    // way there, once.
+    // Made while a VPN had the way, and no video came: it has nothing to lose, and is made again once the VPN is off.
     fake_keeper k;
-    k.camera("a", "192.168.1.20", "192.168.1.5");
-    k.camera("b", "192.168.1.21", "192.168.1.5");
+    k.own = {"192.168.1.5", "10.8.0.6"};
+    k.ways["192.168.1.20"] = "10.8.0.6";
+    k.start("a", "192.168.1.20", false);
+    RTF_ASSERT_EQUAL(k.run(5), (size_t)0);
+    k.ways["192.168.1.20"] = "192.168.1.5";         // the VPN's address may stay for a while
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+    RTF_ASSERT_EQUAL(k.run(1), (size_t)1);
+
+    // Its video comes while the change is held: it's a recording now, and its address is still here.
+    k.start("a", "192.168.1.20", false);
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+    k.ways["192.168.1.20"] = "10.8.0.6";
+    RTF_ASSERT_EQUAL(k.run(2), (size_t)0);
+    k.streams["a"]->video = true;
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+}
+
+void test_r_network_watch::test_a_way_that_came_after_the_start()
+{
+    // No way there as the stream was made, and up a moment later: video comes, and nothing is ended for it.
+    fake_keeper k;
+    k.start("a", "192.168.1.20");
+    k.own = {"192.168.1.5"};
+    k.ways["192.168.1.20"] = "192.168.1.5";
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+    // From there on its address counts.
+    k.own = {"192.168.1.9"};
+    k.ways["192.168.1.20"] = "192.168.1.9";
+    RTF_ASSERT_EQUAL(k.run(4), (size_t)1);
+}
+
+void test_r_network_watch::test_a_camera_known_only_by_name()
+{
+    // Which address its session uses isn't known: it's left alone while one of those it may use is here.
+    fake_keeper k;
+    k.own = {"192.168.1.5", "192.168.1.9"};
+    k.ways[""] = "192.168.1.5,192.168.1.9";
+    k.start("a", "");
+    k.start("b", "", false);
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+    // One more, then one less.
+    k.own.insert("172.16.0.2");
+    k.ways[""] = "172.16.0.2,192.168.1.5,192.168.1.9";
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)1);         // only the one without video
+    RTF_ASSERT_EQUAL(k.streams["b"]->drops, 1);
+    k.streams.erase("b");
+    k.own.erase("192.168.1.5");
+    k.ways[""] = "172.16.0.2,192.168.1.9";
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+    // None left of those it started with.
+    k.own.erase("192.168.1.9");
+    k.ways[""] = "172.16.0.2";
+    RTF_ASSERT_EQUAL(k.run(4), (size_t)1);
+}
+
+void test_r_network_watch::test_ways_are_looked_up_once_for_each_check()
+{
+    // The keeper's loop wakes for every command: ten passes within a second look up each way once, and cameras at the same
+    // address (or all those known only by name) share it.
+    fake_keeper k;
+    k.own = {"192.168.1.5"};
+    k.ways = {{"192.168.1.20", "192.168.1.5"}, {"", "192.168.1.5"}};
+    k.start("a", "192.168.1.20");
+    k.start("b", "");
+    k.start("c", "");
+    k.looked = 0;
     for(; k.ms < 1000; k.ms += 100)
         k.pass();
-    RTF_ASSERT_EQUAL(k.asked, 2);
     RTF_ASSERT_EQUAL(k.looked, 2);
     k.pass();
-    RTF_ASSERT_EQUAL(k.asked, 4);
     RTF_ASSERT_EQUAL(k.looked, 4);
 }
 
@@ -243,10 +367,22 @@ void test_r_network_watch::test_the_address_a_stream_comes_from()
     RTF_ASSERT(stream_address(camera("not a url", nullptr)).empty());
     RTF_ASSERT(stream_address(camera(nullptr, nullptr)).empty());
 
-    // With no address to look up, any change of the computer's network counts, as for a camera known only by name.
-    RTF_ASSERT(way_to("") == r_utils::r_networking::r_network_signature());
+    // Not an address for the route lookup.
+    RTF_ASSERT(stream_address(camera("rtsp://192.168.001.020/live", nullptr)).empty());
+    RTF_ASSERT_EQUAL(stream_address(camera("rtsp://192.168.001.020/live", "192.168.1.20")), string("192.168.1.20"));
+
     // A camera on this computer is reached without the network.
     RTF_ASSERT(way_to("127.0.0.1").empty());
+    // With no address to look up: what this computer has now, each of them its own.
+    auto all = way_to("");
+    RTF_ASSERT(all.empty() == r_utils::r_networking::r_network_signature().empty());
+    if(!all.empty())
+        for(auto& ip : r_utils::r_string_utils::split(all, ','))
+            RTF_ASSERT(any_still_here(ip));
+    RTF_ASSERT(any_still_here("127.0.0.1"));
+    RTF_ASSERT(any_still_here("192.0.2.1,127.0.0.1"));
+    RTF_ASSERT(!any_still_here("192.0.2.1"));       // an address for documentation (RFC 5737)
+    RTF_ASSERT(!any_still_here(""));
 }
 
 void test_r_network_watch::test_vpn_and_vm_links_are_not_the_cameras_network()

@@ -274,6 +274,10 @@ R_API std::vector<std::string> r_ipv4_subnet_hosts(const std::string& ipv4_addr,
 // wildcard or a loopback address.
 R_API std::string r_local_ip_for(const std::string& remote_ip);
 
+// Whether ipv4 is one of this computer's own addresses, on any adapter (a UDP bind, which sends nothing). Also true when
+// that can't be told: only text that isn't an IPv4 address, or the system's answer that it isn't one of its own, is a no.
+R_API bool r_is_own_ip(const std::string& ipv4);
+
 // A MAC address as "aa:bb:cc:dd:ee:ff" (lower case, colons, two digits each)
 // from any common spelling: colons or dashes, either case, single-digit groups
 // as macOS's arp prints them ("0:1b:2:..."). Null for anything else, and for

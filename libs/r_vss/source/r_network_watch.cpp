@@ -3,6 +3,8 @@
 #include "r_vss/r_request_origin.h"
 #include "r_disco/r_url_login.h"
 #include "r_utils/r_socket.h"
+#include "r_utils/r_string_utils.h"
+#include <algorithm>
 
 using namespace r_vss;
 using namespace r_disco;
@@ -12,10 +14,11 @@ using namespace std;
 namespace
 {
 
-// is_ip_address takes IPv6 too, which always has a ':'.
+// As the route lookup reads it: "192.168.001.020" is none.
 bool _is_ipv4(const string& host)
 {
-    return r_request_origin::is_ip_address(host) && host.find(':') == string::npos;
+    struct in_addr a;
+    return inet_pton(AF_INET, host.c_str(), &a) == 1;
 }
 
 // The host an RTSP URL names; empty when it has none.
@@ -45,5 +48,20 @@ string r_vss::stream_address(const r_camera& camera)
 
 string r_vss::way_to(const string& address)
 {
-    return address.empty() ? r_networking::r_network_signature() : r_networking::r_local_ip_for(address);
+    if(!address.empty())
+        return r_networking::r_local_ip_for(address);
+    vector<string> own;
+    for(auto& a : r_networking::r_get_adapters())
+        if(!r_networking::r_network_signature_of({a}).empty())
+            own.push_back(a.ipv4_addr);
+    sort(own.begin(), own.end());
+    return r_string_utils::join(own, ',');
+}
+
+bool r_vss::any_still_here(const string& way)
+{
+    for(auto& ip : r_string_utils::split(way, ','))
+        if(r_networking::r_is_own_ip(ip))
+            return true;
+    return false;
 }
