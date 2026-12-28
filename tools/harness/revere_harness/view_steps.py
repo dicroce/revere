@@ -152,6 +152,13 @@ class ViewTest:
         self.run.check(waited is not None, f"no readable picture within {FIRST_PICTURE_S:.0f} s")
         self.expect("live", stream, Live())
 
+    def expect_live_while_playing(self, stream: str, period: Period) -> None:
+        """Go live pressed while recorded video plays: the picture has to be live, not only the time beside it."""
+        self.play_from(period.start + (period.end - period.start) / 3)
+        time.sleep(2.0)
+        self.need_view().go_live(while_playing=True)
+        self.expect("live, pressed while recorded video played", stream, Live())
+
     def open_view(self) -> None:
         self.need_recording()
         self.view = self.make_view(self.ids[CHANGED])
@@ -294,6 +301,11 @@ def play_steps(run: Run, test: ViewTest, seconds: float = RECORD_S, faults: bool
     with run.step(f"{seconds:.0f} s are recorded from the main stream again"):
         test.record("after the change back", "main", seconds)
     _play_all(run, test, "after the change back, the open View")
+    # Last with View open: where it fails, View says it is live and shows older video, and nothing after it could be trusted.
+    with run.step("View goes live while recorded video plays"):
+        if not test.periods:
+            run.skip("nothing was recorded")
+        test.expect_live_while_playing("main", test.periods[-1])
     with run.step("View closes at the end"):
         test.close_view()
 

@@ -108,6 +108,7 @@ class ViewWindow:
         self.layout = Layout(window_for(desk.width, desk.height))
         self.proc: subprocess.Popen | None = None
         self._end: float | None = None  # where the timeline ends since live was left; None while live
+        self._chosen: int | None = None  # where on it the last click was
 
     def open(self) -> None:
         # View comes back where it was last time, so that says where it will be.
@@ -138,6 +139,7 @@ class ViewWindow:
         # Following live, the timeline ends now and moves on once a second; from the first click on it stays.
         x = self.layout.x_at(moment, time.time() if self._end is None else self._end)
         pressed = self.desk.click(x, self.layout.timeline)
+        self._chosen = x
         if self._end is None:
             self._end = pressed
         return self.layout.moment_at(x, self._end)
@@ -147,8 +149,13 @@ class ViewWindow:
         self._approach(*self.layout.play)
         return self.desk.click(*self.layout.play)
 
-    def go_live(self) -> None:
+    def go_live(self, while_playing: bool = False) -> None:
+        """Press Go live. First a click on the timeline, which stops what plays; `while_playing` leaves that out."""
         if self._end is not None:
+            if not while_playing and self._chosen is not None:
+                self._approach(self._chosen, self.layout.timeline)
+                self.desk.click(self._chosen, self.layout.timeline)
+                time.sleep(1.0)
             self._approach(*self.layout.go_live)
             self.desk.click(*self.layout.go_live)
             self._end = None

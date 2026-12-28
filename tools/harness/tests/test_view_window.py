@@ -120,11 +120,26 @@ def test_the_mouse_is_beside_a_button_before_it_clicks(tmp_path, monkeypatch):
     view._end = 1000.0
     view.play()
     view.choose(900.0)
-    view.go_live()
+    view.go_live(while_playing=True)
     assert [kind for kind, _, _ in desk.did] == ["move", "click"] * 3
     for (_, near, row), (_, x, y) in zip(desk.did[::2], desk.did[1::2]):
         assert y == row and 0 < x - near < vw.BUTTON / 2
     assert waited == [vw.CONTROLS_THERE_S] * 3
+
+
+def test_going_live_stops_what_plays_first(tmp_path, monkeypatch):
+    monkeypatch.setattr(vw.time, "sleep", lambda s: None)
+    desk = _Desk()
+    view = vw.ViewWindow(desk, tmp_path / "vision", tmp_path, "id", tmp_path / "view.log")
+    view.go_live()
+    assert desk.did == []  # it is live already
+    view._end = 1000.0
+    view.choose(900.0)
+    chosen = desk.did[-1]
+    desk.did.clear()
+    view.go_live()
+    clicks = [d for d in desk.did if d[0] == "click"]
+    assert clicks == [chosen, ("click", *view.layout.go_live)]
 
 
 def test_views_own_lines_are_taken_from_the_log_of_all(tmp_path):
