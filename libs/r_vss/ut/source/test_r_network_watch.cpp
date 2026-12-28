@@ -23,9 +23,10 @@ struct fake_network
     string operator()() { ++looked; return sig; }
 };
 
-// A stream that only knows it was dropped.
+// A stream that only knows its camera's address and that it was dropped.
 struct fake_stream
 {
+    string address;
     int drops {0};
     void drop() { ++drops; }
 };
@@ -112,31 +113,140 @@ void test_r_network_watch::test_polls_between_checks_do_not_look_at_the_network(
     RTF_ASSERT(!w.poll(at(2020), [&]{ return n(); }));
 }
 
-void test_r_network_watch::test_a_change_drops_every_stream_once()
+namespace
 {
-    // The keeper's pass, with a fake network and fake streams: nothing is dropped while the network holds, every stream is
-    // when it changes and has held, and not again after.
+// The keeper's pass over fake streams once a second, with this computer's own address on the way to each camera.
+struct fake_keeper
+{
     map<string, shared_ptr<fake_stream>> streams;
-    streams["a"] = make_shared<fake_stream>();
-    streams["b"] = make_shared<fake_stream>();
-    streams["c"] = make_shared<fake_stream>();
+    map<string, string> ways;       // a camera's address -> this computer's own on the way there
+    int asked {0};                  // for a camera's address
+    int looked {0};                 // up a way
+    r_camera_network_watches watches;
+    int ms {0};
 
-    r_network_watch w;
-    fake_network n;
-    n.sig = "en0=192.168.1.5/255.255.255.0;";
-    size_t dropped = 0;
-    for(int ms = 0; ms <= 5000; ms += 1000)
-        dropped += r_drop_streams_on_network_change(w, at(ms), [&]{ return n(); }, streams);
-    RTF_ASSERT_EQUAL(dropped, (size_t)0);
-    for(auto& s : streams)
-        RTF_ASSERT_EQUAL(s.second->drops, 0);
+    void camera(const string& id, const string& address, const string& way)
+    {
+        streams[id] = make_shared<fake_stream>();
+        streams[id]->address = address;
+        ways[address] = way;
+    }
+    size_t pass()
+    {
+        return watches.drop_changed(at(ms), streams, [&](const fake_stream& s){ ++asked; return s.address; },
+                                    [&](const string& address){ ++looked; return ways[address]; });
+    }
+    size_t run(int seconds)
+    {
+        size_t dropped = 0;
+        for(int i = 0; i < seconds; ++i, ms += 1000)
+            dropped += pass();
+        return dropped;
+    }
+};
+}
 
-    n.sig = "en7=192.168.1.9/255.255.255.0;";
-    for(int ms = 6000; ms <= 12000; ms += 1000)
-        dropped += r_drop_streams_on_network_change(w, at(ms), [&]{ return n(); }, streams);
-    RTF_ASSERT_EQUAL(dropped, (size_t)3);
-    for(auto& s : streams)
-        RTF_ASSERT_EQUAL(s.second->drops, 1);
+void test_r_network_watch::test_only_the_cameras_whose_way_changed_are_dropped()
+{
+    // Two cameras over Wi-Fi, one over a cable of its own. The Wi-Fi gets a new address.
+    fake_keeper k;
+    k.camera("a", "192.168.1.20", "192.168.1.5");
+    k.camera("b", "192.168.1.21", "192.168.1.5");
+    k.camera("c", "10.0.0.20", "10.0.0.1");
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+
+    k.ways["192.168.1.20"] = k.ways["192.168.1.21"] = "192.168.1.9";
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);          // seen, held 1 s, held 2 s
+    RTF_ASSERT_EQUAL(k.run(1), (size_t)2);          // held 3 s
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);         // once
+    RTF_ASSERT_EQUAL(k.streams["a"]->drops, 1);
+    RTF_ASSERT_EQUAL(k.streams["b"]->drops, 1);
+    RTF_ASSERT_EQUAL(k.streams["c"]->drops, 0);
+}
+
+void test_r_network_watch::test_a_way_that_was_gone_counts_once_it_has_held()
+{
+    // Gone for a second and back: nothing. Gone for 5 s, and the same address back: the session is made again.
+    fake_keeper k;
+    k.camera("a", "192.168.1.20", "192.168.1.5");
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+
+    k.ways["192.168.1.20"] = "";
+    RTF_ASSERT_EQUAL(k.run(1), (size_t)0);
+    k.ways["192.168.1.20"] = "192.168.1.5";
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+
+    k.ways["192.168.1.20"] = "";
+    RTF_ASSERT_EQUAL(k.run(5), (size_t)1);
+    k.ways["192.168.1.20"] = "192.168.1.5";
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)1);
+}
+
+void test_r_network_watch::test_a_new_stream_starts_over_the_way_there_is()
+{
+    // While a camera has no stream its way changes: its next stream is made over the new one and isn't dropped for it.
+    fake_keeper k;
+    k.camera("a", "192.168.1.20", "192.168.1.5");
+    k.camera("b", "192.168.1.21", "192.168.1.5");
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+    k.streams.erase("a");
+    RTF_ASSERT_EQUAL(k.run(3), (size_t)0);
+    k.camera("a", "192.168.1.20", "192.168.1.9");
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+
+    // And a camera that moved to an address in another network is on a stream made for that.
+    k.camera("b", "10.0.0.21", "10.0.0.1");
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)0);
+    // From there on its own way counts.
+    k.ways["10.0.0.21"] = "10.0.0.7";
+    RTF_ASSERT_EQUAL(k.run(10), (size_t)1);
+    RTF_ASSERT_EQUAL(k.streams["b"]->drops, 1);
+}
+
+void test_r_network_watch::test_passes_between_checks_do_not_look_up_the_ways()
+{
+    // The keeper's loop wakes for every command: ten passes within a second ask for each camera's address, and look up the
+    // way there, once.
+    fake_keeper k;
+    k.camera("a", "192.168.1.20", "192.168.1.5");
+    k.camera("b", "192.168.1.21", "192.168.1.5");
+    for(; k.ms < 1000; k.ms += 100)
+        k.pass();
+    RTF_ASSERT_EQUAL(k.asked, 2);
+    RTF_ASSERT_EQUAL(k.looked, 2);
+    k.pass();
+    RTF_ASSERT_EQUAL(k.asked, 4);
+    RTF_ASSERT_EQUAL(k.looked, 4);
+}
+
+void test_r_network_watch::test_the_address_a_stream_comes_from()
+{
+    auto camera = [](const char* url, const char* ipv4){
+        r_disco::r_camera c;
+        if(url)
+            c.rtsp_url.set_value(url);
+        if(ipv4)
+            c.ipv4.set_value(ipv4);
+        return c;
+    };
+    RTF_ASSERT_EQUAL(stream_address(camera("rtsp://192.168.1.20:554/h264", "192.168.1.30")), string("192.168.1.20"));
+    RTF_ASSERT_EQUAL(stream_address(camera("rtsp://192.168.1.20", nullptr)), string("192.168.1.20"));
+    RTF_ASSERT_EQUAL(stream_address(camera("rtsp://192.168.1.20?channel=1", nullptr)), string("192.168.1.20"));
+    // A login with an '@' and another address in it.
+    RTF_ASSERT_EQUAL(stream_address(camera("rtsp://me:p@10.0.0.1:x@192.168.1.20/live", nullptr)), string("192.168.1.20"));
+    // A name, IPv6, or no URL: the stored address, when there is one.
+    RTF_ASSERT_EQUAL(stream_address(camera("rtsp://camera.local:554/live", "192.168.1.30")), string("192.168.1.30"));
+    RTF_ASSERT_EQUAL(stream_address(camera("rtsp://[fe80::1]:554/live", "192.168.1.30")), string("192.168.1.30"));
+    RTF_ASSERT_EQUAL(stream_address(camera(nullptr, "192.168.1.30")), string("192.168.1.30"));
+    RTF_ASSERT(stream_address(camera("rtsp://camera.local/live", nullptr)).empty());
+    RTF_ASSERT(stream_address(camera("rtsp://camera.local/live", "camera.local")).empty());
+    RTF_ASSERT(stream_address(camera("not a url", nullptr)).empty());
+    RTF_ASSERT(stream_address(camera(nullptr, nullptr)).empty());
+
+    // With no address to look up, any change of the computer's network counts, as for a camera known only by name.
+    RTF_ASSERT(way_to("") == r_utils::r_networking::r_network_signature());
+    // A camera on this computer is reached without the network.
+    RTF_ASSERT(way_to("127.0.0.1").empty());
 }
 
 void test_r_network_watch::test_vpn_and_vm_links_are_not_the_cameras_network()

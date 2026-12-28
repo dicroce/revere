@@ -2353,16 +2353,18 @@ void r_stream_keeper::_entry_point()
             // A tapped camera that stopped sending frames is never reaped by its own posts.
             _frame_taps.reap();
 
-            // The network changed (Wi-Fi to Ethernet, a new address): every session was made over what is gone. Mark
-            // them all dead here, so the pass below ends each one properly (TEARDOWN, sockets closed, each bounded) and
-            // the next pass connects again once its teardown is done.
+            // The network changed on the way to a camera (Wi-Fi to Ethernet, a new address): its session was made over what
+            // is gone. Mark those dead here, so the pass below ends each one properly (TEARDOWN, sockets closed, each
+            // bounded) and the next pass connects again once its teardown is done. An adapter that no camera is reached
+            // over ends none.
             if(!_stopping)
             {
                 std::lock_guard<std::mutex> lock(_streams_mutex);
-                auto dropped = r_drop_streams_on_network_change(_network_watch, std::chrono::steady_clock::now(),
-                                                               [](){ return r_utils::r_networking::r_network_signature(); }, _streams);
+                auto dropped = _network_watches.drop_changed(std::chrono::steady_clock::now(), _streams,
+                                                             [](const r_recording_context& rc){ return stream_address(rc.camera()); }, way_to);
                 if(dropped > 0)
-                    R_LOG_WARNING("The network changed: ending %d camera sessions to connect again", (int)dropped);
+                    R_LOG_WARNING("The network changed on the way to %d of %d cameras: ending their sessions to connect again",
+                                  (int)dropped, (int)_streams.size());
             }
 
             // All _streams map modifications are protected by _streams_mutex.
