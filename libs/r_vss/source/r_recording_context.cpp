@@ -125,6 +125,24 @@ r_nullable<r_encoding> r_vss::recording_audio_encoding(const r_nullable<r_encodi
     return records_audio ? encoding : r_nullable<r_encoding>();
 }
 
+r_nullable<r_encoding> r_vss::announced_audio_encoding(const map<string, r_sdp_media>& medias)
+{
+    r_nullable<r_encoding> encoding;
+    auto audio = medias.find("audio");
+    if(audio == medias.end() || audio->second.formats.empty())
+        return encoding;
+    const int pt = audio->second.formats.front();
+    auto m = audio->second.rtpmaps.find(pt);
+    if(m != audio->second.rtpmaps.end())
+        encoding.set_value(m->second.encoding);
+    // The two static payload types need no rtpmap (RFC 3551).
+    else if(pt == 0)
+        encoding.set_value(PCMU_ENCODING);
+    else if(pt == 8)
+        encoding.set_value(PCMA_ENCODING);
+    return encoding;
+}
+
 map<string, r_sdp_media> r_vss::recording_sdp_medias(const map<string, r_sdp_media>& medias, bool records_audio)
 {
     auto kept = medias;
@@ -296,12 +314,7 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                 if(this->_audio_caps.is_null())
                     this->_audio_caps = _source.get_audio_caps();
 
-                if(!this->_video_caps.is_null() && this->_restream_mount_path.empty())
-                {
-                    auto mount = this->_sk->add_restream_mount(_sdp_medias, _camera, this, sc.video_encoding(), sc.audio_encoding());
-                    std::lock_guard<std::mutex> g(_restream_mount_lock);
-                    this->_restream_mount_path = mount;
-                }
+                this->_offer_restream_for_sound(sc);
                 return true;
             };
 
@@ -331,6 +344,9 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
 
             sinks.restream = [&](const r_audio_sample&) {
                 this->_sk->iterate_live_restreaming_states(this->_camera.id, [&](live_restreaming_state& lrs) {
+                    // Came while the sound was quiet: this viewer has the picture alone.
+                    if(!lrs.has_sound)
+                        return;
                     // Only queue audio this session's pipeline is reading: a client
                     // that didn't set up the audio track (or whose audio branch
                     // stopped) would otherwise fill the queue and drop a frame per
@@ -441,9 +457,9 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                 this->_video_caps = _source.get_video_caps();
                 if(!this->_has_audio)
                 {
-                    auto mount = this->_sk->add_restream_mount(_sdp_medias, _camera, this, sc.video_encoding(), recording_audio_encoding(sc.audio_encoding(), this->_records_audio));
                     std::lock_guard<std::mutex> g(_restream_mount_lock);
-                    this->_restream_mount_path = mount;
+                    if(!_restream_closed)
+                        this->_restream_mount_path = this->_sk->add_restream_mount(_sdp_medias, _camera, this, sc.video_encoding(), recording_audio_encoding(sc.audio_encoding(), this->_records_audio));
                 }
             }
 
@@ -456,6 +472,8 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
             const auto ts = raw_ts + _ts_discipline.video_frame(raw_ts, arrived, ingest_lag_ms > r_lag_watchdog::LAG_MS);
             const auto steady_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
             _sound_place.picture(ts, steady_ms);
+            if(_has_audio)
+                _offer_restream_for_picture(sc, steady_ms);
             if(_has_audio && _records_audio && _sound_watch.picture(steady_ms))
             {
                 const auto name = _camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value();
@@ -623,6 +641,12 @@ r_recording_context::~r_recording_context() noexcept
     _sk->camera_events_detach(_camera.id, this);
 
     R_LOG_INFO("teardown %s: mount", id.c_str());
+    {
+        // The source runs until it is stopped below, and its next picture or sound could make the address again: that
+        // one would lead to this context after it's gone.
+        std::lock_guard<std::mutex> g(_restream_mount_lock);
+        _restream_closed = true;
+    }
     _sk->remove_restream_mount(_restream_mount_path);
     _sk->remove_restream_mount(restream_id_mount_path(_camera.id));
 
@@ -1031,6 +1055,7 @@ void r_recording_context::live_restream_media_configure(GstRTSPMediaFactory*, Gs
         }
     }
 
+    lrs->has_sound = lrs->a_appsrc != nullptr;
     if(lrs->a_appsrc)
     {
         gst_util_set_object_arg(G_OBJECT(lrs->a_appsrc), "format", "time");
@@ -1045,6 +1070,36 @@ void r_recording_context::live_restream_media_configure(GstRTSPMediaFactory*, Gs
 
     // Store in r_stream_keeper's map (not r_recording_context's)
     _sk->add_live_restreaming_state(media, lrs);
+}
+
+void r_recording_context::_offer_restream_for_picture(const sample_context& sc, int64_t steady_ms)
+{
+    std::lock_guard<std::mutex> g(_restream_mount_lock);
+    if(!_restream_offer.picture(steady_ms) || _restream_closed)
+        return;
+    // Once, whatever comes of it: an address that can't be made mustn't cost the recording its pictures.
+    _restream_offer.made(r_restream_offer::PICTURE);
+    try
+    {
+        _restream_mount_path = _sk->add_restream_mount(_sdp_medias, _camera, this, sc.video_encoding(), announced_audio_encoding(_sdp_medias), true);
+        if(!_restream_quiet_said)
+            R_LOG_INFO("Camera %s announces sound but sends none now; whoever opens its live stream gets the picture alone until it does",
+                       (_camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value()).c_str());
+        _restream_quiet_said = true;
+    }
+    catch(const exception& e)
+    {
+        R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
+    }
+}
+
+void r_recording_context::_offer_restream_for_sound(const sample_context& sc)
+{
+    std::lock_guard<std::mutex> g(_restream_mount_lock);
+    if(!_restream_offer.sound() || _restream_closed)
+        return;
+    _restream_mount_path = _sk->add_restream_mount(_sdp_medias, _camera, this, sc.video_encoding(), sc.audio_encoding());
+    _restream_offer.made(r_restream_offer::BOTH);
 }
 
 void r_recording_context::stop()
