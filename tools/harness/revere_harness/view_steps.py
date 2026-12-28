@@ -58,6 +58,11 @@ def drawn_with(log: str) -> str:
     return ", ".join(dict.fromkeys(found)) or "its log doesn't say how it draws"
 
 
+def over_the_change(log: str) -> list[str]:
+    """What View's log says about going on with a recording: "advancing to ..." at the end of a piece of it, for example."""
+    return [m.group(1) for m in re.finditer(r"playback\[[^\]]*\]: (.+)", log)]
+
+
 class ViewTest:
     def __init__(self, run: Run, ctx: object) -> None:
         self.run, self.ctx = run, ctx
@@ -122,17 +127,23 @@ class ViewTest:
 
     def expect_over_the_change(self, before: Period, after: Period) -> None:
         """Play from 10 seconds before the last change and stay until it is past."""
-        self.need_view()
+        view = self.need_view()
         if self.change is None:
             self.run.skip("nothing was changed")
         asked, gap = self.change
-        when = self.play_from(asked - 10.0)
-        found = self.look("up to the change", before.stream, when)
-        self.run.check(not found, f"before the change: {view_checks.text(found)}")
-        time.sleep(max(0.0, when.pressed_at + 10.0 + gap + KEYFRAME_S + 2.0 - time.time()))
-        # View may wait through the gap or leave it out: both are right.
-        found = self.look("past the change", after.stream, dataclasses.replace(when, late=when.late + gap + KEYFRAME_S))
-        self.run.check(not found, f"after the change: {view_checks.text(found)}")
+        said_before = len(view.log())
+        try:
+            when = self.play_from(asked - 10.0)
+            found = self.look("up to the change", before.stream, when)
+            self.run.check(not found, f"before the change: {view_checks.text(found)}")
+            time.sleep(max(0.0, when.pressed_at + 10.0 + gap + KEYFRAME_S + 2.0 - time.time()))
+            # View may wait through the gap or leave it out: both are right.
+            found = self.look("past the change", after.stream, dataclasses.replace(when, late=when.late + gap + KEYFRAME_S))
+            self.run.check(not found, f"after the change: {view_checks.text(found)}")
+        finally:
+            # View has more than one way to get over a change; which one it took is for whoever reads the report.
+            for said in over_the_change(view.log()[said_before:]):
+                self.ctx.reporter.note(f"View's log: {said}")
 
     def expect_live(self, stream: str) -> None:
         view = self.need_view()

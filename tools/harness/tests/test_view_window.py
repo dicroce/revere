@@ -96,3 +96,39 @@ def test_the_window_fits_the_screen_with_the_mouse_beside_it():
         assert window.w % 40 == 0
     with pytest.raises(ValueError):
         vw.window_for(800, 600)
+
+
+class _Desk:
+    width, height = 1400, 900
+
+    def __init__(self) -> None:
+        self.did: list[tuple] = []
+
+    def move(self, x: int, y: int) -> None:
+        self.did.append(("move", x, y))
+
+    def click(self, x: int, y: int) -> float:
+        self.did.append(("click", x, y))
+        return 1000.0
+
+
+def test_the_mouse_is_beside_a_button_before_it_clicks(tmp_path, monkeypatch):
+    waited = []
+    monkeypatch.setattr(vw.time, "sleep", waited.append)
+    desk = _Desk()
+    view = vw.ViewWindow(desk, tmp_path / "vision", tmp_path, "id", tmp_path / "view.log")
+    view._end = 1000.0
+    view.play()
+    view.choose(900.0)
+    view.go_live()
+    assert [kind for kind, _, _ in desk.did] == ["move", "click"] * 3
+    for (_, near, row), (_, x, y) in zip(desk.did[::2], desk.did[1::2]):
+        assert y == row and 0 < x - near < vw.BUTTON / 2
+    assert waited == [vw.CONTROLS_THERE_S] * 3
+
+
+def test_views_own_lines_are_taken_from_the_log_of_all(tmp_path):
+    shared = tmp_path / "syslog.log"
+    shared.write_text("<14>Dec 28 03:00:00 revere: overlay: render driver=no\n<14>Dec 28 03:00:01 vision: overlay: render driver=software vsync=1\n")
+    view = vw.ViewWindow(_Desk(), tmp_path / "vision", tmp_path, "id", tmp_path / "view.log", syslog=shared)
+    assert view.log() == "<14>Dec 28 03:00:01 vision: overlay: render driver=software vsync=1"

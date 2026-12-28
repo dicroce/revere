@@ -28,6 +28,7 @@ BUTTON, BUTTON_GAP = 80, 10
 PLAYHEAD_WIDTH = 3
 RANGE_S = 20 * 60               # what the timeline spans when View opens
 CONTROLS_AWAY_S = 4.0           # they fade 3 s after the mouse last moved over the window
+CONTROLS_THERE_S = 0.6          # and are back this long after it moved again
 ASPECT = (16, 9)
 
 
@@ -99,10 +100,11 @@ def window_for(width: int, height: int) -> Rect:
 
 class ViewWindow:
     def __init__(self, desk: Desk, program: pathlib.Path, data_dir: pathlib.Path, camera_id: str, log_path: pathlib.Path,
-                 env: dict[str, str] | None = None, recorder: str = "127.0.0.1") -> None:
-        """`data_dir` is the folder Vision keeps its settings and logs in, and finds the recorder's key in."""
+                 env: dict[str, str] | None = None, recorder: str = "127.0.0.1", syslog: pathlib.Path | None = None) -> None:
+        """`data_dir` is the folder Vision keeps its settings in, on Windows its logs too, and finds the recorder's key in.
+        `syslog` is where its log goes on Linux, among other programs'."""
         self.desk, self.program, self.data_dir, self.camera_id = desk, program, data_dir, camera_id
-        self.recorder, self.log_path, self.env = recorder, log_path, env
+        self.recorder, self.log_path, self.env, self.syslog = recorder, log_path, env, syslog
         self.layout = Layout(window_for(desk.width, desk.height))
         self.proc: subprocess.Popen | None = None
         self._end: float | None = None  # where the timeline ends since live was left; None while live
@@ -124,8 +126,15 @@ class ViewWindow:
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def _approach(self, x: int, y: int) -> None:
+        """Move the mouse beside a place among the controls and wait for them, as a person does. While they are away, View
+        doesn't hear where the mouse is, and a button clicked right after they came back stays silent."""
+        self.desk.move(x - 8, y)
+        time.sleep(CONTROLS_THERE_S)
+
     def choose(self, moment: float) -> float:
         """Click the timeline at a moment. Returns the moment that View takes from it."""
+        self._approach(self.layout.x_at(moment, time.time() if self._end is None else self._end), self.layout.timeline)
         # Following live, the timeline ends now and moves on once a second; from the first click on it stays.
         x = self.layout.x_at(moment, time.time() if self._end is None else self._end)
         pressed = self.desk.click(x, self.layout.timeline)
@@ -135,10 +144,12 @@ class ViewWindow:
 
     def play(self) -> float:
         """Press Play. Returns when."""
+        self._approach(*self.layout.play)
         return self.desk.click(*self.layout.play)
 
     def go_live(self) -> None:
         if self._end is not None:
+            self._approach(*self.layout.go_live)
             self.desk.click(*self.layout.go_live)
             self._end = None
 
@@ -162,6 +173,9 @@ class ViewWindow:
     def log(self) -> str:
         """What View wrote, from its own log files and what it printed."""
         parts = [f.read_text(encoding="utf-8", errors="replace") for f in sorted((self.data_dir / "logs").glob("vision_log_*"))]
+        if self.syslog is not None and self.syslog.exists():
+            lines = self.syslog.read_text(encoding="utf-8", errors="replace").splitlines()
+            parts.append("\n".join(line for line in lines if " vision: " in line))
         if self.log_path.exists():
             parts.append(self.log_path.read_text(encoding="utf-8", errors="replace"))
         return "\n".join(parts)
@@ -193,8 +207,10 @@ def linux_env(home: pathlib.Path, program: pathlib.Path, display: str) -> dict[s
     env.update({
         "HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"), "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache"),
         "DISPLAY": display, "SDL_VIDEODRIVER": "x11", "SDL_AUDIODRIVER": "dummy",
-        "LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe", "LP_NUM_THREADS": "2", "CUDA_VISIBLE_DEVICES": "", "LIBVA_DRIVERS_PATH": "/nonexistent",
+        "__GLX_VENDOR_LIBRARY_NAME": "mesa", "LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe", "LP_NUM_THREADS": "2", "CUDA_VISIBLE_DEVICES": "", "LIBVA_DRIVERS_PATH": "/nonexistent",
         "LD_LIBRARY_PATH": ":".join(p for p in (str(program.parent), os.environ.get("LD_LIBRARY_PATH", "")) if p),
     })
-    env.pop("WAYLAND_DISPLAY", None)
+    # A desktop with an NVIDIA card asks every program for that card's own libraries, which can't draw on a virtual screen.
+    for name in ("WAYLAND_DISPLAY", "LIBVA_DRIVER_NAME", "NVD_BACKEND", "GBM_BACKEND", "__EGL_VENDOR_LIBRARY_FILENAMES", "SDL_IM_MODULE"):
+        env.pop(name, None)
     return env

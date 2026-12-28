@@ -41,6 +41,8 @@ def test_bind_over_is_refused_outside_the_sandbox(tmp_path, monkeypatch):
     monkeypatch.delenv(sandbox.ENV_FLAG, raising=False)
     with pytest.raises(sandbox.SandboxError):
         sandbox.bind_over(tmp_path / "hosts", tmp_path / "mine")
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.own_home(tmp_path)
 
 
 def test_the_host_name_lookup_daemons_are_hidden():

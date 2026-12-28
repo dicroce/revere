@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from revere_harness import recorded
-from revere_harness.api import ApiError, iso, parse_iso
+from revere_harness.api import ApiError, parse_iso
 
 T0 = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -36,7 +36,7 @@ class _Api:
         assert (method, path) == ("GET", "/video")
         self.asked.append(query)
         start, end = parse_iso(query["start_time"]) - timedelta(seconds=2), parse_iso(query["end_time"])
-        frames = [{"ts": iso(t), "stream_id": stream, "data": b"x"} for t, stream in self.frames if start <= t <= end]
+        frames = [{"ts": round(t.timestamp() * 1000), "stream_id": stream, "data": b"x"} for t, stream in self.frames if start <= t <= end]
         return self.status, bytes(8) + _tree({"frames": frames}) if self.status == 200 else b"no"
 
 
@@ -59,6 +59,11 @@ def test_the_times_come_in_pieces_without_doubles_and_without_the_sound():
     assert recorded.picture_times(api, "id", *_at(5, 70)) == [t for t in times if _at(5)[0] <= t <= _at(70)[0]]
     assert len(api.asked) == 4
     assert all(parse_iso(q["end_time"]) - parse_iso(q["start_time"]) <= recorded.PIECE for q in api.asked)
+
+
+def test_a_time_keeps_its_milliseconds():
+    api = _Api(_at(1.007, 2.993))
+    assert recorded.picture_times(api, "id", *_at(0, 5)) == _at(1.007, 2.993)
 
 
 def test_sound_without_a_picture_is_a_gap_all_the_same():

@@ -301,6 +301,18 @@ def bind_over(path: str | os.PathLike, source: str | os.PathLike) -> None:
         raise SandboxError(f"failed to bind {source} over {path}: {e}")
 
 
+def own_home(folder: str | os.PathLike) -> None:
+    """Makes a folder this user's home for the rest of this run. View asks the system for the home folder and not $HOME, and
+    in the sandbox that is root's, which it may not write to. Refused outside the sandbox."""
+    if not in_sandbox():
+        raise SandboxError("own_home is only for use inside the sandbox")
+    import pwd  # not on Windows
+    home, folder = pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir), pathlib.Path(folder).resolve()
+    if folder.is_relative_to(home):
+        raise SandboxError(f"{folder} is inside {home}, which it would hide")
+    bind_over(home, folder)
+
+
 def hide_graphics() -> None:
     """Hides every graphics card for the rest of this run, so that View draws and decodes with the processor and leaves the
     card to whoever uses the computer. Refused outside the sandbox."""
