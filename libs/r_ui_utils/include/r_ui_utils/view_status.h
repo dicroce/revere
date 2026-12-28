@@ -49,7 +49,7 @@ struct pane_progress
     bool due {false};         // started long enough ago to be checked
     bool video_moved {true};  // video arrived since the last check
     bool has_audio {false};
-    bool audio_moved {true};  // audio arrived since the last check
+    bool audio_moved {true};  // audio arrived since the last check; doesn't decide anything while the picture moves
 };
 
 enum class pane_check
