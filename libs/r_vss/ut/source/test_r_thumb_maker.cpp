@@ -823,8 +823,8 @@ void test_r_thumb_maker::test_a_camera_back_soon_goes_on_with_its_bitrate_sample
 }
 
 // The stream keeper's wiring, read from its source (a keeper needs live cameras): a camera's strip is released before
-// anything that lets its files be deleted. A suspend releases before its ack; a stream taken out of the list is
-// released as it is handed to teardown; and "not recording" is only answered after a release.
+// anything that lets its files be deleted. A suspend releases before its ack; a stream taken out of the list, by the pass
+// or by a settings change, is released as it is handed to teardown; and "not recording" is only answered after a release.
 void test_r_thumb_maker::test_the_keeper_releases_a_strip_before_its_files_can_go()
 {
     std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_stream_keeper.cpp");
@@ -838,7 +838,7 @@ void test_r_thumb_maker::test_the_keeper_releases_a_strip_before_its_files_can_g
     const auto resume = src.find("cmd.first.cmd == R_SK_RESUME", suspend);
     RTF_ASSERT(resume != string::npos);
     const auto taken_out = src.find("_streams.erase(it)", suspend);
-    const auto released = src.find("_thumb_maker->release(cmd.first.id)", suspend);
+    const auto released = src.find("_release_pictures(cmd.first.id)", suspend);
     const auto acked = src.find("cmd.second.set_value(result)", suspend);
     RTF_ASSERT(taken_out != string::npos && released != string::npos && acked != string::npos);
     // Out of the list first (or the maker's next pass would open it again), then released, then the ack.
@@ -846,9 +846,25 @@ void test_r_thumb_maker::test_the_keeper_releases_a_strip_before_its_files_can_g
 
     const auto doomed = src.find("for(auto& rc : doomed)");
     RTF_ASSERT(doomed != string::npos);
-    const auto doomed_released = src.find("_thumb_maker->release(rc->camera().id)", doomed);
-    const auto torn_down = src.find("_teardowns.push(", doomed);
-    RTF_ASSERT(doomed_released != string::npos && torn_down != string::npos && doomed_released < torn_down);
+    const auto torn_down = src.find("_tear_down(std::move(rc))", doomed);
+    RTF_ASSERT(torn_down != string::npos && torn_down < src.find("doomed.clear()", doomed));
+
+    const auto saved = src.find("bool r_stream_keeper::settings_saved(");
+    RTF_ASSERT(saved != string::npos);
+    const auto saved_out = src.find("streams.erase(camera_id)", saved);
+    const auto saved_torn_down = src.find("_tear_down(std::move(rc))", saved);
+    RTF_ASSERT(saved_out != string::npos && saved_torn_down != string::npos && saved_out < saved_torn_down);
+
+    // Both by the same two: _tear_down releases before it hands over, and _release_pictures releases the strip.
+    const auto tear_down = src.find("void r_stream_keeper::_tear_down(");
+    RTF_ASSERT(tear_down != string::npos);
+    const auto handed_released = src.find("_release_pictures(camera.id)", tear_down);
+    const auto handed_over = src.find("_teardowns.push(", tear_down);
+    RTF_ASSERT(handed_released != string::npos && handed_over != string::npos && handed_released < handed_over);
+    const auto release = src.find("void r_stream_keeper::_release_pictures(");
+    RTF_ASSERT(release != string::npos);
+    const auto strip = src.find("_thumb_maker->release(camera_id)", release);
+    RTF_ASSERT(strip != string::npos && strip < src.find("\n}\n", release));
 
     const auto asked = src.find("bool r_stream_keeper::recording_now(");
     RTF_ASSERT(asked != string::npos);

@@ -160,6 +160,8 @@ add_executable(
     source/test_r_camera_reboots.cpp
     include/test_r_teardown_queue.h
     source/test_r_teardown_queue.cpp
+    include/test_r_settings_change.h
+    source/test_r_settings_change.cpp
     include/test_r_restream_opus.h
     source/test_r_restream_opus.cpp
     include/test_r_restream_mount.h
