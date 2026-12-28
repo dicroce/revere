@@ -5,6 +5,7 @@
 #include "r_storage/r_storage_file.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_string_utils.h"
+#include <algorithm>
 #include <deque>
 #include <set>
 
@@ -204,16 +205,13 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     }
 
     size_t n_frames     = in_bt.has_key("frames") ? in_bt["frames"].size() : 0;
-    size_t out_frame_idx = 0;
     size_t video_in = 0, video_decoded = 0;  // transcode_mostly_failed
 
+    struct out_frame { r_storage_media_type type; int64_t ts; bool key; vector<uint8_t> data; };
+    vector<out_frame> out_frames;
     auto add_frame = [&](r_storage_media_type type, int64_t ts, bool key, const r_packet_info& pi)
     {
-        out_bt["frames"][out_frame_idx]["stream_id"] = to_string((int)type);
-        out_bt["frames"][out_frame_idx]["ts"]        = to_string(ts);
-        out_bt["frames"][out_frame_idx]["key"]       = string(key ? "true" : "false");
-        out_bt["frames"][out_frame_idx]["data"]      = vector<uint8_t>(pi.data, pi.data + pi.size);
-        ++out_frame_idx;
+        out_frames.push_back({type, ts, key, vector<uint8_t>(pi.data, pi.data + pi.size)});
     };
 
     // The time of a picture in the encoder's timebase units.
@@ -299,6 +297,10 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     };
     const auto has_picture = [](r_codec_state s) { return s == R_CODEC_STATE_HAS_OUTPUT || s == R_CODEC_STATE_AGAIN_HAS_OUTPUT; };
 
+    // The last picture of the window before can be up to half a picture later than it was recorded (picture_ts). Where this
+    // window begins just after it, the sound from in between hasn't been in either.
+    const int64_t sound_from = (audio_last_ts == -1) ? start_ms : start_ms - 500LL * framerate_den / framerate_num - 1;
+
     // The last window left the decoder emptied, or partway if it failed. This one begins at a key frame of its own.
     decoder->restart();
 
@@ -320,7 +322,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
                 take_picture();
         }
         // A window can begin before the end of the last one's sound: each packet goes in once.
-        else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio_initialized && ts >= start_ms && ts > audio_last_ts)
+        else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio_initialized && ts >= sound_from && ts > audio_last_ts)
         {
             audio_last_ts = ts;
             if(audio_first_ts == -1)
@@ -391,6 +393,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     // each gets all of its own. An encoder takes no more once it's emptied (libx264 refuses, though FFmpeg says it goes
     // on), so a new one does. It is opened first: a clip has one header, so it has to make the same stream, and one that
     // finds no room on the card is libx264. Without one, the pictures come with the next window.
+    auto ed = encoder->get_extradata();   // of the one that made these pictures
     if(encoder_pictures > encoder_packets)
     {
         auto next = open_encoder();
@@ -398,6 +401,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         {
             while(encoder->flush() == R_CODEC_STATE_HAS_OUTPUT)
                 add_picture();
+            ed = encoder->get_extradata();
             encoder = std::move(next);
             encoder_pictures = encoder_packets = 0;
         }
@@ -410,11 +414,22 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     if(transcode_mostly_failed(video_in, video_decoded))
         R_THROW(("Transcode failed: %zu of %zu video frames decoded.", video_decoded, video_in));
 
+    // In the order of their times: pictures wait for others, and sound gets ahead of them. A reader may take the first
+    // frame's time as the clip's beginning.
+    stable_sort(out_frames.begin(), out_frames.end(), [](const out_frame& a, const out_frame& b) { return a.ts < b.ts; });
+    for(size_t fi = 0; fi < out_frames.size(); ++fi)
+    {
+        auto& frame = out_bt["frames"][fi];
+        frame["stream_id"] = to_string((int)out_frames[fi].type);
+        frame["ts"]        = to_string(out_frames[fi].ts);
+        frame["key"]       = string(out_frames[fi].key ? "true" : "false");
+        frame["data"]      = out_frames[fi].data;
+    }
+
     // Some encoders (e.g. h264_mf on Windows) put SPS/PPS inline in IDR frames rather
     // than in global extradata. Detect this by checking AVCC num_sps==0 (ed[5] & 0x1F).
     // In that case, pull SPS/PPS from the first key frame and rebuild codec params.
     {
-        auto ed = encoder->get_extradata();
         bool avcc_no_sps = (ed.size() >= 7 && (ed[5] & 0x1F) == 0);
         bool needs_rebuild = output_video_codec_params.empty() || avcc_no_sps;
         if(needs_rebuild)
@@ -422,12 +437,11 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
             r_nullable<vector<uint8_t>> sps_nal;
             r_nullable<vector<uint8_t>> pps_nal;
 
-            for(size_t fi = 0; fi < out_frame_idx; ++fi)
+            for(size_t fi = 0; fi < out_frames.size(); ++fi)
             {
-                if(!out_bt["frames"].has_index(fi)) continue;
-                if(out_bt["frames"][fi]["key"].get_string() != "true") continue;
+                if(!out_frames[fi].key) continue;
 
-                auto& fdata = out_bt["frames"][fi]["data"].get_blob();
+                auto& fdata = out_frames[fi].data;
                 auto sps = extract_annexb_nalu(fdata.data(), fdata.size(), 7); // SPS = type 7
                 auto pps = extract_annexb_nalu(fdata.data(), fdata.size(), 8); // PPS = type 8
 

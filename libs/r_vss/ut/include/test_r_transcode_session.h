@@ -10,6 +10,7 @@ public:
       TEST(test_r_transcode_session::test_a_start_on_a_key_frame);
       TEST(test_r_transcode_session::test_a_start_before_the_first_recorded_frame);
       TEST(test_r_transcode_session::test_windows_join_up_with_sound_in_step);
+      TEST(test_r_transcode_session::test_the_sound_between_two_windows);
       TEST(test_r_transcode_session::test_an_encoder_that_holds_pictures_back);
       TEST(test_r_transcode_session::test_a_gap_in_the_recording);
     RTF_FIXTURE_END();
@@ -25,6 +26,7 @@ public:
     void test_a_start_on_a_key_frame();
     void test_a_start_before_the_first_recorded_frame();
     void test_windows_join_up_with_sound_in_step();
+    void test_the_sound_between_two_windows();
     void test_an_encoder_that_holds_pictures_back();
     void test_a_gap_in_the_recording();
 };
