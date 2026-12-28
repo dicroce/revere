@@ -210,15 +210,8 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
 
     // Build the output blobtree with transcoded video and transcoded audio.
     r_blob_tree out_bt;
-    out_bt["has_audio"]              = string(audio_initialized ? "true" : "false");
     out_bt["video_codec_name"]       = output_codec_name;
     out_bt["video_codec_parameters"] = output_video_codec_params;
-
-    if(audio_initialized)
-    {
-        out_bt["audio_codec_name"]       = string("aac");
-        out_bt["audio_codec_parameters"] = output_audio_codec_params;
-    }
 
     size_t n_frames     = in_bt.has_key("frames") ? in_bt["frames"].size() : 0;
     size_t video_in = 0, video_decoded = 0;  // transcode_mostly_failed
@@ -236,7 +229,10 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     {
         auto pi = audio_encoder->get();
         if(pi.pts >= 0)
+        {
             add_frame(R_STORAGE_MEDIA_TYPE_AUDIO, audio_first_ts + pi.pts * 1000LL / audio_sample_rate, true, pi);
+            sound_given = true;
+        }
     };
 
     // One AAC frame for every frame_size samples there are.
@@ -463,6 +459,15 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     // A chunk that mostly didn't decode would go out as the last good picture repeated (see Fill above).
     if(transcode_mostly_failed(video_in, video_decoded))
         R_THROW(("Transcode failed: %zu of %zu video frames decoded.", video_decoded, video_in));
+
+    // A decoder can refuse its parameters as late as at its first packet. A clip that never gets any sound doesn't promise it.
+    const bool with_sound = audio_initialized && (sound_given || !sound_left_out);
+    out_bt["has_audio"] = string(with_sound ? "true" : "false");
+    if(with_sound)
+    {
+        out_bt["audio_codec_name"]       = string("aac");
+        out_bt["audio_codec_parameters"] = output_audio_codec_params;
+    }
 
     // In the order of their times: pictures wait for others, and sound gets ahead of them. A reader may take the first
     // frame's time as the clip's beginning.

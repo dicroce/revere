@@ -167,6 +167,7 @@ struct clip
     string codec;
     vector<frame> video, audio;
     string video_params, audio_params;
+    bool has_audio = false;   // in any of the answers
 };
 
 // The stored recording from start to end (ms after T0), transcoded in windows as the cloud plugin asks for them: each
@@ -216,7 +217,10 @@ clip transcode(int64_t start, int64_t end, int64_t window, const string& codec =
         if(codec == "h265")
             for(size_t at = 0; (at = c.video_params.find(",s", at)) != string::npos; at += 2)
                 c.video_params.insert(at + 1, " ");
-        if(out.has_key("audio_codec_parameters"))
+        const bool sound = out["has_audio"].get_string() == "true";
+        RTF_ASSERT(out.has_key("audio_codec_name") == sound && out.has_key("audio_codec_parameters") == sound);
+        c.has_audio = c.has_audio || sound;
+        if(sound)
             c.audio_params = out["audio_codec_parameters"].get_string();
         from = (newest + 1 > from) ? newest + 1 : to;
     }
@@ -519,7 +523,7 @@ void test_r_transcode_session::test_sound_that_cant_be_converted_costs_no_pictur
         store(t.first);
         auto c = transcode(0, 3900, t.second);
         check_pictures(t.first, c, 0, 3900);
-        RTF_ASSERT(c.audio.empty());
+        RTF_ASSERT(c.audio.empty() && !c.has_audio);
         RTF_ASSERT_EQUAL(exchange(said, 0), 1);
     }
 }

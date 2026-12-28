@@ -50,6 +50,7 @@ struct r_transcode_session
     std::vector<std::vector<float>> audio_channel_buffers; // per-channel sample accumulation
     bool audio_initialized = false;      // settled by the first window that has a recording: with its sound, or without any
     bool sound_left_out = false;         // the log says so
+    bool sound_given = false;            // any at all, in a window so far
     int audio_channels = 0;
     int audio_sample_rate = 0;
     int64_t audio_pts = 0;
