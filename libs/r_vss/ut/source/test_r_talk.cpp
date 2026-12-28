@@ -1202,7 +1202,9 @@ void test_r_talk::test_talk_camera_unreachable()
     auto t = tm.open("door", error);
     RTF_ASSERT(t != 0);
     auto tone = s16_tone(8000, 500, 20);
-    RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+    // The talk connects on its own thread, and a refused connection can end it before the first push.
+    auto first = tm.push(t, "s16le", 8000, tone.data(), tone.size());
+    RTF_ASSERT(first == 0 || first == R_TALK_ENDED_CAMERA_UNREACHABLE);
     RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, tone.data(), tone.size()) == R_TALK_ENDED_CAMERA_UNREACHABLE; }, 3000));
     tm.close(t);
 }
