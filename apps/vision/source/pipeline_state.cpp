@@ -573,9 +573,10 @@ bool pipeline_state::codec_check_due()
 
 void pipeline_state::stop()
 {
-    _play_generation = _next_play_generation();
     _live = false;
     _source.stop();
+    // Only now: a frame that arrives while the source is stopping still belongs to the play that ends.
+    _play_generation = _next_play_generation();
 }
 
 void pipeline_state::request_poster()

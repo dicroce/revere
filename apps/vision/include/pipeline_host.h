@@ -242,7 +242,7 @@ public:
     r_utils::r_nullable<std::chrono::system_clock::time_point> picture_time(const std::string& stream_name) const;
     // When the recorded picture is from that is still on the pane while live starts; null when there is none.
     r_utils::r_nullable<std::chrono::system_clock::time_point> old_picture_time(const std::string& stream_name) const;
-    // Where in the recordings the pane is; null when it follows live.
+    // Where in the recordings the pane is; null when it follows live, or was paused before it had a place in them.
     r_utils::r_nullable<std::chrono::system_clock::time_point> recording_time(const std::string& stream_name) const;
 
     // Badge state for a tile (see stream_status). Cheap; called per tile per frame.

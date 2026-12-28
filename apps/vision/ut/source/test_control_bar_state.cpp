@@ -71,6 +71,8 @@ void test_control_bar_state::test_a_recording_that_runs_off_the_right_edge()
     RTF_ASSERT(cbs.playhead_pos == 1000);
     RTF_ASSERT(!cbs.at_live());
 
+    // Over a gap it goes there from the middle of the bar.
+    cbs.playhead_pos = 900;
     auto t = range_end + seconds(10);
     cbs.follow_picture(t);
     RTF_ASSERT(off_by_s(cbs, t) <= 3);

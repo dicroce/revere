@@ -1303,8 +1303,10 @@ r_nullable<system_clock::time_point> pipeline_host::recording_time(const std::st
     if(found_pipe->second->live())
         return t;
     t = _picture_time(stream_name);
-    if(t.is_null())
-        t.set_value(found_pipe->second->get_last_control_bar_pos()); // paused, or a play that has shown nothing yet
+    // Paused, or a play that has shown nothing yet. One that was paused before it had any position has none.
+    auto pos = found_pipe->second->get_last_control_bar_pos();
+    if(t.is_null() && pos != system_clock::time_point{})
+        t.set_value(pos);
     return t;
 }
 
