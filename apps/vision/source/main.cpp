@@ -29,6 +29,7 @@
 #include "r_pipeline/r_stream_info.h"
 #include "r_pipeline/r_gst_source.h"
 #include "r_av/r_video_decoder.h"
+#include "r_ui_utils/context.h"
 #include "r_ui_utils/font_catalog.h"
 #include "r_ui_utils/theme.h"
 #include "r_ui_utils/wizard.h"
@@ -858,7 +859,7 @@ int main(int argc, char** argv)
 
     // Setup Dear ImGui context
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    r_ui_utils::create_context();
     ImGuiIO& io = ImGui::GetIO(); (void)io;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
@@ -1922,7 +1923,7 @@ int run_overlay(const overlay_opts& opts)
 #endif
 
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    r_ui_utils::create_context();
     ImGuiIO& io = ImGui::GetIO(); (void)io;
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     r_ui_utils::apply_revere_style(ImGui::GetStyle());
