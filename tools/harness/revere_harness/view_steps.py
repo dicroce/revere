@@ -139,7 +139,7 @@ class ViewTest:
         if self.change is None:
             self.run.skip("nothing was changed")
         asked, gap = self.change
-        said_before = len(view.log())
+        said_before = len(over_the_change(view.log()))
         try:
             when = self.play_from(asked - 10.0)
             found = self.look("up to the change", before.stream, when)
@@ -150,7 +150,7 @@ class ViewTest:
             self.run.check(not found, f"after the change: {view_checks.text(found)}")
         finally:
             # View has more than one way to get over a change; which one it took is for whoever reads the report.
-            for said in over_the_change(view.log()[said_before:]):
+            for said in over_the_change(view.log())[said_before:]:
                 self.ctx.reporter.note(f"View's log: {said}")
 
     def expect_live(self, stream: str) -> None:
@@ -190,13 +190,13 @@ class ViewTest:
         self.cameras[CHANGED].stall(True)
         self.play_from(period.start + (period.end - period.start) / 3)
         time.sleep(2.0)
-        said_before = len(view.log())
+        said_before = len(pane_says(view.log()))
         view.go_live(while_playing=True)
         time.sleep(OLD_PICTURE_GONE_S)
         shots, pictures = view.look(SIZES)
         self.looks += 1
         pictures[0].crop(view.layout.window).save(self.ctx.out_dir / "view" / f"{self.looks:03d}-waiting-for-live-00.png")
-        said = pane_says(view.log()[said_before:])
+        said = pane_says(view.log())[said_before:]
         self.ctx.reporter.note(f"View said: {', '.join(said) or 'nothing'}")
         self.run.check(bool(said) and said[-1] != "is playing", f"View doesn't say that it waits for live video; it said: {', '.join(said) or 'nothing'}")
         left = [s for s in shots if s.reading is not None]
