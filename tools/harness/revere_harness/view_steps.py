@@ -31,6 +31,7 @@ CHOICE_S = 2.5
 MAX_CHANGE_GAP_S = 10.0         # how long a change of a setting may interrupt the recording
 MAX_USUAL_GAP_S = 1.5
 MAX_LIVE_AGAIN_S = 30.0         # an open, live View notices after about 17 s that its stream ended, and connects again
+OLD_PICTURE_GONE_S = 5.0        # View may bridge the start of live with the picture before it, for 3 seconds
 LAST_SECONDS = 10.0
 SETTLE_S = 5.0                  # after a change, before what follows is called one stretch
 SETTLE_AFTER_SETUP_S = 30.0     # the recorder takes 20 s to notice a stream that ended
@@ -63,6 +64,11 @@ def drawn_with(log: str) -> str:
 def over_the_change(log: str) -> list[str]:
     """What View's log says about going on with a recording: "advancing to ..." at the end of a piece of it, for example."""
     return [m.group(1) for m in re.finditer(r"playback\[[^\]]*\]: (.+)", log)]
+
+
+def pane_says(log: str) -> list[str]:
+    """What View wrote over its picture, in this order ("Connecting to camera..."), and "is playing" each time it took the words away."""
+    return [m.group(1) or "is playing" for m in re.finditer(r"vision: \S+ (?:says \"([^\"]+)\"|is playing)", log)]
 
 
 class ViewTest:
@@ -177,6 +183,32 @@ class ViewTest:
         time.sleep(2.0)
         self.need_view().go_live(while_playing=True)
         self.expect("live, pressed while recorded video played", stream, Live())
+
+    def expect_waiting_for_live(self, period: Period) -> None:
+        """Go live while the camera sends nothing: View says that it waits, and the recorded picture doesn't stay there as if it were live."""
+        view = self.need_view()
+        self.cameras[CHANGED].stall(True)
+        self.play_from(period.start + (period.end - period.start) / 3)
+        time.sleep(2.0)
+        said_before = len(view.log())
+        view.go_live(while_playing=True)
+        time.sleep(OLD_PICTURE_GONE_S)
+        shots, pictures = view.look(SIZES)
+        self.looks += 1
+        pictures[0].crop(view.layout.window).save(self.ctx.out_dir / "view" / f"{self.looks:03d}-waiting-for-live-00.png")
+        said = pane_says(view.log()[said_before:])
+        self.ctx.reporter.note(f"View said: {', '.join(said) or 'nothing'}")
+        self.run.check(bool(said) and said[-1] != "is playing", f"View doesn't say that it waits for live video; it said: {', '.join(said) or 'nothing'}")
+        left = [s for s in shots if s.reading is not None]
+        self.run.check(not left, f"{len(left)} of {len(shots)} pictures still show video, {left[0].taken_at - left[0].shows:.0f} s old" if left else "")
+
+    def expect_live_after_waiting(self, stream: str) -> None:
+        view = self.need_view()
+        self.cameras[CHANGED].stall(False)
+        waited = view.wait_for_code(MAX_LIVE_AGAIN_S)
+        self.run.check(waited is not None, f"no readable picture within {MAX_LIVE_AGAIN_S:.0f} s")
+        self.ctx.reporter.note(f"View shows video again {waited:.1f} s after the camera sends again")
+        self.expect("live, after waiting for it", stream, Live())
 
     def open_view(self) -> None:
         self.need_recording()
@@ -332,11 +364,17 @@ def play_steps(run: Run, test: ViewTest, seconds: float = RECORD_S, faults: bool
     with run.step(f"{seconds:.0f} s are recorded from the main stream again"):
         test.record("after the change back", "main", seconds)
     _play_all(run, test, "after the change back, the open View")
-    # Last with View open: where it fails, View says it is live and shows older video, and nothing after it could be trusted.
+    # These last with View open: where the first fails, View says it is live and shows older video, and nothing after it could be trusted.
     with run.step("View goes live while recorded video plays"):
         if not test.periods:
             run.skip("nothing was recorded")
         test.expect_live_while_playing("main", test.periods[-1])
+    with run.step("View says so when live doesn't come"):
+        if not test.periods:
+            run.skip("nothing was recorded")
+        test.expect_waiting_for_live(test.periods[-1])
+    with run.step("View plays live once the camera sends again"):
+        test.expect_live_after_waiting("main")
     with run.step("View closes at the end"):
         test.close_view()
 
