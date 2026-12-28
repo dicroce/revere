@@ -265,11 +265,6 @@ void reconfigure_control_bar(const pipeline_host& ph, vision_ui_state& ui_state,
         cbs.follow_playhead(t.value());
 }
 
-void exit_layout(configure_state& cfg, pipeline_host& ph)
-{
-    ph.destroy_video_textures();
-}
-
 void enter_layout(configure_state& cfg, pipeline_host& ph, vision_ui_state& ui_state, layout l)
 {
     switch(l)
@@ -291,7 +286,6 @@ void enter_layout(configure_state& cfg, pipeline_host& ph, vision_ui_state& ui_s
 
 void change_layout(configure_state& cfg, pipeline_host& ph, vision_ui_state& ui_state, layout l)
 {
-    exit_layout(cfg, ph);
     cfg.set_current_layout(l);
     ph.change_layout(0, l);
     enter_layout(cfg, ph, ui_state, l);

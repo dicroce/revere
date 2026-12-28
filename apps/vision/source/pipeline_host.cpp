@@ -476,8 +476,6 @@ r_nullable<shared_ptr<render_context>> pipeline_host::lookup_render_context(cons
 
     r_nullable<shared_ptr<render_context>> rc;
 
-    bool resized = false;
-
     // First lookup in _stream_infos to see if this name should have a running pipeline...
     auto found_si = _stream_infos.find(name);
     if(found_si != end(_stream_infos))
@@ -527,7 +525,6 @@ r_nullable<shared_ptr<render_context>> pipeline_host::lookup_render_context(cons
 
                 try
                 {
-                    resized = true;
                     found_ps->second->resize(w, h);
                 }
                 catch(const std::exception& e)
@@ -555,24 +552,9 @@ r_nullable<shared_ptr<render_context>> pipeline_host::lookup_render_context(cons
         found_rc = end(_render_contexts);
     }
 
+    // After a change of size this is the picture as it was, in its own proportions, until the next one comes.
     if(found_rc != end(_render_contexts))
-    {
-        if(resized)
-        {
-            // Validate dimensions before updating render context
-            if (state_validate::is_valid_frame_dimensions(w, h))
-            {
-                found_rc->second->w = w;
-                found_rc->second->h = h;
-            }
-            else
-            {
-                R_LOG_ERROR("Invalid dimensions for render context update: %dx%d", w, h);
-                return r_nullable<shared_ptr<render_context>>();
-            }
-        }
         rc.set_value(found_rc->second);
-    }
     return rc;
 }
 

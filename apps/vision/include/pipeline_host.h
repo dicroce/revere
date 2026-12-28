@@ -227,15 +227,6 @@ public:
     void control_bar_export_cb(const std::string& stream_name, const std::chrono::system_clock::time_point& start, const std::chrono::system_clock::time_point& end, control_bar_state& cbs);
     void control_bar_export_progress_cb(const std::string& stream_name, control_bar_state& cbs);
 
-    void destroy_video_textures()
-    {
-        std::lock_guard<std::mutex> pipes_lock(_internals_lok);
-        for(auto& rc : _render_contexts)
-        {
-            rc.second->tex.reset();
-        }
-    }
-
     // Called once per UI frame: picks the due frame (if any) for each stream
     // from its presentation queue and uploads it to that stream's texture.
     // True when it uploaded at least one frame, so the caller has something
