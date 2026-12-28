@@ -67,6 +67,20 @@ r_teardown_queue::r_teardown_queue() :
                     id = it->id;
                     // The queue's reference moves here; dropping it below destroys the object.
                     doomed = std::move(it->doomed);
+
+                    // Not the last reference yet: whoever has the other would destroy the object on its own thread, after
+                    // the key stopped being pending. No new one is taken for long: the keeper takes a context out of its
+                    // list before it's pushed, and the weak_ptrs to one (_events_to_attach, the substream governor's
+                    // given_up_context) are only locked for a moment, for a camera in that list. (Watching a weak_ptr here
+                    // wouldn't do: it expires as the destructor begins, not when it's done.)
+                    while(doomed.use_count() > 1 && !st->abandoned)
+                        st->cv.wait_for(g, milliseconds(5));
+                    if(st->abandoned)
+                    {
+                        // revere is exiting: leaked, as finish() does with those not started.
+                        new shared_ptr<void>(std::move(doomed));
+                        return;
+                    }
                 }
 
                 try
@@ -122,6 +136,19 @@ bool r_teardown_queue::pending(const string& key) const
     return false;
 }
 
+bool r_teardown_queue::wait_gone(const string& key, milliseconds timeout) const
+{
+    unique_lock<mutex> g(_state->lock);
+    auto gone = [&]() {
+        for(auto& it : _state->items)
+            if(it.key == key)
+                return false;
+        return true;
+    };
+    _state->done_cv.wait_for(g, timeout, [&]() { return _state->abandoned || gone(); });
+    return gone();
+}
+
 vector<r_teardown_queue::stuck_item> r_teardown_queue::stuck(int64_t min_ms) const
 {
     vector<stuck_item> out;
@@ -168,6 +195,7 @@ bool r_teardown_queue::finish(milliseconds timeout)
                 }
             }
             _state->cv.notify_all();
+            _state->done_cv.notify_all();   // wait_gone()
         }
     }
 

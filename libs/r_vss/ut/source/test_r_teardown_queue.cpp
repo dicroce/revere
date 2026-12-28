@@ -246,3 +246,87 @@ void test_r_teardown_queue::test_push_after_finish()
     RTF_ASSERT(rec->last_thread == this_thread::get_id());
     RTF_ASSERT(!q.pending("late"));
 }
+
+// Something else still holds the object when its turn comes, as a picture made from a camera's last key frame may: it stays
+// pending, and it's destroyed here, never on the thread of whoever lets go last.
+void test_r_teardown_queue::test_waits_to_be_the_last_holder()
+{
+    auto rec = make_shared<recorder>();
+    r_teardown_queue q;
+    auto held = make("cam", rec);
+    q.push("cam", "Cam", held);
+
+    this_thread::sleep_for(milliseconds(100));
+    RTF_ASSERT(q.pending("cam"));
+    RTF_ASSERT(!destroyed(rec, "cam"));
+
+    // Another camera's isn't held up by it.
+    q.push("other", "Other", make("other", rec));
+    RTF_ASSERT(q.wait_gone("other", seconds(2)));
+    RTF_ASSERT(q.pending("cam"));
+
+    held.reset();
+    RTF_ASSERT(!destroyed(rec, "cam") || rec->last_thread != this_thread::get_id());
+    RTF_ASSERT(q.wait_gone("cam", seconds(2)));
+    RTF_ASSERT(destroyed(rec, "cam"));
+    RTF_ASSERT(rec->last_thread != this_thread::get_id());
+}
+
+// finish() runs out while one is still held elsewhere: letting go of it later must not destroy it, by then against a keeper
+// that is gone.
+void test_r_teardown_queue::test_giving_up_while_another_holds_it()
+{
+    auto rec = make_shared<recorder>();
+    auto held = make("cam", rec);
+    {
+        r_teardown_queue q;
+        q.push("cam", "Cam", held);
+        RTF_ASSERT(!q.finish(milliseconds(100)));
+    }
+    this_thread::sleep_for(milliseconds(50));   // its thread has seen that it's over
+    held.reset();
+    this_thread::sleep_for(milliseconds(50));
+    RTF_ASSERT(!destroyed(rec, "cam"));
+}
+
+void test_r_teardown_queue::test_wait_gone()
+{
+    auto rec = make_shared<recorder>();
+    auto g = make_shared<gate>();
+    r_teardown_queue q;
+
+    RTF_ASSERT(q.wait_gone("cam", milliseconds(0)));   // none pending
+
+    // Two of the same camera: both have to be gone.
+    q.push("cam", "Cam", make("first", rec));
+    q.push("cam", "Cam", make("second", rec, g));
+    auto began = steady_clock::now();
+    RTF_ASSERT(!q.wait_gone("cam", milliseconds(200)));
+    RTF_ASSERT(steady_clock::now() - began >= milliseconds(200));
+    RTF_ASSERT(destroyed(rec, "first"));
+
+    thread opener([g]() { this_thread::sleep_for(milliseconds(100)); g->release(); });
+    RTF_ASSERT(q.wait_gone("cam", seconds(5)));
+    RTF_ASSERT(destroyed(rec, "second"));   // gone means destroyed, not begun
+    opener.join();
+}
+
+// Quitting: whoever waits for a camera's files is told at once that they won't be closed.
+void test_r_teardown_queue::test_wait_gone_ends_when_finish_gives_up()
+{
+    auto rec = make_shared<recorder>();
+    auto g = make_shared<gate>();
+    r_teardown_queue q;
+    q.push("cam", "Cam", make("cam", rec, g));
+    RTF_ASSERT(wait_until([&]() { return g->entered.load(); }));
+
+    atomic<bool> gone {true};
+    auto began = steady_clock::now();
+    thread waiter([&]() { gone = q.wait_gone("cam", seconds(20)); });
+    this_thread::sleep_for(milliseconds(50));
+    RTF_ASSERT(!q.finish(milliseconds(100)));
+    waiter.join();
+    RTF_ASSERT(!gone);
+    RTF_ASSERT(steady_clock::now() - began < seconds(5));
+    g->release();
+}
