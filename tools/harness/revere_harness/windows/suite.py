@@ -39,7 +39,7 @@ NOT_TESTED = (
 
 _RECORDS = ["the desktop can be seen", "{first} installs", "Revere starts and says it is {first}", "camera cam1 starts", "camera cam2 starts",
             "Revere records cam1", "Revere records cam2"]
-_BEGIN = [*_RECORDS, "the smaller stream is ready"]
+_BEGIN = [*_RECORDS, "the smaller stream is ready", "the recording goes on after that"]
 _PROBE = ["View opens and shows a picture"]
 STEPS: dict[str, list[str]] = {
     "probe": [*_BEGIN, *_PROBE, "the picture in View is right"],
