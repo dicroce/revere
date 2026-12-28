@@ -253,9 +253,16 @@ void configure_configure_wizard(
     );
 }
 
-void reconfigure_control_bar(configure_state& cfg, pipeline_host& ph, vision_ui_state& ui_state)
+// Puts the bar where the pane is: at live, or at the time of the recording it plays or is paused in.
+void reconfigure_control_bar(const pipeline_host& ph, vision_ui_state& ui_state, const string& stream_name)
 {
-    ui_state.mcs.obos.cbs.live();
+    auto& cbs = ui_state.mcs.obos.cbs;
+    auto t = ph.recording_time(stream_name);
+    cbs.follows_live = t.is_null();
+    if(t.is_null())
+        cbs.live();
+    else
+        cbs.follow_playhead(t.value());
 }
 
 void exit_layout(configure_state& cfg, pipeline_host& ph)
@@ -308,7 +315,8 @@ void change_one_by_one_config_and_layout(configure_state& cfg, pipeline_host& ph
 
     change_layout(cfg, ph, ui_state, LAYOUT_ONE_BY_ONE);
 
-    reconfigure_control_bar(cfg, ph, ui_state);
+    // By its new name: the selection still has the last layout's until the next frame.
+    reconfigure_control_bar(ph, ui_state, si.name);
 }
 
 std::thread system_info_thread(
@@ -939,7 +947,7 @@ int main(int argc, char** argv)
         ph.start();
 
         change_layout(cfg_state, ph, ui_state, cfg_state.get_current_layout());
-        reconfigure_control_bar(cfg_state, ph, ui_state);
+        reconfigure_control_bar(ph, ui_state, ui_state.mcs.selected_stream_name);
 
         bool update_ui = true;
 
@@ -1122,6 +1130,9 @@ int main(int argc, char** argv)
 
             ImGui::PushFont(r_ui_utils::fonts[FONT_KEY_24].inter_tight_regular);
 
+            ui_state.mcs.obos.cbs.follows_live = ph.follows_live(ui_state.mcs.selected_stream_name);
+            ui_state.mcs.obos.cbs.old_picture = ph.old_picture_time(ui_state.mcs.selected_stream_name);
+
             // Keyboard shortcuts for the main window. Skipped while a text field
             // has focus or a modal/popup is open, so typing never drives playback.
             {
@@ -1155,8 +1166,7 @@ int main(int argc, char** argv)
                         // Same as the Play button, which only exists when the
                         // playhead is in the past and the stream is stopped.
                         // While playing, Space is a no-op here (no pause yet).
-                        bool is_at_live = (cbs.playhead_pos >= timeline_constants::PLAYHEAD_MAX_POSITION);
-                        if(!is_at_live && !ph.playing(sel))
+                        if(!cbs.at_live() && !ph.playing(sel))
                             control_bar_button_cb(sel, CONTROL_BAR_BUTTON_PLAY);
                     }
 
@@ -1279,48 +1289,14 @@ int main(int argc, char** argv)
                                     return;
                                 }
                                 
-                                // Update playhead position based on current video timestamp during playback
-                                // Only update for the currently selected stream
-                                if (ph.playing(ui_state.mcs.selected_stream_name) && name == ui_state.mcs.selected_stream_name)
+                                // The playhead of the selected camera goes with its picture.
+                                if(name == ui_state.mcs.selected_stream_name)
                                 {
-                                    if (rc->pts > 0)
-                                    {
-                                        // PTS is now absolute timestamp (milliseconds since epoch)
-                                        auto frame_time = std::chrono::system_clock::time_point(std::chrono::milliseconds(rc->pts));
-                                        
-                                        
-                                        // Check if timestamp is within current timeline range
-                                        if (ui_state.mcs.obos.cbs.tr.time_is_in_range(frame_time))
-                                        {
-                                            // Convert timestamp to playhead position (0-1000)
-                                            int new_playhead_pos = ui_state.mcs.obos.cbs.tr.time_to_range(frame_time, 0, 1000);
-                                            
-                                            // Update playhead position if not currently dragging and position is valid
-                                            if (!ui_state.mcs.obos.cbs.dragging && state_validate::is_valid_playhead_position(new_playhead_pos))
-                                            {
-                                                // If we're in live mode, don't let playhead move backwards from live position
-                                                bool is_at_live = (ui_state.mcs.obos.cbs.playhead_pos >= timeline_constants::PLAYHEAD_MAX_POSITION);
-                                                if (is_at_live)
-                                                {
-                                                    ui_state.mcs.obos.cbs.playhead_pos = timeline_constants::PLAYHEAD_MAX_POSITION;
-                                                }
-                                                else
-                                                {
-                                                    ui_state.mcs.obos.cbs.playhead_pos = new_playhead_pos;
-                                                }
-                                            }
-                                        }
-                                        else if(!ui_state.mcs.obos.cbs.dragging &&
-                                                frame_time > ui_state.mcs.obos.cbs.tr.get_end() &&
-                                                ph.playback_active(name))
-                                        {
-                                            // Playback ran off the right edge (range end, or a gap
-                                            // skip into a later segment): pan the range after it.
-                                            ui_state.mcs.obos.cbs.follow_playhead(frame_time);
-                                        }
-                                    }
+                                    auto shown = ph.picture_time(name);
+                                    if(!shown.is_null())
+                                        ui_state.mcs.obos.cbs.follow_picture(shown.value());
                                 }
-                                
+
                                 // Calculate the scaling factor to fit the video in the container while maintaining aspect ratio
                                 auto scale_x_maybe = state_validate::safe_divide((float)w, (float)rc->w);
                                 auto scale_y_maybe = state_validate::safe_divide((float)h, (float)rc->h);
@@ -1441,7 +1417,7 @@ int main(int argc, char** argv)
 
                                                 if(cfg_state.get_current_layout() == LAYOUT_ONE_BY_ONE)
                                                 {
-                                                    reconfigure_control_bar(cfg_state, ph, ui_state);
+                                                    reconfigure_control_bar(ph, ui_state, si.name);
                                                     ui_state.mcs.obos.cbs.playhead_pos = 1000;
                                                 }
                                             }
@@ -1570,23 +1546,7 @@ int main(int argc, char** argv)
                     last_selected_camera_id = current_camera_id;
                     if(!current_camera_id.empty())
                     {
-                        if(ph.playing(ui_state.mcs.selected_stream_name))
-                        {
-                            ui_state.mcs.obos.cbs.live();
-                        }
-                        else
-                        {
-                            auto pos = ph.last_control_bar_pos(ui_state.mcs.selected_stream_name);
-                            if(pos != std::chrono::system_clock::time_point{})
-                            {
-                                ui_state.mcs.obos.cbs.set_range(pos);
-                                ui_state.mcs.obos.cbs.playhead_pos = 1000;
-                            }
-                            else
-                            {
-                                ui_state.mcs.obos.cbs.live();
-                            }
-                        }
+                        reconfigure_control_bar(ph, ui_state, ui_state.mcs.selected_stream_name);
                     }
                 }
             }
@@ -2180,6 +2140,8 @@ int run_overlay(const overlay_opts& opts)
         SDL_GetWindowSize(window, &win_w, &win_h);
 
         auto maybe_rc = ph.lookup_render_context(si.name, (uint16_t)win_w, (uint16_t)win_h);
+        mcs.obos.cbs.follows_live = ph.follows_live(si.name);
+        mcs.obos.cbs.old_picture = ph.old_picture_time(si.name);
 
         ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
         ImGui::SetNextWindowSize(ImVec2((float)win_w, (float)win_h));
@@ -2192,30 +2154,9 @@ int run_overlay(const overlay_opts& opts)
         {
             auto rc = maybe_rc.value();
 
-            // Advance the playhead from the frame being shown, mirroring the
-            // normal app's render path: pts is an absolute ms-since-epoch
-            // timestamp; don't fight an in-progress drag, and keep the playhead
-            // pinned to the right edge while in live mode.
-            if(ph.playing(si.name) && rc->pts > 0)
-            {
-                auto frame_time = std::chrono::system_clock::time_point(std::chrono::milliseconds(rc->pts));
-                if(mcs.obos.cbs.tr.time_is_in_range(frame_time))
-                {
-                    int new_playhead_pos = mcs.obos.cbs.tr.time_to_range(frame_time, 0, 1000);
-                    if(!mcs.obos.cbs.dragging && state_validate::is_valid_playhead_position(new_playhead_pos))
-                    {
-                        if(mcs.obos.cbs.playhead_pos >= timeline_constants::PLAYHEAD_MAX_POSITION)
-                            mcs.obos.cbs.playhead_pos = timeline_constants::PLAYHEAD_MAX_POSITION;
-                        else
-                            mcs.obos.cbs.playhead_pos = new_playhead_pos;
-                    }
-                }
-                else if(!mcs.obos.cbs.dragging && frame_time > mcs.obos.cbs.tr.get_end() && ph.playback_active(si.name))
-                {
-                    // Playback ran off the right edge (range end or gap skip): pan after it.
-                    mcs.obos.cbs.follow_playhead(frame_time);
-                }
-            }
+            auto shown = ph.picture_time(si.name);
+            if(!shown.is_null())
+                mcs.obos.cbs.follow_picture(shown.value());
 
             if(rc->tex && rc->w > 0 && rc->h > 0)
             {

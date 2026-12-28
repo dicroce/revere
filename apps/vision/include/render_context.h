@@ -30,6 +30,8 @@ struct render_context final
     bool done;
     bool nv12;    // tex is an NV12 texture
     int64_t pts;  // Presentation timestamp of current frame
+    uint32_t play {0};       // the current frame's, see struct frame
+    bool recorded {false};
 
     // Pixels of the frame currently on the texture, kept for snapshots. Only
     // the UI thread (load_video_textures) writes these, and only the UI thread

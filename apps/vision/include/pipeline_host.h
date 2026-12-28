@@ -195,7 +195,7 @@ public:
 
     void disconnect_stream(int window, const std::string& name);
 
-    void post_video_frame(const std::string& name, std::shared_ptr<std::vector<uint8_t>> buffer, bool nv12, uint16_t w, uint16_t h, uint16_t original_w, uint16_t original_h, int64_t pts);
+    void post_video_frame(const std::string& name, std::shared_ptr<std::vector<uint8_t>> buffer, bool nv12, uint16_t w, uint16_t h, uint16_t original_w, uint16_t original_h, int64_t pts, uint32_t play);
 
     // The camera's newest recorded picture, shown when a pane opens until live
     // video arrives. Dropped if the pane already has a picture.
@@ -243,9 +243,16 @@ public:
     bool load_video_textures();
 
     bool playing(const std::string& stream_name) const;
-    // True while the stream is playing a recorded range (not live, not paused).
-    bool playback_active(const std::string& stream_name) const;
-    std::chrono::system_clock::time_point last_control_bar_pos(const std::string& stream_name) const;
+    // The pane follows live video, or is about to: false while it plays a recording, is paused in one, or holds a still
+    // from the timeline.
+    bool follows_live(const std::string& stream_name) const;
+    // When the picture on the pane is from. Null until what is playing now has shown its first one: what is there until
+    // then is still the picture of what played before.
+    r_utils::r_nullable<std::chrono::system_clock::time_point> picture_time(const std::string& stream_name) const;
+    // When the recorded picture is from that is still on the pane while live starts; null when there is none.
+    r_utils::r_nullable<std::chrono::system_clock::time_point> old_picture_time(const std::string& stream_name) const;
+    // Where in the recordings the pane is; null when it follows live.
+    r_utils::r_nullable<std::chrono::system_clock::time_point> recording_time(const std::string& stream_name) const;
 
     // Badge state for a tile (see stream_status). Cheap; called per tile per frame.
     stream_status get_stream_status(const std::string& name) const;
@@ -303,6 +310,10 @@ private:
     // into a drop-oldest queue, so a resume would jump). Caller must hold
     // _internals_lok.
     void _pause_pipe(const std::string& name, const std::shared_ptr<pipeline_state>& pipe);
+    // Starts live on a pane, whatever it was doing. The caller holds _internals_lok.
+    void _start_live(const std::string& name, const std::shared_ptr<pipeline_state>& pipe);
+    // picture_time(), with _internals_lok held.
+    r_utils::r_nullable<std::chrono::system_clock::time_point> _picture_time(const std::string& name) const;
 
     // Gap skipping. A playback pipe plays one RTSP range and then just goes
     // quiet (r_gst_source surfaces no EOS). Once a second, on the worker
