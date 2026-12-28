@@ -289,7 +289,12 @@ pipeline_state::pipeline_state(const stream_info& si, pipeline_host* ph, uint16_
         s.pts = sc.stream_start_ts() + pts;
         this->_last_v_pts = s.pts;
         this->_received_first_frame = true;
-        this->_last_v_arrival_ms.store(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+        auto arrival_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        // The time without a picture counts from the first frame, not from play(): connecting alone can take longer than
+        // the wait for a picture, and nothing would be wrong yet.
+        if(this->_frames_since_play.load() == 0)
+            this->_last_picture_ms.store(arrival_ms);
+        this->_last_v_arrival_ms.store(arrival_ms);
         this->_frames_since_play.fetch_add(1);
 
         // Pre-decode arrival stats (vision_net): jitter measured here comes from
@@ -539,7 +544,6 @@ void pipeline_state::play(const system_clock::time_point& start, const system_cl
     R_LOG_INFO("  Playback URL: %s", url.c_str());
 
     _last_play_time = steady_clock::now();
-    _last_picture_ms.store(duration_cast<milliseconds>(_last_play_time.time_since_epoch()).count());
     _live = false;
 
     vector<r_arg> arguments;

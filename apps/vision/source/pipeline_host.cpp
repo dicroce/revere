@@ -1350,8 +1350,7 @@ void pipeline_host::_check_playback_advance()
                 c.unreadable = true;
                 c.codec = r_pipeline::encoding_to_str(pipe->playing_encoding());
                 c.arriving = pos + no_picture + seconds(1);
-                c.search_from = pos;
-                c.skip_containing = true;
+                c.search_from = pipe->play_start();
             }
             if(c.camera_id.empty())
                 continue;
@@ -1368,26 +1367,39 @@ void pipeline_host::_check_playback_advance()
         r_nullable<segment> next;
         try
         {
-            auto first_end = (std::min)(now, c.search_from + hours(PLAYBACK_SEGMENT_LOOKAHEAD_H));
+            auto first_end = (std::min)(now, (c.unreadable ? c.arriving : c.search_from) + hours(PLAYBACK_SEGMENT_LOOKAHEAD_H));
             auto cr = query_segments(_cfg, c.camera_id, c.search_from - seconds(2), first_end);
-            next = pick_segment(cr.segments, c.search_from, c.skip_containing);
             if(c.unreadable)
             {
                 // On to where another codec begins, if what arrives is from there. Anything else that can't be decoded
                 // (a damaged stretch) plays on as it is: it may get better, and nothing is passed over for it.
                 auto revere_ipv4 = _cfg.get_revere_ipv4();
-                if(next.is_null() || next.value().start > c.arriving || revere_ipv4.is_null())
+                if(revere_ipv4.is_null())
                     continue;
-                auto codec = r_vss::key_frame_reply_codec(
-                    query_key(revere_ipv4.value(), c.camera_id, r_time_utils::tp_to_iso_8601(next.value().start, false)));
-                if(codec.empty() || codec == c.codec)
+                std::vector<system_clock::time_point> starts;
+                for(const auto& s : cr.segments)
+                    starts.push_back(s.start);
+                std::string codec;
+                auto change = r_vss::codec_change_start(starts, c.search_from, c.arriving, c.codec, [&](const system_clock::time_point& at)
+                {
+                    auto there = r_vss::key_frame_reply_codec(query_key(revere_ipv4.value(), c.camera_id, r_time_utils::tp_to_iso_8601(at, false)));
+                    if(!there.empty() && there != c.codec)
+                        codec = there;
+                    return there;
+                });
+                if(change.is_null())
                     continue;
+                next.set_value(*std::find_if(begin(cr.segments), end(cr.segments), [&](const segment& s) {return s.start == change.value();}));
                 R_LOG_INFO("playback[%s]: the recording goes on in %s instead of %s", c.name.c_str(), codec.c_str(), c.codec.c_str());
             }
-            else if(next.is_null() && first_end < now)
+            else
             {
-                cr = query_segments(_cfg, c.camera_id, first_end, now);
                 next = pick_segment(cr.segments, c.search_from, c.skip_containing);
+                if(next.is_null() && first_end < now)
+                {
+                    cr = query_segments(_cfg, c.camera_id, first_end, now);
+                    next = pick_segment(cr.segments, c.search_from, c.skip_containing);
+                }
             }
         }
         catch(const std::exception& e)

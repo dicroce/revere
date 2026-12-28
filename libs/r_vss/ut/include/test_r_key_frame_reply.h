@@ -9,6 +9,7 @@ public:
       TEST(test_r_key_frame_reply::test_nothing_recorded);
       TEST(test_r_key_frame_reply::test_not_a_reply);
       TEST(test_r_key_frame_reply::test_codec_at_a_time);
+      TEST(test_r_key_frame_reply::test_where_the_codec_changes);
     RTF_FIXTURE_END();
 
     virtual ~test_r_key_frame_reply() throw() {}
@@ -21,4 +22,5 @@ public:
     void test_nothing_recorded();
     void test_not_a_reply();
     void test_codec_at_a_time();
+    void test_where_the_codec_changes();
 };

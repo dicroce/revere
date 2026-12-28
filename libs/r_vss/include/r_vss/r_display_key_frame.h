@@ -2,7 +2,10 @@
 #define __r_vss_r_display_key_frame_h
 
 #include "r_utils/r_macro.h"
+#include "r_utils/r_nullable.h"
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,6 +35,19 @@ R_API r_display_key_frame decode_key_frame_reply(const std::vector<uint8_t>& rep
 // The codec a GET /key_frame reply names for its frame, as r_pipeline::encoding_to_str() writes it ("h264", "h265").
 // Empty when the reply holds no frame or doesn't say.
 R_API std::string key_frame_reply_codec(const std::vector<uint8_t>& reply);
+
+// Where a playback that was told `codec` has to start again, because what it now gets can't be decoded: the recording has
+// gone on in another codec. `starts` are the starts of the recording's segments, `after` is where the playback was started
+// and `until` the latest moment what it now gets can be from. codec_at gives the codec at a start, and is asked from the
+// newest one back, only as far as needed. Null when the newest one is in `codec` too, or its codec isn't known.
+// The time View shows isn't asked for: a playback begins at the key frame before the moment asked for but is shown as that
+// moment, so it can be past the start of a segment that hasn't been played yet.
+R_API r_utils::r_nullable<std::chrono::system_clock::time_point> codec_change_start(
+    std::vector<std::chrono::system_clock::time_point> starts,
+    const std::chrono::system_clock::time_point& after,
+    const std::chrono::system_clock::time_point& until,
+    const std::string& codec,
+    const std::function<std::string(const std::chrono::system_clock::time_point&)>& codec_at);
 
 }
 

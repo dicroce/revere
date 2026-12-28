@@ -1512,6 +1512,27 @@ string r_vss::key_frame_reply_codec(const std::vector<uint8_t>& reply)
     return string();
 }
 
+r_nullable<system_clock::time_point> r_vss::codec_change_start(
+    vector<system_clock::time_point> starts, const system_clock::time_point& after, const system_clock::time_point& until,
+    const string& codec, const function<string(const system_clock::time_point&)>& codec_at)
+{
+    r_nullable<system_clock::time_point> change;
+    sort(rbegin(starts), rend(starts));
+    for(const auto& start : starts)
+    {
+        if(start > until)
+            continue;
+        if(start <= after)
+            break;
+        auto there = codec_at(start);
+        if(there.empty() || there == codec)
+            break;
+        // More than one segment can have come in the other codec since: back to the first of them.
+        change.set_value(start);
+    }
+    return change;
+}
+
 r_letterboxed_frame r_vss::query_get_letterboxed_key_frame(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t size, uint16_t large_edge)
 {
     auto kf = _find_key_frame(top_dir, devices, camera_id, ts);

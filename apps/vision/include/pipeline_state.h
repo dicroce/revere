@@ -64,8 +64,8 @@ public:
         return std::chrono::milliseconds(now_ms - _last_v_arrival_ms.load());
     }
 
-    // Time since a picture was last decoded, or since play() if none was yet. It goes on growing when frames arrive that
-    // can't be decoded.
+    // Time since a picture was last decoded, or since the play's first frame if none was yet. It goes on growing when
+    // frames arrive that can't be decoded.
     inline std::chrono::milliseconds since_last_picture() const
     {
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -239,7 +239,7 @@ private:
     uint32_t _play_generation {0};
     std::atomic<uint32_t> _frames_since_play {0};
     std::atomic<int64_t> _last_v_arrival_ms {0}; // steady_clock ms, video callback thread
-    std::atomic<int64_t> _last_picture_ms {0};   // steady_clock ms, decode thread and play()
+    std::atomic<int64_t> _last_picture_ms {0};   // steady_clock ms, decode thread and a play's first frame
     std::chrono::steady_clock::time_point _last_codec_check;
     int _auto_advance_streak {0};
     std::chrono::system_clock::time_point _last_auto_advance_pos;
