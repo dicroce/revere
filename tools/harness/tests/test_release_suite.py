@@ -1,15 +1,22 @@
 """The release test's steps, checked without installing anything: the fixed lists, and that an update gone wrong is noticed."""
 from __future__ import annotations
 
+import dataclasses
 import inspect
+import io
+import json
 import pathlib
 import re
+import signal
+import sys
+import time
 from datetime import datetime, timezone
 
 import pytest
 
 from revere_harness import view_steps
-from revere_harness.release import NotHere, camera, linux, mac, recorder, suite
+from revere_harness.fakecam.onvif import OnvifConfig
+from revere_harness.release import NotHere, camera, linux, mac, onvif_process, recorder, suite
 from revere_harness.release.computer import Computer
 from revere_harness.steps import Run, StepResult
 from revere_harness.windows import suite as windows_suite
@@ -235,6 +242,101 @@ def test_a_full_picture_comes_every_four_seconds_and_not_in_between(codec):
     assert (sub["token"], sub["encoding"], sub["path"]) == ("sub", "H264", "/cam1/sub")
 
 
+def test_the_smaller_stream_is_well_within_what_revere_takes(tmp_path):
+    spec, relay = camera.CodeSpec("cam1", 1, video="h265", sub_video="h264"), camera.Relay(pathlib.Path("m"), tmp_path, "admin", "x")
+    main, sub = (" ".join(camera._Stream(spec, stream, "ffmpeg", relay, tmp_path / "log").command) for stream in spec.streams)
+    assert "keyint=60:" in main and "-g 30 " in sub and "640x360" in sub
+
+
+# Goes on when it's told to stop, as ffmpeg does, until its input has ended.
+WAITS = """import signal, sys
+signal.signal(signal.SIGTERM, lambda *a: None)
+print("up", flush=True)
+sys.stdin.buffer.read()
+"""
+
+
+def test_an_encoder_that_waits_for_pictures_still_ends(tmp_path):
+    spec, relay = camera.CodeSpec("cam1", 1), camera.Relay(pathlib.Path("m"), tmp_path, "admin", "x")
+    stream = camera._Stream(spec, spec.streams[0], "ffmpeg", relay, tmp_path / "log")
+    stream.command = [sys.executable, "-c", WAITS]
+    stream.start()
+    until = time.monotonic() + 10.0
+    while "up" not in (tmp_path / "log").read_text() and time.monotonic() < until:
+        time.sleep(0.05)
+    started = time.monotonic()
+    stream.stop()
+    assert stream.proc.returncode != -signal.SIGKILL and time.monotonic() - started < 5.0
+
+
+# --- the camera's ONVIF side, run by root on a Mac. Never with the real one here: a Revere on this network would find it.
+
+CONFIG = OnvifConfig(name="cam1", serial="CODE0001", manufacturer="Harness", model="CodeCam", username="admin", password="x", onvif_port=18081, rtsp_port=18554,
+                     profiles=camera.CodeSpec("cam1", 1).streams)
+
+
+def test_roots_side_says_what_it_hears_and_ends_with_its_input(monkeypatch):
+    said = []
+
+    class Responder:
+        def __init__(self, config, log):
+            self.log = log
+            said.append(config)
+        def start(self): said.append("start")
+        def stop(self): said.append("stop")
+
+    def search():
+        said[-1:] = ["start", "search"]
+        made[0].requests_seen.append("Probe")
+        return ["10.0.0.4: no route"]
+
+    made = []
+    monkeypatch.setattr(onvif_process, "OnvifResponder", lambda config, log: made.append(Responder(config, log)) or made[0])
+    monkeypatch.setattr(onvif_process, "search", search)
+    out = io.StringIO()
+    onvif_process.main(io.StringIO(json.dumps(dataclasses.asdict(CONFIG)) + "\nsearch\n"), out)
+    assert said == [CONFIG, "start", "search", "stop"]
+    assert out.getvalue().splitlines() == ["ready", "seen: Probe", "the test's own search failed: 10.0.0.4: no route"]
+
+
+ANSWERS = """import json, sys
+assert json.loads(sys.stdin.readline())["name"] == "cam1"
+print("ready", flush=True)
+for _ in sys.stdin:
+    print("onvif Probe from 10.0.0.4", flush=True)
+    print("seen: Probe", flush=True)
+"""
+
+
+def test_the_test_hears_what_roots_side_says(monkeypatch, tmp_path):
+    log = []
+    responder = onvif_process.RootResponder(CONFIG, log.append, command=(sys.executable, "-c", ANSWERS))
+    assert onvif_process.RootResponder(CONFIG, log.append).command[:2] == ["sudo", "-n"]
+    monkeypatch.setattr(camera, "RootResponder", type(responder))
+    responder.start()
+    seen = camera.CodeCamera.__new__(camera.CodeCamera)
+    seen._onvif = responder
+    assert seen.hears_a_search() and responder.requests_seen == ["Probe"] and log == ["onvif Probe from 10.0.0.4"]
+    proc = responder._proc
+    responder.stop()
+    assert proc.returncode == 0
+
+
+def test_roots_side_that_never_starts_is_an_error():
+    responder = onvif_process.RootResponder(CONFIG, lambda message: None, command=(sys.executable, "-c", "import sys; sys.stdin.read()"))
+    with pytest.raises(RuntimeError, match="cam1's ONVIF side doesn't start"):
+        responder.start(timeout=0.5)
+    responder.stop()
+
+
+@pytest.mark.parametrize("asks", [False, True])
+def test_only_where_the_system_asks_does_root_answer(monkeypatch, tmp_path, asks):
+    monkeypatch.setattr(camera, "RootResponder", lambda config, log: "root")
+    monkeypatch.setattr(camera, "OnvifResponder", lambda config, log: "this test")
+    relay = camera.Relay(pathlib.Path("m"), tmp_path, "admin", "x")
+    assert camera.CodeCamera(camera.CodeSpec("cam1", 1), relay, "ffmpeg", tmp_path, by_root=asks)._onvif == ("root" if asks else "this test")
+
+
 # --- program files
 
 def test_program_files_are_compared_both_ways(tmp_path):
@@ -279,7 +381,7 @@ def _probe(monkeypatch, tmp_path, finds: set[str]) -> tuple[Recorder, list[str],
         def log(self): return ""
 
     class Camera:
-        def __init__(self, spec, relay, ffmpeg, work_dir):
+        def __init__(self, spec, relay, ffmpeg, work_dir, by_root):
             self.spec, self.address = spec, f"rtsp://127.0.0.1:18554/{spec.name}/main"
         def start(self): ...
         def hears_a_search(self): return False

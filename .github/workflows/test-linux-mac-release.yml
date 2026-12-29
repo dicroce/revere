@@ -114,6 +114,7 @@ jobs:
       # The simulated cameras: MediaMTX serves what ffmpeg encodes. MediaMTX and the Mac's ffmpeg only run with the checksum
       # written here. rich and psutil have a fixed version but no checksum, and what apt installs is Ubuntu's.
       - name: Get what the cameras need
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
@@ -130,9 +131,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/mediamtx.tar.gz" -C "$RUNNER_TEMP/tools" mediamtx
           echo "MEDIAMTX=$RUNNER_TEMP/tools/mediamtx" >> "$GITHUB_ENV"
           if [ "$(uname -s)" = Linux ]; then
-            sudo apt-get update
+            # A mirror that doesn't answer would hold this step for as long as it may take.
+            for try in 1 2 3; do
+              if sudo timeout 120 apt-get -o Acquire::http::Timeout=20 update; then break; fi
+              [ "$try" != 3 ]
+            done
             # A virtual screen, and the software drawing for it.
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg xvfb libxtst6 libgl1-mesa-dri dbus fuse3
+            sudo DEBIAN_FRONTEND=noninteractive timeout 300 apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg xvfb libxtst6 libgl1-mesa-dri dbus fuse3
             ffmpeg=ffmpeg
           else
             # An ffmpeg that needs nothing else on the Mac.

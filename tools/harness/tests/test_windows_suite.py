@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
 import traceback
 
 import pytest
 
-from revere_harness.windows import NotHere, account, command, disk, guard, session, suite
+from revere_harness.windows import NotHere, account, command, computer, disk, guard, session, suite
 
 
 def test_it_refuses_a_computer_somebody_uses(monkeypatch):
@@ -97,3 +98,34 @@ def test_remote_desktop_is_only_opened_on_a_throwaway_machine(monkeypatch, tmp_p
 def test_the_connection_goes_to_this_computer_and_shares_nothing():
     text = session.rdp_file("harness-user")
     assert "full address:s:127.0.0.2\n" in text and "redirectclipboard:i:0" in text
+
+
+# --- what stands in the test's way
+
+class Program:
+    def __init__(self, name): self._name, self.killed = name, False
+    def name(self): return self._name
+    def kill(self): self.killed = True
+
+
+@pytest.mark.parametrize("fronts, left", [
+    (["explorer.exe"], "explorer.exe"), ([None], "nothing"), (["WWAHost.exe", "WWAHost.exe", "explorer.exe"], "explorer.exe"), (["SecHealthUI.exe"], "SecHealthUI.exe"),
+    (["WWAHost.exe"] * 9, "WWAHost.exe")])
+def test_only_windows_first_pages_are_closed(monkeypatch, tmp_path, fronts, left):
+    ran, shown = [], [name and Program(name) for name in fronts]
+    waiting = iter(shown)
+
+    class Desk:
+        width, height = 1024, 768
+        def program_at(self, x, y):
+            assert (x, y) == (512, 384)
+            return next(waiting)
+
+    monkeypatch.setattr(computer, "run", lambda *command: ran.append(" ".join(command)))
+    monkeypatch.setattr(computer.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(computer.revere, "data_dir", lambda: tmp_path)
+    said = computer.Windows(tmp_path, "ffmpeg").make_ready(Desk(), pathlib.Path("mediamtx.exe"))
+    assert said[-1] == f"in the middle of the screen: {left}" and len(said) == min(5, len(fronts))
+    assert all(p.killed == (p.name() == "WWAHost.exe") for p in shown[:5] if p)
+    # Revere isn't among them: a question about it has to be seen.
+    assert len(ran) == 2 and "program=mediamtx.exe" in ran[0] and f"program={sys.executable}" in ran[1]

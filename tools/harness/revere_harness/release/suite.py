@@ -77,7 +77,7 @@ class Part:
 
 def about_the_search(log: str, most: int = 12) -> list[str]:
     """The last lines of Revere's log that are about looking for cameras, and no others: this is printed where anybody can read it."""
-    return [line.strip()[:220] for line in log.splitlines() if re.search(r"WS-Discovery|ONVIF discovery|\bonvif:", line)][-most:]
+    return [line.strip()[:220] for line in log.splitlines() if re.search(r"WS-Discovery|ONVIF discovery|\bonvif: ", line)][-most:]
 
 
 def view_step_names() -> list[str]:
@@ -140,6 +140,8 @@ class ReleaseTest(ViewTest):
 
     def see_desktop(self) -> None:
         self.desk = self.computer.make_desk()
+        for said in self.computer.make_ready(self.desk, self.settings.mediamtx):
+            self.ctx.reporter.note(said)
         picture = self.desk.picture()
         picture.save(self.ctx.out_dir / "view" / "desktop.png")
         self.ctx.reporter.note(f"the desktop is {picture.width}x{picture.height}")
@@ -180,11 +182,9 @@ class ReleaseTest(ViewTest):
                 if self.relay is None:
                     self.relay = Relay(self.settings.mediamtx, self.ctx.out_dir / "cameras", spec.username, spec.password)
                     self.relay.start()
-                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras")
+                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras", by_root=self.computer.asks)
                 self.cameras[spec.name] = camera
                 camera.start()
-                if self.computer.asks and spec.onvif:
-                    camera.hears_a_search()
 
     def add_cameras(self) -> None:
         for name, camera in self.cameras.items():

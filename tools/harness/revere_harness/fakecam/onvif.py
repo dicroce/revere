@@ -68,6 +68,21 @@ def local_ips() -> list[str]:
     return [a.address for addrs in psutil.net_if_addrs().values() for a in addrs if a.family == socket.AF_INET and not a.address.startswith("127.")]
 
 
+def search() -> list[str]:
+    """Ask for cameras on each of this computer's networks. Returns what went wrong."""
+    failed = []
+    ask = f"""<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"><e:Header>\
+<a:MessageID>urn:uuid:{uuid.uuid4()}</a:MessageID></e:Header><e:Body><d:Probe xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"/></e:Body></e:Envelope>"""
+    for ip in local_ips():
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                s.sendto(ask.encode(), ("239.255.255.250", 3702))
+        except OSError as error:
+            failed.append(f"{ip}: {error}")
+    return failed
+
+
 class OnvifResponder:
     def __init__(self, config: OnvifConfig, log: Callable[[str], None]):
         self.config = config

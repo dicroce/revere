@@ -3,11 +3,20 @@ from __future__ import annotations
 
 import pathlib
 import shutil
+import sys
+import time
+
+import psutil
 
 from revere_harness.desk import Desk
 from revere_harness.release.computer import Computer
 from revere_harness.view_window import ViewWindow
 from revere_harness.windows import revere
+from revere_harness.windows.command import run
+
+# The program behind Windows' pages at the first sign-in ("Choose privacy settings for your device"). They fill the screen, and
+# GitHub's Windows 11 still has them open.
+FIRST_PAGES = "wwahost.exe"
 
 
 class Windows(Computer):
@@ -23,6 +32,27 @@ class Windows(Computer):
     def make_desk(self) -> Desk:
         from revere_harness.desk.windows import WindowsDesk
         return WindowsDesk()
+
+    def make_ready(self, desk: Desk, cameras: pathlib.Path) -> list[str]:
+        for program in (cameras, pathlib.Path(sys.executable)):
+            # Otherwise the firewall asks about the simulated cameras, in a window over everything. If it asks about Revere, that
+            # is still seen.
+            run("netsh", "advfirewall", "firewall", "add", "rule", f"name=harness: {program.stem}", "dir=in", "action=allow", f"program={program}")
+        said = []
+        for _ in range(5):
+            name = "nothing"
+            try:
+                if (front := desk.program_at(desk.width // 2, desk.height // 2)) is not None:
+                    name = front.name()
+                    if name.lower() == FIRST_PAGES:
+                        front.kill()
+            except psutil.Error as error:
+                name = f"{name} ({error})"
+            said.append(f"in the middle of the screen: {name}")
+            if name.lower() != FIRST_PAGES:
+                break
+            time.sleep(2.0)     # another of its pages may follow
+        return said
 
     def install(self, package: pathlib.Path) -> None:
         revere.install(package, self.out_dir / f"setup-{self.version_of(package)}.log")

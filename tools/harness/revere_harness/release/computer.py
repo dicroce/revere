@@ -38,6 +38,11 @@ class Computer(abc.ABC):
     @abc.abstractmethod
     def make_desk(self) -> Desk: ...
 
+    def make_ready(self, desk: Desk, cameras: pathlib.Path) -> list[str]:
+        """Take away what a new computer puts in front of the test itself, never anything about Revere. `cameras`: the program
+        that serves the simulated ones. Returns what to say about it in the report."""
+        return []
+
     @abc.abstractmethod
     def install(self, package: pathlib.Path) -> None:
         """On a computer without Revere."""

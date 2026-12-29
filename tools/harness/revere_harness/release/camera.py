@@ -2,19 +2,21 @@
 and the harness's own ONVIF answers let Revere find them. Nothing here is special to Windows; Linux has fakecam/rtsp.py."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import pathlib
 import socket
 import subprocess
 import threading
 import time
-import uuid
 
 from revere_harness import pattern
-from revere_harness.fakecam.onvif import OnvifConfig, OnvifResponder, local_ips
+from revere_harness.fakecam.onvif import OnvifConfig, OnvifResponder, search
+from revere_harness.release.onvif_process import RootResponder
 
 RTSP_PORT = 18554               # Revere has 8554 for itself
 ONVIF_PORTS = 18080             # and one more for each camera
+SUB_KEYFRAME_S = 2.0            # Revere doesn't use a smaller stream with more than 4 s between full pictures
 
 
 @dataclasses.dataclass(frozen=True)
@@ -123,15 +125,16 @@ def ffmpeg_command(ffmpeg: str, stream: dict, keyframe_s: float, to: str) -> lis
 class _Stream:
     def __init__(self, spec: CodeSpec, stream: dict, ffmpeg: str, relay: Relay, log_path: pathlib.Path) -> None:
         self.source = pattern.Source(spec.index, stream["token"], stream["width"], stream["height"])
-        self.command = ffmpeg_command(ffmpeg, stream, spec.keyframe_s, f"rtsp://127.0.0.1:{relay.port}{stream['path']}")
+        self.command = ffmpeg_command(ffmpeg, stream, spec.keyframe_s if stream["token"] == "main" else SUB_KEYFRAME_S, f"rtsp://127.0.0.1:{relay.port}{stream['path']}")
         self.fps, self.log_path = stream["fps"], log_path
         self.proc: subprocess.Popen | None = None
+        self.feeder = threading.Thread(target=self._feed, daemon=True)
         self.stopped, self.stalled = threading.Event(), threading.Event()
 
     def start(self) -> None:
         with open(self.log_path, "wb") as log:
             self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=log, stderr=log, bufsize=0)
-        threading.Thread(target=self._feed, daemon=True).start()
+        self.feeder.start()
 
     def _feed(self) -> None:
         due = time.monotonic()
@@ -148,30 +151,25 @@ class _Stream:
 
     def stop(self) -> None:
         self.stopped.set()
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
-            self.proc.wait(timeout=10.0)
-
-
-def search() -> list[str]:
-    """Ask for cameras on each of this computer's networks. Returns what went wrong."""
-    failed = []
-    ask = f"""<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"><e:Header>\
-<a:MessageID>urn:uuid:{uuid.uuid4()}</a:MessageID></e:Header><e:Body><d:Probe xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"/></e:Body></e:Envelope>"""
-    for ip in local_ips():
+        if self.proc is None:
+            return
+        self.feeder.join(timeout=2.0)
+        # ffmpeg waits for the next picture, also when it's told to stop. Without its input it knows that none comes.
+        with contextlib.suppress(OSError):
+            self.proc.stdin.close()
+        self.proc.terminate()
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
-                s.sendto(ask.encode(), ("239.255.255.250", 3702))
-        except OSError as error:
-            failed.append(f"{ip}: {error}")
-    return failed
+            self.proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5.0)
 
 
 class CodeCamera:
     """One camera with the code in its picture: main stream, smaller stream, ONVIF. The same controls as camera.FakeCamera."""
 
-    def __init__(self, spec: CodeSpec, relay: Relay, ffmpeg: str, work_dir: pathlib.Path) -> None:
+    def __init__(self, spec: CodeSpec, relay: Relay, ffmpeg: str, work_dir: pathlib.Path, by_root: bool = False) -> None:
+        """by_root: see onvif_process.py."""
         self.spec = spec
         work_dir.mkdir(parents=True, exist_ok=True)
         self._streams = [_Stream(spec, s, ffmpeg, relay, work_dir / f"{spec.name}-{s['token']}.log") for s in spec.streams]
@@ -180,7 +178,7 @@ class CodeCamera:
         if not spec.onvif:
             return
         self._log = open(work_dir / f"{spec.name}-onvif.log", "a", encoding="utf-8", buffering=1)
-        self._onvif = OnvifResponder(
+        self._onvif = (RootResponder if by_root else OnvifResponder)(
             OnvifConfig(name=spec.name, serial=f"CODE{spec.index:04d}", manufacturer="Harness", model="CodeCam", username=spec.username, password=spec.password,
                         onvif_port=ONVIF_PORTS + spec.index, rtsp_port=relay.port, profiles=spec.streams),
             log=lambda message: self._log.write(message + "\n"))
@@ -196,10 +194,9 @@ class CodeCamera:
             raise RuntimeError(problem)
 
     def hears_a_search(self, wait: float = 2.0) -> bool:
-        """Whether a search from this same computer reaches the camera, as Revere's has to. On a Mac it also brings up the
-        question whether this test may use the local network: without a yes to that, the camera may hear nobody."""
+        """Whether a search from this same computer reaches the camera, as Revere's has to."""
         before = len(self._onvif.requests_seen)
-        failed = search()
+        failed = self._onvif.search() if isinstance(self._onvif, RootResponder) else search()
         until = time.monotonic() + wait
         while len(self._onvif.requests_seen) == before and time.monotonic() < until:
             time.sleep(0.1)

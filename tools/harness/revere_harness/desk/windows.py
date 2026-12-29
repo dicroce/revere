@@ -7,6 +7,8 @@ import ctypes
 import time
 from ctypes import wintypes
 
+import psutil
+
 from revere_harness.desk import Desk, DeskError
 from revere_harness.image import Picture
 
@@ -51,6 +53,8 @@ class WindowsDesk(Desk):
                 (self._user32, "GetDC", wintypes.HDC, [wintypes.HWND]),
                 (self._user32, "ReleaseDC", ctypes.c_int, [wintypes.HWND, wintypes.HDC]),
                 (self._user32, "SetProcessDpiAwarenessContext", wintypes.BOOL, [ctypes.c_void_p]),
+                (self._user32, "WindowFromPoint", wintypes.HWND, [wintypes.POINT]),
+                (self._user32, "GetWindowThreadProcessId", wintypes.DWORD, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]),
                 (self._user32, "SendInput", wintypes.UINT, [wintypes.UINT, ctypes.POINTER(_Input), ctypes.c_int]),
                 (self._gdi32, "CreateCompatibleDC", wintypes.HDC, [wintypes.HDC]),
                 (self._gdi32, "CreateDIBSection", wintypes.HBITMAP, [wintypes.HDC, ctypes.POINTER(_BitmapHeader), wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]),
@@ -90,6 +94,17 @@ class WindowsDesk(Desk):
             self._gdi32.DeleteDC(memory)
             self._user32.ReleaseDC(None, screen)
         return Picture(self.width, self.height, data, "BGRX", taken_at=taken)
+
+    def program_at(self, x: int, y: int) -> psutil.Process | None:
+        """Whose window is there."""
+        number = wintypes.DWORD()
+        window = self._user32.WindowFromPoint(wintypes.POINT(x, y))
+        if not window or not self._user32.GetWindowThreadProcessId(window, ctypes.byref(number)):
+            return None
+        try:
+            return psutil.Process(number.value)
+        except psutil.NoSuchProcess:
+            return None
 
     def _send(self, item: _Input) -> None:
         if self._user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_Input)) != 1:
