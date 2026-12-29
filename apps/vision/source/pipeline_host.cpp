@@ -177,6 +177,18 @@ void pipeline_host::change_layout(int window, layout l)
 
         _retry_window = window;
         _retry_layout = l;
+
+        // The pane can want the camera's other stream: a grid may show the smaller one, a camera opened alone the main one.
+        // Until that has a picture, the one that is there stays. A recording goes on: there's one for both streams.
+        for(auto& [name, pipe] : _pipes)
+        {
+            auto si = _stream_infos.find(name);
+            if(si == end(_stream_infos) || pipe->url() == si->second.rtsp_url)
+                continue;
+            pipe->set_url(si->second.rtsp_url);
+            if(pipe->live())
+                _start_live(name, pipe);
+        }
     }  // Lock is released here
 
     // Destroy old pipelines outside the critical section
