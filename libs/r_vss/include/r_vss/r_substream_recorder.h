@@ -345,6 +345,28 @@ private:
     std::map<std::string, state> _cameras;
 };
 
+// A smaller stream that is wanted and hasn't been recorded for this long, while the main one is, is said. What is normal
+// has to fit in it: a stream that ended is noticed after SUBSTREAM_DEAD_MS, opened again after
+// SUBSTREAM_RESTART_BACKOFF_MS, and may need a second try.
+constexpr int64_t SUBSTREAM_MISSING_MS = 120000;
+
+// Notices a camera whose smaller stream isn't recorded, whatever the cause: its main recording carries on, so nothing
+// else would show it. The keeper reports each pass; anyone may read the note. Thread-safe.
+class r_substream_absence final
+{
+public:
+    // wanted, main_receiving: as in r_substream_pass. fresh: r_substream_recorder::fresh(), false without a recorder.
+    R_API void pass(const std::string& camera_id, bool wanted, bool main_receiving, bool fresh, int64_t now_ms);
+    // What to tell the person, or "" while there's nothing to say.
+    R_API std::string note(const std::string& camera_id, int64_t now_ms) const;
+    // Forgets the cameras that aren't among these.
+    R_API void keep(const std::set<std::string>& camera_ids);
+
+private:
+    mutable std::mutex _m;
+    std::map<std::string, int64_t> _missing_since;
+};
+
 // A camera's substream (r_camera::sub_*), recorded into its ring. It has its own RTSP session and storage file and
 // records video only, so whatever happens to it, main's recording carries on. It starts on construction and stops on
 // destruction; r_stream_keeper replaces it when it's dead.

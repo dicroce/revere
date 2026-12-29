@@ -1262,3 +1262,38 @@ void test_r_substream_recorder::test_a_smaller_stream_that_gives_a_frame_per_con
         RTF_ASSERT(ok.pass("cam", true, i % 15 != 0, u));
     RTF_ASSERT(!ok.away("cam", u));
 }
+
+// Said once a smaller stream that is wanted hasn't been recorded for a while, and only while the main one is recorded.
+void test_r_substream_recorder::test_a_missing_smaller_stream_is_said()
+{
+    const int64_t wait = SUBSTREAM_MISSING_MS;
+    r_substream_absence a;
+    RTF_ASSERT(a.note("gate", 0).empty());
+
+    // From the first pass it was missing on, however many follow.
+    a.pass("gate", true, true, false, 1000);
+    a.pass("gate", true, true, false, 1000 + wait / 2);
+    RTF_ASSERT(a.note("gate", 1000 + wait - 1).empty());
+    RTF_ASSERT(a.note("gate", 1000 + wait).find("smaller stream isn't being recorded") != string::npos);
+    RTF_ASSERT(a.note("door", 1000 + wait).empty());
+
+    // Recorded again: nothing to say, and the next gap counts from its own start.
+    a.pass("gate", true, true, true, 1000 + wait);
+    RTF_ASSERT(a.note("gate", 1000 + 2 * wait).empty());
+    a.pass("gate", true, true, false, 1000 + 2 * wait);
+    RTF_ASSERT(a.note("gate", 1000 + 3 * wait - 1).empty());
+    RTF_ASSERT(!a.note("gate", 1000 + 3 * wait).empty());
+
+    // Not while the camera itself is away, which its own status says, nor once the smaller stream isn't wanted.
+    a.pass("gate", true, false, false, 1000 + 3 * wait);
+    RTF_ASSERT(a.note("gate", 1000 + 5 * wait).empty());
+    a.pass("gate", true, true, false, 1000 + 5 * wait);
+    a.pass("gate", false, true, false, 1000 + 5 * wait);
+    RTF_ASSERT(a.note("gate", 1000 + 7 * wait).empty());
+
+    // A camera that's no longer recorded is forgotten; the others aren't.
+    a.pass("gate", true, true, false, 0);
+    a.pass("door", true, true, false, 0);
+    a.keep({"door"});
+    RTF_ASSERT(a.note("gate", wait).empty() && !a.note("door", wait).empty());
+}

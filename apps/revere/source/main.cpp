@@ -4151,11 +4151,11 @@ int main(int argc, char** argv)
         }
         ui_state.rtsp_transport = (!camera.rtsp_transport.is_null() && camera.rtsp_transport.value() == "UDP") ? "UDP" : "TCP";
         ui_state.rtsp_transport_status.clear();
-        string sub_file_note;
+        string not_recorded_note;
         for(const auto& st : streamKeeper.fetch_stream_status())
         {
             if(st.camera.id == camera.id)
-                sub_file_note = st.sub_file_note;
+                not_recorded_note = st.sub_file_note.empty() ? st.sub_missing_note : st.sub_file_note;
             if(st.camera.id == camera.id && st.rtsp_transport_fallback)
                 ui_state.rtsp_transport_status = "This camera wouldn't stream over TCP, so Revere is receiving it over UDP. "
                                                  "Choose UDP to keep it that way, or Save with TCP to try TCP again.";
@@ -4181,7 +4181,7 @@ int main(int argc, char** argv)
                 streams.list_failed = false;
                 streams.sub = r_disco::r_camera();
                 r_disco::substream_copy(camera, streams.sub);
-                streams.file_note = sub_file_note;
+                streams.not_recorded_note = not_recorded_note;
                 streams.changed = false;
                 streams.working = false;
                 streams.set_up_for_record = false;

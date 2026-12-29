@@ -2938,6 +2938,13 @@ void r_stream_keeper::_tend_substreams()
             ++it;
     }
 
+    {
+        set<string> ids;
+        for(auto& r : recording)
+            ids.insert(r.first);
+        _substream_absence.keep(ids);
+    }
+
     for(auto& [id, c] : recording)
     {
         auto& cam = c.camera;
@@ -3012,6 +3019,7 @@ void r_stream_keeper::_tend_substreams()
             mi.sub_analysis = !cam.sub_analysis.is_null() && cam.sub_analysis.value() != 0;
             mi.sub_in_use = substream_in_use(cam);
             mi.sub_fresh = have_rec && sub_rec->second->fresh();
+            _substream_absence.pass(id, substream_wanted(cam), c.main_receiving, mi.sub_fresh, now_ms);
             mi.do_motion = !cam.do_motion_detection.is_null() && cam.do_motion_detection.value();
             mi.tier_1 = motion_tier(id) == motion_tier_1;
             mi.sub_w = cam.sub_width.is_null() ? 0 : cam.sub_width.value();
@@ -3186,6 +3194,8 @@ vector<r_stream_status> r_stream_keeper::_fetch_stream_status() const
                 s.sub_retry_in_ms = _sub_record_governor.retry_in_ms(c.first, steady_ms);
             }
             s.sub_file_note = _substream_files.note(c.first);
+            if(s.sub_file_note.empty())
+                s.sub_missing_note = _substream_absence.note(c.first, now_ms);
             {
                 auto view = _motion_views.find(c.first);
                 if(view != _motion_views.end())

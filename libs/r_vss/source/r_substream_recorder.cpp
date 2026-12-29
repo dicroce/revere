@@ -343,6 +343,31 @@ void r_substream_file_guard::forget(const string& camera_id)
     _cameras.erase(camera_id);
 }
 
+void r_substream_absence::pass(const string& camera_id, bool wanted, bool main_receiving, bool fresh, int64_t now_ms)
+{
+    lock_guard<mutex> g(_m);
+    if(wanted && main_receiving && !fresh)
+        _missing_since.emplace(camera_id, now_ms);   // keeps the first pass it was missing on
+    else
+        _missing_since.erase(camera_id);
+}
+
+string r_substream_absence::note(const string& camera_id, int64_t now_ms) const
+{
+    lock_guard<mutex> g(_m);
+    auto it = _missing_since.find(camera_id);
+    if(it == _missing_since.end() || now_ms - it->second < SUBSTREAM_MISSING_MS)
+        return string();
+    return "This camera's smaller stream isn't being recorded right now. Live view uses the recording stream, and Revere keeps trying.";
+}
+
+void r_substream_absence::keep(const set<string>& camera_ids)
+{
+    lock_guard<mutex> g(_m);
+    for(auto it = _missing_since.begin(); it != _missing_since.end();)
+        it = camera_ids.count(it->first) ? next(it) : _missing_since.erase(it);
+}
+
 r_substream_recorder::r_substream_recorder(const r_camera& camera, const string& ring_path, const string& rtsp_protocols, r_frame_feeds* feeds, r_live_restream_host* sk, function<void(const r_live_key_frame&)> on_key_frame, motion_key_frame_cb on_motion_key_frame) :
     _camera(camera),
     _ring_path(ring_path),
