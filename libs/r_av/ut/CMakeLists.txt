@@ -19,6 +19,8 @@ add_executable(
     source/test_r_bitrate_control.cpp
     include/test_r_gop.h
     source/test_r_gop.cpp
+    include/test_r_format_decoder.h
+    source/test_r_format_decoder.cpp
 )
 
 target_include_directories(
