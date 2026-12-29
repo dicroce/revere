@@ -131,3 +131,28 @@ void test_control_bar_state::test_the_time_beside_a_picture_that_is_still_there(
     cbs.old_picture = r_utils::r_nullable<system_clock::time_point>();
     RTF_ASSERT(cbs.picture_time() == cbs.playhead_time());
 }
+
+void test_control_bar_state::test_the_time_beside_a_picture_from_elsewhere()
+{
+    // Paused, then the bar is moved back until the picture's time isn't in it any more.
+    auto cbs = live_bar();
+    auto t = system_clock::now() - minutes(2);
+    cbs.follows_live = false;
+    cbs.follow_picture(t);
+    cbs.old_picture = t;
+    cbs.backward(minutes(8));
+    RTF_ASSERT(cbs.playhead_time() < t - minutes(5));
+    RTF_ASSERT(cbs.picture_time() == t);
+
+    // During a drag it's the place under the mouse; the picture from there comes a moment later.
+    cbs.dragging = true;
+    RTF_ASSERT(cbs.picture_time() == cbs.playhead_time());
+    cbs.dragging = false;
+    RTF_ASSERT(cbs.picture_time() == t);
+
+    // While an export is set up it's the playhead: that's where the file will end, and no picture may be there yet.
+    cbs.exp_state = EXPORT_STATE_CONFIGURING;
+    RTF_ASSERT(cbs.picture_time() == cbs.playhead_time());
+    cbs.exp_state = EXPORT_STATE_NONE;
+    RTF_ASSERT(cbs.picture_time() == t);
+}

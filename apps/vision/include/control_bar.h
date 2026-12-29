@@ -46,8 +46,8 @@ struct control_bar_state
     // The pane this bar belongs to follows live video, or is about to: set every frame from pipeline_host::follows_live().
     // The playhead at the right edge doesn't say so by itself, a recording can bring it there too.
     bool follows_live {true};
-    // When the recorded picture is from that is still on the pane while live starts: set every frame from
-    // pipeline_host::old_picture_time(), null otherwise.
+    // When the recorded picture on the pane is from: set every frame from pipeline_host::old_picture_time(), null when
+    // there is none. The playhead can stand somewhere else: in a gap, or at the edge of a range moved with < and >.
     r_utils::r_nullable<std::chrono::system_clock::time_point> old_picture;
     uint16_t playhead_x {4};
     uint16_t playhead_width {3};
@@ -228,10 +228,11 @@ struct control_bar_state
             follow_playhead(t);
     }
 
-    // The time to show beside the picture: when the picture is from.
+    // The time to show beside the picture: when the picture is from. During a drag it's the place under the mouse, and while
+    // an export is set up it's the playhead, where the file will end.
     std::chrono::system_clock::time_point picture_time() const
     {
-        return old_picture.is_null() ? playhead_time() : old_picture.value();
+        return dragging || exp_state == EXPORT_STATE_CONFIGURING || old_picture.is_null() ? playhead_time() : old_picture.value();
     }
 
     // Playback has moved past the visible range (gap skip, or just reaching the

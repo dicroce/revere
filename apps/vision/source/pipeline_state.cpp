@@ -661,12 +661,16 @@ void pipeline_state::control_bar(const system_clock::time_point& pos)
                 {
                     auto frame = bt["frames"][0]["data"].get_blob();
 
-                    auto s_ts = bt["frames"][0]["ts"].get_string();
+                    // Where nothing was recorded, revere answers with a picture from before or after it. Its own time stands
+                    // beside it, and Play goes on from it.
+                    const auto ts = r_string_utils::s_to_int64(bt["frames"][0]["ts"].get_string());
+                    if(ts > 0)
+                        _last_control_bar_pos = system_clock::time_point(milliseconds(ts));
 
                     r_gst_buffer buffer(frame.data(), frame.size());
 
-                    // Note: 
                     sample s;
+                    s.pts = ts;
                     s.buffer = move(buffer);
                     s.media_type = VIDEO_MEDIA;
                     s.still = true;
