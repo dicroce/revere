@@ -24,6 +24,8 @@ struct r_stream_config
     r_utils::r_nullable<std::string> model;
     r_utils::r_nullable<std::string> firmware_version;
     r_utils::r_nullable<std::string> rtsp_url;
+    // The ONVIF profile rtsp_url is the stream of. Not in hash_stream_config either: the URL is.
+    r_utils::r_nullable<std::string> onvif_profile_token;
 
     // Streams can be video or audio only (or both) and they may not have any parameters
     r_utils::r_nullable<std::string> video_codec;

@@ -205,6 +205,7 @@ private:
     struct _r_onvif_provider_cache_entry
     {
         std::chrono::steady_clock::time_point created;
+        std::string preferred_profile_token;    // asked for
         r_stream_config config;
     };
 
@@ -214,10 +215,11 @@ private:
         r_onvif::auth_mode auth_mode;
     };
 
-    // What a camera answered within the last hour. False when it has to be asked.
-    bool _cached(const std::string& id, r_stream_config& config);
+    // What a camera answered within the last hour, when that profile (empty: the largest) was asked for. False when it
+    // has to be asked.
+    bool _cached(const std::string& id, const std::string& preferred_profile_token, r_stream_config& config);
     _r_onvif_cam_hints _hints(const std::string& id);
-    void _remember(const std::string& id, const r_stream_config& config, const _r_onvif_cam_hints& hints);
+    void _remember(const std::string& id, const std::string& preferred_profile_token, const r_stream_config& config, const _r_onvif_cam_hints& hints);
 
     // Cameras are asked from the discovery thread and from workers of the agent at the same time.
     std::mutex _known_lock;
