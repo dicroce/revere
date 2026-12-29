@@ -207,10 +207,10 @@ void test_r_recording_context::test_a_stream_is_dead_by_its_picture_not_its_soun
     // Sound that ran all the time and broke off drops the stream once (r_sound_watch), and nothing else about sound does.
     const auto watch = src.find("if(_has_audio && _records_audio && _sound_watch.picture(steady_ms))");
     const auto broke = src.find("if(_sound_watch.broke_off())", watch);
-    const auto drop = src.find("drop();");
+    const auto drop = src.find("drop(");
     RTF_ASSERT(watch != std::string::npos && broke != std::string::npos && drop != std::string::npos);
     RTF_ASSERT(watch < broke && broke < drop && drop < src.find("else R_LOG_INFO(", broke));
-    RTF_ASSERT(src.find("drop();", drop + 1) == std::string::npos);
+    RTF_ASSERT(src.find("drop(", drop + 1) == std::string::npos);
 }
 
 void test_r_recording_context::test_sound_is_placed_for_storage_feeds_and_restream_alike()
@@ -261,6 +261,8 @@ void test_r_recording_context::test_a_viewers_sound_starts_with_its_picture()
     RTF_ASSERT_EQUAL(first(start - 40 * MS, 0), (uint64_t)0);
     RTF_ASSERT_EQUAL(first(start + 300 * MS, 700 * MS), (uint64_t)0);
     RTF_ASSERT_EQUAL(first(100 * MS, 700 * MS), (uint64_t)0);
+    // And the next one follows it: it doesn't stay at 0 until the skew is over.
+    RTF_ASSERT_EQUAL(restream_sound_time(start + 320 * MS, restream_sound_base(start + 300 * MS, 700 * MS, start), 700 * MS), 20 * MS);
     // Moved back by 4 s one second into the session: at 0 until it has caught up, then in step again.
     RTF_ASSERT_EQUAL(restream_sound_time(start - 3000 * MS, start, 0), (uint64_t)0);
     RTF_ASSERT_EQUAL(restream_sound_time(start + 500 * MS, start, 700 * MS), (uint64_t)0);
