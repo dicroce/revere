@@ -11,6 +11,8 @@ public:
       TEST(test_r_url_login::test_an_onvif_camera_keeps_its_own);
       TEST(test_r_url_login::test_a_manual_camera_takes_the_urls);
       TEST(test_r_url_login::test_the_smaller_streams_url);
+      TEST(test_r_url_login::test_the_same_stream_address);
+      TEST(test_r_url_login::test_the_camera_at_an_address);
     RTF_FIXTURE_END();
 
     virtual ~test_r_url_login() throw() {}
@@ -25,4 +27,6 @@ public:
     void test_an_onvif_camera_keeps_its_own();
     void test_a_manual_camera_takes_the_urls();
     void test_the_smaller_streams_url();
+    void test_the_same_stream_address();
+    void test_the_camera_at_an_address();
 };

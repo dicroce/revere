@@ -1,5 +1,7 @@
 #include "r_disco/r_url_login.h"
 #include "r_utils/r_logger.h"
+#include <algorithm>
+#include <cctype>
 
 using namespace r_disco;
 using namespace std;
@@ -85,4 +87,48 @@ bool r_disco::move_url_login(r_camera& camera)
     camera.rtsp_username.set_value(login.username);
     camera.rtsp_password.set_value(login.password);
     return true;
+}
+
+// The URL as same_stream_address() compares it.
+static string _comparable(const string& url)
+{
+    auto u = split_url_login(url).url;
+    auto scheme_end = u.find("://");
+    if(scheme_end == string::npos)
+        return u;
+    auto host = scheme_end + 3;
+    auto host_end = min(u.find_first_of("/?", host), u.size());
+    transform(u.begin(), u.begin() + host_end, u.begin(), [](unsigned char c) { return (char)tolower(c); });
+
+    const auto scheme = u.substr(0, scheme_end);
+    const string own_port = scheme == "rtsp" ? ":554" : scheme == "rtsps" ? ":322" : "";
+    if(!own_port.empty() && host_end >= host + own_port.size() &&
+       u.compare(host_end - own_port.size(), own_port.size(), own_port) == 0)
+    {
+        host_end -= own_port.size();
+        u.erase(host_end, own_port.size());
+    }
+    if(u.size() == host_end + 1 && u.back() == '/')
+        u.pop_back();
+    return u;
+}
+
+bool r_disco::same_stream_address(const string& a, const string& b)
+{
+    return _comparable(a) == _comparable(b);
+}
+
+r_utils::r_nullable<r_camera> r_disco::camera_at_address(const vector<r_camera>& cameras, const string& url)
+{
+    r_utils::r_nullable<r_camera> found;
+    for(const auto& c : cameras)
+    {
+        if(c.rtsp_url.is_null() || !same_stream_address(c.rtsp_url.value(), url))
+            continue;
+        if(c.state == "assigned")
+            return r_utils::r_nullable<r_camera>(c);
+        if(found.is_null())
+            found.set_value(c);
+    }
+    return found;
 }

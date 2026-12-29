@@ -54,6 +54,7 @@
 #include "r_disco/r_agent.h"
 #include "r_disco/r_devices.h"
 #include "r_disco/r_camera.h"
+#include "r_vss/r_rtsp_address.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_disk_benchmark.h"
 #include "r_vss/r_build_info.h"
@@ -1020,6 +1021,35 @@ static void _show_stop_now(revere_ui_state& ui_state, r_disco::r_devices& device
     }
 }
 
+// Starts the questions that get a camera recording. A camera added by its address (adding: one that isn't saved yet)
+// has a stream URL but no ONVIF address: its stream is opened directly, with the login it came with.
+static void _start_camera_setup(revere::assignment_state& as, r_ui_utils::wizard& camera_setup_wizard, const r_disco::r_camera& cam, bool adding)
+{
+    const bool by_address = cam.xaddrs.is_null() && !cam.rtsp_url.is_null();
+
+    as.camera_id = cam.id;
+    as.camera = cam;
+    as.ipv4 = cam.ipv4.is_null() ? "" : cam.ipv4.value();
+    as.rtsp_transport = (!cam.rtsp_transport.is_null() && cam.rtsp_transport.value() == "UDP") ? "UDP" : "TCP";
+    as.camera_friendly_name = (by_address && !cam.camera_name.is_null()) ? cam.camera_name.value() : "";
+    as.adding_by_address = by_address && adding;
+    as.wizard_step = 1;
+    as.wizard_total_steps = 9;
+    as.sub_can_ask = false;
+    as.use_substream = false;
+    as.sub_found = r_disco::r_camera();
+    as.sub_line.clear();
+
+    if(by_address)
+    {
+        as.rtsp_username = cam.rtsp_username;
+        as.rtsp_password = cam.rtsp_password;
+        as.selected_profile_token = "";
+        camera_setup_wizard.next("interrogate_rtsp_source");
+    }
+    else camera_setup_wizard.next("camera_credentials");
+}
+
 void configure_camera_setup_wizard(
     revere::assignment_state& as,
     revere::rtsp_source_camera_config& rscc,
@@ -1314,8 +1344,18 @@ void configure_camera_setup_wizard(
             auto camera = as.camera.value();
             as.interrogation_phase.store(0);
             as.interrogation_start = std::chrono::steady_clock::now();
+            const auto attempt = ++as.address_attempt;
+            const bool adding = as.adding_by_address;
             camera_setup_wizard.next("please_wait");
-            std::thread th([&, camera]() mutable {
+            std::thread th([&, camera, attempt, adding]() mutable {
+                // Cancelled while this waited for the camera: whatever comes of it isn't wanted any more.
+                auto cancelled = [&](){ return as.address_attempt.load() != attempt || !camera_setup_wizard.active(); };
+                auto failed = [&](const std::string& why){
+                    if(cancelled())
+                        return;
+                    as.error_message = why;
+                    camera_setup_wizard.next(adding ? "rtsp_source_camera_failed" : "error_modal");
+                };
                 try
                 {
                     // Manually-added RTSP camera: no ONVIF. Probe the RTSP URL
@@ -1329,6 +1369,8 @@ void configure_camera_setup_wizard(
                         R_THROW(("Unable to communicate with camera."));
                     if(cp.sdp_medias.find("video") == cp.sdp_medias.end())
                         R_THROW(("Camera stream has no video media."));
+                    if(cancelled())
+                        return;
 
                     std::string vcodec, vparams; int vtb = 0;
                     std::tie(vcodec, vparams, vtb) = r_pipeline::sdp_media_map_to_s(r_pipeline::VIDEO_MEDIA, cp.sdp_medias);
@@ -1364,18 +1406,16 @@ void configure_camera_setup_wizard(
                     }
 
                     as.interrogation_phase.store(5);  // Done
-                    if(camera_setup_wizard.active())
+                    if(!cancelled())
                         camera_setup_wizard.next("friendly_name");
                 }
                 catch(const r_utils::r_unauthorized_exception&)
                 {
-                    as.error_message = "Invalid credentials";
-                    camera_setup_wizard.next("error_modal");
+                    failed(adding ? "The camera didn't accept the username and password." : "Invalid credentials");
                 }
                 catch(const std::exception& e)
                 {
-                    as.error_message = _user_friendly_error(e);
-                    camera_setup_wizard.next("error_modal");
+                    failed(_user_friendly_error(e));
                 }
             });
             th.detach();
@@ -1426,7 +1466,10 @@ void configure_camera_setup_wizard(
                 GImGui,
                 title,
                 status_line,
-                [&](){camera_setup_wizard.cancel();}
+                [&](){
+                    ++as.address_attempt;
+                    camera_setup_wizard.cancel();
+                }
             );
         }
     );
@@ -1770,27 +1813,74 @@ void configure_camera_setup_wizard(
 
     camera_setup_wizard.add_step(
         "configure_rtsp_source_camera",
-        [&ui_state, &camera_setup_wizard, &rscc, &devices](){
-            ImGui::OpenPopup("Add RTSP camera");
+        [&as, &ui_state, &camera_setup_wizard, &rscc, &devices](){
+            as.wizard_step = 1;
+            as.wizard_total_steps = 9;
+            auto title = as.step_title("Add RTSP camera");
+            ImGui::OpenPopup(title.c_str());
             revere::configure_rtsp_source_camera_modal(
                 GImGui,
-                "Add RTSP camera",
+                title,
                 rscc,
                 [&](){
-                    r_disco::r_camera c;
-                    c.id = r_uuid::generate();
-                    c.camera_name.set_value(rscc.camera_name);
-                    c.ipv4.set_value(rscc.ipv4);
-                    c.rtsp_url.set_value(rscc.rtsp_url);
-                    c.rtsp_transport.set_value(rscc.rtsp_transport);
-                    if(rscc.rtsp_username.size() > 0)
+                    r_vss::typed_camera typed;
+                    typed.name = rscc.camera_name;
+                    typed.ipv4 = rscc.ipv4;
+                    typed.address = rscc.rtsp_url;
+                    typed.username = rscc.rtsp_username;
+                    typed.password = rscc.rtsp_password;
+                    typed.transport = rscc.rtsp_transport;
+                    const auto to_add = r_vss::camera_from_address(devices.get_all_cameras(), typed);
+                    if(!to_add.problem.empty())
                     {
-                        c.rtsp_username.set_value(rscc.rtsp_username);
-                        c.rtsp_password.set_value(rscc.rtsp_password);
+                        // One camera, not two: show the one that's there.
+                        for(int i = 0; to_add.already_recording && i < (int)ui_state.recording_items.size(); ++i)
+                        {
+                            if(ui_state.recording_items[i].camera_id != to_add.camera.id)
+                                continue;
+                            ui_state.reset_selection();
+                            ui_state.recording_selected_item = i;
+                            break;
+                        }
+                        as.error_message = to_add.problem;
+                        camera_setup_wizard.next("rtsp_source_camera_refused");
+                        return;
                     }
 
-                    devices.save_camera(c);
+                    // Not saved here: that happens once the camera has answered, or when it is kept for later.
+                    _start_camera_setup(as, camera_setup_wizard, to_add.camera, true);
+                },
+                [&](){camera_setup_wizard.cancel();}
+            );
+        }
+    );
 
+    camera_setup_wizard.add_step(
+        "rtsp_source_camera_refused",
+        [&as, &camera_setup_wizard](){
+            ImGui::OpenPopup("Camera not added");
+            revere::error_modal(
+                GImGui,
+                "Camera not added",
+                as.error_message.value(),
+                [&](){camera_setup_wizard.cancel();}
+            );
+        }
+    );
+
+    camera_setup_wizard.add_step(
+        "rtsp_source_camera_failed",
+        [&as, &camera_setup_wizard, &devices](){
+            as.wizard_step = 2;
+            auto title = as.step_title("Couldn't connect to the camera");
+            ImGui::OpenPopup(title.c_str());
+            revere::rtsp_source_camera_failed_modal(
+                GImGui,
+                title,
+                as.error_message.value(),
+                [&](){camera_setup_wizard.next("configure_rtsp_source_camera");},
+                [&](){
+                    devices.save_camera(as.camera.value());
                     camera_setup_wizard.cancel();
                 },
                 [&](){camera_setup_wizard.cancel();}
@@ -3629,35 +3719,9 @@ int main(int argc, char** argv)
         ui_state.recording_selected_item = -1;
         force_ui_update = true;
 
-        as.camera_id = ui_state.discovered_items[i].camera_id;
-        as.camera = devices.get_camera_by_id(as.camera_id);
-        if(as.camera.is_null())
-            return;
-        auto& cam = as.camera.value();
-        as.ipv4 = cam.ipv4.is_null() ? "" : cam.ipv4.value();
-        as.rtsp_transport = (!cam.rtsp_transport.is_null() && cam.rtsp_transport.value() == "UDP") ? "UDP" : "TCP";
-        as.wizard_step = 1;
-        as.wizard_total_steps = 9;
-        as.sub_can_ask = false;
-        as.use_substream = false;
-        as.sub_found = r_disco::r_camera();
-        as.sub_line.clear();
-
-        // A manually-added RTSP camera has a stream URL but no
-        // ONVIF address — skip the credentials/profile/ONVIF
-        // steps and probe the RTSP URL directly, reusing the
-        // credentials captured in the Add dialog.
-        if(cam.xaddrs.is_null() && !cam.rtsp_url.is_null())
-        {
-            as.rtsp_username = cam.rtsp_username;
-            as.rtsp_password = cam.rtsp_password;
-            as.selected_profile_token = "";
-            camera_setup_wizard.next("interrogate_rtsp_source");
-        }
-        else
-        {
-            camera_setup_wizard.next("camera_credentials");
-        }
+        auto cam = devices.get_camera_by_id(ui_state.discovered_items[i].camera_id);
+        if(!cam.is_null())
+            _start_camera_setup(as, camera_setup_wizard, cam.value(), false);
     };
     main_window_actions.forget = [&](int i){
         auto camera_id = ui_state.discovered_items[i].camera_id;
@@ -4360,7 +4424,7 @@ int main(int argc, char** argv)
             R_LOG_WARNING("Plugin %s has no action %s", name.c_str(), action.c_str());
     };
     main_window_actions.add_rtsp_camera = [&](){
-        rscc.rtsp_transport = "TCP";
+        rscc = revere::rtsp_source_camera_config();
         camera_setup_wizard.next("configure_rtsp_source_camera");
     };
     main_window_actions.dismiss_notice = [](const std::string& id){
@@ -4654,6 +4718,7 @@ int main(int argc, char** argv)
                 ui_state.minimize_requested = true;
             },
             [&](){
+                rscc = revere::rtsp_source_camera_config();
                 camera_setup_wizard.next("configure_rtsp_source_camera");
             },
             [&](){

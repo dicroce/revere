@@ -1,4 +1,6 @@
 #include "r_vss/r_rtsp_address.h"
+#include "r_disco/r_url_login.h"
+#include "r_utils/r_uuid.h"
 
 using namespace std;
 
@@ -53,6 +55,74 @@ string rtsp_address_problem(const string& address)
         return string("The address needs the camera's name or IP address after ") + scheme + "://, like " + EXAMPLE + ".";
 
     return string();
+}
+
+static string _name_of(const r_disco::r_camera& c)
+{
+    if(!c.friendly_name.is_null() && !c.friendly_name.value().empty())
+        return c.friendly_name.value();
+    return c.camera_name.is_null() ? string() : c.camera_name.value();
+}
+
+camera_to_add camera_from_address(const vector<r_disco::r_camera>& cameras, const typed_camera& typed, const string& correcting)
+{
+    camera_to_add out;
+    const auto address = rtsp_address_as_saved(typed.address);
+    out.problem = rtsp_address_problem(address);
+    if(!out.problem.empty())
+        return out;
+
+    // Saved with an address that is being corrected: found by its address alone, and not recording.
+    const r_disco::r_camera* wrong = nullptr;
+    for(const auto& c : cameras)
+    {
+        if(!correcting.empty() && c.id == correcting && c.state != "assigned" && c.xaddrs.is_null())
+            wrong = &c;
+    }
+
+    const auto there = r_disco::camera_at_address(cameras, address);
+    if(!there.is_null() && there.value().state == "assigned")
+    {
+        out.already_recording = true;
+        out.camera = there.value();
+        const auto name = _name_of(out.camera);
+        out.problem = name.empty() ? string("Revere already records from this address.") :
+                                     "Revere already records from this address, as \"" + name + "\".";
+        return out;
+    }
+
+    if(!there.is_null())
+    {
+        out.camera = there.value();
+        if(wrong && wrong->id != out.camera.id)
+            out.replaced_id = wrong->id;
+    }
+    else if(wrong)
+    {
+        // Another address is another stream: what was read from the old one goes.
+        out.camera.id = wrong->id;
+    }
+    else
+    {
+        out.camera.id = r_utils::r_uuid::generate();
+    }
+
+    auto& c = out.camera;
+    c.state = "discovered";
+    if(!c.xaddrs.is_null())
+        return out;   // found over ONVIF too, which knows it better than what was typed
+
+    c.camera_name.set_value(typed.name);
+    c.ipv4.set_value(typed.ipv4);
+    c.rtsp_url.set_value(address);
+    if(!typed.transport.empty())
+        c.rtsp_transport.set_value(typed.transport);
+    if(!typed.username.empty())
+    {
+        c.rtsp_username.set_value(typed.username);
+        c.rtsp_password.set_value(typed.password);
+    }
+    return out;
 }
 
 }

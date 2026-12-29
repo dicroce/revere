@@ -314,8 +314,9 @@ export async function forgetCamera(cameraId) {
   return res.json()
 }
 
-// Manually adds a (non-ONVIF) camera by its RTSP URL. It lands in the
-// Discovered list. Mirrors the desktop "Add RTSP Source Camera" dialog.
+// Manually adds a (non-ONVIF) camera by its RTSP URL, or corrects the address
+// of one (camera_id). It is in the Discovered list until it records; the
+// answer's camera_id is the one to set up. Mirrors the desktop's dialog.
 export async function addRtspCamera(fields) {
   const res = await apiFetch('/add_rtsp_camera', {
     method: 'POST',

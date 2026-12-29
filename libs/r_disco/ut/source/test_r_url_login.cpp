@@ -123,3 +123,51 @@ void test_r_url_login::test_the_smaller_streams_url()
     RTF_ASSERT(both.rtsp_username.value() == "main" && both.rtsp_password.value() == "one");
     RTF_ASSERT(both.sub_rtsp_url.value() == "rtsp://10.0.0.5/sub");
 }
+
+void test_r_url_login::test_the_same_stream_address()
+{
+    const string url = "rtsp://10.0.0.5:554/Streaming/101?transport=tcp";
+    for(auto same : {"rtsp://10.0.0.5:554/Streaming/101?transport=tcp", "rtsp://10.0.0.5/Streaming/101?transport=tcp",
+                     "RTSP://10.0.0.5/Streaming/101?transport=tcp", "rtsp://admin:secret@10.0.0.5:554/Streaming/101?transport=tcp"})
+        RTF_ASSERT(same_stream_address(url, same));
+
+    // Another port, path, query or protocol is another stream. Paths keep their capitals.
+    for(auto other : {"rtsp://10.0.0.5:8554/Streaming/101?transport=tcp", "rtsp://10.0.0.5/Streaming/201?transport=tcp",
+                      "rtsp://10.0.0.5/streaming/101?transport=tcp", "rtsp://10.0.0.5/Streaming/101",
+                      "rtsps://10.0.0.5/Streaming/101?transport=tcp", "rtsp://10.0.0.50/Streaming/101?transport=tcp", ""})
+        RTF_ASSERT(!same_stream_address(url, other));
+
+    RTF_ASSERT(same_stream_address("rtsp://Cam.local", "rtsp://cam.local/"));
+    RTF_ASSERT(same_stream_address("rtsp://cam.local:554", "rtsp://cam.local/"));
+    RTF_ASSERT(same_stream_address("rtsps://cam.local:322/s", "rtsps://cam.local/s"));
+    RTF_ASSERT(!same_stream_address("rtsps://cam.local:554/s", "rtsps://cam.local/s"));
+    RTF_ASSERT(same_stream_address("rtsp://[fe80::1]:554/s", "rtsp://[FE80::1]/s"));
+    RTF_ASSERT(!same_stream_address("rtsp://cam.local/s", "rtsp://cam.local/s/"));
+    // The port's digits at the end of a path or query are not a port.
+    RTF_ASSERT(!same_stream_address("rtsp://cam.local/s:554", "rtsp://cam.local/s"));
+    RTF_ASSERT(!same_stream_address("rtsp://cam.local?id=:554", "rtsp://cam.local?id="));
+}
+
+void test_r_url_login::test_the_camera_at_an_address()
+{
+    auto found = camera("rtsp://10.0.0.5/s1");
+    found.id = "found";
+    auto recorded = camera("rtsp://10.0.0.5:554/s1");
+    recorded.id = "recorded";
+    recorded.state = "assigned";
+    auto other = camera("rtsp://10.0.0.5/s2");
+    other.id = "other";
+    r_camera no_url;
+    no_url.id = "no-url";
+
+    RTF_ASSERT(camera_at_address({}, "rtsp://10.0.0.5/s1").is_null());
+    RTF_ASSERT(camera_at_address({no_url, other}, "rtsp://10.0.0.5/s1").is_null());
+    RTF_ASSERT(camera_at_address({no_url, other, found}, "rtsp://admin:pw@10.0.0.5/s1").value().id == "found");
+    // Of two that don't record, always the same one: the first.
+    auto twin = found;
+    twin.id = "twin";
+    RTF_ASSERT(camera_at_address({found, twin}, "rtsp://10.0.0.5/s1").value().id == "found");
+    // The one that records, wherever it stands in the list.
+    RTF_ASSERT(camera_at_address({found, recorded, other}, "rtsp://10.0.0.5/s1").value().id == "recorded");
+    RTF_ASSERT(camera_at_address({recorded, found, other}, "rtsp://10.0.0.5/s1").value().id == "recorded");
+}

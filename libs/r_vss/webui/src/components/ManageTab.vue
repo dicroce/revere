@@ -100,6 +100,7 @@
       :camera="wizardCamera"
       @close="wizardCamera = null"
       @done="onRecorded"
+      @change-address="changeAddress"
     />
 
     <StorageDialog
@@ -378,10 +379,11 @@
     <!-- add RTSP source camera -->
     <div v-if="addOpen" class="overlay" @mousedown="onBackdropDown" @mouseup.self="backdropPress && cancelAdd()">
       <div class="dialog">
-        <header><h3>Add RTSP Source Camera</h3></header>
+        <header><h3>{{ correctingId ? 'Change address' : 'Add RTSP Camera' }}</h3></header>
         <div class="body">
           <p class="blurb">RTSP Source Cameras in the Revere system are cameras that are not discoverable but do have an RTSP interface. Please configure your network to not change the IP addresses of these cameras.</p>
-          <label class="field-row"><span>Camera Model</span><input v-model="addFields.camera_name" /></label>
+          <p class="blurb">Next, Revere connects to it. If you stop after that, the camera waits under Discovered.</p>
+          <label class="field-row"><span>Camera Name</span><input v-model="addFields.camera_name" /></label>
           <label class="field-row"><span>IPv4</span><input v-model="addFields.ipv4" placeholder="192.168.0.x" /></label>
           <label class="field-row"><span>RTSP URL</span><input v-model="addFields.rtsp_url" placeholder="rtsp://…" @keyup.enter="confirmAdd" /></label>
           <label class="field-row"><span>RTSP Username</span><input v-model="addFields.rtsp_username" autocomplete="off" /></label>
@@ -392,7 +394,7 @@
         <footer>
           <button class="ghost" :disabled="addBusy" @click="cancelAdd">Cancel</button>
           <span class="spacer"></span>
-          <button class="primary" :disabled="addBusy || !addFields.rtsp_url" @click="confirmAdd">Ok</button>
+          <button class="primary" :disabled="addBusy || !addFields.rtsp_url" @click="confirmAdd">Next</button>
         </footer>
       </div>
     </div>
@@ -414,6 +416,7 @@ import { doorbellChoice } from '../utils/cameraKind.js'
 import { loginWarning } from '../utils/loginWarning.js'
 import { pressSourceChoice, pressTestLines, pressTestVerdict, mailStatusLines, mailSetupRows, mailSetupAfterRead, newPasswordAfter, passwordShown, mailSetupError } from '../utils/doorbellSetup.js'
 import { unsaved } from '../utils/unsaved.js'
+import { emptyFields, fieldsToCorrect, addBody, cameraToSetUp } from '../utils/addCamera.js'
 import { removeReady } from '../utils/eraseBody.js'
 import { STOP_NOTES, recordingDot, stoppedLine } from '../utils/cameraStop.js'
 import { activeSection, sameTabs, isScrollKey } from '../utils/propsSections.js'
@@ -724,7 +727,9 @@ watch(propsMotion, (on) => { if (!on) propsPrune.value = false })
 const addOpen = ref(false)
 const addBusy = ref(false)
 const addError = ref('')
-const addFields = ref({ camera_name: '', ipv4: '', rtsp_url: '', rtsp_username: '', rtsp_password: '' })
+const addFields = ref(emptyFields())
+const correctingId = ref('')   // the camera whose address the form corrects; empty when it adds one
+let lastAdded = null           // { id, fields }: what was typed for the camera added last, until it records
 
 const authed = computed(() => isAuthed())
 const recording = computed(() => cameras.value.filter((c) => c.state === 'assigned'))
@@ -769,7 +774,17 @@ async function doForget(camera) {
 }
 
 function openAddRtsp() {
-  addFields.value = { camera_name: '', ipv4: '', rtsp_url: '', rtsp_username: '', rtsp_password: '' }
+  addFields.value = emptyFields()
+  correctingId.value = ''
+  addError.value = ''
+  addOpen.value = true
+}
+
+// From the setup questions, when the camera didn't answer at its address.
+function changeAddress() {
+  addFields.value = fieldsToCorrect(wizardCamera.value, lastAdded)
+  correctingId.value = wizardCamera.value.id
+  wizardCamera.value = null
   addError.value = ''
   addOpen.value = true
 }
@@ -784,9 +799,13 @@ async function confirmAdd() {
   addBusy.value = true
   addError.value = ''
   try {
-    await addRtspCamera({ ...addFields.value })
+    const fields = { ...addFields.value }
+    const { camera_id: id } = await addRtspCamera(addBody(fields, correctingId.value))
+    lastAdded = { id, fields }
     addOpen.value = false
     await refresh()
+    // Straight on to recording it.
+    wizardCamera.value = cameraToSetUp(cameras.value, id, fields)
   } catch (e) {
     addError.value = e.message
   } finally {
@@ -796,6 +815,7 @@ async function confirmAdd() {
 
 function onRecorded() {
   wizardCamera.value = null
+  lastAdded = null
   refresh()
 }
 
