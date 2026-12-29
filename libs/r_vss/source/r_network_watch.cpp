@@ -14,11 +14,12 @@ using namespace std;
 namespace
 {
 
-// As the route lookup reads it: "192.168.001.020" is none.
+// An IPv4 address in its usual form. "192.168.001.020" is none: macOS takes it, Linux doesn't.
 bool _is_ipv4(const string& host)
 {
     struct in_addr a;
-    return inet_pton(AF_INET, host.c_str(), &a) == 1;
+    char usual[INET_ADDRSTRLEN] = {0};
+    return inet_pton(AF_INET, host.c_str(), &a) == 1 && inet_ntop(AF_INET, &a, usual, sizeof(usual)) && host == usual;
 }
 
 // The host an RTSP URL names; empty when it has none.
