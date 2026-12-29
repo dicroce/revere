@@ -49,6 +49,9 @@ struct moved_fixture
     map<string, string> macs;
     vector<string> alerts;
     vector<string> asked;               // the address of each question
+    vector<string> profiles;            // ... and the profile asked for
+    r_nullable<string> recorded {"main"};   // the profile it is recorded from, when that isn't stored; null: not clear
+    int looked_for {0};                 // times that was looked for
     function<void(r_stream_config&)> answer;
     int64_t now_ms {1'800'000'000'000LL};
     r_agent agent;
@@ -97,11 +100,13 @@ struct moved_fixture
         agent.set_assigned_cameras_cb([this](){ lock_guard<mutex> g(m); return camera.state == "assigned" ? vector<r_camera>{camera} : vector<r_camera>(); });
         agent.set_mac_lookup([this](const string& ipv4, int){ lock_guard<mutex> g(m); auto it = macs.find(ipv4); return it == macs.end() ? r_nullable<string>() : _s(it->second); });
         agent.set_clock_ms([this](){ return now_ms; });
-        agent.set_interrogate([this](r_stream_config& sc, const r_nullable<string>&, const r_nullable<string>&, const string&){
+        agent.set_find_profile([this](const r_camera&){ lock_guard<mutex> g(m); ++looked_for; return recorded; });
+        agent.set_interrogate([this](r_stream_config& sc, const r_nullable<string>&, const r_nullable<string>&, const string& profile){
             function<void(r_stream_config&)> a;
             {
                 lock_guard<mutex> g(m);
                 asked.push_back(sc.ipv4.value());
+                profiles.push_back(profile);
                 a = answer;
             }
             if(!a)
@@ -492,6 +497,126 @@ void test_r_moved_camera::test_a_removed_camera_isnt_asked_for_its_last_move()
         f.pass("10.0.0.51");
     }
     RTF_ASSERT(f.questions() == 1);
+}
+
+// A camera added through the web page or the app before its profile was stored: it's asked for the stream it is recorded
+// from, not for the largest, and that is stored from then on.
+void test_r_moved_camera::test_a_camera_is_asked_for_the_stream_it_is_recorded_from()
+{
+    {
+        moved_fixture f;
+        f.macs = {{"10.0.0.50", OWN_MAC}, {"10.0.0.51", OWN_MAC}};
+        f.recorded = _s("mid");
+        f.answers_with([](r_stream_config& sc){ _stream_at(sc, "rtsp://" + sc.ipv4.value() + ":554/mid"); });
+        f.pass("10.0.0.50");
+        RTF_ASSERT(f.profiles == vector<string>{"mid"});
+        RTF_ASSERT(f.stored().rtsp_url.value() == "rtsp://10.0.0.50:554/mid" && f.stored().onvif_profile_token.value() == "mid");
+        // Stored now: not looked for again.
+        f.later();
+        f.pass("10.0.0.51");
+        RTF_ASSERT(f.looked_for == 1 && (f.profiles == vector<string>{"mid", "mid"}));
+    }
+    // Not clear which: it stays as it is, without a notice when its video arrives, and isn't asked at every pass.
+    for(const bool arrives : {true, false})
+    {
+        moved_fixture f;
+        f.macs = {{"10.0.0.50", OWN_MAC}};
+        f.agent.set_receiving_video_cb([arrives](const string&){ return arrives; });
+        f.recorded.clear();
+        f.answers_with([](r_stream_config& sc){ _stream_at(sc, "rtsp://10.0.0.50:554/largest"); sc.video_codec.set_value("H265"); });
+        f.pass("10.0.0.50");
+        RTF_ASSERT(f.looked_for == 1 && f.alerts.empty());
+        for(int i = 0; i < 7; ++i)
+        {
+            f.later();
+            f.pass("10.0.0.50");
+        }
+        RTF_ASSERT(f.looked_for == (arrives ? 2 : 6) && f.questions() == 0 && f.alerts.size() == (arrives ? 0 : 1));
+        RTF_ASSERT(f.stored().rtsp_url.value() == "rtsp://10.0.0.50:554/stream1" && f.stored().onvif_profile_token.is_null());
+    }
+    // The stored one is gone from the camera, which gave another one's stream.
+    for(const bool arrives : {true, false})
+    {
+        moved_fixture f;
+        f.macs = {{"10.0.0.50", OWN_MAC}};
+        f.agent.set_receiving_video_cb([arrives](const string&){ return arrives; });
+        f.camera.onvif_profile_token.set_value("deleted");
+        f.answers_with([](r_stream_config& sc){ _stream_at(sc, "rtsp://10.0.0.50:554/first"); sc.onvif_profile_token.set_value("first"); });
+        f.pass("10.0.0.50");
+        RTF_ASSERT(f.alerts.empty());
+        f.later(5 * 60);
+        f.pass("10.0.0.50");
+        RTF_ASSERT((f.profiles == vector<string>{"deleted", "deleted"}) && f.looked_for == 0 && f.alerts.size() == (arrives ? 0 : 1));
+        RTF_ASSERT(f.stored().rtsp_url.value() == "rtsp://10.0.0.50:554/stream1" && f.stored().onvif_profile_token.value() == "deleted");
+    }
+}
+
+// A notice stops a camera. One whose answer doesn't fit what's stored gets it only when its video hasn't arrived within
+// five minutes either.
+void test_r_moved_camera::test_a_camera_whose_video_arrives_gets_no_notice()
+{
+    // Minutes until its video arrives, at the look of that minute; 0: at once, 9: too late.
+    for(const int arrives : {0, 1, 2, 4, 9})
+    {
+        moved_fixture f;
+        f.macs = {{"10.0.0.50", OWN_MAC}};
+        int minute = 0;
+        f.agent.set_receiving_video_cb([&](const string&){ return minute >= arrives; });
+        f.answers_with([](r_stream_config& sc){ _stream_at(sc, "rtsp://10.0.0.50:554/stream1"); sc.audio_codec.set_value("AAC"); });
+        f.pass("10.0.0.50");
+        RTF_ASSERT(f.questions() == 1 && f.alerts.empty());     // just moved: that may be the last of the old address
+        for(minute = 1; minute <= 7; ++minute)
+        {
+            f.later();
+            f.pass("10.0.0.50");
+            RTF_ASSERT(f.alerts.size() == (arrives == 9 && minute >= 5 ? 1 : 0));
+        }
+        // Asked until its video arrived or the notice came, and not again.
+        RTF_ASSERT(f.questions() == 1 + (arrives == 9 ? 5 : max(1, arrives)));
+        RTF_ASSERT(f.stored().audio_codec.is_null());
+    }
+    // It moved again meanwhile: it gets its time at the new address too.
+    moved_fixture f;
+    f.macs = {{"10.0.0.50", OWN_MAC}, {"10.0.0.51", OWN_MAC}};
+    f.agent.set_receiving_video_cb([](const string&){ return false; });
+    f.answers_with([](r_stream_config& sc){ _stream_at(sc, "rtsp://" + sc.ipv4.value() + ":554/stream1"); sc.audio_codec.set_value("AAC"); });
+    for(const char* at : {"10.0.0.50", "10.0.0.51"})
+        for(int i = 0; i < 4; ++i)
+        {
+            f.pass(at);
+            f.later();
+            RTF_ASSERT(f.stored().ipv4.value() == at && f.alerts.empty());
+        }
+    f.later();
+    f.pass("10.0.0.51");
+    RTF_ASSERT(f.questions() == 9 && f.alerts.size() == 1);
+}
+
+// What a camera is asked when it's added goes into its row together, the profile with the stream's address. What a
+// discovery hears later names neither, and changes neither.
+void test_r_moved_camera::test_the_profile_is_stored_with_its_stream_address()
+{
+    r_devices devices("top_dir");
+    devices.start();
+    auto sc = _heard("10.0.0.5");
+    sc.rtsp_url.set_value("rtsp://10.0.0.5:554/mid");
+    sc.onvif_profile_token.set_value("mid");
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    RTF_ASSERT(devices.get_camera_by_id("garage").value().onvif_profile_token.value() == "mid");
+    auto heard = _heard("10.0.0.6");
+    devices.insert_or_update_devices({{heard, hash_stream_config(heard)}});
+    auto camera = devices.get_camera_by_id("garage").value();
+    RTF_ASSERT(camera.ipv4.value() == "10.0.0.6" && camera.onvif_profile_token.value() == "mid" && camera.rtsp_url.value() == "rtsp://10.0.0.5:554/mid");
+    // Another one chosen before it's added.
+    sc.rtsp_url.set_value("rtsp://10.0.0.5:554/large");
+    sc.onvif_profile_token.set_value("large");
+    devices.insert_or_update_devices({{sc, hash_stream_config(sc)}});
+    RTF_ASSERT(devices.get_camera_by_id("garage").value().onvif_profile_token.value() == "large");
+    // Which profile it is doesn't make a device a changed one: the address of its stream does.
+    auto same = sc;
+    same.onvif_profile_token.clear();
+    RTF_ASSERT(hash_stream_config(sc) == hash_stream_config(same));
+    devices.stop();
 }
 
 // The question runs on a thread of its own, and uses the agent and the host: a stop waits until it's over, and one that
