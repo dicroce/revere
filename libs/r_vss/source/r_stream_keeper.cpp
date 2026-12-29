@@ -227,7 +227,7 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         };
         _pressure = std::make_unique<r_pressure_monitor>(std::move(sources));
         _motionEngine.set_pressure(_pressure.get());
-        // Off unless it was turned on (r_pressure.h): nothing samples until then.
+        // On unless it was turned off (r_pressure.h). start() starts the sampling.
         _pressure_enabled = load_pressure_enabled(top_dir);
     }
     _motionEngine.start();

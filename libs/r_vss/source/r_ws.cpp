@@ -989,8 +989,8 @@ static json _coverage_json(const coverage_cache& cache, const string& camera_id)
 
 // Revere's own pressure (r_pressure.h): the level, why, each signal's state (unknown where nothing reports it), the
 // machine's CPU busy fraction now and its 95th percentile over the last day, and the cores, with "enabled": true.
-// What a plugin gets from get_pressure(); the desktop and the web read it for their own displays. Off (the default,
-// r_pressure.h): only {"enabled": false}, and nothing samples the CPU.
+// What a plugin gets from get_pressure(); the desktop and the web read it for their own displays. Turned off
+// (r_pressure.h): only {"enabled": false}, and nothing samples the CPU.
 r_http::r_server_response r_ws::_get_system_load(r_utils::r_socket_base&, const r_http::r_server_request&)
 {
     try

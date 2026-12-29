@@ -88,8 +88,9 @@ struct r_pressure_result
 // The level and each signal's state from the inputs: no clock, no state.
 R_API r_pressure_result evaluate_pressure(const r_pressure_inputs& in);
 
-// Whether revere measures its pressure at all: off by default. Kept in config/pressure.json as {"enabled": bool}
-// under the top dir; a missing or unreadable file is off. While it's off nothing samples the CPU, plugins get no
+// Whether revere measures its pressure at all: on by default. Kept in config/pressure.json as {"enabled": bool}
+// under the top dir, written only when somebody uses the switch. So a missing file is on; an unreadable one is off,
+// since somebody chose, and off can be what they chose. While it's off nothing samples the CPU, plugins get no
 // pressure (get_pressure returns -1) and /system_load says {"enabled": false}.
 R_API bool parse_pressure_enabled(const std::string& json_text);
 R_API std::string pressure_enabled_json(bool enabled);

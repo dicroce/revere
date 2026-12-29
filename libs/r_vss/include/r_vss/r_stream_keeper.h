@@ -292,7 +292,7 @@ public:
     // Empty while pressure is off (pressure_enabled): plugins then get none.
     R_API std::string pressure_json() const;
 
-    // Whether revere measures its pressure: off by default, kept in config/pressure.json (r_pressure.h). Turning it on
+    // Whether revere measures its pressure: on by default, kept in config/pressure.json (r_pressure.h). Turning it on
     // starts the CPU sampling (once start() has run); off stops it. Saved on each change. Safe from any thread. Set
     // from the local API (POST /system_load_enabled) and the desktop's Settings menu; a cloud or app toggle later
     // would go through that same local API, as the audio policy does.
