@@ -75,6 +75,11 @@ struct assignment_state
     // Phases: 0 = starting, 1 = ONVIF interrogation, 2 = RTSP probe,
     //         3 = decoding key frame, 4 = looking for the smaller stream, 5 = done.
     std::atomic<int> interrogation_phase {0};
+    // Counts the tries at a camera added by its address, and moves on when one is cancelled: a try that ends after
+    // that saves nothing and shows nothing.
+    std::atomic<uint64_t> address_attempt {0};
+    // The camera is being added by its address, and isn't saved until it has answered.
+    bool adding_by_address {false};
     std::chrono::steady_clock::time_point interrogation_start;
 };
 

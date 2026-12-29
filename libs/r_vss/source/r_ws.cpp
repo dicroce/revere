@@ -4294,7 +4294,7 @@ void r_ws::_measure_entry_point()
             if(it != _measure_results.end())
             {
                 it->second.failed = true;
-                it->second.error = ex.what();
+                it->second.error = r_failure_reason(ex.what());   // a person reads it
             }
         }
 
@@ -4958,34 +4958,30 @@ r_http::r_server_response r_ws::_post_add_rtsp_camera(r_utils::r_socket_base&, c
         if(!req.contains("rtsp_url") || !req["rtsp_url"].is_string())
             R_STHROW(r_http_400_exception, ("Missing rtsp_url."));
 
-        // The recorder connects to whatever this says, so it has to be a camera's address (r_rtsp_address.h).
-        auto rtsp_url = rtsp_address_as_saved(req["rtsp_url"].get<string>());
-        auto problem = rtsp_address_problem(rtsp_url);
-        if(!problem.empty())
-            return _json_error(response_bad_request, problem);
+        // The recorder connects to whatever this says, so it has to be a camera's address (r_rtsp_address.h). A
+        // manually-added RTSP camera is a bare camera row in the discovered state, identified only by its RTSP URL (no
+        // ONVIF xaddrs), as the desktop's "Add RTSP camera" makes it. With camera_id, this corrects that camera's
+        // address.
+        typed_camera typed;
+        typed.name = req.value("camera_name", string());
+        typed.ipv4 = req.value("ipv4", string());
+        typed.address = req["rtsp_url"].get<string>();
+        typed.username = req.value("rtsp_username", string());
+        typed.password = req.value("rtsp_password", string());
+        const auto all = _devices.get_all_cameras();
+        const auto to_add = camera_from_address(all, typed, req.value("camera_id", string()));
+        if(!to_add.problem.empty())
+            return _json_error(to_add.already_recording ? response_conflict : response_bad_request, to_add.problem);
 
-        // Manually-added RTSP camera. Mirrors the desktop "Add RTSP Source
-        // Camera" dialog: a bare camera row in the discovered state, identified
-        // only by its RTSP URL (no ONVIF xaddrs).
-        r_camera c;
-        c.id = r_uuid::generate();
-        c.state = "discovered";
-        c.camera_name.set_value(req.value("camera_name", string()));
-        if(req.contains("ipv4") && !req["ipv4"].get<string>().empty())
-            c.ipv4.set_value(req["ipv4"].get<string>());
-        c.rtsp_url.set_value(rtsp_url);
-
-        auto username = req.value("rtsp_username", string());
-        if(!username.empty())
+        _devices.save_camera(to_add.camera);
+        for(const auto& c : all)
         {
-            c.rtsp_username.set_value(username);
-            c.rtsp_password.set_value(req.value("rtsp_password", string()));
+            if(!to_add.replaced_id.empty() && c.id == to_add.replaced_id)
+                _devices.remove_camera(c);
         }
 
-        _devices.save_camera(c);
-
         json j;
-        j["camera_id"] = c.id;
+        j["camera_id"] = to_add.camera.id;
         j["status"] = "discovered";
 
         r_server_response response;

@@ -7,6 +7,7 @@
 #include "rtsp_source_camera_config.h"
 #include "streams_state.h"
 #include "r_storage/r_thumb_storage_file.h"
+#include "r_vss/r_rtsp_address.h"
 #include <initializer_list>
 
 // The desktop app's dialogs, on one frame so they share a look: a fixed
@@ -824,14 +825,14 @@ void error_modal(
 
 // ---- Add RTSP camera ----
 
-// A camera that isn't discovered on the network but has an RTSP stream.
-// ok_cb with rscc filled in once the URL looks like an RTSP URL.
-template<typename OK_CB, typename CANCEL_CB>
+// A camera that isn't discovered on the network but has an RTSP stream: the first step of adding it.
+// next_cb with rscc filled in once the URL looks like an RTSP URL.
+template<typename NEXT_CB, typename CANCEL_CB>
 void configure_rtsp_source_camera_modal(
     ImGuiContext*,
     const std::string& name,
     rtsp_source_camera_config& rscc,
-    OK_CB ok_cb,
+    NEXT_CB next_cb,
     CANCEL_CB cancel_cb
 )
 {
@@ -855,7 +856,9 @@ void configure_rtsp_source_camera_modal(
         tried = false;
     }
 
+    d.step_heading(name);
     d.body("For a camera Revere can't find on the network but that has an RTSP stream. Give it a fixed IP address on your router, so the URL keeps working.");
+    d.body("Next, Revere connects to it. If you cancel after that, the camera waits under Discovered.");
     d.gap(4.0f);
     d.field("Camera name", "##model", model, sizeof(model), 0, "e.g. Back door", true);
     d.field("IP address", "##ipv4", ipv4, sizeof(ipv4), 0, "192.168.1.20");
@@ -865,15 +868,16 @@ void configure_rtsp_source_camera_modal(
     d.gap(4.0f);
     rtsp_transport_options(d, rscc.rtsp_transport);
 
-    std::string url_s(url);
-    const bool url_ok = url_s.rfind("rtsp://", 0) == 0 || url_s.rfind("rtsps://", 0) == 0;
+    const auto url_s = r_vss::rtsp_address_as_saved(url);
+    const auto url_problem = r_vss::rtsp_address_problem(url_s);
+    const bool url_ok = url_problem.empty();
     const bool name_ok = model[0] != '\0';
     if(tried && !name_ok)
         d.error("Enter a name for the camera.");
     else if(tried && !url_ok)
-        d.error("Enter the camera's RTSP URL, starting with rtsp://");
+        d.error(url_problem);
 
-    int a = d.actions({{"Cancel"}, {"Add camera", button_kind::primary}});
+    int a = d.actions({{"Cancel"}, {"Next", button_kind::primary}});
     if(a == 0 || d.escape())
     {
         d.close();
@@ -891,8 +895,46 @@ void configure_rtsp_source_camera_modal(
             rscc.rtsp_password = password;
             password[0] = '\0';
             d.close();
-            ok_cb();
+            next_cb();
         }
+    }
+}
+
+// The camera at that address couldn't be opened: correct it, keep the camera for later as it is (one that is only
+// switched off, say), or stop.
+template<typename CHANGE_CB, typename KEEP_CB, typename CANCEL_CB>
+void rtsp_source_camera_failed_modal(
+    ImGuiContext*,
+    const std::string& name,
+    const std::string& msg,
+    CHANGE_CB change_cb,
+    KEEP_CB keep_cb,
+    CANCEL_CB cancel_cb
+)
+{
+    dialog_frame d(name.c_str(), 440.0f);
+    if(!d)
+        return;
+
+    d.step_heading(name);
+    d.body(msg, r_ui_utils::theme::text_primary);
+    d.body("Check the address, username and password. If the camera is only switched off, keep it for later: it waits under Discovered.");
+
+    int a = d.actions({{"Cancel"}, {"Keep for later"}, {"Change address", button_kind::primary}});
+    if(a == 0 || d.escape())
+    {
+        d.close();
+        cancel_cb();
+    }
+    else if(a == 1)
+    {
+        d.close();
+        keep_cb();
+    }
+    else if(a == 2 || d.enter())
+    {
+        d.close();
+        change_cb();
     }
 }
 
@@ -1274,7 +1316,7 @@ void retention_modal(
     }
 }
 
-// The recording file's name; the last step, so its button adds the camera.
+// The recording file's name; the last step, so its button starts the recording.
 template<typename OK_CB, typename CANCEL_CB>
 void new_file_name_modal(
     ImGuiContext*,
@@ -1307,7 +1349,7 @@ void new_file_name_modal(
     if(tried && file_name.empty())
         d.error("Enter a file name.");
 
-    int a = d.actions({{"Cancel"}, {"Add camera", button_kind::primary}});
+    int a = d.actions({{"Cancel"}, {"Start recording", button_kind::primary}});
     if(a == 0 || d.escape())
     {
         d.close();

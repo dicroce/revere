@@ -59,12 +59,14 @@
         </div>
 
         <p v-if="error" class="err">{{ error }}</p>
+        <p v-if="step === 'error' && isManual" class="muted">Check the address, username and password. If the camera is only switched off, close this: it waits under Discovered.</p>
       </div>
 
       <footer>
         <button v-if="canBack" class="ghost" @click="back" :disabled="busy">Back</button>
         <span class="spacer"></span>
-        <button v-if="step === 'error'" class="primary" @click="restart">Start over</button>
+        <button v-if="step === 'error' && isManual" class="ghost" @click="emit('change-address')">Change address</button>
+        <button v-if="step === 'error'" class="primary" @click="restart">{{ isManual ? 'Try again' : 'Start over' }}</button>
         <button
           v-else-if="showNext"
           class="primary"
@@ -81,7 +83,7 @@ import { ref, computed, onMounted } from 'vue'
 import { getCameraProfiles, measureCamera, configureCamera } from '../api.js'
 
 const props = defineProps({ camera: { type: Object, required: true } })
-const emit = defineEmits(['close', 'done'])
+const emit = defineEmits(['close', 'done', 'change-address'])
 
 // A manually-added RTSP camera has no ONVIF profiles to pick and reuses the
 // credentials captured when it was added — so skip straight to measuring.
@@ -298,6 +300,7 @@ header h3 { font-size: 1rem; font-weight: 600; }
 progress { width: 100%; height: 8px; }
 .muted { color: #888; font-size: 0.85rem; }
 .err { color: #e05555; font-size: 0.85rem; margin-top: 0.5rem; }
+.err + .muted { margin-top: 8px; }
 footer {
   display: flex;
   align-items: center;

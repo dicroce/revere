@@ -4,6 +4,7 @@
 #include "r_disco/r_camera.h"
 #include "r_utils/r_macro.h"
 #include <string>
+#include <vector>
 
 namespace r_disco
 {
@@ -29,6 +30,14 @@ R_API r_url_login split_url_login(const std::string& url);
 // streamed with its URL's. An ONVIF camera keeps its own, which its ONVIF calls use. The main URL's login is used
 // before the smaller stream's. True when anything changed.
 R_API bool move_url_login(r_camera& camera);
+
+// Whether two stream URLs lead to the same stream. The login doesn't count, nor do capitals in the scheme and host, the
+// protocol's own port spelled out, or a lone '/' at the end. The path and the query do: a recorder with several
+// cameras tells them apart by those.
+R_API bool same_stream_address(const std::string& a, const std::string& b);
+
+// The camera whose main stream is at this address, or null. One that records comes before one that is only discovered.
+R_API r_utils::r_nullable<r_camera> camera_at_address(const std::vector<r_camera>& cameras, const std::string& url);
 
 }
 
