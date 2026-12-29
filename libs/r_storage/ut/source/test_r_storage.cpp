@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 #include <functional>
+#include <filesystem>
 #include <algorithm>
 #include <iterator>
 #include <chrono>
@@ -92,6 +93,52 @@ void test_r_storage::teardown()
 static int64_t _wall_now_ms()
 {
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+// Making a recording file empties one that is there, and its real name isn't always the one it was asked for by: "front" is
+// "front.nts" too.
+void test_r_storage::test_making_a_recording_never_empties_one()
+{
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("r_storage_ut_" + to_string(steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const auto in = [&](const char* name) { return (dir / name).string(); };
+    const auto newest = [&]() { auto ts = r_storage_file_reader(in("front.nts")).last_ts(); return ts.is_null() ? int64_t(0) : ts.value(); };
+    const auto refused = [&](const string& path) {
+        try { r_storage_file::allocate(path, 65536, 10); }
+        catch(const exception&) { return true; }
+        return false;
+    };
+
+    const auto now = _wall_now_ms();
+    r_storage_file::allocate(in("front.nts"), 65536, 10);
+    {
+        r_storage_file sf(in("front.nts"));
+        r_nullable<string> vp;
+        vp.set_value(string("vparams"));
+        auto wc = sf.create_write_context("h264", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
+        const vector<uint8_t> frame(256, 0xAA);
+        sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), true, now, 0);
+    }
+    RTF_ASSERT_EQUAL(newest(), now);
+    RTF_ASSERT(refused(in("front.nts")) && refused(in("front.mp4")));
+    // nanots would keep its index in front.db.
+    RTF_ASSERT(refused(in("front.nts.nts")) && refused(in("front.nts2.nts")));
+    RTF_ASSERT_EQUAL(newest(), now);
+    RTF_ASSERT(!fs::exists(dir / "front.nts.nts") && !fs::exists(dir / "front.nts2.nts"));
+
+    // Both files or neither, and what was in the way is still there.
+    fs::create_directories(dir / "gate.db" / "in the way");
+    RTF_ASSERT(refused(in("gate.nts")));
+    RTF_ASSERT(!fs::exists(dir / "gate.nts") && fs::exists(dir / "gate.db" / "in the way"));
+    RTF_ASSERT(refused((dir / "no such folder" / "gate.nts").string()));
+
+    // A person asked for this camera's recording to be deleted.
+    r_storage_file::allocate(in("front.nts"), 65536, 10, true);
+    RTF_ASSERT_EQUAL(newest(), int64_t(0));
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 // A small backward wobble in source timestamps (jitter/reordering) is clamped

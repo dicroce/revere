@@ -45,12 +45,12 @@ struct r_storage_op
 R_API std::string storage_path(const std::string& top_dir, const std::string& file_path);
 
 // The motion ring and analytics metadata files next to a recording; does
-// nothing when motion_path exists. Both or neither: throws when one can't be made.
+// nothing when motion_path exists. Both or neither: when one can't be made, throws and takes away what it made.
 R_API void create_motion_files(const std::string& motion_path);
 
-// The files of a camera being added: its recording (nts_path isn't there yet), its motion files (none when motion_path is
-// ""), and its pictures for `days` of video, which it records without if they can't be made. All or none: when one can't be
-// made, those made are removed, and it throws with what to tell the person adding it.
+// The files of a camera being added: its recording, its motion files (none when motion_path is ""), and its pictures for
+// `days` of video, which it records without if they can't be made. All or none: when one can't be made, or there is a
+// recording at nts_path already, throws with what to tell the person adding it. What was there before is never touched.
 R_API void create_camera_files(const std::string& nts_path, int64_t block_size, int64_t blocks, double days, const std::string& motion_path);
 
 // Another camera entry that uses a camera's recording or motion files. Removing a camera keeps its entry, with the paths
@@ -84,10 +84,14 @@ struct substream_file_answer
 // more. Nothing is moved or renamed for it: the note says what a person can do.
 R_API substream_file_answer substream_file_check(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
 
-// A name for a new camera's recording in dir: "<stem>.nts", or with _1, _2 ... until it is free. Not free is a file that
-// is there already, by that name or where the camera's smaller stream would be kept, and a name that clashes with an
-// added camera's recording or smaller stream (r_disco::new_record_file_clash).
-R_API std::string free_recording_name(const std::string& dir, const std::string& stem, const std::vector<r_disco::r_camera>& assigned, const std::string& camera_id);
+// The file name a person typed for a new camera's recording, as it will be: with .nts at its end, which is where the
+// recording is kept whatever the name (r_utils::recording_file). Throws with what to tell them for a name that can't be one.
+R_API std::string typed_recording_name(const std::string& typed);
+
+// A name for a new camera's recording in dir: "<wanted>.nts", or with _1, _2 ... until it is free. What can't be in a file's
+// name is replaced. Not free is a file that is there already, by that name or where the camera's smaller stream would be
+// kept, and a name that clashes with an added camera's recording or smaller stream (r_disco::new_record_file_clash).
+R_API std::string free_recording_name(const std::string& dir, const std::string& wanted, const std::vector<r_disco::r_camera>& assigned, const std::string& camera_id);
 
 // The size and number of blocks a recording file was made with, from its header. False when it can't be read.
 R_API bool recording_file_geometry(const std::string& path, uint32_t& block_size, uint32_t& blocks);

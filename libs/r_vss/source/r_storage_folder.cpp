@@ -106,6 +106,11 @@ static string _service_user()
     return "its own user";
 }
 
+string r_vss::picked_folder(const string& dir)
+{
+    return (dir.size() == 2 && dir[1] == ':') ? dir + "\\" : dir;
+}
+
 string r_vss::storage_folder_problem(const string& dir, service_homes homes)
 {
     if(dir.empty() || !fs::path(dir).is_absolute())

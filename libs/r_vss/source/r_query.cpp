@@ -650,7 +650,15 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
         motion_path = video_path + PATH_SLASH + motion_file_name;
     }
 
-    create_camera_files(storage_path, block_size, num_blocks, retention_days, motion_path);
+    try
+    {
+        create_camera_files(storage_path, block_size, num_blocks, retention_days, motion_path);
+    }
+    catch(const std::exception& e)
+    {
+        // Said to the person, as too little space is above.
+        throw r_http::r_http_exception(r_http::response_insufficient_storage, "%s", e.what());
+    }
 
     // Populate the camera row and flip it to "assigned"; the stream keeper's
     // poll loop (~2s) notices the new assignment and starts recording.

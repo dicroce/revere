@@ -59,6 +59,7 @@
 #include "r_vss/r_build_info.h"
 #include "r_vss/r_storage_ops.h"
 #include "r_vss/r_storage_folder.h"
+#include "r_utils/r_recording_file.h"
 #include "r_utils/r_nullable.h"
 #include "r_utils/r_file.h"
 #include "r_storage/r_md_storage_file.h"
@@ -576,7 +577,7 @@ void _update_list_ui(revere_ui_state& ui_state, r_disco::r_devices& devices, r_v
                 // stream keeper can't recover from that on its own, so offer a
                 // one-click re-create instead of making the user remove + re-add.
                 const auto& cam = c.second;
-                if(!cam.record_file_path.is_null() && !r_fs::file_exists(_get_storage_path(cam.record_file_path.value())))
+                if(!cam.record_file_path.is_null() && !r_fs::file_exists(r_utils::recording_file(_get_storage_path(cam.record_file_path.value()))))
                 {
                     item.retention = "recording file missing";
                     item.action_label = "Repair";
@@ -805,6 +806,18 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
 
     auto c = as.camera.value();
 
+    // The name the file will really have, before anything is asked about it: "Garage" is kept in Garage.nts.
+    try
+    {
+        as.file_name = r_vss::typed_recording_name(as.file_name);
+    }
+    catch(const std::exception& e)
+    {
+        as.error_message = _user_friendly_error(e);
+        camera_setup_wizard.next("error_modal");
+        return;
+    }
+
     auto storage_path = revere::join_path(video_path, as.file_name);
 
     if(r_fs::file_exists(storage_path))
@@ -862,7 +875,7 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
     }
     catch(const std::exception& e)
     {
-        as.error_message = r_string_utils::split(string(e.what()), '\n').front();   // the rest would be a stack trace
+        as.error_message = _user_friendly_error(e);
         camera_setup_wizard.next("error_modal");
         return;
     }
@@ -1510,7 +1523,7 @@ void configure_camera_setup_wizard(
                 {
                     as.storage_dir = ImGuiFileDialog::Instance()->GetCurrentPath();
                     // The answer the web page gives for a folder it can't use.
-                    const auto problem = r_vss::storage_folder_problem(as.storage_dir, r_vss::how_revere_sees_homes());
+                    const auto problem = r_vss::storage_folder_problem(r_vss::picked_folder(as.storage_dir), r_vss::how_revere_sees_homes());
                     if(!problem.empty())
                         as.error_message = problem;
                     camera_setup_wizard.next(problem.empty() ? "retention" : "error_modal");
@@ -4052,9 +4065,11 @@ int main(int argc, char** argv)
         {
             auto camera_id = ui_state.selected_camera_id();
             // Auto-reboot is saved apart from the camera: it doesn't restart its stream, so it alone closes the pane here.
-            if(properties_session.reboot_dirty())
-                reboot_request(revere::auto_reboot_body(camera_id.value(), properties_session.auto_reboot_now, properties_session.reboot_after,
-                                                        properties_session.reboot_after_text));
+            auto save_reboot = [&]() {
+                if(properties_session.reboot_dirty())
+                    reboot_request(revere::auto_reboot_body(camera_id.value(), properties_session.auto_reboot_now, properties_session.reboot_after,
+                                                            properties_session.reboot_after_text));
+            };
             {
                 bool streams_changed_now;
                 {
@@ -4064,6 +4079,7 @@ int main(int argc, char** argv)
                 if(!properties_session.dirty(ui_state.is_doorbell, ui_state.do_motion_detection, ui_state.do_motion_pruning && ui_state.do_motion_detection,
                                              ui_state.motion_tier, ui_state.rtsp_transport, ui_state.record_from, streams_changed_now, ui_state.press_source))
                 {
+                    save_reboot();
                     close_properties();
                     return;
                 }
@@ -4076,7 +4092,9 @@ int main(int argc, char** argv)
 
             string motion_file_name = initial_md_file_name;
             auto existing_path = _get_storage_path(motion_file_name);
-            if(motion_file_name.empty() || !r_fs::file_exists(existing_path))
+            // Only for motion detection, as in the web page's settings: without it, files that can't be made keep nothing from
+            // being saved.
+            if(ui_state.do_motion_detection && (motion_file_name.empty() || !r_fs::file_exists(existing_path)))
             {
                 motion_file_name = camera.record_file_path.value();
 
@@ -4092,15 +4110,18 @@ int main(int argc, char** argv)
                 }
                 catch(const std::exception& e)
                 {
-                    // Nothing is changed: the settings stay open, to be saved without motion detection or tried again.
+                    // Nothing is saved: the settings stay open, to be saved without motion detection or tried again.
                     R_LOG_ERROR("Couldn't make motion files for camera %s: %s", camera.id.c_str(), e.what());
-                    main_window_state.show_toast("Revere couldn't make this camera's motion files beside its recording, so its settings weren't saved. The disk may be full, or Revere may not write there.", std::string(), 30.0);
+                    main_window_state.show_toast("Revere couldn't make this camera's motion files beside its recording, so its settings weren't saved. The disk may be full, or Revere may not write there. Without motion detection they can be saved.", std::string(), 30.0);
                     return;
                 }
             }
 
+            save_reboot();
+
             camera.do_motion_detection.set_value(ui_state.do_motion_detection);
-            camera.motion_detection_file_path.set_value(motion_file_name);
+            if(!motion_file_name.empty())
+                camera.motion_detection_file_path.set_value(motion_file_name);
             camera.do_motion_pruning.set_value(ui_state.do_motion_pruning);
             camera.min_continuous_recording_hours.set_value(r_string_utils::s_to_int(ui_state.min_continuous_recording_hours));
             camera.motion_tier.set_value(ui_state.motion_tier);

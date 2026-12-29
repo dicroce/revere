@@ -24,6 +24,10 @@ enum class service_homes
 };
 R_API std::string storage_folder_problem(const std::string& dir, service_homes homes = service_homes::not_a_service);
 
+// The folder a person picked in the desktop app, to ask the above about: the folder picker gives the top of a Windows drive
+// as "E:", which to Windows is no full path but wherever Revere last was on that drive.
+R_API std::string picked_folder(const std::string& dir);
+
 // Whether dir is in a home folder: /home, /root or /run/user, or one of them.
 R_API bool in_a_home_folder(const std::string& dir);
 

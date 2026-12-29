@@ -6,6 +6,7 @@ class test_r_storage : public test_fixture
 public:
     RTF_FIXTURE(test_r_storage);
       TEST(test_r_storage::test_r_storage_file_ts_wobble_clamp);
+      TEST(test_r_storage::test_making_a_recording_never_empties_one);
       TEST(test_r_storage::test_r_storage_file_ts_discontinuity_reanchor);
       TEST(test_r_storage::test_r_storage_file_write_returns_stored_ts);
       TEST(test_r_storage::test_r_storage_file_query_key);
@@ -62,6 +63,7 @@ public:
     virtual void teardown();
 
     void test_r_storage_file_ts_wobble_clamp();
+    void test_making_a_recording_never_empties_one();
     void test_r_storage_file_ts_discontinuity_reanchor();
     void test_r_storage_file_write_returns_stored_ts();
     void test_r_storage_file_query_key();

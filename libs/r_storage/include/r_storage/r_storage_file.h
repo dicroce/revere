@@ -102,7 +102,10 @@ public:
     // The same for the audio stream alone: frees its blocks lying wholly in [start_ts, end_ts].
     R_API static void remove_audio_blocks(const std::string& file_name, int64_t start_ts, int64_t end_ts);
 
-    R_API static void allocate(const std::string& file_name, size_t block_size, size_t num_blocks);
+    // Makes the recording file (r_utils::recording_file(file_name)) and its index, both or neither. Making one empties a file
+    // that is there, so it throws when there is one, whatever the caller has checked, and touches nothing. `emptying_it` is for
+    // a camera's own recording that a person asked to delete, once the caller knows it is no other camera's.
+    R_API static void allocate(const std::string& file_name, size_t block_size, size_t num_blocks, bool emptying_it = false);
 
 private:
     struct _queued_frame

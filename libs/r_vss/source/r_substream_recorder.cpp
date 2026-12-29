@@ -10,6 +10,7 @@
 #include "r_pipeline/r_arg.h"
 #include "r_utils/r_file.h"
 #include "r_utils/r_logger.h"
+#include "r_utils/r_recording_file.h"
 #include "r_utils/r_string_utils.h"
 #include <algorithm>
 #include <cmath>
@@ -303,14 +304,14 @@ substream_step r_vss::substream_next_step(bool wanted, bool main_receiving, bool
 
 void r_vss::ensure_substream_ring(const string& ring_path)
 {
-    if(!r_fs::file_exists(ring_path))
+    if(!r_fs::file_exists(recording_file(ring_path)))
         r_storage_file::allocate(ring_path, SUBSTREAM_RING_BLOCK_SIZE, SUBSTREAM_RING_BLOCKS);
 }
 
 bool r_vss::holds_other_recordings(const string& path)
 {
     uint32_t block_size = 0, blocks = 0;
-    return recording_file_geometry(path, block_size, blocks) && (block_size != SUBSTREAM_RING_BLOCK_SIZE || blocks != SUBSTREAM_RING_BLOCKS);
+    return recording_file_geometry(recording_file(path), block_size, blocks) && (block_size != SUBSTREAM_RING_BLOCK_SIZE || blocks != SUBSTREAM_RING_BLOCKS);
 }
 
 bool r_substream_file_guard::may_record(const string& camera_id, const string& ring, int64_t now_ms, const function<substream_file_answer()>& ask)
