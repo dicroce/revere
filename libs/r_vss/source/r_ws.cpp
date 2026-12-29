@@ -421,7 +421,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
         _https.start();
         R_LOG_INFO("r_ws: TLS certificate fingerprint (SHA-256) %s", _tls->fingerprint_sha256().c_str());
         if(_remote_access_active)
-            R_LOG_INFO("r_ws: remote access ON: HTTPS listening on all interfaces, port %d", WEB_SERVER_TLS_PORT);
+            R_LOG_INFO("r_ws: local network access ON: HTTPS listening on all interfaces, port %d", WEB_SERVER_TLS_PORT);
     }
 
     _export_running = true;
@@ -570,7 +570,7 @@ bool r_ws::_read_remote_access(const string& top_dir)
     }
     catch(const exception& ex)
     {
-        R_LOG_WARNING("r_ws: ignoring unreadable %s (remote access stays off): %s", path.c_str(), ex.what());
+        R_LOG_WARNING("r_ws: ignoring unreadable %s (local network access stays off): %s", path.c_str(), ex.what());
         return false;
     }
 }
@@ -608,7 +608,7 @@ void r_ws::set_remote_access(bool enabled)
     j["remote_access"] = enabled;
     auto text = j.dump(2);
     r_fs::atomic_write_file((const uint8_t*)text.data(), text.size(), path);
-    R_LOG_INFO("r_ws: remote access set %s (applies when Revere restarts)", enabled ? "on" : "off");
+    R_LOG_INFO("r_ws: local network access set %s (applies when Revere restarts)", enabled ? "on" : "off");
 }
 
 // Clamp a caller-supplied snapshot dimension into something the decode/encode

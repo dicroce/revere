@@ -216,7 +216,7 @@ ssh -L 8088:localhost:8088 you@your-server
 
 and, while it's open, browse to http://localhost:8088/ on that computer. Set the system password this way on first run.
 
-To let browsers and Vision on other computers connect without a tunnel, turn on remote access. Revere then listens for encrypted connections on port 8443 on every network interface, and signing in needs the system password. The desktop app does this from its **Remote access…** menu item; on a headless install, write the setting into the data directory and restart (if `web_settings.json` is already there, set `"remote_access": true` in it instead):
+To let browsers and Vision on other computers connect without a tunnel, turn on local network access (called "Remote access" up to Revere 1.0.0). Revere then listens for encrypted connections on port 8443 on every network interface, and signing in needs the system password. The desktop app does this from **Settings > Local network access…**; on a headless install, write the setting into the data directory and restart (if `web_settings.json` is already there, set `"remote_access": true` in it instead):
 
 ```bash
 echo '{"remote_access": true}' | sudo -u revere tee /var/lib/revere/web_settings.json
@@ -246,7 +246,7 @@ A reverse proxy (nginx, Caddy and the like) can serve the web UI under a name of
 - **Set the system password before you put the proxy in place.** Revere takes the first password only from someone at its own machine, and a proxy on that machine passes everyone's requests on from there.
 - **Have the proxy say it's one.** Revere tells a request a proxy passed on by a header the proxy adds, such as `X-Forwarded-For`. Most proxies add one; nginx adds none unless told to, so put `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` in its `location`. Through a proxy that adds none, the first password still needs the setup code from Revere's machine.
 - **On the same machine as Revere** (the simpler setup): point the proxy at `http://localhost:8088/`.
-- **On another machine:** turn on remote access (above) and point the proxy at `https://your-server:8443/`. The proxy has to trust Revere's own certificate.
+- **On another machine:** turn on local network access (above) and point the proxy at `https://your-server:8443/`. The proxy has to trust Revere's own certificate.
 
 Revere answers only to names it knows as its own, and takes changes made from a page only from its own address. So tell it the proxy's:
 
