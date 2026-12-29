@@ -4921,7 +4921,7 @@ int main(int argc, char** argv)
 
     // Where the window is as Revere exits (unless it's in the tray: then where it was last shown).
     _record_window_placement(window, cfg_state);
-    cfg_state.save();
+    cfg_state.save(true);
 
     if(tray)
         tray->exit();

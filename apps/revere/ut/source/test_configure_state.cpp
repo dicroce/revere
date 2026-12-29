@@ -5,7 +5,6 @@
 #include <filesystem>
 #include <algorithm>
 #include <chrono>
-#include <thread>
 #include <vector>
 
 using namespace revere;
@@ -147,20 +146,27 @@ void test_configure_state::test_a_save_that_fails_is_tried_again()
     std::filesystem::remove_all(config_dir);
     _write(config_dir, "in the way");
 
-    configure_state cs(_top_dir, chrono::milliseconds(300));
+    // Tried again once the wait is over: here there is none.
+    configure_state soon(_top_dir, chrono::milliseconds(0));
+    soon.set_section_open("discovered", false);
+    RTF_ASSERT(soon.need_save());
+    RTF_ASSERT(!soon.save());       // doesn't throw: that ended the recorder
+    RTF_ASSERT(soon.need_save());
+    RTF_ASSERT(!soon.save());
+
+    // And not on every frame: here the wait is longer than the test.
+    configure_state cs(_top_dir, chrono::hours(1));
     cs.set_section_open("discovered", false);
     RTF_ASSERT(cs.need_save());
-    RTF_ASSERT(!cs.save());         // doesn't throw: that ended the recorder
-    RTF_ASSERT(!cs.need_save());    // not on every frame
-    this_thread::sleep_for(chrono::milliseconds(400));
-    RTF_ASSERT(cs.need_save());
     RTF_ASSERT(!cs.save());
+    RTF_ASSERT(!cs.need_save());
 
     // As Revere exits it is tried without waiting, with everything that wasn't saved.
     cs.set_section_open("plugins", false);
-    std::filesystem::remove(config_dir);
     RTF_ASSERT(!cs.need_save());
-    RTF_ASSERT(cs.save());
+    RTF_ASSERT(!cs.save(true));
+    std::filesystem::remove(config_dir);
+    RTF_ASSERT(cs.save(true));
     RTF_ASSERT(!cs.need_save());
     configure_state again(_top_dir);
     again.load();

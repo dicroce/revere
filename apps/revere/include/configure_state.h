@@ -95,7 +95,8 @@ struct configure_state final
     bool need_save() const;
     // Writes what has changed, if anything. Never throws: what's kept here isn't worth ending the recorder for, and a full
     // disk or another program with the file open would. False when it couldn't, logged once; it all stays to be saved.
-    bool save();
+    // exiting: there's no other try after this one, and if it fails the log says what that means.
+    bool save(bool exiting = false);
 
     bool has_camera_answers(const std::string& camera_id) const;
     std::optional<std::string> get_camera_answer(const std::string& camera_id, int question_num) const;

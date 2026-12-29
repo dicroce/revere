@@ -121,7 +121,7 @@ bool configure_state::need_save() const
     return _need_save && chrono::steady_clock::now() >= _next_save;
 }
 
-bool configure_state::save()
+bool configure_state::save(bool exiting)
 {
     lock_guard<mutex> lock(_mutex);
     if(_save_blocked)
@@ -135,9 +135,14 @@ bool configure_state::save()
     }
     catch(const exception& e)
     {
-        if(!_save_failing)
-            R_LOG_ERROR("Couldn't save Revere's settings file (the window's place, which lists are open, and answers about cameras): %s. Trying again every %lld seconds.",
-                        e.what(), (long long)chrono::duration_cast<chrono::seconds>(_save_retry).count());
+        // Our own exceptions carry a stack trace after their first line.
+        string why = e.what();
+        why = why.substr(0, why.find_first_of("\r\n"));
+        const auto what = "Couldn't save Revere's settings file (the window's place, which lists are open, and answers about cameras): " + why;
+        if(exiting)
+            R_LOG_ERROR("%s. Revere is exiting: what changed since it was last saved is lost.", what.c_str());
+        else if(!_save_failing)
+            R_LOG_ERROR("%s. Trying again every %lld seconds.", what.c_str(), (long long)chrono::duration_cast<chrono::seconds>(_save_retry).count());
         _save_failing = true;
         _next_save = chrono::steady_clock::now() + _save_retry;
         return false;
