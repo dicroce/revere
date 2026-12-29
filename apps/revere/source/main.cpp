@@ -2099,8 +2099,8 @@ void configure_camera_setup_wizard(
                             // Wait until the stream keeper has actually torn down the
                             // recording context: is_recording() is answered on its thread
                             // after it reconciles assignments, so false means the writers
-                            // are destroyed. Deleting files (notably the .mdnts.db) under a
-                            // live writer crashes its destructor.
+                            // are destroyed. Windows refuses to delete a file that one
+                            // still has open.
                             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
                             bool stopped = false;
                             while(std::chrono::steady_clock::now() < deadline)
