@@ -14,11 +14,13 @@ namespace r_vss
 {
 
 // A camera's recorded audio in an export. When the file's container can hold the camera's codec, the packets are
-// copied as they are. A .mov, the only one of ours that holds G.711, holds it without its times, one sample after the
-// other, so a pause in it is filled with silence: all that follows would play too early by its length. When the container can't hold the codec (G.711 mu-law or
-// A-law in an .mp4, the usual camera audio), they are decoded and encoded as AAC at the same rate. When neither works,
-// the export has no audio, and why_dropped() says why: the header write would otherwise fail and the export would write
-// nothing.
+// copied as they are. When it can't (G.711 mu-law or A-law in an .mp4 or .mkv, the usual camera audio), they are decoded
+// and encoded as AAC at the same rate. When neither works, the export has no audio, and why_dropped() says why: the
+// header write would otherwise fail and the export would write nothing.
+//
+// A pause in G.711 is filled with silence, copied into a .mov or as AAC: what follows would otherwise play too early by
+// its length. A .mov holds G.711 as one run of samples without times, and not every player waits for the time of an AAC
+// packet.
 class r_export_audio final
 {
 public:

@@ -1,9 +1,11 @@
 #include "test_r_export_audio.h"
 #include "r_vss/r_export_audio.h"
+#include "r_av/r_audio_decoder.h"
 #include "r_av/r_muxer.h"
 #include "r_av/r_demuxer.h"
 #include "r_utils/r_file.h"
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -164,33 +166,56 @@ void test_r_export_audio::test_dropped_with_why()
 
 void test_r_export_audio::test_audio_after_a_gap_keeps_its_time()
 {
-    // A second of audio, a 2 s outage, then a second more: the audio after it starts at 3 s, in step with the video,
-    // not straight after the first second.
-    auto path = _path("gap.mp4");
+    // Audio for a second, a 2 s outage, audio for a second, 6.3 s without, and half a second more: each part plays when it
+    // was recorded, in step with the video, and not straight after the one before. The time in between is silence, and no gap
+    // in the packets, which not every player waits for.
+    for(string name : {"gap.mp4", "gap.mkv"})
     {
-        r_export_audio a("PCMU", "sc_audio_rate=8000", "gap.mp4");
-        r_av::r_muxer m(path);
-        a.add_stream(m);
-        m.open();
-        _write_g711(a, m, 0, 1000);
-        _write_g711(a, m, 3000, 4000);
-        a.flush(m);
-        m.finalize();
+        auto path = _path(name);
+        {
+            r_export_audio a("PCMU", "sc_audio_rate=8000", name);
+            r_av::r_muxer m(path);
+            a.add_stream(m);
+            m.open();
+            _write_g711(a, m, 0, 1000);
+            _write_g711(a, m, 3000, 4000);
+            _write_g711(a, m, 10300, 10800);
+            a.flush(m);
+            m.finalize();
+        }
+        // The same packets at the same times as without the pauses.
+        RTF_ASSERT(_read_audio(path).pts_ms == _export("PCMU", "plain_" + name, 0, 10800).pts_ms);
+
+        // What a player hears: how loud each tenth of a second is.
+        vector<float> heard;
+        r_av::r_demuxer d(path, false);
+        auto ai = d.get_audio_stream_index();
+        r_av::r_audio_decoder decoder(AV_CODEC_ID_AAC);
+        decoder.set_extradata(d.get_extradata(ai));
+        while(d.read_frame())
+        {
+            auto fi = d.get_frame_info();
+            decoder.attach_buffer(fi.data, fi.size);
+            auto state = decoder.decode();
+            if(state != r_av::R_CODEC_STATE_HAS_OUTPUT && state != r_av::R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+                continue;
+            auto pcm = decoder.get(AV_SAMPLE_FMT_FLTP, 8000, 1);
+            auto src = reinterpret_cast<const float*>(pcm->data());
+            heard.insert(heard.end(), src, src + pcm->size() / sizeof(float));
+        }
+        auto loud = [&](int64_t ms) {
+            auto from = (size_t)((ms + 128) * 8);   // the encoder's delay comes first
+            RTF_ASSERT(from + 800 <= heard.size());
+            float most = 0.0f;
+            for(size_t i = from; i < from + 800; ++i)
+                most = (max)(most, abs(heard[i]));
+            return most > 0.05f;
+        };
+        for(int64_t ms : {0, 500, 900, 3000, 3500, 3900, 10300, 10600})
+            RTF_ASSERT(loud(ms));
+        for(int64_t ms : {1200, 2000, 2700, 4200, 7000, 10000})
+            RTF_ASSERT(!loud(ms));
     }
-    auto r = _read_audio(path);
-    // The first second ends by about 1.1 s (its last frame padded), nothing starts in the gap, and the audio after
-    // it starts at 3 s (less a new encoder's 128 ms priming, as at the start) and ends about 4 s in.
-    int64_t after = -1;
-    for(auto ms : r.pts_ms)
-    {
-        RTF_ASSERT(ms < 1100 || ms >= 2850);
-        if(after < 0 && ms >= 2850)
-            after = ms;
-    }
-    RTF_ASSERT(after >= 2862 && after <= 2882);   // 3000 - 128, like the -128 at the start
-    RTF_ASSERT(r.pts_ms.back() + 128 >= 3850 && r.pts_ms.back() + 128 <= 4200);
-    for(size_t i = 1; i < r.pts_ms.size(); ++i)
-        RTF_ASSERT(r.pts_ms[i] > r.pts_ms[i - 1]);
 }
 
 // Copied G.711: the packets [from, to) of every piece go into file_name, each with samples of its own, and come back as one

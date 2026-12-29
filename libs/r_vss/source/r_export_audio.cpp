@@ -15,9 +15,9 @@ using namespace r_vss;
 using namespace r_utils;
 using namespace std;
 
-// A stored packet this much later than the samples before it ends them: the samples before are encoded (the last
-// frame padded with silence) and the new ones start at the packet's own time, so audio after an outage stays in step
-// with the video. Copied G.711 gets silence for the time in between instead.
+// A stored packet this much later than the samples before it comes after a pause: the time in between is filled with
+// silence, so that the audio stays in step with the video. AAC could leave it out, its packets have times of their own, but
+// not every player waits for them: browsers play what comes next at once.
 static const int64_t EXPORT_AUDIO_GAP_MS = 500;
 
 int r_vss::export_container_holds(const string& file_name, AVCodecID codec_id)
@@ -143,15 +143,16 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
     }
     else
     {
-        auto pending_end = _next_sample + (int64_t)_pending[0].size();
-        if((at_sample - pending_end) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
-        {
-            // The encoder holds a frame back (its delay): drain it here, and start a new one after the gap, or that
-            // frame would be stamped with a time from the other side.
-            flush(muxer);
-            _encoder = _new_encoder();
-            _next_sample = at_sample;
-        }
+        auto pause = at_sample - (_next_sample + (int64_t)_pending[0].size());
+        if(pause * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
+            // A second at a time: a pause can be hours long.
+            for(int64_t n; pause > 0; pause -= n)
+            {
+                n = (min)(pause, (int64_t)_rate);
+                for(auto& p : _pending)
+                    p.insert(p.end(), (size_t)n, 0.0f);
+                _encode_pending(muxer, false);
+            }
     }
 
     _decoder->attach_buffer(data, size);
