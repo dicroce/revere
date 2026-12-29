@@ -6,6 +6,10 @@ name: Test a Linux and Mac release
 #
 # Everything a run shows and keeps can be read by everybody. The pictures are of the simulated cameras.
 on:
+  # TAKE OUT BEFORE THE MERGE: a trial on every push to this one branch, because GitHub offers "Run workflow" only for a file
+  # that is on main.
+  push:
+    branches: [feat/release-test-linux-mac]
   workflow_dispatch:
     inputs:
       new:
@@ -23,6 +27,11 @@ on:
         type: choice
         options: [both, linux, mac]
         default: both
+
+# TAKE OUT BEFORE THE MERGE, with the push above: a newer push stops the runs of the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -50,14 +59,18 @@ jobs:
         id: plan
         working-directory: tools/harness
         env:
-          SYSTEM: ${{ inputs.system || 'both' }}
-          WHAT: ${{ inputs.what || 'probe' }}
+          # TAKE OUT BEFORE THE MERGE, with the line that uses ONLY (and make it "both" and "probe" without a choice): a push tries
+          # only the updates on Linux.
+          SYSTEM: ${{ inputs.system || 'linux' }}
+          WHAT: ${{ inputs.what || 'all' }}
+          ONLY: ${{ github.event_name == 'push' && 'update' || '' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
         run: |
           set -euo pipefail
           if [ "$SYSTEM" = both ]; then systems=(--system linux --system mac); else systems=(--system "$SYSTEM"); fi
           jobs="$(python3 -m revere_harness.release.versions jobs "${systems[@]}" --what "$WHAT" --new "$NEW" --first "$FIRST")"
+          if [ -n "$ONLY" ]; then jobs="$(jq -ce --arg part "$ONLY" 'map(select(.part == $part)) | select(length > 0)' <<< "$jobs")"; fi
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   test:

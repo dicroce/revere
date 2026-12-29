@@ -60,7 +60,8 @@ class Deb(_Linux):
         command("sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-o", "DPkg::Lock::Timeout=120", str(package))
 
     def install(self, package: pathlib.Path) -> None:
-        command("sudo", "-n", "apt-get", "update")
+        # A mirror that doesn't answer would hold this for as long as it may take.
+        command("sudo", "-n", "apt-get", "-o", "Acquire::http::Timeout=20", "-o", "Acquire::Retries=3", "update")
         self._apt(package)
 
     def start(self) -> dict:

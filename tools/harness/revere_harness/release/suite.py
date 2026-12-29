@@ -333,8 +333,10 @@ def update(test: ReleaseTest) -> None:
         run.check(bool(recorder.running()), "Revere isn't running, so this wouldn't be the case to test")
         before, old_log = computer.program_files(), computer.newest_log()
         updating = time.monotonic()
-        computer.update(settings.new)
+        said = computer.update(settings.new)
         test.ctx.reporter.note(f"installed in {time.monotonic() - updating:.0f} s")
+        for line in said or []:
+            test.ctx.reporter.note(line)
     with run.step("Revere had quit by itself"):
         run.check(old_log != "", "the old Revere had no log")
         run.check("Shutdown complete" in computer.read_log(old_log), "its log doesn't end with \"Shutdown complete\": it was ended by force")

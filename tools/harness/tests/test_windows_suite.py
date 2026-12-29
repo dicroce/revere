@@ -181,9 +181,9 @@ def test_the_installers_rules_are_read_before_the_test_adds_its_own(monkeypatch,
         return listed if command[3] == "show" else ""
     monkeypatch.setattr(computer, "run", run)
     test = computer.Windows(tmp_path, "ffmpeg")
-    assert test.install(pathlib.Path("revere-v1.0.0-windows-app-setup.exe")) == [f"the installer's own firewall rules: {line}" for line in said]
+    assert test.install(pathlib.Path("revere-v1.0.0-windows-app-setup.exe")) == [f"firewall rules after the installer: {line}" for line in said]
     assert ran == ["the installer", "show rule", "add rule"]
-    test.update(pathlib.Path("revere-v1.0.1-windows-app-setup.exe"))
+    assert test.update(pathlib.Path("revere-v1.0.1-windows-app-setup.exe")) == [f"firewall rules after the installer: {line}" for line in said]
     assert ran == ["the installer", "show rule", "add rule"] * 2
 
 

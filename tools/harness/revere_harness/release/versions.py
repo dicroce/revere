@@ -92,12 +92,22 @@ def jobs(systems: list[str], what: str, new: str, first: str = "") -> list[dict]
     return out
 
 
+def published(version: str, name: str) -> str:
+    """The checksum that the release page gives for a file."""
+    page = subprocess.run(["gh", "api", f"repos/{{owner}}/{{repo}}/releases/tags/v{version}"], check=True, stdout=subprocess.PIPE, text=True).stdout
+    said = next((a.get("digest") or "" for a in json.loads(page)["assets"] if a["name"] == name), "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", said):
+        raise ValueError(f"the release page has no checksum for {name}")
+    return said.removeprefix("sha256:")
+
+
 def check(file: pathlib.Path, kind: str, version: str) -> str:
-    """Compare a package with the table. Returns its checksum; a release that isn't there has nothing to compare with."""
+    """Compare a release's package with the release page, and with the table if it's there: that one can't change with the page."""
     digest = hashlib.sha256(file.read_bytes()).hexdigest()
-    wanted = next((e.get(kind) for e in table() if e["version"] == version), None)
-    if wanted and digest != wanted:
-        raise ValueError(f"{file.name} has the checksum {digest} instead of {wanted}")
+    listed = next((e.get(kind) for e in table() if e["version"] == version), None)
+    for where, wanted in (("the release page", published(version, file.name)), (TABLE.name, listed)):
+        if wanted and digest != wanted:
+            raise ValueError(f"{file.name} has the checksum {digest} instead of {wanted} ({where})")
     return digest
 
 
@@ -111,12 +121,14 @@ def get(kind: str, version: str, folder: pathlib.Path) -> pathlib.Path:
         found = sorted(folder.glob(f"revere-v*{ending}"))
         if len(found) != 1:
             raise ValueError(f"expected one installer from the run, found {len(found)}")
-        file, version = found[0], ""
+        # Nothing is published yet, so there's nothing to compare with.
+        file, digest = found[0], hashlib.sha256(found[0].read_bytes()).hexdigest()
     else:
         version = release(version)
         file = folder / f"revere-v{version}{ending}"
         subprocess.run(["gh", "release", "download", f"v{version}", "--pattern", file.name, "--dir", str(folder)], check=True, stdout=sys.stderr)
-    print(f"{file.name}  sha256 {check(file, kind, version)}", file=sys.stderr)
+        digest = check(file, kind, version)
+    print(f"{file.name}  sha256 {digest}", file=sys.stderr)
     return file
 
 

@@ -106,13 +106,14 @@ class Windows(Computer):
             rules = revere.rules_for_our_programs(run("netsh", "advfirewall", "firewall", "show", "rule", "name=all", "verbose", timeout=120.0)) or ["none"]
         except RuntimeError as error:
             rules = [f"they can't be read: {error}"]
-        # Every time: the installer first takes away whatever rule there is for Revere.
+        # Every time: the installer first takes away whatever rule there is for Revere. After an update, the list shows whether
+        # it did: the test's own rule from before would be in it.
         allow(revere.app_dir() / "revere.exe")
-        return [f"the installer's own firewall rules: {rule}" for rule in rules]
+        return [f"firewall rules after the installer: {rule}" for rule in rules]
 
-    def update(self, package: pathlib.Path) -> None:
+    def update(self, package: pathlib.Path) -> list[str]:
         # The installer asks the running Revere to quit. It starts the new one only when a person clicks through its pages.
-        self.install(package)
+        return self.install(package)
 
     def start(self) -> dict:
         return revere.start()

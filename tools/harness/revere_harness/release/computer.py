@@ -48,8 +48,9 @@ class Computer(abc.ABC):
         """On a computer without Revere. May return what to say about it in the report."""
 
     @abc.abstractmethod
-    def update(self, package: pathlib.Path) -> None:
-        """Over a Revere that is running, as our help page says. The old one has quit when this is over."""
+    def update(self, package: pathlib.Path) -> list[str] | None:
+        """Over a Revere that is running, as our help page says. The old one has quit when this is over. May return what to say
+        about it in the report."""
 
     @abc.abstractmethod
     def start(self) -> dict:

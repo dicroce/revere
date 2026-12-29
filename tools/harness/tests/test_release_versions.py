@@ -82,10 +82,15 @@ def test_only_releases_are_taken(tmp_path, capsys):
     assert len(json.loads(capsys.readouterr().out)) == 6
 
 
-def _gh(monkeypatch, content: bytes, names: list[str]) -> list[list[str]]:
+def _gh(monkeypatch, content: bytes, names: list[str], page: bytes | None = None) -> list[list[str]]:
+    """`page`: what the release page's checksums were made from, if it's something else."""
     ran = []
 
-    def run(args, check, stdout):
+    def run(args, check, stdout, text=False):
+        if args[1] == "api":
+            assert check and args[2] == "repos/{owner}/{repo}/releases/tags/v" + ran[0][3].removeprefix("v")
+            digest = None if page == b"" else "sha256:" + hashlib.sha256(content if page is None else page).hexdigest()
+            return versions.subprocess.CompletedProcess(args, 0, json.dumps({"assets": [{"name": "another", "digest": "sha256:0"}] + [{"name": n, "digest": digest} for n in names]}))
         # What this prints is the file's name and nothing else: a script reads it.
         assert check and stdout is versions.sys.stderr
         ran.append(args)
@@ -103,9 +108,20 @@ def test_a_package_with_another_checksum_isnt_taken(monkeypatch, tmp_path, capsy
     _gh(monkeypatch, b"wrong", ["revere-v0.0.58-linux-amd64.deb"])
     assert versions.main(["get", "--kind", "deb", "--version", "v0.0.58", "--dir", str(tmp_path)]) == 1
     assert "instead of" in capsys.readouterr().err
-    # The version to test isn't in the table.
-    _gh(monkeypatch, b"new", ["revere-v1.0.0-linux-amd64.deb"])
-    assert versions.get("deb", "1.0.0", tmp_path).name == "revere-v1.0.0-linux-amd64.deb"
+    # The version to test isn't in the table, but its page has a checksum.
+    new = ["revere-v1.0.0-linux-amd64.deb"]
+    _gh(monkeypatch, b"new", new)
+    assert versions.get("deb", "1.0.0", tmp_path).name == new[0]
+    _gh(monkeypatch, b"new", new, page=b"another")
+    with pytest.raises(ValueError, match="instead of .* .the release page."):
+        versions.get("deb", "1.0.0", tmp_path)
+    _gh(monkeypatch, b"new", new, page=b"")
+    with pytest.raises(ValueError, match="the release page has no checksum for revere-v1.0.0-linux-amd64.deb"):
+        versions.get("deb", "1.0.0", tmp_path)
+    # A page that was changed together with its file still doesn't fit the table.
+    _gh(monkeypatch, b"changed", ["revere-v0.0.58-linux-amd64.deb"])
+    with pytest.raises(ValueError, match="from_versions.toml"):
+        versions.get("deb", "0.0.58", tmp_path)
 
 
 def test_a_windows_build_may_come_from_its_run(monkeypatch, tmp_path):
