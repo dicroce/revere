@@ -255,6 +255,44 @@ void test_r_storage_ops::test_failed_copy_leaves_no_partial_file()
     RTF_ASSERT(!fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb") && !fs::exists(_to / "missing.mdnts"));
 }
 
+// Copies the camera's files with a recording that can't be read whole in the place of cam.nts, and says whether the
+// move was refused with nothing saved, no original gone and no copy left.
+static bool _refused_and_put_back(const string& unreadable)
+{
+    auto moves = _camera_files();
+    fs::remove(_from / "cam.nts");
+    fs::create_symlink(unreadable, _from / "cam.nts");
+    std::swap(moves[0], moves[1]);   // the motion file is copied before it
+    r_storage_op op;
+    bool committed = false;
+    bool threw = false;
+    try { move_storage_files(moves, op, [&]() { committed = true; }, _no_rename); }
+    catch(const std::exception&) { threw = true; }
+    return threw && !committed && fs::is_symlink(_from / "cam.nts") && _read(_from / "cam.mdb") == "motion" &&
+           !fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb");
+}
+
+// A disk that has begun to fail: a read in the middle of the recording returns an error, and what was copied up to there
+// must not be taken for the recording.
+void test_r_storage_ops::test_a_read_error_is_not_the_end_of_the_file()
+{
+    // Reading its first byte is a read error (EIO) for everybody: nothing is mapped there.
+    if(!fs::exists("/proc/self/mem"))
+        RTF_SKIP("needs a file whose reads fail, which only Linux has");
+    RTF_ASSERT(_refused_and_put_back("/proc/self/mem"));
+}
+
+// The same where the read only comes back short, with no error to see (Windows).
+void test_r_storage_ops::test_a_short_copy_is_not_a_copy()
+{
+    // Said to be 4096 bytes long, and at its end after a few.
+    std::error_code ec;
+    const string shorter = "/sys/class/net/lo/mtu";
+    if(!fs::exists(shorter, ec) || fs::file_size(shorter, ec) <= _read(shorter).size())
+        RTF_SKIP("needs a file that ends before its size, which only Linux has");
+    RTF_ASSERT(_refused_and_put_back(shorter));
+}
+
 // A camera's substream ring (<name>_sub.nts, 130 MiB) goes with its other files when they're deleted, and only that
 // camera's: a ring of the same name in another directory and a neighbour's stay.
 void test_r_storage_ops::test_deleting_a_camera_takes_its_substream_ring()

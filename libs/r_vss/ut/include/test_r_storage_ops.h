@@ -10,6 +10,8 @@ public:
       TEST(test_r_storage_ops::test_cancel_between_files);
       TEST(test_r_storage_ops::test_failed_save_puts_everything_back);
       TEST(test_r_storage_ops::test_failed_copy_leaves_no_partial_file);
+      TEST(test_r_storage_ops::test_a_read_error_is_not_the_end_of_the_file);
+      TEST(test_r_storage_ops::test_a_short_copy_is_not_a_copy);
       TEST(test_r_storage_ops::test_a_database_sidecar_gone_by_its_turn_is_skipped);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_its_substream_ring);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_its_thumbnail_strip);
@@ -42,6 +44,8 @@ public:
     void test_cancel_between_files();
     void test_failed_save_puts_everything_back();
     void test_failed_copy_leaves_no_partial_file();
+    void test_a_read_error_is_not_the_end_of_the_file();
+    void test_a_short_copy_is_not_a_copy();
     void test_a_database_sidecar_gone_by_its_turn_is_skipped();
     void test_deleting_a_camera_takes_its_substream_ring();
     void test_deleting_a_camera_takes_its_thumbnail_strip();
