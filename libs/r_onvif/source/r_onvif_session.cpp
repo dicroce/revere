@@ -1024,8 +1024,9 @@ std::vector<discovered_info> r_onvif::filter_discovered(const std::vector<discov
     return filtered;
 }
 
-r_onvif::r_onvif_cam::r_onvif_cam(const std::string& host, int port, const std::string& protocol, const std::string& uri, const r_utils::r_nullable<std::string>& username, const r_utils::r_nullable<std::string>& password, soap_version soap_hint, auth_mode auth_hint)
+r_onvif::r_onvif_cam::r_onvif_cam(const std::string& host, int port, const std::string& protocol, const std::string& uri, const r_utils::r_nullable<std::string>& username, const r_utils::r_nullable<std::string>& password, soap_version soap_hint, auth_mode auth_hint, std::shared_ptr<r_onvif_interrupt> interrupt)
 {
+    _interrupt = std::move(interrupt);
     _service_host = host;
     _service_port = port;
     _service_protocol = protocol;
@@ -1063,6 +1064,8 @@ r_onvif::r_onvif_cam::r_onvif_cam(const std::string& host, int port, const std::
             }
             catch (const std::exception& ex)
             {
+                if (_interrupt && _interrupt->interrupted())
+                    break;
                 if (attempt + 1 < max_time_sync_attempts)
                 {
                     int delay_ms = 1000 * (1 << attempt); // 1s, 2s

@@ -1287,6 +1287,51 @@ void test_r_talk::test_talk_ends_when_the_camera_changes()
     RTF_ASSERT(other.rtp_count() == 0);
 }
 
+// One that is open ends as well, soon after the camera may no longer be contacted, and nothing more is sent: no audio, no
+// TEARDOWN.
+void test_r_talk::test_an_open_talk_ends_when_the_camera_may_not_be_contacted()
+{
+    for(const bool moved : {false, true})
+    {
+        fake_camera cam;
+        cam.start();
+        mutex m;
+        auto now = doorbell(cam);
+        bool contact = true;
+        r_talk_manager::options o;
+        o.camera_check_ms = 100;
+        o.io_timeout_ms = 2000;
+        r_talk_manager tm([&](const string&) { lock_guard<mutex> g(m); return contact ? r_nullable<r_disco::r_camera>(now) : r_nullable<r_disco::r_camera>(); },
+                          [&]() { lock_guard<mutex> g(m); return vector<r_disco::r_camera>{now}; }, o);
+        auto tone = s16_tone(8000, 500, 20);
+        int error = 0;
+        auto t = tm.open("door", error);
+        RTF_ASSERT(t != 0);
+        RTF_ASSERT(tm.push(t, "s16le", 8000, tone.data(), tone.size()) == 0);
+        RTF_ASSERT(wait_for([&]() { return cam.rtp_count() == 1; }, 2000));
+        // Checked a few times by now, and still open.
+        this_thread::sleep_for(chrono::milliseconds(400));
+        RTF_ASSERT(tm.backchannel_open(t));
+        size_t before = 0;
+        {
+            lock_guard<mutex> g(cam.lock);
+            before = cam.requests.size();
+        }
+        {
+            lock_guard<mutex> g(m);
+            if(moved)
+                now.rtsp_url.set_value("rtsp://127.0.0.1:1/x");
+            else contact = false;
+        }
+        RTF_ASSERT(wait_for([&]() { return tm.push(t, "s16le", 8000, nullptr, 0) == R_TALK_ENDED_CAMERA_UNREACHABLE; }, 2000));
+        RTF_ASSERT(wait_for([&]() { return !tm.backchannel_open(t); }, 2000));
+        tm.close(t);
+        RTF_ASSERT(cam.teardown_count() == 0 && cam.rtp_count() == 1);
+        lock_guard<mutex> g(cam.lock);
+        RTF_ASSERT(cam.requests.size() == before);
+    }
+}
+
 void test_r_talk::test_close_and_stop_dont_wait_on_the_camera()
 {
     // A doorbell that takes the connection and never answers: the 5 s timeout would be waited out without interrupts.

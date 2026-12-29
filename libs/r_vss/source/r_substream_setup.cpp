@@ -258,6 +258,8 @@ substream_change_plan r_substream_setups::request(const string& camera_id, const
     {
         auto maybe_camera = _hooks.get_camera(camera_id);
         plan = maybe_camera.is_null() ? _refused("no_camera") : plan_substream_change(maybe_camera.value(), change, false);
+        if(plan.ok && plan.set_up && _hooks.address_held && _hooks.address_held(camera_id))
+            plan = _refused("address_held");
         if(!plan.ok)
         {
             _release(camera_id);

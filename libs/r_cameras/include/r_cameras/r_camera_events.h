@@ -75,6 +75,9 @@ public:
 
     virtual void start() = 0;
     virtual void request_stop() = 0;
+    // The same, and nothing more is sent: a source that would tell the camera (an ONVIF Unsubscribe) doesn't.
+    // For when another device may be at the camera's address.
+    virtual void request_stop_silently() { request_stop(); }
     virtual r_camera_events_status status() const = 0;
 
     // Spans that started at or after since_ms, oldest first.

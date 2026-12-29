@@ -25,6 +25,8 @@ struct pane_ui
     string hours {"24"}, tier {"auto"}, tier_status, transport {"TCP"}, transport_status, record_from {"main"};
     vector<string> clicks;    // what the pane asked of the Streams state: "op token"
     string press_source {"onvif"};
+    string no_sync_time {"Not a camera found on the network."};
+    int syncs {0};            // clicks on "Sync Camera Time"
     doorbell_view door;
 
     pane_ui(const string& record_from_now, bool available_now) : ctx(ImGui::CreateContext()), record_from(record_from_now)
@@ -56,7 +58,7 @@ struct pane_ui
         ImGui::SetNextWindowSize(ImVec2(1100.0f, 700.0f));
         ImGui::Begin("pane", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
         camera_properties_pane(session, doorbell, press_source, door, motion, prune, hours, tier, tier_status, transport, transport_status, record_from,
-                               "/tmp/cam.nts", "", streams, false, [this](const string& op, const string& token) { clicks.push_back(op + " " + token); }, []() {}, []() {}, []() {}, []() {}, []() {});
+                               "/tmp/cam.nts", "", streams, no_sync_time, [this](const string& op, const string& token) { clicks.push_back(op + " " + token); }, [this]() { ++syncs; }, []() {}, []() {}, []() {}, []() {});
         ImGui::End();
         ImGui::Render();
     }
@@ -86,8 +88,33 @@ struct pane_ui
             }
         return false;
     }
+
+    // The same grid over the whole pane, section tabs included; true once "Sync Camera Time" was clicked.
+    bool click_until_synced()
+    {
+        for(float y = 6.0f; y < 690.0f; y += 6.0f)
+            for(float x = 10.0f; x < 1090.0f; x += 12.0f)
+            {
+                click(x, y);
+                if(syncs > 0)
+                    return true;
+            }
+        return false;
+    }
 };
 
+}
+
+// The camera's clock is set with a click, but not when there's a reason against it (another device has its address).
+void test_camera_properties_pane::test_the_clock_is_set_only_when_nothing_is_against_it()
+{
+    for(const bool can : {true, false})
+    {
+        pane_ui ui("main", true);
+        ui.no_sync_time = can ? "" : "Not while a different device answers at this camera's address.";
+        ui.frame();
+        RTF_ASSERT(ui.click_until_synced() == can);
+    }
 }
 
 // "Smaller stream" is chosen with a click when the camera's smaller stream works, and can't be when it doesn't.
