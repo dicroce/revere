@@ -836,6 +836,92 @@ void test_r_ts_discipline::test_sound_after_a_stall()
         }
 }
 
+void test_r_ts_discipline::test_moved_sound_after_a_stall()
+{
+    // A sound clock 2 % fast, moved back twice by now, by 8 s in all. Then nothing comes for 5, 15 or 40 s (a network that
+    // stalls, a recorder that is held up) and all of it at once, late. What waited is stored where it was made, like the
+    // sound before it: its own time, 8 s ahead, looks right by the clock just then, and that doesn't make it so.
+    for(int64_t stall : {5 * SEC, 15 * SEC, 40 * SEC})
+        // How far the pictures are taken in before the sound. -1: no picture until all the sound is in.
+        for(int64_t pictures_ahead : {-1 * SEC, 0 * SEC, 2 * SEC, 40 * SEC})
+            // How long taking in what waited takes: no time, or 3 s on a slow recorder.
+            for(int64_t slow : {0 * SEC, 3 * SEC})
+            {
+                av_stream s;
+                s.a_fast = 0.02;
+                s.run(7 * MIN);
+                RTF_ASSERT(s.moved >= 2 && s.shift <= -8000);
+                // How far ahead of where it was made the sound is stored.
+                const auto ahead = [&]() { return s.stored_sound - (s.start + s.a_pts + s.d.correction_ms()); };
+                RTF_ASSERT(ahead() >= 0 && ahead() <= 4100);
+                const auto shift = s.shift;
+                const auto moved = s.moved;
+                const int64_t v0 = s.v_pts, a0 = s.a_pts, since = s.now;
+                const double gained = s.a_gained;
+                s.now += stall;
+                // 100 ms of it at a time, until the newest is in. The camera goes on meanwhile.
+                int64_t v = 0, a = 0;
+                while(a < s.now - since)
+                {
+                    for(; pictures_ahead >= 0 && v < (std::min)(s.now - since, a + 100 + pictures_ahead); v += 100)
+                    {
+                        s.v_pts = v0 + v + 100;
+                        s.picture();
+                    }
+                    for(int i = 0; i < 5; ++i)
+                    {
+                        a += 20;
+                        s.a_pts = a0 + a;
+                        s.a_gained = gained + (double)a * s.a_fast;
+                        s.sound();
+                        // What the sound's clock gains meanwhile comes on top: 0.8 s in 40.
+                        RTF_ASSERT(ahead() >= 0 && ahead() <= 4100 + a / 50 + 20);
+                    }
+                    s.now += (std::max)((int64_t)1, slow * 100 / stall);
+                }
+                RTF_ASSERT(s.shift == shift && s.moved == moved);
+                for(; v < a; v += 100)
+                {
+                    s.v_pts = v0 + v + 100;
+                    s.picture();
+                }
+                // And it goes on as before: moved back again when it is 4 s ahead, never further than that.
+                s.v_pts = v0 + a; s.a_pts = a0 + a;
+                const int64_t limit = 4100 + a / 50 + 20;
+                for(int i = 0; i < 10 * 60 * 50; ++i)
+                {
+                    s.run(20);
+                    RTF_ASSERT(ahead() >= -200 && ahead() <= limit);
+                }
+                RTF_ASSERT(s.moved > moved && s.shift < shift);
+            }
+}
+
+void test_r_ts_discipline::test_own_time_right_again_has_to_stay_so()
+{
+    // What the rule above mustn't lose. The camera's clock jumps 4.5 s ahead, the sound's first: the sound is moved back
+    // to the picture. Then the picture jumps too, and that is too little for it to be put right, so both are 4.5 s ahead
+    // now and the sound's own time is the right one again. It is taken once it has been nearer to the picture for a few
+    // seconds without a break, not at the first packet, and stored time never goes back by more than the storage takes.
+    av_stream s;
+    s.run(10 * MIN);
+    s.a_pts += 4500;
+    s.run(200);
+    RTF_ASSERT(s.moved == 1 && s.shift <= -4400);
+    s.v_pts += 4500;
+    int64_t last = s.stored_sound, gone_ms = -1;
+    for(int64_t t = 20; t <= 30 * SEC; t += 20)
+    {
+        s.run(20);
+        RTF_ASSERT(s.stored_sound >= last - r_sound_place::BACK_MS);
+        last = s.stored_sound;
+        if(gone_ms < 0 && s.shift == 0)
+            gone_ms = t;
+    }
+    RTF_ASSERT(gone_ms >= 2 * SEC && gone_ms <= 6 * SEC);
+    RTF_ASSERT(s.shift == 0 && s.moved == 1);
+}
+
 void test_r_ts_discipline::test_sound_back_after_a_quiet_but_late()
 {
     // The recorder is 10 s behind with everything when the sound comes back after a quiet: it is as late as the pictures.

@@ -29,6 +29,8 @@ public:
       TEST(test_r_ts_discipline::test_clock_jumps_back_with_sound);
       TEST(test_r_ts_discipline::test_picture_pauses_sound_goes_on);
       TEST(test_r_ts_discipline::test_sound_after_a_stall);
+      TEST(test_r_ts_discipline::test_moved_sound_after_a_stall);
+      TEST(test_r_ts_discipline::test_own_time_right_again_has_to_stay_so);
       TEST(test_r_ts_discipline::test_sound_back_after_a_quiet_but_late);
       TEST(test_r_ts_discipline::test_storage_goes_along_with_sound_that_is_moved);
       TEST(test_r_ts_discipline::test_our_own_clock_goes_back);
@@ -68,6 +70,8 @@ public:
     void test_clock_jumps_back_with_sound();
     void test_picture_pauses_sound_goes_on();
     void test_sound_after_a_stall();
+    void test_moved_sound_after_a_stall();
+    void test_own_time_right_again_has_to_stay_so();
     void test_sound_back_after_a_quiet_but_late();
     void test_storage_goes_along_with_sound_that_is_moved();
     void test_our_own_clock_goes_back();
