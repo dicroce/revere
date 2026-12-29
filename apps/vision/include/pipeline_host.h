@@ -241,7 +241,8 @@ public:
     // When the picture on the pane is from. Null until what is playing now has shown its first one: what is there until
     // then is still the picture of what played before.
     r_utils::r_nullable<std::chrono::system_clock::time_point> picture_time(const std::string& stream_name) const;
-    // When the recorded picture is from that is still on the pane while live starts; null when there is none.
+    // When the recorded picture on the pane is from, whether it plays, is paused, is a still from the timeline, or is only
+    // still there while live starts. Null for a live picture, and for an empty pane.
     r_utils::r_nullable<std::chrono::system_clock::time_point> old_picture_time(const std::string& stream_name) const;
     // Where in the recordings the pane is; null when it follows live, or was paused before it had a place in them.
     r_utils::r_nullable<std::chrono::system_clock::time_point> recording_time(const std::string& stream_name) const;
@@ -302,6 +303,8 @@ private:
     // into a drop-oldest queue, so a resume would jump). Caller must hold
     // _internals_lok.
     void _pause_pipe(const std::string& name, const std::shared_ptr<pipeline_state>& pipe);
+    // Where Play goes on after a pause. The caller holds _internals_lok.
+    std::chrono::system_clock::time_point _resume_pos(const std::string& name, const std::shared_ptr<pipeline_state>& pipe) const;
     // Starts live on a pane, whatever it was doing. The caller holds _internals_lok.
     void _start_live(const std::string& name, const std::shared_ptr<pipeline_state>& pipe);
     // picture_time(), with _internals_lok held.
