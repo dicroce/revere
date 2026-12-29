@@ -881,6 +881,13 @@ void test_r_storage_ops::test_a_smaller_stream_is_kept_out_of_other_recordings()
     ensure_substream_ring(ring);
     RTF_ASSERT(substream_file_check(top, {door}, door).ok);
     fs::remove(ring);
+#ifndef IS_WINDOWS
+    // Not where it can't be made, as when it is a link to a disk that isn't there: its index stays for when that is back.
+    fs::create_symlink(_root / "gone" / "ring.nts", ring);
+    RTF_ASSERT_THROWS(ensure_substream_ring(ring), std::exception);
+    RTF_ASSERT(fs::is_symlink(ring) && fs::exists(_from / "Front_door_sub.db"));
+    fs::remove(ring);
+#endif
     RTF_ASSERT(substream_file_check(top, {door}, door).ok);
     ensure_substream_ring(ring);
     RTF_ASSERT(fs::exists(ring) && recorded_blocks(ring) == 0);
@@ -1111,6 +1118,21 @@ void test_r_storage_ops::test_a_typed_name_never_empties_a_recording()
     RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
     RTF_ASSERT(!fs::exists(_from / "Garage.mdb") && !fs::exists(_from / "Garage.mdnts"));
 
+    // Nor one that is another file of a camera's, whose index would be that file's: "Gate.pics.nts" has its at "Gate.pics.db",
+    // and so have the pictures of a camera "Gate", also when they are only made later. In any case of the letters.
+    for(const string end : {".db", ".thumbs", ".thumbs.db", ".thumbs.new", ".pics", ".pics.db", ".best", ".best.db", ".mdb", ".mdnts", ".mdnts.db", ".PICS", ".Best", ".MDNTS"})
+    {
+        string why;
+        try { typed_recording_name("Gate" + end); }
+        catch(const std::exception& e) { why = e.what(); }
+        RTF_ASSERT(why.find("can't end in " + end + ", because Revere uses that ending") != string::npos);
+        RTF_ASSERT(_why_not_made(_to / ("Gate" + end + ".nts"), _to / ("Gate" + end + ".mdb")).find("uses that ending") != string::npos);
+        const auto name = free_recording_name(_to.string(), "Gate" + end, {}, "new");
+        RTF_ASSERT_EQUAL(typed_recording_name(name), name);
+        RTF_ASSERT(name.find("Gate_") == 0);
+    }
+    RTF_ASSERT(fs::is_empty(_to));
+
     // A name suggested from a camera's is one that can be typed.
     for(const char* camera : {"Front/Back", "10:30 cam", "a.nts.b", "Hall.NTSC", ""})
     {
@@ -1224,6 +1246,29 @@ void test_r_storage_ops::test_a_camera_with_an_odd_name_goes_on()
     RTF_ASSERT_EQUAL(recording_stays_note(rig.top, garage), string());
 }
 
+// A name with ".nts" before its end, which Revere used to take: "Front.nts.2" is kept in Front.nts.nts, with its index at
+// Front.db, where a camera "Front.nts" has its own. It can't be made again, there or anywhere, so nothing is deleted for that.
+void test_r_storage_ops::test_a_name_with_nts_inside_is_not_made_again()
+{
+    ops_rig rig(_root.string());
+    auto odd = _with_smaller_stream(_entry("odd", "assigned", (_from / "Front.nts.2").string()));
+    odd.n_record_file_blocks.set_value(4);
+    odd.record_file_block_size.set_value(65536);
+    rig.devices.save_camera(odd);
+    for(const char* there : {"Front.nts.nts", "Front.nts", "Front.db", "Front.nts.thumbs"})
+        _write(_from / there, "before");
+    r_storage_op in_place, elsewhere, days;
+    storage_reset(rig.top, *rig.sk, rig.devices, odd, string(), in_place);
+    storage_reset(rig.top, *rig.sk, rig.devices, odd, _to.string(), elsewhere);
+    storage_change_retention(rig.top, *rig.sk, rig.devices, odd, 5, 65536, 1.0, days);
+    for(auto* o : {&in_place, &elsewhere, &days})
+        RTF_ASSERT(o->error && o->get_status().find("remove the camera and add it again") != string::npos);
+    for(const char* there : {"Front.nts.nts", "Front.nts", "Front.db", "Front.nts.thumbs"})
+        RTF_ASSERT_EQUAL(_read(_from / there), string("before"));
+    RTF_ASSERT(_count_in(_from) == (size_t)4 && fs::is_empty(_to));
+    RTF_ASSERT(!substream_file_check(rig.top, {odd}, odd).ok);
+}
+
 // No camera is moved to a folder its index can't be in.
 void test_r_storage_ops::test_a_folder_with_nts_in_its_name_is_refused()
 {
@@ -1254,9 +1299,11 @@ void test_r_storage_ops::test_a_folder_with_nts_in_its_name_is_refused()
             RTF_ASSERT(o->error && o->get_status().find("in its name doesn't work") != string::npos);
         RTF_ASSERT_EQUAL(_files_left(dir, "Yard"), CAMERA_FILE_ENDS.size());
         const auto answer = substream_file_check(rig.top, {garage, yard}, yard);
-        RTF_ASSERT(!answer.ok && answer.note.find("folder with \".nts\" in its name") != string::npos);
+        RTF_ASSERT(!answer.ok && answer.note.find("\".nts\" inside the name of the folder") != string::npos);
     }
     RTF_ASSERT_THROWS(ensure_substream_ring((dir / "Gate_sub.nts").string()), std::exception);
+    RTF_ASSERT_THROWS(r_storage::r_thumb_storage_file::allocate((dir / "Gate.pics").string(), 2), std::exception);
+    RTF_ASSERT(!fs::exists(dir / "Gate_sub.nts") && !fs::exists(dir / "Gate.pics"));
     RTF_ASSERT_EQUAL(_read(_root / "disk.db"), string("before"));
 }
 

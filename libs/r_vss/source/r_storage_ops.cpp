@@ -4,6 +4,7 @@
 #include "r_vss/r_storage_folder.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_vss/r_substream_recorder.h"
+#include "r_vss/r_thumb_maker.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_disco/r_devices.h"
@@ -116,6 +117,42 @@ static bool _not_in_a_file_name(char c)
     return (unsigned char)c < 32 || strchr("/\\:*?\"<>|", c) != nullptr;
 }
 
+// A recording and what can't be without it: its index.
+static vector<string> _with_index(const string& nts_path)
+{
+    auto files = r_storage::recording_index_files(nts_path);
+    files.insert(files.begin(), nts_path);
+    return files;
+}
+
+// Every file a camera recording to nts_path has, or will once its smaller stream, its pictures and motion detection are on:
+// by the functions their makers name them with. With the strip that is being made again (r_thumb_maker).
+static vector<string> _camera_files(const string& nts_path)
+{
+    auto files = _with_index(nts_path);
+    for(const auto& more : {r_storage::camera_picture_files(nts_path), _with_index(substream_ring_path(nts_path)),
+                            r_storage::thumb_file_siblings(r_thumb_maker::making_path(r_storage::thumb_file_path(nts_path)))})
+        files.insert(files.end(), more.begin(), more.end());
+    for(auto ext : MOTION_EXTS)
+        files.push_back(nts_path.substr(0, nts_path.find_last_of('.')) + ext);
+    return files;
+}
+
+// Where the ending begins that makes a new recording's name, without its .nts, that of another file of a camera's, or npos.
+// "Gate.pics.nts" has its index at Gate.pics.db, and so have the pictures of a camera at "Gate.nts", as soon as it has any.
+// Whatever the case of the letters: "Gate.PICS" is the same file on Windows and macOS.
+static size_t _reserved_ending(const string& stem)
+{
+    const auto name = r_string_utils::to_lower(stem);
+    for(auto dot = name.find('.'); dot != string::npos; dot = name.find('.', dot + 1))
+    {
+        const auto files = _camera_files(name.substr(0, dot) + ".nts");
+        if(std::find(files.begin(), files.end(), name) != files.end())
+            return dot;
+    }
+    return string::npos;
+}
+
 string r_vss::typed_recording_name(const string& typed)
 {
     if(std::any_of(typed.begin(), typed.end(), _not_in_a_file_name))
@@ -125,27 +162,16 @@ string r_vss::typed_recording_name(const string& typed)
         stem.resize(stem.size() - 4);
     if(r_string_utils::to_lower(stem).find(".nts") != string::npos)
         throw std::runtime_error("\".nts\" can only be at the end of the file's name. Choose another name.");
+    if(const auto at = _reserved_ending(stem); at != string::npos)
+        throw std::runtime_error("A file name can't end in " + stem.substr(at) + ", because Revere uses that ending for a camera's other files. Choose another name.");
     return stem + ".nts";
-}
-
-// A recording and what can't be without it: its index.
-static vector<string> _with_index(const string& nts_path)
-{
-    auto files = r_storage::recording_index_files(nts_path);
-    files.insert(files.begin(), nts_path);
-    return files;
 }
 
 // The first file that is there of those a camera recording to nts_path has: a name is a new camera's only when none is. Also
 // one whose recording is gone may be another's, and a new camera would go on with it, or replace it.
 static string _file_in_the_way(const string& nts_path)
 {
-    auto files = _with_index(nts_path);
-    for(const auto& more : {r_storage::camera_picture_files(nts_path), _with_index(substream_ring_path(nts_path))})
-        files.insert(files.end(), more.begin(), more.end());
-    for(auto ext : MOTION_EXTS)
-        files.push_back(nts_path.substr(0, nts_path.find_last_of('.')) + ext);
-    for(const auto& f : files)
+    for(const auto& f : _camera_files(nts_path))
         if(r_fs::file_exists(f))
             return f;
     return string();
@@ -156,6 +182,7 @@ void r_vss::create_camera_files(const string& nts_path, int64_t block_size, int6
     const auto folder = std::filesystem::path(nts_path).parent_path().string();
     if(recording_file(nts_path) != nts_path)
         throw std::runtime_error("The name of a recording's file has to end in .nts. Choose another name.");
+    typed_recording_name(std::filesystem::path(nts_path).filename().string());   // for a caller that didn't ask it
     if(const auto problem = folder_name_problem(folder); !problem.empty())
         throw std::runtime_error(problem);
     if(const auto there = _file_in_the_way(nts_path); !there.empty())
@@ -252,12 +279,18 @@ static key_files _key_files(const string& top_dir, const r_camera& camera)
     return k;
 }
 
-// Whether a recording isn't where its path says, or its index isn't: Revere used to take names without .nts at the end
-// (r_utils::recording_file), and folders with it in theirs.
+// Whether the index of a recording that is really in this file (r_utils::recording_file) is, or would be, somewhere else than
+// beside it: nanots names it after the first ".nts" in the path. Revere used to take folders and names with one inside.
+static bool _index_elsewhere(const string& real)
+{
+    return !real.empty() && real.find(".nts") != real.size() - 4;
+}
+
+// Whether a recording isn't where its path says, or its index isn't: Revere used to take names without .nts at the end, too.
 static bool _kept_elsewhere(const string& nts_path)
 {
     const auto real = recording_file(nts_path);
-    return !_same_file(real, nts_path) || real.find(".nts") != real.size() - 4;
+    return !_same_file(real, nts_path) || _index_elsewhere(real);
 }
 
 string r_vss::recording_stays_note(const string& top_dir, const r_camera& camera)
@@ -352,6 +385,8 @@ string r_vss::free_recording_name(const string& dir, const string& wanted, const
     std::replace_if(stem.begin(), stem.end(), _not_in_a_file_name, '_');
     for(auto at = r_string_utils::to_lower(stem).find(".nts"); at != string::npos; at = r_string_utils::to_lower(stem).find(".nts"))
         stem[at] = '_';
+    for(auto at = _reserved_ending(stem); at != string::npos; at = _reserved_ending(stem))
+        stem[at] = '_';
     auto taken = [&](const string& name) {
         const auto path = _join(dir, name);
         return !_file_in_the_way(path).empty() || r_disco::new_record_file_clash(assigned, path, camera_id) != nullptr;
@@ -393,8 +428,8 @@ substream_file_answer r_vss::substream_file_check(const string& top_dir, const v
                     "That deletes what this camera has recorded so far.";
         return {false, note};
     }
-    if(!folder_name_problem(std::filesystem::path(ring).parent_path().string()).empty())
-        return {false, "This camera's smaller stream isn't recorded: it doesn't work in a folder with \".nts\" in its name."};
+    if(_index_elsewhere(ring))
+        return {false, "This camera's smaller stream isn't recorded: it doesn't work with \".nts\" inside the name of the folder or of the recording's file."};
     const auto name = std::filesystem::path(ring).filename().string();
     const auto owner = _ring_is_recording_of(top_dir, all, camera);
     if(!owner.is_null())
@@ -473,6 +508,14 @@ static void _refuse_folder_name(const string& dir)
 {
     if(const auto problem = folder_name_problem(dir); !problem.empty())
         throw std::runtime_error(problem);
+}
+
+// The same for the recording's own name: r_storage_file::allocate wouldn't make it, or in place would replace another's index.
+static void _refuse_file_name(const string& real)
+{
+    if(_index_elsewhere(real))
+        throw std::runtime_error("This camera's recording can't be made anew, because of its file's name. Nothing was changed, and recording goes on as before. "
+                                 "To give it a new file, remove the camera and add it again.");
 }
 
 // What storage_reset makes for the camera, where it is now: its recording and motion files and what's named after them.
@@ -1041,6 +1084,7 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
             recording_file(_join(target_dir, std::filesystem::path(storage_path(top_dir, camera.record_file_path.value())).filename().string()));
         const bool in_place = _same_file(new_recording, own_recording);
         _refuse_folder_name(target_dir);
+        _refuse_file_name(new_recording);
         if(!new_recording.empty() && !in_place)
             for(const auto& f : _with_index(new_recording))
                 if(r_fs::file_exists(f))
@@ -1197,6 +1241,8 @@ void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& str
         for(const auto& path : {camera.record_file_path, camera.motion_detection_file_path})
             if(!path.is_null())
                 _refuse_folder_name(std::filesystem::path(storage_path(top_dir, path.value())).parent_path().string());
+        if(!camera.record_file_path.is_null())
+            _refuse_file_name(recording_file(storage_path(top_dir, camera.record_file_path.value())));
 
         stream_keeper.suspend(camera.id);
         suspended = true;

@@ -319,7 +319,9 @@ private:
     std::map<std::string, state> _cameras;
 };
 
-// Allocates the ring at ring_path unless a file is already there. Throws when another recording's index is.
+// Allocates the ring at ring_path unless a file is already there. Throws when another recording's index is. An index of the
+// ring's own, left when only the ring was deleted, is replaced: the one file that was there before that Revere removes when a
+// camera is added or its settings are saved. It is told by its number of blocks (ring_index_is_anothers).
 R_API void ensure_substream_ring(const std::string& ring_path);
 // Whether the file there was made as a camera's recording, not as a ring. False when it can't be told.
 R_API bool holds_other_recordings(const std::string& path);

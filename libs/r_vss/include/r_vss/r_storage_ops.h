@@ -90,11 +90,13 @@ struct substream_file_answer
 R_API substream_file_answer substream_file_check(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
 
 // Whether the file at the ring's path is gone, but there is an index of its name that isn't a ring's: another recording's,
-// which making the ring would replace.
+// which making the ring would replace. Told by the blocks it lists: a ring has SUBSTREAM_RING_BLOCKS, so the index of a
+// recording of just as many, 136 MB, would be taken for a ring's.
 R_API bool ring_index_is_anothers(const std::string& ring_path);
 
 // The file name a person typed for a new camera's recording, as it will be: with .nts at its end, which is where the
-// recording is kept whatever the name (r_utils::recording_file). Throws with what to tell them for a name that can't be one.
+// recording is kept whatever the name (r_utils::recording_file). Throws with what to tell them for a name that can't be one,
+// such as "Gate.pics": that is the pictures' file of a camera "Gate".
 R_API std::string typed_recording_name(const std::string& typed);
 
 // A name for a new camera's recording in dir: "<wanted>.nts", or with _1, _2 ... until it is free. What can't be in a file's

@@ -17,6 +17,7 @@ public:
       TEST(test_r_storage_ops::test_files_a_disk_cant_hold);
       TEST(test_r_storage_ops::test_a_typed_name_never_empties_a_recording);
       TEST(test_r_storage_ops::test_a_camera_with_an_odd_name_goes_on);
+      TEST(test_r_storage_ops::test_a_name_with_nts_inside_is_not_made_again);
       TEST(test_r_storage_ops::test_a_folder_with_nts_in_its_name_is_refused);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_its_substream_ring);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_its_thumbnail_strip);
@@ -56,6 +57,7 @@ public:
     void test_files_a_disk_cant_hold();
     void test_a_typed_name_never_empties_a_recording();
     void test_a_camera_with_an_odd_name_goes_on();
+    void test_a_name_with_nts_inside_is_not_made_again();
     void test_a_folder_with_nts_in_its_name_is_refused();
     void test_deleting_a_camera_takes_its_substream_ring();
     void test_deleting_a_camera_takes_its_thumbnail_strip();

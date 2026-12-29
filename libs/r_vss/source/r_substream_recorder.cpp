@@ -305,15 +305,23 @@ substream_step r_vss::substream_next_step(bool wanted, bool main_receiving, bool
 
 void r_vss::ensure_substream_ring(const string& ring_path)
 {
-    if(r_fs::file_exists(recording_file(ring_path)))
+    const auto ring = recording_file(ring_path);
+    if(r_fs::file_exists(ring))
         return;
-    if(ring_index_is_anothers(ring_path))
-        throw runtime_error("There is another recording's index beside " + ring_path + ", and Revere doesn't write over it.");
-    // The index an earlier ring left behind, when only the ring was deleted, is of no use to anyone.
-    for(const auto& f : recording_index_files(recording_file(ring_path)))
-        if(r_fs::file_exists(f))
-            r_fs::remove_file(f);
-    r_storage_file::allocate(ring_path, SUBSTREAM_RING_BLOCK_SIZE, SUBSTREAM_RING_BLOCKS);
+    const auto index = recording_index_files(ring);
+    if(r_fs::file_exists(index.front()) && ring.find(".nts") == ring.size() - 4)   // with one inside, allocate refuses the name
+    {
+        if(ring_index_is_anothers(ring))
+            throw runtime_error("There is another recording's index beside " + ring + ", and Revere doesn't write over it.");
+        // The index of an earlier ring, when only the ring was deleted, is of no use to anyone. It goes once the ring is known to
+        // be one that can be made: not a link to a file that isn't there, or in a folder Revere may not write in.
+        { auto made = r_file::open(ring, "wx"); }
+        r_fs::remove_file(ring);
+        for(const auto& f : index)
+            if(r_fs::file_exists(f))
+                r_fs::remove_file(f);
+    }
+    r_storage_file::allocate(ring, SUBSTREAM_RING_BLOCK_SIZE, SUBSTREAM_RING_BLOCKS);
 }
 
 bool r_vss::holds_other_recordings(const string& path)
