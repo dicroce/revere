@@ -59,6 +59,14 @@ class Computer(abc.ABC):
         """What to say in the report about the Revere that records now. Never a failure."""
         return []
 
+    def ready_for_view(self, desk: Desk) -> list[str]:
+        """Take away what the system itself has opened where View will be. Returns what to say about it in the report."""
+        return []
+
+    def covers(self, desk: Desk, view: ViewWindow) -> str:
+        """Which other programs are over View's picture, "" when none is."""
+        return ""
+
     def start_updated(self) -> dict:
         """After update(), where that doesn't start the new version by itself."""
         return self.start()

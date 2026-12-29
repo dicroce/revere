@@ -18,6 +18,9 @@ from revere_harness.windows.command import run
 # The program behind Windows' pages at the first sign-in ("Choose privacy settings for your device"). They fill the screen, and
 # GitHub's Windows 11 still has them open.
 FIRST_PAGES = "wwahost.exe"
+# Windows 11 opens its Start menu when those are gone, over everything else.
+START_MENU = "startmenuexperiencehost.exe"
+COVERED_S = 10.0
 
 
 def allow(program: pathlib.Path) -> None:
@@ -59,12 +62,42 @@ class Windows(Computer):
             time.sleep(2.0)     # another of its pages may follow
         return said
 
+    def ready_for_view(self, desk: Desk) -> list[str]:
+        said = []
+        for _ in range(3):
+            if self._names(desk, [(desk.width // 2, desk.height // 2)]) != [START_MENU]:
+                break
+            desk.key("Escape")
+            said.append("closed Windows' Start menu")
+            time.sleep(2.0)
+        return said
+
+    def _names(self, desk: Desk, points: list[tuple[int, int]], but: int | None = None) -> list[str]:
+        """Whose windows are at these points, without the program with the number `but`."""
+        found = set()
+        for x, y in points:
+            try:
+                front = desk.program_at(x, y)
+                if front is None or front.pid != but:
+                    found.add(front.name().lower() if front else "nothing")
+            except psutil.Error as error:
+                found.add(f"a program that can't be read ({type(error).__name__})")
+        return sorted(found)
+
+    def covers(self, desk: Desk, view: ViewWindow) -> str:
+        v = view.layout.video
+        points = [(v.x + v.w * i // 10, v.y + v.h * j // 10) for i in range(1, 10, 2) for j in range(1, 10, 2)]
+        until = time.monotonic() + COVERED_S     # View's window needs a moment to be there at all
+        while (names := self._names(desk, points, view.proc.pid)) and view.running and time.monotonic() < until:
+            time.sleep(0.2)
+        return ", ".join(names) if view.running else ""
+
     def about_running(self, desk: Desk) -> list[str]:
         # The firewall asks because of one of these ports, and its window would be in the middle of the screen.
         try:
             front = desk.program_at(desk.width // 2, desk.height // 2)
             return [f"Revere waits at: {', '.join(recorder.listening()) or 'none'}", f"in the middle of the screen: {front.name() if front else 'nothing'}"]
-        except (psutil.Error, OSError) as error:
+        except Exception as error:     # it's only a note, so nothing here may end the test
             return [f"where Revere waits can't be read: {type(error).__name__}"]
 
     def install(self, package: pathlib.Path) -> list[str]:

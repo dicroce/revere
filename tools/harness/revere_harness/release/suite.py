@@ -136,6 +136,16 @@ class ReleaseTest(ViewTest):
     def make_view(self, camera_id: str) -> ViewWindow:
         return self.computer.view(self.desk, camera_id, self.ctx.out_dir / "view.log")
 
+    def open_view(self) -> None:
+        for said in self.computer.ready_for_view(self.desk):
+            self.ctx.reporter.note(said)
+        super().open_view()
+
+    def before_first_picture(self) -> None:
+        if covered := self.computer.covers(self.desk, self.view):
+            self.desk.picture().save(self.ctx.out_dir / "view" / "covered.png")
+            self.run.check(False, f"View can't be seen, there is: {covered}")
+
     # --- the steps every part begins with
 
     def see_desktop(self) -> None:

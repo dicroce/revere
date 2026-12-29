@@ -211,17 +211,23 @@ class ViewTest:
         self.ctx.reporter.note(f"View shows video again {waited:.1f} s after the camera sends again")
         self.expect("live, after waiting for it", stream, Live())
 
+    def before_first_picture(self) -> None:
+        """View was started a moment ago, and its picture is read next."""
+
     def open_view(self) -> None:
         self.need_recording()
         self.view = self.make_view(self.ids[self.shown])
         self.view.open()
+        started = time.monotonic()
         self.ctx.sampler.watch("view", self.view.proc.pid)
+        self.before_first_picture()
         waited = self.view.wait_for_code(FIRST_PICTURE_S)
+        shown = time.monotonic() - started
         if waited is None:
             # What was there instead: nothing, an empty window, or a picture nobody can read.
             self.desk.picture().save(self.ctx.out_dir / "view" / "no-readable-picture.png")
         self.run.check(waited is not None, f"no readable picture within {FIRST_PICTURE_S:.0f} s; View {'runs' if self.view.running else 'ended'}")
-        self.ctx.reporter.note(f"View shows a picture {waited:.1f} s after its start; {drawn_with(self.view.log())}")
+        self.ctx.reporter.note(f"View shows a picture {shown:.1f} s after its start; {drawn_with(self.view.log())}")
 
     def close_view(self) -> None:
         view = self.need_view()

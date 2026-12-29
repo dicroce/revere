@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import psutil
 import pytest
 
+from revere_harness.image import Rect
 from revere_harness.windows import NotHere, account, command, computer, disk, guard, session, suite
 
 
@@ -207,3 +208,70 @@ def test_the_report_says_where_revere_waits(monkeypatch, tmp_path):
         raise psutil.NoSuchProcess(1)
     monkeypatch.setattr(computer.recorder, "running", gone)
     assert test.about_running(desk) == ["where Revere waits can't be read: NoSuchProcess"]
+
+
+class _Screen:
+    """A screen of 1000x800 whose windows are (program, number, rectangle), the front one first."""
+    width, height = 1000, 800
+
+    def __init__(self, *windows):
+        self.windows, self.keys, self.closes_after = list(windows), [], 1
+
+    def program_at(self, x, y):
+        for name, pid, (left, top, right, bottom) in self.windows:
+            if left <= x < right and top <= y < bottom:
+                if name == "protected":
+                    raise psutil.AccessDenied(pid)
+                return SimpleNamespace(pid=pid, name=lambda: name)
+        return None
+
+    def key(self, name):
+        self.keys.append(name)
+        if len(self.keys) >= self.closes_after:
+            self.windows = [w for w in self.windows if w[0] != "StartMenuExperienceHost.exe"]
+
+
+START, VISION, EXPLORER = ("StartMenuExperienceHost.exe", 5, (200, 50, 830, 700)), ("vision.exe", 7, (10, 10, 970, 550)), ("explorer.exe", 1, (0, 0, 1000, 800))
+
+
+def _windows(monkeypatch, tmp_path):
+    now = [0.0]
+    monkeypatch.setattr(computer.revere, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(computer.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(computer.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    return computer.Windows(tmp_path, "ffmpeg"), now
+
+
+def test_only_the_start_menu_is_closed_before_view(monkeypatch, tmp_path):
+    test, _ = _windows(monkeypatch, tmp_path)
+    screen = _Screen(START, EXPLORER)
+    assert test.ready_for_view(screen) == ["closed Windows' Start menu"] and screen.keys == ["Escape"]
+    slow = _Screen(START, EXPLORER)
+    slow.closes_after = 99
+    assert len(test.ready_for_view(slow)) == 3 == len(slow.keys)
+    for other in (EXPLORER, ("SecurityHealthHost.exe", 9, (0, 0, 1000, 800)), ("protected", 9, (0, 0, 1000, 800))):
+        screen = _Screen(other)
+        assert test.ready_for_view(screen) == [] and screen.keys == []
+    assert test.ready_for_view(_Screen()) == []
+
+
+def test_a_window_over_views_picture_is_found(monkeypatch, tmp_path):
+    test, now = _windows(monkeypatch, tmp_path)
+    view = SimpleNamespace(layout=SimpleNamespace(video=Rect(10, 10, 960, 540)), proc=SimpleNamespace(pid=7), running=True)
+    assert test.covers(_Screen(VISION, START, EXPLORER), view) == "" and now[0] == 0.0
+    # Whatever is outside its picture doesn't matter.
+    assert test.covers(_Screen(("other.exe", 9, (0, 600, 1000, 800)), VISION, EXPLORER), view) == ""
+    for windows, found in (((START, VISION, EXPLORER), "startmenuexperiencehost.exe"), ((EXPLORER,), "explorer.exe"), ((), "nothing"),
+                           ((("other.exe", 9, (700, 400, 900, 500)), VISION), "other.exe"),
+                           # Another window of the same name isn't this View.
+                           ((("vision.exe", 8, (300, 100, 700, 400)), VISION), "vision.exe"),
+                           ((("protected", 9, (300, 100, 700, 400)), VISION), "a program that can't be read (AccessDenied)")):
+        now[0] = 0.0
+        assert test.covers(_Screen(*windows), view) == found
+        assert now[0] >= computer.COVERED_S
+    # View's window comes late, or View ends: that's no window over it.
+    late, now[0] = _Screen(EXPLORER), 0.0
+    monkeypatch.setattr(computer.time, "sleep", lambda s: (now.__setitem__(0, now[0] + s), late.windows.insert(0, VISION)))
+    assert test.covers(late, view) == "" and now[0] < 1.0
+    view.running = False
+    assert test.covers(_Screen(EXPLORER), view) == ""
