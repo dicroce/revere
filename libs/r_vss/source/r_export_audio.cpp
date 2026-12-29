@@ -17,7 +17,7 @@ using namespace std;
 
 // A stored packet this much later than the samples before it ends them: the samples before are encoded (the last
 // frame padded with silence) and the new ones start at the packet's own time, so audio after an outage stays in step
-// with the video.
+// with the video. Copied G.711 gets silence for the time in between instead.
 static const int64_t EXPORT_AUDIO_GAP_MS = 500;
 
 int r_vss::export_container_holds(const string& file_name, AVCodecID codec_id)
@@ -75,6 +75,7 @@ r_export_audio::r_export_audio(const string& codec_name, const string& codec_par
     if(export_container_holds(file_name, _codec_id) != 0)
     {
         _mode = mode::copy;
+        _fills_pauses = g711;
         return;
     }
 
@@ -126,6 +127,8 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
 {
     if(_mode == mode::copy)
     {
+        if(_fills_pauses)
+            _fill_pause(muxer, ts_ms * _rate / 1000, size);
         muxer.write_audio_frame(const_cast<uint8_t*>(data), size, ts_ms, {1, 1000});
         return;
     }
@@ -164,6 +167,32 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
         _pending[ch].insert(_pending[ch].end(), src + ch * n, src + (ch + 1) * n);
 
     _encode_pending(muxer, false);
+}
+
+// Before a copied packet of size bytes (one a sample and channel) that starts at at_sample.
+void r_export_audio::_fill_pause(r_av::r_muxer& muxer, int64_t at_sample, size_t size)
+{
+    if(!_anchored)
+    {
+        _next_sample = at_sample;
+        _anchored = true;
+    }
+    else if((at_sample - _next_sample) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
+    {
+        // Short breaks before this one may have left the sound in the file behind the packets' times: the first piece of
+        // silence makes up for them too. Its time can't be before the end of the last packet, the file's times only go up.
+        auto at = (max)(_next_sample, _packet_end);
+        while(at < at_sample)
+        {
+            auto end = (min)(at + _rate, at_sample);
+            vector<uint8_t> silence((size_t)((end - _next_sample) * _channels), (_codec_id == AV_CODEC_ID_PCM_MULAW) ? 0xFF : 0xD5);
+            muxer.write_audio_frame(silence.data(), silence.size(), at, {1, _rate});
+            _next_sample = at = end;
+        }
+    }
+    auto samples = (int64_t)(size / (size_t)_channels);
+    _next_sample += samples;
+    _packet_end = at_sample + samples;
 }
 
 void r_export_audio::flush(r_av::r_muxer& muxer)

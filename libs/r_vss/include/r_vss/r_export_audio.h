@@ -14,9 +14,11 @@ namespace r_vss
 {
 
 // A camera's recorded audio in an export. When the file's container can hold the camera's codec, the packets are
-// copied as they are. When it can't (G.711 mu-law or A-law in an .mp4, the usual camera audio), they are decoded and
-// encoded as AAC at the same rate. When neither works, the export has no audio, and why_dropped() says why: the
-// header write would otherwise fail and the export would write nothing.
+// copied as they are. A .mov, the only one of ours that holds G.711, holds it without its times, one sample after the
+// other, so a pause in it is filled with silence: all that follows would play too early by its length. When the container can't hold the codec (G.711 mu-law or
+// A-law in an .mp4, the usual camera audio), they are decoded and encoded as AAC at the same rate. When neither works,
+// the export has no audio, and why_dropped() says why: the header write would otherwise fail and the export would write
+// nothing.
 class r_export_audio final
 {
 public:
@@ -43,6 +45,7 @@ public:
 private:
     std::unique_ptr<r_av::r_audio_encoder> _new_encoder() const;
     void _encode_pending(r_av::r_muxer& muxer, bool pad);
+    void _fill_pause(r_av::r_muxer& muxer, int64_t at_sample, size_t size);
     void _write(r_av::r_muxer& muxer);
 
     mode _mode {mode::copy};
@@ -50,12 +53,14 @@ private:
     AVCodecID _codec_id {AV_CODEC_ID_NONE};
     int _rate {0};
     int _channels {0};
+    bool _fills_pauses {false};                 // copied G.711
 
     std::unique_ptr<r_av::r_audio_decoder> _decoder;
     std::unique_ptr<r_av::r_audio_encoder> _encoder;
     std::vector<std::vector<float>> _pending;   // decoded samples not yet encoded, per channel
     bool _anchored {false};
     int64_t _next_sample {0};                   // the next pending sample's time, in samples from the export's start
+    int64_t _packet_end {0};                    // where the last copied packet ends by its own time, in samples
 };
 
 // Whether the container a file name's extension picks can hold codec_id: 1 yes, 0 no, -1 not known.

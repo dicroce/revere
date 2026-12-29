@@ -3,8 +3,10 @@
 #include "r_av/r_muxer.h"
 #include "r_av/r_demuxer.h"
 #include "r_utils/r_file.h"
+#include <algorithm>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace r_vss;
@@ -122,7 +124,7 @@ void test_r_export_audio::test_g711_in_mp4_becomes_aac()
 
 void test_r_export_audio::test_copied_where_the_container_holds_it()
 {
-    // .mov holds G.711: the packets go in as they are (as before), 50 a second.
+    // .mov holds G.711: the packets go in as they are, 50 a second.
     RTF_ASSERT(r_export_audio("PCMU", "sc_audio_rate=8000", "clip.mov").what() == r_export_audio::mode::copy);
     auto r = _export("PCMU", "clip.mov", 0, 2000);
     RTF_ASSERT_EQUAL(r.info.codec_id, AV_CODEC_ID_PCM_MULAW);
@@ -189,4 +191,115 @@ void test_r_export_audio::test_audio_after_a_gap_keeps_its_time()
     RTF_ASSERT(r.pts_ms.back() + 128 >= 3850 && r.pts_ms.back() + 128 <= 4200);
     for(size_t i = 1; i < r.pts_ms.size(); ++i)
         RTF_ASSERT(r.pts_ms[i] > r.pts_ms[i - 1]);
+}
+
+// Copied G.711: the packets [from, to) of every piece go into file_name, each with samples of its own, and come back as one
+// run of bytes. first_ms is the time the sound starts at in the file.
+struct copied_sound
+{
+    vector<uint8_t> in;
+    vector<uint8_t> out;
+    int64_t first_ms {-1};
+};
+
+static copied_sound _copy(const string& codec, int channels, const string& file_name, const vector<pair<int64_t, int64_t>>& pieces)
+{
+    copied_sound r;
+    auto path = _path(file_name);
+    {
+        r_export_audio a(codec, "sc_audio_rate=8000, sc_audio_channels=" + to_string(channels), file_name);
+        RTF_ASSERT(a.what() == r_export_audio::mode::copy);
+        r_av::r_muxer m(path);
+        a.add_stream(m);
+        m.open();
+        for(const auto& piece : pieces)
+            for(auto ms = piece.first; ms < piece.second; ms += 20)
+            {
+                vector<uint8_t> packet((size_t)(160 * channels));
+                for(size_t i = 0; i < packet.size(); ++i)
+                    packet[i] = (uint8_t)(1 + (ms / 20 * 7 + (int64_t)i * 37) % 200);   // never the silence of either codec
+                a.write(m, packet.data(), packet.size(), ms);
+                r.in.insert(r.in.end(), packet.begin(), packet.end());
+            }
+        a.flush(m);
+        m.finalize();
+    }
+    r_av::r_demuxer d(path, false);
+    auto ai = d.get_audio_stream_index();
+    RTF_ASSERT(ai >= 0);
+    while(d.read_frame())
+    {
+        auto fi = d.get_frame_info();
+        if(fi.index != ai)
+            continue;
+        if(r.first_ms < 0)
+            r.first_ms = av_rescale_q(fi.pts, d.get_stream_info(ai).time_base, {1, 1000});
+        r.out.insert(r.out.end(), fi.data, fi.data + fi.size);
+    }
+    return r;
+}
+
+void test_r_export_audio::test_a_pause_in_a_mov_is_silence()
+{
+    // A .mov has no times for G.711: its samples play one after the other. Sound for a second, off for 2 s, on for a second,
+    // off for 6.3 s, on for half a second: each part has to be where it was recorded, and silence in between.
+    for(const auto& c : vector<pair<string, uint8_t>> {{"PCMU", (uint8_t)0xFF}, {"PCMA", (uint8_t)0xD5}})
+    {
+        for(int channels : {1, 2})
+        {
+            auto r = _copy(c.first, channels, c.first + to_string(channels) + ".mov", {{0, 1000}, {3000, 4000}, {10300, 10800}});
+            auto at = [&](int64_t ms) { return (size_t)(ms * 8 * channels); };
+            RTF_ASSERT_EQUAL(r.first_ms, (int64_t)0);
+            RTF_ASSERT_EQUAL(r.out.size(), at(10800));
+            auto same = [&](int64_t from, int64_t to, int64_t in_from) { return equal(r.out.begin() + at(from), r.out.begin() + at(to), r.in.begin() + at(in_from)); };
+            auto quiet = [&](int64_t from, int64_t to) { return all_of(r.out.begin() + at(from), r.out.begin() + at(to), [&](uint8_t b) { return b == c.second; }); };
+            RTF_ASSERT(same(0, 1000, 0));
+            RTF_ASSERT(quiet(1000, 3000));
+            RTF_ASSERT(same(3000, 4000, 1000));
+            RTF_ASSERT(quiet(4000, 10300));
+            RTF_ASSERT(same(10300, 10800, 2000));
+        }
+    }
+
+    // Off at the start: the file says when the sound begins, nothing is filled in.
+    auto late = _copy("PCMU", 1, "late.mov", {{3000, 4000}});
+    RTF_ASSERT(late.out == late.in);
+    RTF_ASSERT_EQUAL(late.first_ms, (int64_t)3000);
+
+    // The other two files an export can be don't hold G.711: there it is AAC, which keeps its times.
+    for(auto name : {"clip.mp4", "clip.mkv"})
+        RTF_ASSERT(r_export_audio("PCMU", "sc_audio_rate=8000", name).what() == r_export_audio::mode::aac);
+}
+
+void test_r_export_audio::test_a_mov_without_a_pause_is_copied_byte_for_byte()
+{
+    for(auto codec : {"PCMU", "PCMA"})
+    {
+        auto r = _copy(codec, 1, "plain.mov", {{0, 5000}});
+        RTF_ASSERT_EQUAL(r.out.size(), (size_t)40000);
+        RTF_ASSERT(r.out == r.in);
+    }
+    // A break too short to be filled changes nothing either.
+    auto r = _copy("PCMU", 1, "short.mov", {{0, 1000}, {1400, 2400}});
+    RTF_ASSERT(r.out == r.in);
+}
+
+void test_r_export_audio::test_many_short_breaks_in_a_mov()
+{
+    // A packet lost every 200 ms for 20 s: each is too short to fill, together they are 2 s. The sound may never be more than
+    // half a second early, and the file is written to its end.
+    vector<pair<int64_t, int64_t>> pieces;
+    for(int64_t ms = 0; ms < 20000; ms += 200)
+        pieces.push_back({ms, ms + 180});
+    auto r = _copy("PCMU", 1, "lossy.mov", pieces);
+    RTF_ASSERT(r.out.size() > r.in.size());
+    RTF_ASSERT(r.out.size() <= (size_t)(19980 * 8));
+    RTF_ASSERT(r.out.size() + 500 * 8 >= (size_t)(19980 * 8));
+
+    // Short breaks and then a long one: the silence makes up for all of them, and the sound after it is in its place.
+    pieces.resize(10);
+    pieces.push_back({6000, 7000});
+    r = _copy("PCMA", 1, "lossy-then-off.mov", pieces);
+    RTF_ASSERT_EQUAL(r.out.size(), (size_t)(7000 * 8));
+    RTF_ASSERT(equal(r.out.end() - 8000, r.out.end(), r.in.end() - 8000));
 }
