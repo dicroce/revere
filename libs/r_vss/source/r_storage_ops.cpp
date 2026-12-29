@@ -829,12 +829,12 @@ bool r_vss::wait_for_recording_to_end(r_storage_op& op, const function<bool(chro
     return true;
 }
 
-// wait_for_recording_to_end() with this keeper: true with the camera suspended. The wait can take minutes, so the operation
+// wait_for_recording_to_end() with this keeper: true with the camera suspended. `suspended` says so from that moment on:
+// whoever catches an error then resumes it, or no other operation could have the camera. The wait can take minutes, so this one
 // goes on with the camera as it's saved by then: what was changed meanwhile isn't undone when it saves the camera. What it
 // asked before the wait, it asks again after it: a file or another camera may be in the way by then.
-static bool _suspend(r_stream_keeper& stream_keeper, r_devices& devices, r_camera& camera, r_storage_op& op)
+static bool _suspend(r_stream_keeper& stream_keeper, r_devices& devices, r_camera& camera, r_storage_op& op, bool& suspended)
 {
-    bool suspended = false;
     bool go_on = wait_for_recording_to_end(op, [&](chrono::milliseconds wait, const function<bool()>& give_up) {
         return suspended = stream_keeper.suspend(camera.id, wait, give_up);
     });
@@ -873,14 +873,14 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
             // Its smaller stream may have no file yet to be in that list.
             _refuse_anothers_ring(top_dir, camera, new_dir);
         };
+        stream_keeper.refuse_suspended(camera.id);   // first: what the other one has moved so far would be in the way
         check();
 
         // Before the first file is there; and again once they all are, for what a person is told about the folder.
         stream_keeper.keep_folder_private(new_dir);
 
-        if(!_suspend(stream_keeper, devices, camera, op))
+        if(!_suspend(stream_keeper, devices, camera, op, suspended))
             return;
-        suspended = true;
         check();
 
         if(!move_camera_files(top_dir, camera, new_dir, with_ring, op, [&](const r_camera& moved) { save_moved_camera(devices, camera, moved); }))
@@ -1127,7 +1127,7 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
     {
         vector<r_camera> all;
         string target_dir;
-        bool in_place = false;
+        bool same_place = false;
         auto check = [&]() {
             all = _entries_unless_shared(top_dir, devices, camera);
 
@@ -1153,20 +1153,20 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
             const auto own_recording = _key_files(top_dir, camera).recording;
             const auto new_recording = own_recording.empty() ? string() :
                 recording_file(_join(target_dir, std::filesystem::path(storage_path(top_dir, camera.record_file_path.value())).filename().string()));
-            in_place = _same_file(new_recording, own_recording);
+            same_place = _same_file(new_recording, own_recording);
             _refuse_folder_name(target_dir);
             _refuse_file_name(new_recording);
-            if(!new_recording.empty() && !in_place)
+            if(!new_recording.empty() && !same_place)
                 for(const auto& f : _with_index(new_recording))
                     if(r_fs::file_exists(f))
                         throw std::runtime_error("Destination file already exists: " + f + "\nRemove it first or choose a different directory.");
             _refuse_anothers_ring(top_dir, camera, target_dir);
         };
+        stream_keeper.refuse_suspended(camera.id);
         check();
 
-        if(!_suspend(stream_keeper, devices, camera, op))
+        if(!_suspend(stream_keeper, devices, camera, op, suspended))
             return;
-        suspended = true;
         check();
 
         // The strip and the event pictures it has are made again at the same sizes, as the recording is.
@@ -1180,7 +1180,7 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
 
         op.set_status("Deleting old storage files...");
         _delete_files(top_dir, camera, !_ring_is_a_recording(top_dir, all, camera));
-        const auto stays = in_place ? string() : recording_stays_note(top_dir, camera);
+        const auto stays = same_place ? string() : recording_stays_note(top_dir, camera);
         op.progress = 0.3f;
 
         string new_nts_path;
@@ -1195,7 +1195,7 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
 
         if(!new_nts_path.empty() && !camera.n_record_file_blocks.is_null() && !camera.record_file_block_size.is_null())
         {
-            r_storage_file::allocate(new_nts_path, camera.record_file_block_size.value(), camera.n_record_file_blocks.value(), in_place);
+            r_storage_file::allocate(new_nts_path, camera.record_file_block_size.value(), camera.n_record_file_blocks.value(), same_place);
             if(strip_blocks > 0)
                 allocate_camera_strip(new_nts_path, strip_blocks);
             if(event_blocks > 0)
@@ -1254,11 +1254,11 @@ void r_vss::storage_locate(const string& top_dir, r_stream_keeper& stream_keeper
                     throw std::runtime_error("The camera " + _entry_label(c) + " keeps its smaller stream in that file. Choose this camera's own.");
             }
         };
+        stream_keeper.refuse_suspended(camera.id);
         check();
 
-        if(!_suspend(stream_keeper, devices, camera, op))
+        if(!_suspend(stream_keeper, devices, camera, op, suspended))
             return;
-        suspended = true;
         check();
 
         op.set_status("Checking recording file...");
@@ -1326,11 +1326,11 @@ void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& str
             if(!camera.record_file_path.is_null())
                 _refuse_file_name(recording_file(storage_path(top_dir, camera.record_file_path.value())));
         };
+        stream_keeper.refuse_suspended(camera.id);
         check();
 
-        if(!_suspend(stream_keeper, devices, camera, op))
+        if(!_suspend(stream_keeper, devices, camera, op, suspended))
             return;
-        suspended = true;
         check();
 
         op.set_status("Deleting old recordings...");

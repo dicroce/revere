@@ -479,8 +479,13 @@ public:
     // may be moved or deleted: true. False when a recording of it (this one, or one that ended before) hasn't closed them
     // after `wait`, or when give_up said so first; the camera is then not suspended, and records on by itself once they are
     // closed. It can't before that: closing, once begun, isn't taken back.
+    // One at a time: while another caller has the camera suspended, or waits for that, it throws what refuse_suspended()
+    // does, and changes nothing. Only the caller that suspended it resumes it.
     R_API bool suspend(const std::string& camera_id, std::chrono::milliseconds wait, const std::function<bool()>& give_up);
     R_API void resume(const std::string& camera_id);
+    // Throws "Another storage operation is still running." while the camera is suspended. Asking first gives no right to it
+    // (suspend() does): it's for saying so before anything else is said about the camera's files.
+    R_API void refuse_suspended(const std::string& camera_id) const;
 
     R_API static std::string create_restream_launch_string(r_pipeline::r_encoding video_encoding, int video_format, r_utils::r_nullable<r_pipeline::r_encoding> maybe_audio_encoding, int audio_format);
 
@@ -603,6 +608,8 @@ private:
     static void _options_cbs(GstRTSPClient * client, GstRTSPContext * ctx, r_stream_keeper* sk);
     void _options_cb(GstRTSPClient * client, GstRTSPContext * ctx);
     void _create_playback_mount(const std::string& friendly_name, const std::string& url, uint64_t start_ts, uint64_t end_ts);
+
+    friend struct r_stream_keeper_closing;   // the tests': a camera's files that take long to close
 
     r_disco::r_devices& _devices;
     r_disco::r_agent& _agent;

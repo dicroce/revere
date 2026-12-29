@@ -46,6 +46,10 @@ public:
       TEST(test_r_storage_ops::test_quitting_ends_the_wait);
       TEST(test_r_storage_ops::test_a_camera_removed_during_the_wait_is_left_alone);
       TEST(test_r_storage_ops::test_what_is_in_the_way_after_the_wait_stops_it);
+      TEST(test_r_storage_ops::test_a_second_change_is_refused_while_the_first_waits);
+      TEST(test_r_storage_ops::test_a_second_change_is_refused_while_the_files_are_changed);
+      TEST(test_r_storage_ops::test_the_next_change_is_accepted_after_an_end_a_cancel_and_an_error);
+      TEST(test_r_storage_ops::test_of_two_changes_at_the_same_moment_one_gets_the_camera);
     RTF_FIXTURE_END();
 
     virtual ~test_r_storage_ops() throw() {}
@@ -95,4 +99,8 @@ public:
     void test_quitting_ends_the_wait();
     void test_a_camera_removed_during_the_wait_is_left_alone();
     void test_what_is_in_the_way_after_the_wait_stops_it();
+    void test_a_second_change_is_refused_while_the_first_waits();
+    void test_a_second_change_is_refused_while_the_files_are_changed();
+    void test_the_next_change_is_accepted_after_an_end_a_cancel_and_an_error();
+    void test_of_two_changes_at_the_same_moment_one_gets_the_camera();
 };

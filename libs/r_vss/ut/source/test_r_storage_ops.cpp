@@ -1384,11 +1384,11 @@ void test_r_storage_ops::test_a_name_with_nts_inside_is_not_made_again()
     rig.devices.save_camera(odd);
     for(const char* there : {"Front.nts.nts", "Front.nts", "Front.db", "Front.nts.thumbs"})
         _write(_from / there, "before");
-    r_storage_op in_place, elsewhere, days;
-    storage_reset(rig.top, *rig.sk, rig.devices, odd, string(), in_place);
+    r_storage_op same_place, elsewhere, days;
+    storage_reset(rig.top, *rig.sk, rig.devices, odd, string(), same_place);
     storage_reset(rig.top, *rig.sk, rig.devices, odd, _to.string(), elsewhere);
     storage_change_retention(rig.top, *rig.sk, rig.devices, odd, 5, 65536, 1.0, days);
-    for(auto* o : {&in_place, &elsewhere, &days})
+    for(auto* o : {&same_place, &elsewhere, &days})
         RTF_ASSERT(o->error && o->get_status().find("remove the camera and add it again") != string::npos);
     for(const char* there : {"Front.nts.nts", "Front.nts", "Front.db", "Front.nts.thumbs"})
         RTF_ASSERT_EQUAL(_read(_from / there), string("before"));
@@ -1587,8 +1587,13 @@ struct running_rig : ops_rig
     ~running_rig() { sk->stop(); }
     void save(r_disco::r_camera camera)
     {
+        // Stopped before it's an assigned one: the keeper would start it in between.
+        const auto state = camera.state;
+        camera.state = "discovered";
         devices.save_camera(camera);
         devices.set_camera_stopped(camera.id, true, "person");
+        camera.state = state;
+        devices.save_camera(camera);
     }
 };
 }
@@ -1656,4 +1661,201 @@ void test_r_storage_ops::test_what_is_in_the_way_after_the_wait_stops_it()
     const auto now = rig.devices.get_camera_by_id("garage").value();
     RTF_ASSERT_EQUAL(now.record_file_path.value(), (_to / "Garage.nts").string());
     RTF_ASSERT_EQUAL(now.friendly_name.value(), string("Workshop"));
+}
+
+namespace r_vss
+{
+// A camera of the keeper's whose files take until release() to close.
+struct r_stream_keeper_closing
+{
+    shared_ptr<atomic<bool>> held = make_shared<atomic<bool>>(true);
+
+    r_stream_keeper_closing(r_stream_keeper& sk, const string& camera_id)
+    {
+        auto h = held;
+        sk._teardowns.push(camera_id, camera_id, shared_ptr<void>(new int(0), [h](void* p) {
+            while(*h)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            delete static_cast<int*>(p);
+        }));
+    }
+    ~r_stream_keeper_closing() { release(); }
+    void release() { *held = false; }
+};
+}
+
+namespace
+{
+const string ANOTHER = "Error: Another storage operation is still running.";
+
+// An operation on a thread of its own, as both UIs run theirs. It's over when this is gone, whatever a check said.
+struct started_op
+{
+    r_storage_op op;
+    std::thread th;
+
+    explicit started_op(const std::function<void(r_storage_op&)>& run)
+    {
+        op.running = true;
+        th = std::thread([this, run]() { run(op); });
+    }
+    ~started_op()
+    {
+        op.cancel_requested = true;
+        join();
+    }
+    void join()
+    {
+        if(th.joinable())
+            th.join();
+    }
+    bool waits()
+    {
+        for(int i = 0; i < 2000 && !op.waiting && op.running; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return op.waiting;
+    }
+};
+
+// Two cameras with their files, and every storage change of one.
+struct two_cameras : running_rig
+{
+    string to, nts;
+    r_disco::r_camera garage, yard;
+
+    two_cameras(const string& t, const fs::path& from, const fs::path& to_dir) :
+        running_rig(t), to(to_dir.string()), nts((from / "Garage.nts").string()),
+        garage(_entry("garage", "assigned", nts)), yard(_entry("yard", "assigned", (from / "Yard.nts").string()))
+    {
+        for(const auto* c : {&garage, &yard})
+        {
+            r_storage::r_storage_file::allocate(c->record_file_path.value(), 65536, 4);
+            save(*c);
+        }
+    }
+    void move(r_storage_op& op) { storage_move(top, *sk, devices, garage, to, op); }
+    void resize(const r_disco::r_camera& camera, r_storage_op& op) { storage_change_retention(top, *sk, devices, camera, 5, 65536, 1.0, op); }
+    bool resized(const r_disco::r_camera& camera)
+    {
+        r_storage_op op;
+        op.running = true;
+        resize(camera, op);
+        return op.done && !op.error && !op.running && op.get_status() == "Retention updated. Recording will resume.";
+    }
+    // Every one of them for the garage, with that answer; and its files and its entry are as they were.
+    bool all_refused()
+    {
+        const auto file = _read(nts);
+        const std::vector<std::function<void(r_storage_op&)>> all {
+            [&](r_storage_op& op) { move(op); },
+            [&](r_storage_op& op) { storage_reset(top, *sk, devices, garage, to, op); },
+            [&](r_storage_op& op) { resize(garage, op); },
+            [&](r_storage_op& op) { storage_locate(top, *sk, devices, garage, nts, op); }};
+        for(const auto& run : all)
+        {
+            r_storage_op op;
+            op.running = true;
+            run(op);
+            if(!op.error || op.running || op.get_status() != ANOTHER)
+                return false;
+        }
+        const auto now = devices.get_camera_by_id("garage").value();
+        return _read(nts) == file && now.record_file_path.value() == nts && now.n_record_file_blocks.is_null() == garage.n_record_file_blocks.is_null();
+    }
+};
+}
+
+void test_r_storage_ops::test_a_second_change_is_refused_while_the_first_waits()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    r_vss::r_stream_keeper_closing closing(*rig.sk, "garage");
+    started_op first([&](r_storage_op& op) { rig.move(op); });
+    RTF_ASSERT(first.waits());
+    RTF_ASSERT(rig.all_refused());
+    RTF_ASSERT(first.op.waiting && !first.op.error);
+    RTF_ASSERT(rig.resized(rig.yard));   // another camera's isn't held up
+
+    // Cancelled while it still waits: the next one is accepted, and waits as well. Now that one has the camera.
+    first.op.cancel_requested = true;
+    first.join();
+    RTF_ASSERT(first.op.done && !first.op.error && fs::exists(rig.nts) && fs::is_empty(_to));
+    started_op second([&](r_storage_op& op) { rig.move(op); });
+    RTF_ASSERT(second.waits());
+    RTF_ASSERT(rig.all_refused());
+    closing.release();
+    second.join();
+    RTF_ASSERT_EQUAL(second.op.get_status(), string("Move complete. Recording will resume."));
+    RTF_ASSERT(!fs::exists(rig.nts) && fs::exists(_to / "Garage.nts"));
+}
+
+void test_r_storage_ops::test_a_second_change_is_refused_while_the_files_are_changed()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    // What an operation has from the end of its wait until it's done.
+    RTF_ASSERT(rig.sk->suspend("garage", std::chrono::seconds(5), nullptr));
+    // The file it's copying is there already. Nobody may be told to remove that one.
+    _write(_to / "Garage.nts", "half of it");
+    RTF_ASSERT(rig.all_refused());
+    // One that asked a moment earlier only hears it from suspend() itself. Neither takes the camera away from the first one.
+    RTF_ASSERT_THROWS(rig.sk->suspend("garage", std::chrono::seconds(5), nullptr), std::exception);
+    RTF_ASSERT(rig.all_refused());
+    RTF_ASSERT_EQUAL(_read(_to / "Garage.nts"), string("half of it"));
+    RTF_ASSERT(rig.resized(rig.yard));
+
+    rig.sk->resume("garage");
+    RTF_ASSERT(rig.resized(rig.garage));
+}
+
+void test_r_storage_ops::test_the_next_change_is_accepted_after_an_end_a_cancel_and_an_error()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    RTF_ASSERT(rig.resized(rig.garage));
+    RTF_ASSERT(rig.resized(rig.garage));
+
+    r_storage_op cancelled;
+    cancelled.running = true;
+    cancelled.cancel_requested = true;
+    rig.move(cancelled);
+    RTF_ASSERT(cancelled.done && !cancelled.error && fs::exists(rig.nts));
+    RTF_ASSERT(rig.resized(rig.garage));
+
+    // Refused by what is in the way after the wait: the camera was its own by then.
+    _write(_to / "Garage.nts", "another camera's");
+    const auto before = _entry("garage", "assigned", (_from / "Old.nts").string());
+    r_storage_op failed;
+    failed.running = true;
+    storage_move(rig.top, *rig.sk, rig.devices, before, _to.string(), failed);
+    RTF_ASSERT(failed.error && failed.get_status().find("already exists") != string::npos);
+    RTF_ASSERT(rig.resized(rig.garage));
+
+    // The recording never closed its files.
+    r_vss::r_stream_keeper_closing closing(*rig.sk, "garage");
+    RTF_ASSERT(!rig.sk->suspend("garage", std::chrono::milliseconds(100), nullptr));
+    RTF_ASSERT(!rig.sk->suspend("garage", std::chrono::milliseconds(100), nullptr));   // not refused
+    closing.release();
+    RTF_ASSERT(rig.resized(rig.garage));
+}
+
+void test_r_storage_ops::test_of_two_changes_at_the_same_moment_one_gets_the_camera()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    for(int round = 0; round < 25; ++round)
+    {
+        std::atomic<bool> go {false};
+        std::atomic<int> got {0}, refused {0};
+        std::vector<std::thread> all;
+        for(int i = 0; i < 6; ++i)
+            all.emplace_back([&]() {
+                while(!go)
+                    std::this_thread::yield();
+                try { got += rig.sk->suspend("garage", std::chrono::seconds(5), nullptr) ? 1 : 0; }
+                catch(const std::exception& e) { refused += ("Error: " + string(e.what()) == ANOTHER) ? 1 : 0; }
+            });
+        go = true;
+        for(auto& th : all)
+            th.join();
+        RTF_ASSERT_EQUAL(got.load(), 1);
+        RTF_ASSERT_EQUAL(refused.load(), 5);
+        rig.sk->resume("garage");
+    }
 }

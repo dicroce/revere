@@ -2225,26 +2225,34 @@ bool r_stream_keeper::records_audio(const std::string& camera_id) const
     return _audio_policy.records_audio(camera_id);
 }
 
+static const char* const ANOTHER_STORAGE_OPERATION = "Another storage operation is still running.";
+
 bool r_stream_keeper::suspend(const std::string& camera_id, std::chrono::milliseconds wait, const std::function<bool()>& give_up)
 {
     r_stream_keeper_cmd cmd;
     cmd.cmd = R_SK_SUSPEND;
     cmd.id = camera_id;
 
-    const bool suspended_now = _cmd_q.post(cmd).get().suspended_now;
+    // Asked and taken in one step, on the keeper's thread: of two at the same moment one gets it.
+    if(!_cmd_q.post(cmd).get().suspended_now)
+        throw std::runtime_error(ANOTHER_STORAGE_OPERATION);
 
     // Whatever recorded it closes its files on a thread of _teardowns. Waited for here, on the caller's thread, so a camera
     // that takes long holds up no other.
     if(_teardowns.wait_gone(camera_id, wait, give_up))
         return true;
 
-    // The caller never got its suspend, so it won't resume. (Unless another did: that one still has it.)
-    if(suspended_now)
-    {
-        std::lock_guard<std::mutex> lock(_streams_mutex);
-        _suspended_cameras.erase(camera_id);
-    }
+    // The caller never got its suspend, so it won't resume.
+    std::lock_guard<std::mutex> lock(_streams_mutex);
+    _suspended_cameras.erase(camera_id);
     return false;
+}
+
+void r_stream_keeper::refuse_suspended(const std::string& camera_id) const
+{
+    std::lock_guard<std::mutex> lock(_streams_mutex);
+    if(_suspended_cameras.count(camera_id) > 0)
+        throw std::runtime_error(ANOTHER_STORAGE_OPERATION);
 }
 
 void r_stream_keeper::resume(const std::string& camera_id)
