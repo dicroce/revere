@@ -12,9 +12,12 @@ public:
       TEST(test_r_storage_ops::test_failed_copy_leaves_no_partial_file);
       TEST(test_r_storage_ops::test_a_database_sidecar_gone_by_its_turn_is_skipped);
       TEST(test_r_storage_ops::test_a_new_cameras_files_are_all_made_or_none);
+      TEST(test_r_storage_ops::test_a_new_camera_leaves_what_is_there);
+      TEST(test_r_storage_ops::test_motion_files_that_are_there_stay);
       TEST(test_r_storage_ops::test_files_a_disk_cant_hold);
       TEST(test_r_storage_ops::test_a_typed_name_never_empties_a_recording);
       TEST(test_r_storage_ops::test_a_camera_with_an_odd_name_goes_on);
+      TEST(test_r_storage_ops::test_a_folder_with_nts_in_its_name_is_refused);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_its_substream_ring);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_its_thumbnail_strip);
       TEST(test_r_storage_ops::test_a_strip_is_made_beside_the_recording_for_the_days_asked);
@@ -48,9 +51,12 @@ public:
     void test_failed_copy_leaves_no_partial_file();
     void test_a_database_sidecar_gone_by_its_turn_is_skipped();
     void test_a_new_cameras_files_are_all_made_or_none();
+    void test_a_new_camera_leaves_what_is_there();
+    void test_motion_files_that_are_there_stay();
     void test_files_a_disk_cant_hold();
     void test_a_typed_name_never_empties_a_recording();
     void test_a_camera_with_an_odd_name_goes_on();
+    void test_a_folder_with_nts_in_its_name_is_refused();
     void test_deleting_a_camera_takes_its_substream_ring();
     void test_deleting_a_camera_takes_its_thumbnail_strip();
     void test_a_strip_is_made_beside_the_recording_for_the_days_asked();

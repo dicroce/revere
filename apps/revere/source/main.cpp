@@ -270,6 +270,8 @@ struct revere_ui_state
     std::string camera_to_remove_name;
     // Why its files would be kept, when another camera entry uses them; "" when they can be deleted.
     std::string camera_to_remove_kept_note;
+    // What stays on the disk when they are deleted (r_vss::recording_stays_note), or "".
+    std::string camera_to_remove_stays_note;
     // camera stop dialog: the camera, and what the dialog calls it
     std::string camera_to_stop_id;
     std::string camera_to_stop_name;
@@ -2090,6 +2092,7 @@ void configure_camera_setup_wizard(
                 "Remove camera",
                 ui_state.camera_to_remove_name,
                 ui_state.camera_to_remove_kept_note,
+                ui_state.camera_to_remove_stays_note,
                 ui_state.delete_camera_files,
                 [&](){
                     // Delete files callback
@@ -3709,6 +3712,7 @@ int main(int argc, char** argv)
             auto c = maybe_c.value();
             // Store camera name for display in the dialog
             ui_state.camera_to_remove_kept_note = r_vss::files_kept_note(_files_shared_with(devices, c));
+            ui_state.camera_to_remove_stays_note = r_vss::recording_stays_note(_storage_top_dir(), c);
             ui_state.camera_to_remove_name = c.friendly_name.is_null() ?
                 c.camera_name.value() : c.friendly_name.value();
             // Reset the delete files checkbox to false (unchecked by default)
@@ -4112,7 +4116,7 @@ int main(int argc, char** argv)
                 {
                     // Nothing is saved: the settings stay open, to be saved without motion detection or tried again.
                     R_LOG_ERROR("Couldn't make motion files for camera %s: %s", camera.id.c_str(), e.what());
-                    main_window_state.show_toast("Revere couldn't make this camera's motion files beside its recording, so its settings weren't saved. The disk may be full, or Revere may not write there. Without motion detection they can be saved.", std::string(), 30.0);
+                    main_window_state.show_toast(_user_friendly_error(e) + " Nothing was saved. Without motion detection the settings can be saved.", std::string(), 30.0);
                     return;
                 }
             }

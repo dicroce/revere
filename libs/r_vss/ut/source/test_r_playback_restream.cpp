@@ -46,12 +46,21 @@ void test_r_playback_restream::teardown()
         std::error_code top_ec, nts_ec;
         std::filesystem::remove_all(PB_TOP, top_ec);
         std::filesystem::remove(PB_NTS, nts_ec);
+        for(const auto& f : r_storage::recording_index_files(PB_NTS))
+        {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+            if(ec)
+                nts_ec = ec;
+        }
         if(!top_ec && !nts_ec)
             return;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     std::filesystem::remove_all(PB_TOP);
     std::filesystem::remove(PB_NTS);
+    for(const auto& f : r_storage::recording_index_files(PB_NTS))
+        std::filesystem::remove(f);
 }
 
 namespace

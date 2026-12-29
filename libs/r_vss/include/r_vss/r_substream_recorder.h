@@ -319,7 +319,7 @@ private:
     std::map<std::string, state> _cameras;
 };
 
-// Allocates the ring at ring_path unless a file is already there.
+// Allocates the ring at ring_path unless a file is already there. Throws when another recording's index is.
 R_API void ensure_substream_ring(const std::string& ring_path);
 // Whether the file there was made as a camera's recording, not as a ring. False when it can't be told.
 R_API bool holds_other_recordings(const std::string& path);

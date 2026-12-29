@@ -115,6 +115,11 @@ void test_r_storage_folder::test_a_folder_revere_can_write_in_is_taken()
     // With a separator at the end too.
     RTF_ASSERT(storage_folder_problem(dir.string() + "/").empty());
     RTF_ASSERT(_empty_folder(dir));
+
+    // One whose name would send the recordings' indexes elsewhere is refused by it.
+    dir = _root / "a.nts.b";
+    fs::create_directories(dir);
+    RTF_ASSERT(storage_folder_problem(dir.string()).find("in its name doesn't work") != string::npos);
 }
 
 void test_r_storage_folder::test_the_top_of_a_drive_is_a_folder()

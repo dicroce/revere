@@ -14,6 +14,7 @@
 #include "r_utils/r_string_utils.h"
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 using namespace r_vss;
 using namespace r_disco;
@@ -304,8 +305,15 @@ substream_step r_vss::substream_next_step(bool wanted, bool main_receiving, bool
 
 void r_vss::ensure_substream_ring(const string& ring_path)
 {
-    if(!r_fs::file_exists(recording_file(ring_path)))
-        r_storage_file::allocate(ring_path, SUBSTREAM_RING_BLOCK_SIZE, SUBSTREAM_RING_BLOCKS);
+    if(r_fs::file_exists(recording_file(ring_path)))
+        return;
+    if(ring_index_is_anothers(ring_path))
+        throw runtime_error("There is another recording's index beside " + ring_path + ", and Revere doesn't write over it.");
+    // The index an earlier ring left behind, when only the ring was deleted, is of no use to anyone.
+    for(const auto& f : recording_index_files(recording_file(ring_path)))
+        if(r_fs::file_exists(f))
+            r_fs::remove_file(f);
+    r_storage_file::allocate(ring_path, SUBSTREAM_RING_BLOCK_SIZE, SUBSTREAM_RING_BLOCKS);
 }
 
 bool r_vss::holds_other_recordings(const string& path)

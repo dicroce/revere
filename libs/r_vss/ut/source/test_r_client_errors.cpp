@@ -13,7 +13,9 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <vector>
@@ -339,16 +341,31 @@ void test_r_client_errors::test_a_new_camera_named_like_another_gets_its_own_fil
     fourth.state = "discovered";
     fourth.rtsp_url.set_value("rtsp://10.0.0.9/stream1");
     fx.devices->save_camera(fourth);
-    const auto in_the_way = std::filesystem::path(first).parent_path() / "Gate.mdnts";
-    std::filesystem::create_directories(in_the_way / "x");
+    const auto no_good = std::filesystem::path(TOP) / "a.nts.b";
+    std::filesystem::create_directories(no_good / "video");
     int status = 0;
     string said;
-    try { query_configure_camera(TOP, *fx.devices, "cam-fourth", r_nullable<string>(), r_nullable<string>(), "Gate", true, 1.0, 1000); }
+    try { query_configure_camera(no_good.string(), *fx.devices, "cam-fourth", r_nullable<string>(), r_nullable<string>(), "Gate", true, 1.0, 1000); }
     catch(const r_http::r_http_exception& e) { status = e.get_status(); said = e.what(); }
     RTF_ASSERT_EQUAL(status, 507);
-    RTF_ASSERT(said.find("motion files") != string::npos);
+    RTF_ASSERT(said.find("in its name doesn't work") != string::npos);
     RTF_ASSERT_EQUAL(fx.devices->get_camera_by_id("cam-fourth").value().state, string("discovered"));
-    std::filesystem::remove_all(in_the_way);
+    RTF_ASSERT(std::filesystem::is_empty(no_good / "video"));
+
+    // The same when motion detection is turned on, with nothing saved: the index of analytics that aren't there is in the way.
+    auto index = std::filesystem::path(second).replace_extension(".mdnts.db");
+    std::ofstream(index) << "before";
+    status = 0;
+    try
+    {
+        query_update_camera_properties(TOP, *fx.devices, "cam-other", true, false, 24, r_nullable<string>(), r_nullable<string>(), r_nullable<string>(), r_nullable<string>());
+    }
+    catch(const r_http::r_http_exception& e) { status = e.get_status(); said = e.what(); }
+    RTF_ASSERT_EQUAL(status, 507);
+    RTF_ASSERT(said.find(index.filename().string()) != string::npos && said.find("Nothing was saved") != string::npos);
+    RTF_ASSERT(!fx.devices->get_camera_by_id("cam-other").value().do_motion_detection.value());
+    std::ifstream left(index);
+    RTF_ASSERT_EQUAL(string(std::istreambuf_iterator<char>(left), std::istreambuf_iterator<char>()), string("before"));
 }
 
 void test_r_client_errors::test_server_answers_client_errors_with_json()

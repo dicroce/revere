@@ -353,6 +353,10 @@ void r_storage_file::allocate(const std::string& file_name, size_t block_size, s
 
     if(r_fs::file_exists(file))
         throw runtime_error("There is a recording at " + file + " already, and Revere doesn't write over it.");
+    // One without its recording is another's still: a move may have left it, or the recording is on a disk that isn't there.
+    const auto index = recording_index_files(file);
+    if(r_fs::file_exists(index.front()))
+        throw runtime_error("There is an index of a recording at " + index.front() + " already, and Revere doesn't write over it.");
     // nanots names the index after the first ".nts" in the path, not the last: with two it would replace another recording's.
     if(file.find(".nts") != file.size() - 4)
         throw runtime_error("Revere can't keep a recording at " + file + ": \".nts\" may be in its path only once, at the end.");
@@ -360,7 +364,7 @@ void r_storage_file::allocate(const std::string& file_name, size_t block_size, s
     // Fails when the file has come to be there since, so what is emptied below is this one.
     { auto made = r_file::open(file, "wx"); }
     vector<string> made = {file};
-    for(const auto& f : recording_index_files(file))
+    for(const auto& f : index)
         if(!r_fs::file_exists(f))
             made.push_back(f);
     try

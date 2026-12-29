@@ -127,11 +127,19 @@ void test_r_storage::test_making_a_recording_never_empties_one()
     RTF_ASSERT_EQUAL(newest(), now);
     RTF_ASSERT(!fs::exists(dir / "front.nts.nts") && !fs::exists(dir / "front.nts2.nts"));
 
-    // Both files or neither, and what was in the way is still there.
-    fs::create_directories(dir / "gate.db" / "in the way");
+    // An index without its recording is another's still.
+    fs::copy_file(dir / "front.db", dir / "gate.db");
+    const auto size = fs::file_size(dir / "gate.db");
     RTF_ASSERT(refused(in("gate.nts")));
-    RTF_ASSERT(!fs::exists(dir / "gate.nts") && fs::exists(dir / "gate.db" / "in the way"));
-    RTF_ASSERT(refused((dir / "no such folder" / "gate.nts").string()));
+    RTF_ASSERT(!fs::exists(dir / "gate.nts") && fs::file_size(dir / "gate.db") == size);
+    RTF_ASSERT(refused((dir / "no such folder" / "yard.nts").string()));
+
+#ifndef IS_WINDOWS
+    // A file no question shows, a link to a recording on a disk that isn't there: making the file is what fails.
+    fs::create_symlink(dir / "elsewhere.nts", dir / "yard.nts");
+    RTF_ASSERT(!r_fs::file_exists(in("yard.nts")) && refused(in("yard.nts")));
+    RTF_ASSERT(!fs::exists(dir / "elsewhere.nts") && fs::is_symlink(dir / "yard.nts") && !fs::exists(dir / "yard.db"));
+#endif
 
     // A person asked for this camera's recording to be deleted.
     r_storage_file::allocate(in("front.nts"), 65536, 10, true);

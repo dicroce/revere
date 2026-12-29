@@ -746,7 +746,14 @@ void r_vss::query_update_camera_properties(const string& top_dir, r_devices& dev
             auto base = camera.record_file_path.value();
             auto dot = base.find_last_of('.');
             motion_file_name = (dot == string::npos) ? (base + ".mdb") : (base.substr(0, dot) + ".mdb");
-            create_motion_files(_get_storage_path(motion_file_name, top_dir));
+            try
+            {
+                create_motion_files(_get_storage_path(motion_file_name, top_dir));
+            }
+            catch(const std::exception& e)
+            {
+                throw r_http::r_http_exception(r_http::response_insufficient_storage, "%s Nothing was saved. Without motion detection the settings can be saved.", e.what());
+            }
         }
         camera.motion_detection_file_path.set_value(motion_file_name);
     }
