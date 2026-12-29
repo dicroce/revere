@@ -217,7 +217,7 @@ uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAM
 namespace pressure_text
 {
 inline constexpr const char* menu_item = "Measure Revere's load";
-inline constexpr const char* menu_tooltip = "Revere checks how busy this computer is every few seconds, so plugins that can wait hold off while recording and detection need the room.";
+inline constexpr const char* menu_tooltip = "Revere checks how busy this computer is every few seconds, so that plugins can hold off while recording and detection need the room.";
 }
 
 template<typename GET_CB, typename SET_CB>
