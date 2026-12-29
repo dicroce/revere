@@ -580,6 +580,12 @@ bool r_vss::move_camera_files(const string& top_dir, r_camera camera, const stri
     return true;
 }
 
+void r_vss::save_moved_camera(r_devices& devices, const r_camera& before, const r_camera& moved)
+{
+    if(!devices.set_camera_files(before, moved))
+        throw std::runtime_error("The camera was removed or its recording was changed during the move, so everything was put back.");
+}
+
 void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, const string& new_dir, r_storage_op& op)
 {
     bool suspended = false;
@@ -604,7 +610,7 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
         stream_keeper.suspend(camera.id);
         suspended = true;
 
-        if(!move_camera_files(top_dir, camera, new_dir, with_ring, op, [&](const r_camera& moved) { devices.save_camera(moved); }))
+        if(!move_camera_files(top_dir, camera, new_dir, with_ring, op, [&](const r_camera& moved) { save_moved_camera(devices, camera, moved); }))
         {
             op.set_status("No storage files found.");
             op.progress = 1.f;

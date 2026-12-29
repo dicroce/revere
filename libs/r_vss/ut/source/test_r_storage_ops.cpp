@@ -6,6 +6,7 @@
 #include "r_storage/r_storage_file_reader.h"
 #include "r_disco/r_agent.h"
 #include "r_disco/r_devices.h"
+#include "r_db/r_sqlite_conn.h"
 #include "r_vss/r_query.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_disco/r_camera.h"
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -703,6 +705,128 @@ void test_r_storage_ops::test_a_move_that_didnt_work_is_undone()
     bool saved = false;
     RTF_ASSERT(move_camera_files(_root.string(), camera, _to.string(), true, op, [&](const r_disco::r_camera&) { saved = true; }));
     RTF_ASSERT(saved && fs::exists(_to / "Garage.nts"));
+}
+
+namespace
+{
+// A move of cam "garage" to _to that copies, as to another disk; `meanwhile` runs once, before the first file is copied.
+// Returns why it failed, "" when it didn't.
+string _move_copying(r_disco::r_devices& devices, const std::function<void()>& meanwhile)
+{
+    const auto camera = devices.get_camera_by_id("garage").value();
+    bool ran = false;
+    r_storage_op op;
+    try
+    {
+        move_camera_files(_root.string(), camera, _to.string(), true, op, [&](const r_disco::r_camera& moved) { save_moved_camera(devices, camera, moved); },
+                          [&](const string&, const string&) { if(!ran) { ran = true; meanwhile(); } return false; });
+    }
+    catch(const std::exception& e) { return e.what(); }
+    return string();
+}
+}
+
+// A move to another disk can take hours, and the camera can be changed meanwhile.
+void test_r_storage_ops::test_a_move_keeps_what_was_changed_meanwhile()
+{
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    _write(_from / "Garage.mdb", "motion");
+    r_disco::r_devices devices(_root.string());
+    devices.start();
+    auto camera = _entry("garage", "assigned", (_from / "Garage.nts").string(), (_from / "Garage.mdb").string());
+    camera.friendly_name.set_value("Garage");
+    devices.save_camera(camera);
+
+    RTF_ASSERT_EQUAL(_move_copying(devices, [&]() {
+        auto changed = devices.get_camera_by_id("garage").value();
+        changed.friendly_name.set_value("Workshop");
+        changed.rtsp_password.set_value("a new one");
+        changed.ipv4.set_value("192.0.2.9");
+        devices.save_camera(changed);
+        devices.set_camera_stopped("garage", true, "person");
+    }), string());
+
+    const auto after = devices.get_camera_by_id("garage").value();
+    RTF_ASSERT((fs::path(after.record_file_path.value()) == _to / "Garage.nts"));
+    RTF_ASSERT((fs::path(after.motion_detection_file_path.value()) == _to / "Garage.mdb"));
+    RTF_ASSERT_EQUAL(after.friendly_name.value(), string("Workshop"));
+    RTF_ASSERT_EQUAL(after.rtsp_password.value(), string("a new one"));
+    RTF_ASSERT_EQUAL(after.ipv4.value(), string("192.0.2.9"));
+    RTF_ASSERT(after.stopped && after.state == "assigned");
+    RTF_ASSERT_EQUAL(_newest(_to / "Garage.nts"), newest);
+    RTF_ASSERT_EQUAL(_files_in(_from), (size_t)0);
+
+    // Motion detection turned on during a move: its files are made beside the old recording, and stay the camera's.
+    auto plain = devices.get_camera_by_id("garage").value();
+    plain.motion_detection_file_path.clear();
+    devices.save_camera(plain);
+    fs::remove(_to / "Garage.mdb");
+    std::swap(_from, _to);
+    RTF_ASSERT_EQUAL(_move_copying(devices, [&]() {
+        auto changed = devices.get_camera_by_id("garage").value();
+        _write(_from / "Garage.mdb", "new motion");
+        changed.motion_detection_file_path.set_value((_from / "Garage.mdb").string());
+        devices.save_camera(changed);
+    }), string());
+    const auto last = devices.get_camera_by_id("garage").value();
+    RTF_ASSERT((fs::path(last.record_file_path.value()) == _to / "Garage.nts"));
+    RTF_ASSERT((fs::path(last.motion_detection_file_path.value()) == _from / "Garage.mdb"));
+    RTF_ASSERT_EQUAL(_read(_from / "Garage.mdb"), string("new motion"));
+    devices.stop();
+}
+
+void test_r_storage_ops::test_a_camera_removed_during_a_move_stays_removed()
+{
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    r_disco::r_devices devices(_root.string());
+    devices.start();
+    // Removed, and forgotten altogether.
+    for(bool forgotten : {false, true})
+    {
+        devices.save_camera(_entry("garage", "assigned", (_from / "Garage.nts").string()));
+        const auto why = _move_copying(devices, [&]() {
+            auto c = devices.get_camera_by_id("garage").value();
+            devices.unassign_camera(c);
+            if(forgotten)
+                devices.remove_camera(c);
+        });
+        RTF_ASSERT(why.find("everything was put back") != string::npos);
+        RTF_ASSERT(devices.get_assigned_cameras().empty());
+        RTF_ASSERT_EQUAL(devices.get_camera_by_id("garage").is_null(), forgotten);
+        if(!forgotten)
+            RTF_ASSERT((fs::path(devices.get_camera_by_id("garage").value().record_file_path.value()) == _from / "Garage.nts"));
+        RTF_ASSERT_EQUAL(_files_in(_to), (size_t)0);
+        RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+    }
+    devices.stop();
+}
+
+// The camera's entry still names the old folder when it can't be written, so the files have to be there.
+void test_r_storage_ops::test_a_move_that_couldnt_be_saved_is_undone()
+{
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    r_disco::r_devices devices(_root.string());
+    devices.start();
+    devices.save_camera(_entry("garage", "assigned", (_from / "Garage.nts").string()));
+    {
+        // Another program writing to the database for longer than a save waits for it.
+        unique_ptr<r_db::r_sqlite_conn> other;
+        const auto why = _move_copying(devices, [&]() {
+            other = make_unique<r_db::r_sqlite_conn>((_root / "db" / "cameras.db").string());
+            other->exec("BEGIN IMMEDIATE;");
+        });
+        RTF_ASSERT(!why.empty());
+        other->exec("ROLLBACK;");
+    }
+    RTF_ASSERT((fs::path(devices.get_camera_by_id("garage").value().record_file_path.value()) == _from / "Garage.nts"));
+    RTF_ASSERT_EQUAL(_files_in(_to), (size_t)0);
+    RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+
+    // And the next try works.
+    RTF_ASSERT_EQUAL(_move_copying(devices, []() {}), string());
+    RTF_ASSERT((fs::path(devices.get_camera_by_id("garage").value().record_file_path.value()) == _to / "Garage.nts"));
+    RTF_ASSERT_EQUAL(_newest(_to / "Garage.nts"), newest);
+    devices.stop();
 }
 
 void test_r_storage_ops::test_deleting_a_camera_takes_the_index()
