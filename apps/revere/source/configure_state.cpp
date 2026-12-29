@@ -11,12 +11,14 @@ using namespace std;
 
 using json = nlohmann::json;
 
-configure_state::configure_state(const string& top_dir) :
+configure_state::configure_state(const string& top_dir, chrono::milliseconds save_retry) :
     _top_dir(top_dir),
     _camera_answers(),
     _window_placement(),
     _sections_open(),
     _need_save(false),
+    _save_retry(save_retry),
+    _next_save(),
     _mutex()
 {
 }
@@ -116,18 +118,41 @@ string configure_state::load_problem() const
 bool configure_state::need_save() const
 {
     lock_guard<mutex> lock(_mutex);
-    return _need_save;
+    return _need_save && chrono::steady_clock::now() >= _next_save;
 }
 
-void configure_state::save()
+bool configure_state::save()
 {
     lock_guard<mutex> lock(_mutex);
     if(_save_blocked)
-    {
         _need_save = false;
-        return;
+    if(!_need_save)
+        return true;
+
+    try
+    {
+        _write();
+    }
+    catch(const exception& e)
+    {
+        if(!_save_failing)
+            R_LOG_ERROR("Couldn't save Revere's settings file (the window's place, which lists are open, and answers about cameras): %s. Trying again every %lld seconds.",
+                        e.what(), (long long)chrono::duration_cast<chrono::seconds>(_save_retry).count());
+        _save_failing = true;
+        _next_save = chrono::steady_clock::now() + _save_retry;
+        return false;
     }
 
+    if(_save_failing)
+        R_LOG_INFO("Saved Revere's settings file again.");
+    _save_failing = false;
+    _need_save = false;
+    return true;
+}
+
+// Called with _mutex held.
+void configure_state::_write() const
+{
     auto ca_j = json::object();
     for(const auto& [camera_id, answers] : _camera_answers)
     {
@@ -153,8 +178,6 @@ void configure_state::save()
     r_fs::mkdir_p(cfg_dir);
     // Written whole or not at all, so a crash mid-save can't leave a short file.
     r_fs::atomic_write_file((uint8_t*)cfg_txt.c_str(), cfg_txt.size(), cfg_path);
-
-    _need_save = false;
 }
 
 optional<window_placement> configure_state::get_window_placement() const
