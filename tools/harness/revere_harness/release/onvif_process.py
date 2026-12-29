@@ -8,16 +8,20 @@ The first line of its input is the camera's OnvifConfig. Every further line is o
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
+import pathlib
 import subprocess
 import sys
 import threading
 from typing import Callable, TextIO
 
 from revere_harness.fakecam.onvif import OnvifConfig, OnvifResponder, search
+from revere_harness.release import guard
 
 READY, SEEN = "ready", "seen: "
+HARNESS = pathlib.Path(__file__).resolve().parents[2]   # where Python finds this module, wherever the test was started
 
 
 class RootResponder:
@@ -29,10 +33,13 @@ class RootResponder:
         self.requests_seen: list[str] = []
         self._proc: subprocess.Popen | None = None
         self._ready = threading.Event()
+        self._reader = threading.Thread(target=self._read, daemon=True)
 
     def start(self, timeout: float = 20.0) -> None:
-        self._proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        threading.Thread(target=self._read, daemon=True).start()
+        if self.command[0] == "sudo":
+            guard()     # on a computer at home, the Revere there would find this camera
+        self._proc = subprocess.Popen(self.command, cwd=HARNESS, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        self._reader.start()
         self._say(json.dumps(dataclasses.asdict(self.config)))
         if not self._ready.wait(timeout):
             raise RuntimeError(f"{self.config.name}'s ONVIF side doesn't start; see its log")
@@ -58,8 +65,10 @@ class RootResponder:
 
     def stop(self) -> None:
         if self._proc is not None:
-            self._proc.stdin.close()        # a program of root's can't be stopped from here: it ends by itself
+            with contextlib.suppress(OSError):      # it ended before, with something still to be read
+                self._proc.stdin.close()            # a program of root's can't be stopped from here: it ends by itself
             self._proc.wait(timeout=10.0)
+            self._reader.join(timeout=2.0)
             self._proc = None
 
 

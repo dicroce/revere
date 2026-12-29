@@ -144,8 +144,8 @@ class _Stream:
                 try:
                     while rest:
                         rest = rest[self.proc.stdin.write(rest):]
-                except OSError:
-                    return      # ffmpeg ended: the camera says so in problem()
+                except (OSError, ValueError):
+                    return      # ffmpeg ended: the camera says so in problem(). Or stop() has closed its input.
             due = max(due + 1 / self.fps, time.monotonic())
             time.sleep(max(0.0, due - time.monotonic()))
 
@@ -218,9 +218,11 @@ class CodeCamera:
             stream.stalled.set() if on else stream.stalled.clear()
 
     def stop(self) -> None:
-        if self._onvif:
-            self._onvif.stop()
-        for stream in self._streams:
-            stream.stop()
-        if self._onvif:
-            self._log.close()
+        try:
+            if self._onvif:
+                self._onvif.stop()
+        finally:
+            for stream in self._streams:
+                stream.stop()
+            if self._onvif:
+                self._log.close()

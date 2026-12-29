@@ -1,6 +1,7 @@
 """The release test's steps, checked without installing anything: the fixed lists, and that an update gone wrong is noticed."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
 import io
@@ -8,8 +9,11 @@ import json
 import pathlib
 import re
 import signal
+import subprocess
 import sys
+import threading
 import time
+import types
 from datetime import datetime, timezone
 
 import pytest
@@ -322,6 +326,62 @@ def test_the_test_hears_what_roots_side_says(monkeypatch, tmp_path):
     assert proc.returncode == 0
 
 
+def test_root_starts_nothing_on_a_computer_at_home(monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(onvif_process.subprocess, "Popen", lambda *a, **k: pytest.fail("it was started"))
+    responder = onvif_process.RootResponder(CONFIG, lambda message: None)
+    with pytest.raises(NotHere):
+        responder.start()
+    responder.stop()
+
+
+def test_roots_side_is_found_wherever_the_test_was_started(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    log = []
+    responder = onvif_process.RootResponder(CONFIG, log.append, command=(sys.executable, "-c", "import os\nprint(os.getcwd())\n" + ANSWERS))
+    responder.start()
+    responder.stop()
+    folder = pathlib.Path(log[0])
+    assert folder != tmp_path and folder.joinpath(*responder.command[-1].split(".")).with_suffix(".py").samefile(onvif_process.__file__)
+
+
+def test_roots_side_that_ended_by_itself_can_still_be_stopped():
+    responder = onvif_process.RootResponder(CONFIG, lambda message: None, command=(sys.executable, "-c", "print('ready')"))
+    with contextlib.suppress(BrokenPipeError):
+        responder.start()
+    responder._proc.wait(timeout=10)
+    with contextlib.suppress(BrokenPipeError):
+        responder.search()
+    responder.stop()
+    assert responder._proc is None
+
+
+def test_the_streams_end_also_when_roots_side_doesnt(tmp_path):
+    ended = []
+
+    class Part:
+        def __init__(self, name): self.name = name
+        def stop(self):
+            ended.append(self.name)
+            if self.name == "root":
+                raise subprocess.TimeoutExpired("sudo", 10)
+
+    cam = camera.CodeCamera.__new__(camera.CodeCamera)
+    cam._onvif, cam._streams, cam._log = Part("root"), [Part("main"), Part("sub")], open(tmp_path / "log", "w")
+    with pytest.raises(subprocess.TimeoutExpired):
+        cam.stop()
+    assert ended == ["root", "main", "sub"] and cam._log.closed
+
+
+def test_a_picture_for_a_closed_encoder_ends_the_feeding_quietly(tmp_path):
+    stream = camera._Stream.__new__(camera._Stream)
+    stream.stopped, stream.stalled, stream.fps = threading.Event(), threading.Event(), 15
+    stream.source = types.SimpleNamespace(next=lambda: b"picture")
+    stream.proc = types.SimpleNamespace(stdin=open(tmp_path / "in", "wb", buffering=0))
+    stream.proc.stdin.close()
+    stream._feed()
+
+
 def test_roots_side_that_never_starts_is_an_error():
     responder = onvif_process.RootResponder(CONFIG, lambda message: None, command=(sys.executable, "-c", "import sys; sys.stdin.read()"))
     with pytest.raises(RuntimeError, match="cam1's ONVIF side doesn't start"):
@@ -430,7 +490,8 @@ def test_a_camera_that_isnt_found_is_a_failure_but_view_is_tried_with_the_other(
 
 def test_only_lines_about_the_search_are_printed():
     lines = [f"onvif: {i}" for i in range(20)]
-    assert suite.about_the_search("\n".join(["code 1234", *lines, "token abc"])) == lines[-12:]
+    assert suite.about_the_search("\n".join(["code 1234", "added urn:onvif:device", *lines[-5:], "token abc"])) == lines[-5:]
+    assert suite.about_the_search("\n".join(lines)) == lines[-12:]
 
 
 def test_a_camera_without_onvif_opens_no_port_and_keeps_no_log(tmp_path):

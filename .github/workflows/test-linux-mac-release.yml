@@ -133,9 +133,10 @@ jobs:
           if [ "$(uname -s)" = Linux ]; then
             # A mirror that doesn't answer would hold this step for as long as it may take.
             for try in 1 2 3; do
-              if sudo timeout 120 apt-get -o Acquire::http::Timeout=20 update; then break; fi
-              [ "$try" != 3 ]
+              if sudo timeout 120 apt-get -o Acquire::http::Timeout=20 -o APT::Update::Error-Mode=any update; then break; fi
+              echo "try $try: not every package list could be read"
             done
+            # A list that nothing here needs may be the one that's missing: whether it's enough, the next line shows.
             # A virtual screen, and the software drawing for it.
             sudo DEBIAN_FRONTEND=noninteractive timeout 300 apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg xvfb libxtst6 libgl1-mesa-dri dbus fuse3
             ffmpeg=ffmpeg
