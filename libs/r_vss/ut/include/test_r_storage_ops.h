@@ -49,6 +49,8 @@ public:
       TEST(test_r_storage_ops::test_a_second_change_is_refused_while_the_first_waits);
       TEST(test_r_storage_ops::test_a_second_change_is_refused_while_the_files_are_changed);
       TEST(test_r_storage_ops::test_the_next_change_is_accepted_after_an_end_a_cancel_and_an_error);
+      TEST(test_r_storage_ops::test_the_next_change_is_accepted_after_each_that_went_well);
+      TEST(test_r_storage_ops::test_a_chosen_file_that_another_camera_takes_during_the_wait_is_refused);
       TEST(test_r_storage_ops::test_of_two_changes_at_the_same_moment_one_gets_the_camera);
     RTF_FIXTURE_END();
 
@@ -102,5 +104,7 @@ public:
     void test_a_second_change_is_refused_while_the_first_waits();
     void test_a_second_change_is_refused_while_the_files_are_changed();
     void test_the_next_change_is_accepted_after_an_end_a_cancel_and_an_error();
+    void test_the_next_change_is_accepted_after_each_that_went_well();
+    void test_a_chosen_file_that_another_camera_takes_during_the_wait_is_refused();
     void test_of_two_changes_at_the_same_moment_one_gets_the_camera();
 };

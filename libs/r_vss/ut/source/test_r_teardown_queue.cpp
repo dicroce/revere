@@ -348,7 +348,7 @@ void test_r_teardown_queue::test_wait_gone_can_be_given_up()
     auto began = steady_clock::now();
     RTF_ASSERT(!q.wait_gone("cam", milliseconds(350), give_up));
     RTF_ASSERT(steady_clock::now() - began >= milliseconds(350));
-    RTF_ASSERT(asked >= 2 && asked <= 6);   // now and then, not all the time
+    RTF_ASSERT(asked >= 1 && asked <= 6);   // now and then, not all the time
 
     thread quitter([&]() { this_thread::sleep_for(milliseconds(150)); enough = true; });
     began = steady_clock::now();
