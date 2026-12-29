@@ -1,6 +1,7 @@
 
 #include "test_r_codec.h"
 #include "bad_guy.h"
+#include "stream_probe_clips.h"
 #include "r_av/r_video_decoder.h"
 #include "r_av/r_failure_run.h"
 #include "r_av/r_video_encoder.h"
@@ -2271,4 +2272,40 @@ void test_r_codec::test_a_picture_keeps_its_input_pts_in_hardware()
     if(accel == r_hw_accel::none)
         RTF_SKIP("no hardware decoder on this machine");
     check_pictures_keep_their_pts(accel);
+}
+
+void test_r_codec::test_flush_gives_every_picture_and_restart_starts_again()
+{
+    // Two B-frames in a row: the decoder still holds more than one picture when the input ends. 30 frames, an AUD (NAL
+    // type 35) before each.
+    const uint8_t* p = sp_h265_b2_h265;
+    const size_t size = sp_h265_b2_h265_len;
+    vector<size_t> at;
+    for(size_t i = 0; i + 5 < size; ++i)
+        if(p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 0 && p[i + 3] == 1 && ((p[i + 4] >> 1) & 0x3F) == 35)
+            at.push_back(i);
+    RTF_ASSERT_EQUAL(at.size(), (size_t)30);
+    at.push_back(size);
+
+    for(auto accel : {r_hw_accel::none, r_find_best_hw_accel(AV_CODEC_ID_HEVC)})
+    {
+        r_video_decoder dec(AV_CODEC_ID_HEVC, accel);
+        const auto has_output = [](r_codec_state s) { return s == R_CODEC_STATE_HAS_OUTPUT || s == R_CODEC_STATE_AGAIN_HAS_OUTPUT; };
+        for(int run = 0; run < 3; ++run)
+        {
+            set<int64_t> given;
+            for(int f = 0; f < 30; ++f)
+            {
+                dec.attach_buffer(p + at[f], at[f + 1] - at[f], run * 100 + f);
+                while(has_output(dec.decode()))
+                    given.insert(dec.output_pts());
+            }
+            RTF_ASSERT(given.size() < 29);
+            while(has_output(dec.flush()))
+                given.insert(dec.output_pts());
+            RTF_ASSERT_EQUAL(given.size(), (size_t)30);
+            RTF_ASSERT(*given.begin() == run * 100 && *given.rbegin() == run * 100 + 29);
+            dec.restart();
+        }
+    }
 }
