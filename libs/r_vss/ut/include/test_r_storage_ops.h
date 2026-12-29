@@ -22,6 +22,7 @@ public:
       TEST(test_r_storage_ops::test_a_move_takes_the_index);
       TEST(test_r_storage_ops::test_a_move_that_didnt_work_is_undone);
       TEST(test_r_storage_ops::test_a_move_keeps_what_was_changed_meanwhile);
+      TEST(test_r_storage_ops::test_a_move_leaves_how_much_is_kept);
       TEST(test_r_storage_ops::test_a_camera_removed_during_a_move_stays_removed);
       TEST(test_r_storage_ops::test_a_move_that_couldnt_be_saved_is_undone);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_the_index);
@@ -57,6 +58,7 @@ public:
     void test_a_move_takes_the_index();
     void test_a_move_that_didnt_work_is_undone();
     void test_a_move_keeps_what_was_changed_meanwhile();
+    void test_a_move_leaves_how_much_is_kept();
     void test_a_camera_removed_during_a_move_stays_removed();
     void test_a_move_that_couldnt_be_saved_is_undone();
     void test_deleting_a_camera_takes_the_index();
