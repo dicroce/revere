@@ -1161,7 +1161,7 @@ void pipeline_host::control_bar_export_cb(const std::string& stream_name, const 
         // timestamps are filesystem-safe ISO 8601 (':' is illegal on Windows and
         // rejected by the server's file_name check). The restream URL path is the
         // camera's friendly name with spaces already replaced by '_'.
-        auto camera_name = found_si->second.rtsp_url;
+        auto camera_name = recorded_stream_url(found_si->second.rtsp_url);
         auto slash = camera_name.rfind('/');
         if(slash != string::npos)
             camera_name = camera_name.substr(slash + 1);

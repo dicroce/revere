@@ -477,8 +477,18 @@ static uint32_t _next_play_generation()
     return ++last;
 }
 
+// What starts now may have no sound where the last one had: a camera's smaller stream has none. check_pane() would wait for
+// it and call the pane dead. The first sound that arrives says that there is some.
+void pipeline_state::_forget_sound()
+{
+    _has_audio = false;
+    _last_a_pts = 0;
+    _a_pts_at_check = 0;
+}
+
 void pipeline_state::play_live()
 {
+    _forget_sound();
     _denoise_reset.store(true);
     _last_play_time = steady_clock::now();
     _playback = false;
@@ -538,13 +548,14 @@ void pipeline_state::play(const system_clock::time_point& start, const system_cl
     _play_start = start;
     _play_end = end;
     _playback = true;
+    _forget_sound();
     _play_generation = _next_play_generation();
     _denoise_reset.store(true);
     _frames_since_play.store(0);
 
     string url = r_string_utils::format(
         "%s_%s_%s",
-        _si.rtsp_url.c_str(),
+        recorded_stream_url(_si.rtsp_url).c_str(),
         r_time_utils::tp_to_iso_8601(start, false).c_str(),
         r_time_utils::tp_to_iso_8601(end, false).c_str()
     );
