@@ -1051,7 +1051,7 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
             std::string sub_id_mount;
             bool sub_away = false;
             int64_t sub_retry_in_ms = 0;
-            string sub_file_note;
+            string sub_file_note, sub_missing_note;
             motion_source_view motion_view;
             // Being recorded (a status that isn't a failure), or starting again after a change made from elsewhere.
             bool recording_now = _substream_setups.restarting(c.id);
@@ -1080,6 +1080,9 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                 recording_now = recording_now || !sit->second.failed;
                 sub_retry_in_ms = sit->second.sub_retry_in_ms;
                 sub_file_note = sit->second.sub_file_note;
+                // The keeper goes by the camera as its recording started; one switched off or given up since has none.
+                if(r_disco::substream_on(c))
+                    sub_missing_note = sit->second.sub_missing_note;
                 mount = sit->second.mount;
                 sub_mount = sit->second.sub_mount;
                 id_mount = sit->second.id_mount;
@@ -1212,6 +1215,7 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     // Why the smaller stream isn't recorded although it works, for a person to read: the file it needs
                     // is another camera's recording. "" otherwise.
                     {"sub_file_note", sub_file_note},
+                    {"sub_missing_note", sub_missing_note},
                     // Set to find motion in the smaller stream (r_camera::sub_analysis). That is the setting: where
                     // motion is found now is analysis_effective, "main" or "sub", and analysis_reason says why it is
                     // main for a camera set to the smaller stream ("" otherwise): "substream_off", "substream_down",

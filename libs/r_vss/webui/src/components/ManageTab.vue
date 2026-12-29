@@ -213,6 +213,7 @@
           </div>
           <p v-if="folderNote" class="warn">{{ folderNote }}</p>
           <p v-if="propsTarget.sub_file_note" class="warn">{{ propsTarget.sub_file_note }}</p>
+          <p v-if="propsTarget.sub_missing_note" class="warn">{{ propsTarget.sub_missing_note }}</p>
           <div class="action-row">
             <p class="blurb">Move this camera's recording files to another folder or disk.</p>
             <button class="ghost small" :disabled="propsBusy" @click="openStorage('move')">Move storage…</button>

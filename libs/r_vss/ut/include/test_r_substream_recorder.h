@@ -33,6 +33,7 @@ public:
       TEST(test_r_substream_recorder::test_governor_counts_main_drops_soon_after_a_start);
       TEST(test_r_substream_recorder::test_governor_stops_a_moved_ring);
       TEST(test_r_substream_recorder::test_governor_forget);
+      TEST(test_r_substream_recorder::test_a_missing_smaller_stream_is_said);
     RTF_FIXTURE_END();
 
     virtual ~test_r_substream_recorder() throw() {}
@@ -68,4 +69,5 @@ public:
     void test_governor_counts_main_drops_soon_after_a_start();
     void test_governor_stops_a_moved_ring();
     void test_governor_forget();
+    void test_a_missing_smaller_stream_is_said();
 };
