@@ -9,6 +9,7 @@ import time
 import psutil
 
 from revere_harness.desk import Desk
+from revere_harness.release import recorder
 from revere_harness.release.computer import Computer
 from revere_harness.view_window import ViewWindow
 from revere_harness.windows import revere
@@ -57,6 +58,14 @@ class Windows(Computer):
                 break
             time.sleep(2.0)     # another of its pages may follow
         return said
+
+    def about_running(self, desk: Desk) -> list[str]:
+        # The firewall asks because of one of these ports, and its window would be in the middle of the screen.
+        try:
+            front = desk.program_at(desk.width // 2, desk.height // 2)
+            return [f"Revere waits at: {', '.join(recorder.listening()) or 'none'}", f"in the middle of the screen: {front.name() if front else 'nothing'}"]
+        except (psutil.Error, OSError) as error:
+            return [f"where Revere waits can't be read: {type(error).__name__}"]
 
     def install(self, package: pathlib.Path) -> list[str]:
         revere.install(package, self.out_dir / f"setup-{self.version_of(package)}.log")

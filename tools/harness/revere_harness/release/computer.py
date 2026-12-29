@@ -55,6 +55,10 @@ class Computer(abc.ABC):
     def start(self) -> dict:
         """Returns what Revere says it is."""
 
+    def about_running(self, desk: Desk) -> list[str]:
+        """What to say in the report about the Revere that records now. Never a failure."""
+        return []
+
     def start_updated(self) -> dict:
         """After update(), where that doesn't start the new version by itself."""
         return self.start()

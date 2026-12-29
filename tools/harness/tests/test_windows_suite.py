@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import pathlib
+import socket
 import subprocess
 import sys
 import traceback
+from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from revere_harness.windows import NotHere, account, command, computer, disk, guard, session, suite
@@ -181,3 +184,26 @@ def test_the_installers_rules_are_read_before_the_test_adds_its_own(monkeypatch,
     assert ran == ["the installer", "show rule", "add rule"]
     test.update(pathlib.Path("revere-v1.0.1-windows-app-setup.exe"))
     assert ran == ["the installer", "show rule", "add rule"] * 2
+
+
+def test_the_report_says_where_revere_waits(monkeypatch, tmp_path):
+    monkeypatch.setattr(computer.revere, "data_dir", lambda: tmp_path)
+    test = computer.Windows(tmp_path, "ffmpeg")
+    desk = SimpleNamespace(width=1024, height=768, program_at=lambda x, y: SimpleNamespace(name=lambda: "vision.exe"))
+    with socket.socket() as waits, socket.socket() as unused, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        waits.bind(("127.0.0.1", 0))
+        waits.listen()
+        unused.bind(("127.0.0.1", 0))
+        udp.bind(("127.0.0.1", 0))
+        monkeypatch.setattr(computer.recorder, "running", lambda: [psutil.Process()])
+        listed, middle = test.about_running(desk)
+        assert f"TCP 127.0.0.1 port {waits.getsockname()[1]}" in listed and f"UDP 127.0.0.1 port {udp.getsockname()[1]}" in listed
+        assert f"port {unused.getsockname()[1]}" not in listed
+    assert middle == "in the middle of the screen: vision.exe"
+    monkeypatch.setattr(computer.recorder, "running", lambda: [])
+    assert test.about_running(desk)[0] == "Revere waits at: none"
+
+    def gone():
+        raise psutil.NoSuchProcess(1)
+    monkeypatch.setattr(computer.recorder, "running", gone)
+    assert test.about_running(desk) == ["where Revere waits can't be read: NoSuchProcess"]

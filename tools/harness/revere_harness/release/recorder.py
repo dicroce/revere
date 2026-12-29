@@ -76,6 +76,17 @@ def open_to_others() -> list[str]:
     return sorted(set(out))
 
 
+def listening() -> list[str]:
+    """Every address and port where Revere waits for others, this computer's own included."""
+    out = set()
+    for process in running():
+        for c in process.net_connections(kind="inet"):
+            udp = c.type == socket.SOCK_DGRAM
+            if c.laddr and (udp or c.status == psutil.CONN_LISTEN):
+                out.add((c.laddr.port, f"{'UDP' if udp else 'TCP'} {c.laddr.ip} port {c.laddr.port}"))
+    return [text for _, text in sorted(out)]
+
+
 def files_in(root: pathlib.Path) -> dict[str, str]:
     """Every file below a folder and its checksum."""
     return {f.relative_to(root).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(root.rglob("*")) if f.is_file()} if root.is_dir() else {}

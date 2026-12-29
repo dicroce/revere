@@ -285,6 +285,8 @@ def probe(test: ReleaseTest) -> None:
     # A camera that isn't found is a failure above. View can still be tried with the other one.
     test.any_camera = True
     test.shown = next((name for name in test.cameras if name in test.ids), test.shown)
+    for line in test.computer.about_running(test.desk):
+        test.ctx.reporter.note(line)
     with test.run.step("View opens and shows a picture"):
         test.open_view()
     with test.run.step("the picture in View is right"):
