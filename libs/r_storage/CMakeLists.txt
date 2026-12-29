@@ -7,8 +7,8 @@ include(FetchContent)
 # To build with a local copy: -DFETCHCONTENT_SOURCE_DIR_NANOTS=/path/to/nanots
 FetchContent_Declare(
   nanots
-  GIT_REPOSITORY https://github.com/dicroce/nanots.git
-  GIT_TAG 0b518e503cee32ac7f8d6dfb56811c99253e4c60
+  GIT_REPOSITORY https://github.com/hypexr/nanots.git
+  GIT_TAG 0a2726cdbcd8bdda8584dd62e946afdd3d2b513f
 )
 FetchContent_MakeAvailable(nanots)
 

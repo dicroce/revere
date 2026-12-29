@@ -75,8 +75,8 @@ jobs:
               exit 1
             fi
           else
-            echo "Non-tag build; using revere_cloud @ main"
-            echo "ref=main" >> "$GITHUB_OUTPUT"
+            echo "Test build; using revere_cloud @ 8e492d61665d81d22ffbbd89c2312925e71a189f"
+            echo "ref=8e492d61665d81d22ffbbd89c2312925e71a189f" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout revere_cloud
