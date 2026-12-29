@@ -1,5 +1,6 @@
 #include "test_r_transcode_session.h"
 #include "r_vss/r_transcode_session.h"
+#include "r_av/r_hw_accel.h"
 #include "r_av/r_muxer.h"
 #include "r_pipeline/r_stream_info.h"
 #include "r_storage/r_storage_file.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -44,8 +46,9 @@ struct recording
     string audio_name = "mpeg4-generic";
 };
 
-// Frame n of the test picture: a bright square that is somewhere else in each frame, on a grain that never changes. (With
-// the grain a whole picture costs an encoder far more than the change from the one before, so it adds no key frames.)
+// Frame n of the test picture: a bright square on a grain that never changes. (With the grain a whole picture costs an
+// encoder far more than the change from the one before, so it adds no key frames.) The square is somewhere else in each of
+// 300 frames, and never where it nearly was in another: any two of them differ by 2.7 or more.
 bytes picture(int n)
 {
     static const bytes grain = []() {
@@ -59,7 +62,7 @@ bytes picture(int n)
         return g;
     }();
     auto yuv = grain;
-    const int x = 8 + (n * 37) % (W - 64), y = 8 + (n * 53) % (H - 64);
+    const int x = 8 + (n * 135) % (W - 64), y = 8 + (n * 73) % (H - 64);
     for(int j = y; j < y + 48; ++j)
         for(int i = x; i < x + 48; ++i)
             yuv[j * W + i] = 230;
@@ -252,6 +255,8 @@ vector<pair<int64_t, bytes>> pictures(const string& name, const string& params, 
     return out;
 }
 
+const double ALIKE = 0.1;
+
 double difference(const bytes& a, const bytes& b)
 {
     int64_t sum = 0;
@@ -260,8 +265,9 @@ double difference(const bytes& a, const bytes& b)
     return (double)sum / (W * H);
 }
 
-// Whether this picture is the one recorded at a time in [from, to]: none of the others looks more like it. (Some pictures
-// of the clips are the same as the one before.)
+// Whether this picture is the one recorded at a time in [from, to]: none of the others looks more like it. Some pictures
+// of the clips are the same as the one before, or nearly: OpenH264 leaves out a change as small as 0.2, and what it shows is
+// then up to 0.05 closer to the one before.
 bool recorded_in(const bytes& p, int64_t from, int64_t to, const vector<pair<int64_t, bytes>>& recorded)
 {
     double best = 1e9, there = 1e9;
@@ -272,7 +278,7 @@ bool recorded_in(const bytes& p, int64_t from, int64_t to, const vector<pair<int
         if(r.first >= from && r.first <= to)
             there = (min)(there, d);
     }
-    return best < 6.0 && there <= best + 0.02;
+    return best < 6.0 && there <= best + ALIKE;
 }
 
 // When each tone begins, in ms after T0, for a player that starts at the first of these packets.
@@ -334,6 +340,18 @@ void check_pictures(const recording& r, const clip& c, int64_t begins, int64_t e
         RTF_ASSERT(recorded_in(s.second, s.first - 67 - slack, s.first + 17 + slack, recorded));
     }
     RTF_ASSERT(last - T0 <= ends && last - T0 >= ends - 134);
+}
+
+// Whether H.265 can be encoded here. FFmpeg can list an encoder for it that needs a graphics card there is none of.
+bool encodes_h265()
+{
+    try
+    {
+        r_video_encoder enc(AV_CODEC_ID_HEVC, 2000000, W, H, AVRational{30, 1}, AV_PIX_FMT_YUV420P, 0, 30,
+                            AV_PROFILE_HEVC_MAIN, 120, "", "", r_find_best_hw_accel_encoder(AV_CODEC_ID_HEVC));
+        return true;
+    }
+    catch(const exception&) { return false; }
 }
 
 struct cleanup { ~cleanup() { error_code ec; filesystem::remove_all(DIR, ec); } };
@@ -464,6 +482,11 @@ void test_r_transcode_session::test_an_encoder_that_holds_pictures_back()
     store(r);
     for(auto& w : vector<pair<string, int64_t>>{{"h264", 1000}, {"h264", 10000}, {"h265", 1000}, {"h265", 10000}})
     {
+        if(w.first == "h265" && !encodes_h265())
+        {
+            printf("Without H.265: no encoder for it opens here.\n");
+            break;
+        }
         auto c = transcode(2600, 7000, w.second, w.first, "");
         check_pictures(r, c, 2600, 7000);
         auto heard = tones_at(c.audio_params, c.audio, OUT_RATE, 2);
