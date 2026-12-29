@@ -88,7 +88,7 @@ void r_vss::create_motion_files(const string& motion_path)
     const auto analytics = motion_path.substr(0, motion_path.find_last_of('.')) + ".mdnts";
     const bool has_analytics = r_fs::file_exists(analytics);
     if(!has_analytics && r_fs::file_exists(analytics + ".db"))
-        throw std::runtime_error("In " + folder + " there is " + std::filesystem::path(analytics).filename().string() + ".db, but not the file it belongs to, " +
+        throw std::runtime_error("Some of this camera's old motion files are missing, so Revere can't make new ones here. In " + folder + " there is " + std::filesystem::path(analytics).filename().string() + ".db, but not the file it belongs to, " +
                                  std::filesystem::path(analytics).filename().string() + ". Revere doesn't write over it: bring that file back, or move " +
                                  std::filesystem::path(analytics).filename().string() + ".db to another folder.");
     const auto made = _motion_files_not_there(motion_path);
@@ -514,7 +514,7 @@ static void _refuse_folder_name(const string& dir)
 static void _refuse_file_name(const string& real)
 {
     if(_index_elsewhere(real))
-        throw std::runtime_error("This camera's recording can't be made anew, because of its file's name. Nothing was changed, and recording goes on as before. "
+        throw std::runtime_error("This camera's recording can't be started over, because of its file's name. Nothing was changed, and recording goes on as before. "
                                  "To give it a new file, remove the camera and add it again.");
 }
 
