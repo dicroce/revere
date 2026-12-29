@@ -7,11 +7,12 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 
 from revere_harness import pattern, view_checks
-from revere_harness.api import Api, ApiError, iso, parse_iso
+from revere_harness.api import Api, ApiError, iso
 from revere_harness.image import Rect, from_ppm
 
 FFMPEG = "ffmpeg"               # where it is on this computer
 PIECE = timedelta(seconds=20)
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def blob_tree(data: bytes) -> object:
@@ -43,6 +44,11 @@ def _text(leaf: object) -> str:
     return leaf.rstrip(b"\0").decode("utf-8", "replace") if isinstance(leaf, bytes) else str(leaf)
 
 
+def _when(leaf: object) -> datetime:
+    """A frame's time: milliseconds since 1970, as text."""
+    return EPOCH + timedelta(milliseconds=int(_text(leaf)))
+
+
 def picture_times(api: Api, camera_id: str, start: datetime, end: datetime) -> list[datetime]:
     """The time of every recorded picture from start to end."""
     out: list[datetime] = []
@@ -53,7 +59,7 @@ def picture_times(api: Api, camera_id: str, start: datetime, end: datetime) -> l
         if status == 200:
             tree = blob_tree(body)
             frames = tree.get("frames", []) if isinstance(tree, dict) else []
-            out += [parse_iso(_text(f["ts"])) for f in frames if _text(f["stream_id"]) != "1"]  # 1 is the sound
+            out += [_when(f["ts"]) for f in frames if _text(f["stream_id"]) != "1"]  # 1 is the sound
         elif status != 404:
             raise ApiError(status, body[:200].decode("utf-8", "replace"))
         at = until

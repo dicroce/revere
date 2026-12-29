@@ -26,7 +26,7 @@ class _Test(ViewTest):
         key.write_text(self.recorder.token())
         program = pathlib.Path(self.ctx.revere_dir) / "vision"
         return ViewWindow(self.desk, program, data, camera_id, self.ctx.out_dir / "view.log",
-                          env=view_window.linux_env(home, program, self.desk.display_name))
+                          env=view_window.linux_env(home, program, self.desk.display_name), syslog=self.ctx.out_dir / "syslog.log")
 
 
 def run(run: Run, ctx: object) -> None:
@@ -40,6 +40,10 @@ def run(run: Run, ctx: object) -> None:
             sandbox.guard()
         with run.step("no graphics card is visible"):
             sandbox.hide_graphics()
+        with run.step("View has a home folder of its own"):
+            home = ctx.out_dir / "view-home"
+            home.mkdir(parents=True, exist_ok=True)
+            sandbox.own_home(home)
         with run.step("bridge is up"):
             net.setup_bridge()
         with run.step("virtual screen starts"):

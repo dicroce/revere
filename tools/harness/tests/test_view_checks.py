@@ -1,7 +1,7 @@
 """What counts as playing: each fault gives its own problem, and the right video gives none."""
 from __future__ import annotations
 
-from revere_harness import pattern, view_checks as vc
+from revere_harness import pattern, view_steps, view_checks as vc
 from revere_harness.desk import uneven
 from revere_harness.view_checks import Live, Moment, Shot
 
@@ -82,3 +82,14 @@ def test_pictures_are_taken_at_uneven_times():
         assert min(steps) >= 0.1 and max(steps) <= 0.4
         assert len({round(s, 3) for s in steps}) > 3
         assert at == uneven(10, 2.0, seed)
+
+
+def test_what_view_writes_over_its_picture_is_read_from_its_log():
+    log = """<14>Dec 28 04:16:09 vision: playback[overlay_0]: the recording goes on in h264 instead of h265
+<14>Dec 28 04:16:16 vision: vision: overlay_0 says "Connecting to camera..."
+<14>Dec 28 04:16:17 vision: vision: overlay_0 is playing
+<14>Dec 28 04:17:21 vision: vision: overlay_0 says "Waiting for video..."
+"""
+    assert view_steps.pane_says(log) == ["Connecting to camera...", "is playing", "Waiting for video..."]
+    assert view_steps.pane_says("") == []
+    assert view_steps.over_the_change(log) == ["the recording goes on in h264 instead of h265"]
