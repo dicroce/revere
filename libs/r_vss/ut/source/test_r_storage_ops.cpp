@@ -17,6 +17,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef IS_LINUX
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 using namespace r_vss;
 using namespace std;
@@ -960,4 +964,55 @@ void test_r_storage_ops::test_another_cameras_video_is_not_played_as_the_smaller
     r_storage::r_storage_file::allocate(ring, 65536, 4);
     rig.devices.save_camera(_entry("sub", "assigned", ring));
     RTF_ASSERT(!played());
+}
+
+static size_t _count_in(const fs::path& dir)
+{
+    return (size_t)std::distance(fs::directory_iterator(dir), fs::directory_iterator());
+}
+
+// Adding a camera makes its files together. One that can't be made is told to the person, and leaves nothing behind: a
+// lone motion file would be taken for a whole set the next time.
+void test_r_storage_ops::test_a_new_cameras_files_are_all_made_or_none()
+{
+    create_camera_files((_to / "cam.nts").string(), 1024 * 1024, 4, 1.0, (_to / "cam.mdb").string());
+    RTF_ASSERT(fs::exists(_to / "cam.nts") && fs::exists(_to / "cam.mdb") && fs::exists(_to / "cam.mdnts"));
+    RTF_ASSERT(_count_in(_to) > 3);   // its pictures too
+
+    // A folder of that name stands where the recording should go.
+    fs::create_directories(_from / "cam.nts" / "in the way");
+    string why;
+    try { create_camera_files((_from / "cam.nts").string(), 1024 * 1024, 4, 1.0, (_from / "cam.mdb").string()); }
+    catch(const std::exception& e) { why = e.what(); }
+    RTF_ASSERT(why.find("couldn't make this camera's recording file") != string::npos && why.find(_from.string()) != string::npos);
+    RTF_ASSERT(_count_in(_from) == 1);
+
+    // The second of the motion files can't be made.
+    fs::create_directories(_from / "door.mdnts" / "in the way");
+    RTF_ASSERT_THROWS(create_motion_files((_from / "door.mdb").string()), std::exception);
+    RTF_ASSERT(!fs::exists(_from / "door.mdb"));
+}
+
+// A disk too full for the motion file: said as an error. It used to go on and write to the part that isn't there, which
+// ends the whole recorder.
+void test_r_storage_ops::test_motion_files_a_disk_cant_hold()
+{
+#ifdef IS_LINUX
+    // A limit on how large this program's files may get stands for the full disk: the file can't be made that long.
+    auto old_handler = signal(SIGXFSZ, SIG_IGN);
+    struct rlimit old_limit {};
+    RTF_ASSERT(getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    struct rlimit small = old_limit;
+    small.rlim_cur = 8 * 1024 * 1024;
+    RTF_ASSERT(setrlimit(RLIMIT_FSIZE, &small) == 0);
+    bool threw = false;
+    try { create_motion_files((_from / "cam.mdb").string()); }
+    catch(const std::exception&) { threw = true; }
+    setrlimit(RLIMIT_FSIZE, &old_limit);
+    signal(SIGXFSZ, old_handler);
+    RTF_ASSERT(threw);
+    RTF_ASSERT(_count_in(_from) == 0);
+#else
+    RTF_SKIP("needs a limit on the size of files, set on Linux");
+#endif
 }

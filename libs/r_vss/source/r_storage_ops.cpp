@@ -40,6 +40,10 @@ string r_vss::storage_path(const string& top_dir, const string& file_path)
     return top_dir + PATH_SLASH + "video" + PATH_SLASH + file_path;
 }
 
+// The motion ring (.mdb) and the analytics metadata store (.mdnts/.mdnts.db and its WAL/SHM journals). The .db of the
+// same name is the recording's index, not theirs (recording_index_files).
+static const char* MOTION_EXTS[] = {".mdb", ".mdnts", ".mdnts.db", ".mdnts.db-shm", ".mdnts.db-wal"};
+
 void r_vss::create_motion_files(const string& motion_path)
 {
     if(r_fs::file_exists(motion_path))
@@ -47,8 +51,42 @@ void r_vss::create_motion_files(const string& motion_path)
     // One motion flag (RING_MOTION_FLAG_SIZE, a byte) per second, 11 x 30 days of them: about 330 days, 28.5 MB.
     // The 11 dates from the first version and the file has always held this many one-byte flags (the ring counts them
     // from the file's size); spelled out, not changed, so motion history stays as long as recordings can be kept.
-    r_ring::allocate(motion_path, RING_MOTION_FLAG_SIZE, 11 * 2592000);
-    r_md_storage_file::allocate(motion_path, 524288, 30); // 512KB blocks x 30
+    try
+    {
+        r_ring::allocate(motion_path, RING_MOTION_FLAG_SIZE, 11 * 2592000);
+        r_md_storage_file::allocate(motion_path, 524288, 30); // 512KB blocks x 30
+    }
+    catch(...)
+    {
+        // The next try takes a ring that is there for both being there.
+        std::error_code ec;
+        std::filesystem::remove(motion_path, ec);
+        std::filesystem::remove(motion_path.substr(0, motion_path.find_last_of('.')) + ".mdnts", ec);
+        throw;
+    }
+}
+
+void r_vss::create_camera_files(const string& nts_path, int64_t block_size, int64_t blocks, double days, const string& motion_path)
+{
+    const bool made_motion = !motion_path.empty() && !r_fs::file_exists(motion_path);
+    try
+    {
+        if(!motion_path.empty())
+            create_motion_files(motion_path);
+        r_storage_file::allocate(nts_path, block_size, blocks);
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_ERROR("Couldn't make the files of a new camera, %s: %s", nts_path.c_str(), e.what());
+        std::error_code ec;
+        std::filesystem::remove(nts_path, ec);
+        if(made_motion)
+            for(auto ext : MOTION_EXTS)
+                std::filesystem::remove(motion_path.substr(0, motion_path.find_last_of('.')) + ext, ec);
+        throw std::runtime_error("Revere couldn't make this camera's recording file (" + human_readable_file_size((double)block_size * (double)blocks) + ") in " +
+                                 std::filesystem::path(nts_path).parent_path().string() + ". Revere may not write there, or the disk can't hold a file that large. Choose another folder, or fewer days.");
+    }
+    allocate_camera_pictures(nts_path, days, !motion_path.empty());
 }
 
 // Each removal is independent: a missing or locked file is logged and skipped,
@@ -67,10 +105,6 @@ static void _remove_if_exists(const string& path)
         R_LOG_ERROR("Failed to delete %s: %s", path.c_str(), e.what());
     }
 }
-
-// The motion ring (.mdb) and the analytics metadata store (.mdnts/.mdnts.db and its WAL/SHM journals). The .db of the
-// same name is the recording's index, not theirs (recording_index_files).
-static const char* MOTION_EXTS[] = {".mdb", ".mdnts", ".mdnts.db", ".mdnts.db-shm", ".mdnts.db-wal"};
 
 // A recording and what can't be without it: its index.
 static vector<string> _with_index(const string& nts_path)

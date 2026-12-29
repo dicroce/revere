@@ -58,6 +58,7 @@
 #include "r_vss/r_disk_benchmark.h"
 #include "r_vss/r_build_info.h"
 #include "r_vss/r_storage_ops.h"
+#include "r_vss/r_storage_folder.h"
 #include "r_utils/r_nullable.h"
 #include "r_utils/r_file.h"
 #include "r_storage/r_md_storage_file.h"
@@ -626,21 +627,6 @@ void _update_list_ui(revere_ui_state& ui_state, r_disco::r_devices& devices, r_v
     ui_state.discovered_largest_label = -1.0f;
 }
 
-void _create_motion_files(const string& motion_path)
-{
-    if(r_fs::file_exists(motion_path))
-        return;
-
-    // One motion flag (RING_MOTION_FLAG_SIZE, a byte) per second, 11 x 30 days of them: about 330 days, 28.5 MB.
-    // The 11 dates from the first version and the file has always held this many one-byte flags (the ring counts them
-    // from the file's size); spelled out, not changed, so motion history stays as long as recordings can be kept.
-    r_storage::r_ring::allocate(motion_path, r_vss::RING_MOTION_FLAG_SIZE, 11 * 2592000);
-
-    // Also allocate metadata storage for analytics (person detection, etc.)
-    // Use 512KB blocks, 30 blocks total
-    r_storage::r_md_storage_file::allocate(motion_path, 524288, 30);
-}
-
 // Notices the user said not to show again (a toast's "Don't show again"),
 // one id per line in config/dismissed_notices.txt.
 static std::string _dismissed_notices_path()
@@ -845,36 +831,43 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
         return;
     }
 
-    uint64_t fs_size = 0;
-    uint64_t fs_free = 0;
-    r_fs::get_fs_usage(video_path, fs_size, fs_free);
-
-    // The recording file and the camera's picture files, made together below: what the dialog said it needs.
-    const uint64_t strip_bytes = r_storage::camera_pictures_bytes_for_days(as.continuous_retention_days, as.do_motion_detection);
-    if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()) + strip_bytes)
+    // This runs in the window's own loop: an error that leaves it ends Revere, and every camera's recording with it.
+    try
     {
-        as.error_message = "Not enough free space on storage device.";
+        uint64_t fs_size = 0;
+        uint64_t fs_free = 0;
+        r_fs::get_fs_usage(video_path, fs_size, fs_free);
+
+        // The recording file and the camera's picture files, made together below: what the dialog said it needs.
+        const uint64_t strip_bytes = r_storage::camera_pictures_bytes_for_days(as.continuous_retention_days, as.do_motion_detection);
+        if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()) + strip_bytes)
+        {
+            as.error_message = "Not enough free space on storage device.";
+            camera_setup_wizard.next("error_modal");
+            return;
+        }
+
+        string motion_path;
+        if(as.do_motion_detection)
+        {
+            auto dot_pos = as.file_name.find_last_of('.');
+            auto motion_file_name = (dot_pos == string::npos)?as.file_name+".mdb":as.file_name.substr(0, dot_pos)+".mdb";
+            motion_path = revere::join_path(video_path, motion_file_name);
+        }
+        r_vss::create_camera_files(storage_path, as.storage_file_block_size.value(), as.num_storage_file_blocks.value(), as.continuous_retention_days, motion_path);
+
+        // Store motion file as full path
+        if(!motion_path.empty())
+            as.motion_detection_file_path = motion_path;
+    }
+    catch(const std::exception& e)
+    {
+        as.error_message = r_string_utils::split(string(e.what()), '\n').front();   // the rest would be a stack trace
         camera_setup_wizard.next("error_modal");
         return;
     }
 
-    if(as.do_motion_detection)
-    {
-        auto dot_pos = as.file_name.find_last_of('.');
-        auto motion_file_name = (dot_pos == string::npos)?as.file_name+".mdb":as.file_name.substr(0, dot_pos)+".mdb";
-
-        auto motion_path = revere::join_path(video_path, motion_file_name);
-
-        _create_motion_files(motion_path);
-
-        // Store motion file as full path
-        as.motion_detection_file_path = motion_path;
-    }
-    
     camera_setup_wizard.cancel();
-
-    r_storage::r_storage_file::allocate(storage_path, as.storage_file_block_size.value(), as.num_storage_file_blocks.value());
-    r_vss::allocate_camera_pictures(storage_path, as.continuous_retention_days, as.do_motion_detection);
 
     // Store full path in file_name so it gets saved to database
     as.file_name = storage_path;
@@ -1516,7 +1509,11 @@ void configure_camera_setup_wizard(
                 if(ImGuiFileDialog::Instance()->IsOk())
                 {
                     as.storage_dir = ImGuiFileDialog::Instance()->GetCurrentPath();
-                    camera_setup_wizard.next("retention");
+                    // The answer the web page gives for a folder it can't use.
+                    const auto problem = r_vss::storage_folder_problem(as.storage_dir, r_vss::how_revere_sees_homes());
+                    if(!problem.empty())
+                        as.error_message = problem;
+                    camera_setup_wizard.next(problem.empty() ? "retention" : "error_modal");
                 }
                 else
                 {
@@ -4089,7 +4086,17 @@ int main(int argc, char** argv)
 
                 auto motion_path = _get_storage_path(motion_file_name);
 
-                _create_motion_files(motion_path);
+                try
+                {
+                    r_vss::create_motion_files(motion_path);
+                }
+                catch(const std::exception& e)
+                {
+                    // Nothing is changed: the settings stay open, to be saved without motion detection or tried again.
+                    R_LOG_ERROR("Couldn't make motion files for camera %s: %s", camera.id.c_str(), e.what());
+                    main_window_state.show_toast("Revere couldn't make this camera's motion files beside its recording, so its settings weren't saved. The disk may be full, or Revere may not write there.", std::string(), 30.0);
+                    return;
+                }
             }
 
             camera.do_motion_detection.set_value(ui_state.do_motion_detection);

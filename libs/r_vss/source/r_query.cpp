@@ -648,11 +648,9 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
         auto dot = file_name.find_last_of('.');
         auto motion_file_name = (dot == string::npos) ? (file_name + ".mdb") : (file_name.substr(0, dot) + ".mdb");
         motion_path = video_path + PATH_SLASH + motion_file_name;
-        create_motion_files(motion_path);
     }
 
-    r_storage_file::allocate(storage_path, block_size, num_blocks);
-    allocate_camera_pictures(storage_path, retention_days, do_motion_detection);
+    create_camera_files(storage_path, block_size, num_blocks, retention_days, motion_path);
 
     // Populate the camera row and flip it to "assigned"; the stream keeper's
     // poll loop (~2s) notices the new assignment and starts recording.

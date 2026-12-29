@@ -45,8 +45,13 @@ struct r_storage_op
 R_API std::string storage_path(const std::string& top_dir, const std::string& file_path);
 
 // The motion ring and analytics metadata files next to a recording; does
-// nothing when motion_path exists.
+// nothing when motion_path exists. Both or neither: throws when one can't be made.
 R_API void create_motion_files(const std::string& motion_path);
+
+// The files of a camera being added: its recording (nts_path isn't there yet), its motion files (none when motion_path is
+// ""), and its pictures for `days` of video, which it records without if they can't be made. All or none: when one can't be
+// made, those made are removed, and it throws with what to tell the person adding it.
+R_API void create_camera_files(const std::string& nts_path, int64_t block_size, int64_t blocks, double days, const std::string& motion_path);
 
 // Another camera entry that uses a camera's recording or motion files. Removing a camera keeps its entry, with the paths
 // of its files; set up again on its existing recording file, the camera then has a second entry with the same paths.
