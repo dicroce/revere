@@ -1,6 +1,8 @@
 #include "r_storage/r_storage_file.h"
 #include "r_storage/r_write_delay.h"
 #include "r_utils/r_exception.h"
+#include "r_utils/r_file.h"
+#include "r_utils/r_recording_file.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/3rdparty/json/json.h"
@@ -15,12 +17,7 @@ using namespace std;
 r_storage_file::r_storage_file(const string& file_name) :
     _file_name(file_name)
 {
-    auto base_name = file_name.substr(0, (file_name.find_last_of('.')));
-    
-    // Use .nts extension for nanots files
-    auto nanots_file_name = base_name + ".nts";
-
-    _writer = make_unique<nanots_writer>(nanots_file_name, true);
+    _writer = make_unique<nanots_writer>(recording_file(file_name), true);
 }
 
 r_storage_file::~r_storage_file() noexcept
@@ -345,12 +342,44 @@ vector<string> r_storage::recording_index_files(const string& recording_path)
     return {base + ".db", base + ".db-shm", base + ".db-wal"};
 }
 
-void r_storage_file::allocate(const std::string& file_name, size_t block_size, size_t num_blocks)
+void r_storage_file::allocate(const std::string& file_name, size_t block_size, size_t num_blocks, bool emptying_it)
 {
-    auto base_name = file_name.substr(0, (file_name.find_last_of('.')));
-    auto nanots_file_name = base_name + ".nts";
-    
-    nanots_writer::allocate(nanots_file_name, static_cast<uint32_t>(block_size), static_cast<uint32_t>(num_blocks));
+    const auto file = recording_file(file_name);
+    if(emptying_it)
+    {
+        nanots_writer::allocate(file, static_cast<uint32_t>(block_size), static_cast<uint32_t>(num_blocks));
+        return;
+    }
+
+    if(r_fs::file_exists(file))
+        throw runtime_error("There is a recording at " + file + " already, and Revere doesn't write over it.");
+    // One without its recording is another's still: a move may have left it, or the recording is on a disk that isn't there.
+    const auto index = recording_index_files(file);
+    if(r_fs::file_exists(index.front()))
+        throw runtime_error("There is an index of a recording at " + index.front() + " already, and Revere doesn't write over it.");
+    // nanots names the index after the first ".nts" in the path, not the last: with two it would replace another recording's.
+    if(file.find(".nts") != file.size() - 4)
+        throw runtime_error("Revere can't keep a recording at " + file + ": \".nts\" may be in its path only once, at the end.");
+
+    // Fails when the file has come to be there since, so what is emptied below is this one.
+    { auto made = r_file::open(file, "wx"); }
+    vector<string> made = {file};
+    for(const auto& f : index)
+        if(!r_fs::file_exists(f))
+            made.push_back(f);
+    try
+    {
+        nanots_writer::allocate(file, static_cast<uint32_t>(block_size), static_cast<uint32_t>(num_blocks));
+    }
+    catch(...)
+    {
+        for(const auto& f : made)
+        {
+            try { if(r_fs::file_exists(f)) r_fs::remove_file(f); }
+            catch(const exception& e) { R_LOG_ERROR("Couldn't take %s away again: %s", f.c_str(), e.what()); }
+        }
+        throw;
+    }
 }
 
 // Free functions (moved from r_storage_file static methods)  

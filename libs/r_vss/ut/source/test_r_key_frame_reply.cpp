@@ -79,14 +79,16 @@ static double _mean(const uint8_t* p, size_t n, size_t stride, size_t offset)
 
 void test_r_key_frame_reply::setup()
 {
-    if(r_fs::file_exists(REC))
-        r_fs::remove_file(REC);
+    teardown();
 }
 
 void test_r_key_frame_reply::teardown()
 {
-    if(r_fs::file_exists(REC))
-        r_fs::remove_file(REC);
+    auto files = r_storage::recording_index_files(REC);
+    files.push_back(REC);
+    for(const auto& f : files)
+        if(r_fs::file_exists(f))
+            r_fs::remove_file(f);
 }
 
 void test_r_key_frame_reply::test_newest_recorded_key_frame()

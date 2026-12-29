@@ -1,8 +1,10 @@
 #include "test_r_storage_ops.h"
 #include "r_vss/r_storage_ops.h"
 #include "r_vss/r_substream_recorder.h"
+#include "r_disco/r_record_file.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_storage/r_storage_file.h"
+#include "r_storage/r_md_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
 #include "r_disco/r_agent.h"
 #include "r_disco/r_devices.h"
@@ -17,6 +19,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef IS_LINUX
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 using namespace r_vss;
 using namespace std;
@@ -863,10 +869,28 @@ void test_r_storage_ops::test_a_smaller_stream_is_kept_out_of_other_recordings()
     RTF_ASSERT_EQUAL(delete_camera_files(top, {door}, door), string());
     RTF_ASSERT(fs::exists(ring));
 
-    // Its own is, from the last time it ran.
+    // Its index alone, the recording gone: not replaced, and the note names it.
     fs::remove(ring);
+    RTF_ASSERT(!substream_file_check(top, {door}, door).ok);
+    RTF_ASSERT(substream_file_check(top, {door}, door).note.find("another recording's Front_door_sub.db") != string::npos);
+    RTF_ASSERT_THROWS(ensure_substream_ring(ring), std::exception);
+    RTF_ASSERT(!fs::exists(ring) && fs::exists(_from / "Front_door_sub.db"));
+
+    // Its own is, from the last time it ran. Deleted without its index, it is made again.
+    fs::remove(_from / "Front_door_sub.db");
     ensure_substream_ring(ring);
     RTF_ASSERT(substream_file_check(top, {door}, door).ok);
+    fs::remove(ring);
+#ifndef IS_WINDOWS
+    // Not where it can't be made, as when it is a link to a disk that isn't there: its index stays for when that is back.
+    fs::create_symlink(_root / "gone" / "ring.nts", ring);
+    RTF_ASSERT_THROWS(ensure_substream_ring(ring), std::exception);
+    RTF_ASSERT(fs::is_symlink(ring) && fs::exists(_from / "Front_door_sub.db"));
+    fs::remove(ring);
+#endif
+    RTF_ASSERT(substream_file_check(top, {door}, door).ok);
+    ensure_substream_ring(ring);
+    RTF_ASSERT(fs::exists(ring) && recorded_blocks(ring) == 0);
     // One that can't be read isn't taken for someone's recording.
     fs::remove(ring);
     _write(ring, "x");
@@ -923,6 +947,7 @@ void test_r_storage_ops::test_a_file_in_use_is_not_taken_by_another_camera()
     };
     RTF_ASSERT(refused(nts, "records to"));
     RTF_ASSERT(refused((_from / ".." / _from.filename() / "Garage.nts").string(), "records to"));
+    RTF_ASSERT(refused((_from / "Garage.old").string(), "records to"));   // recorded to as Garage.nts
     RTF_ASSERT(refused(ring, "keeps its smaller stream in"));
 
     // Set up on such a file ("Existing recording file").
@@ -938,6 +963,348 @@ void test_r_storage_ops::test_a_file_in_use_is_not_taken_by_another_camera()
     garage.sub_mode.set_value("off");
     rig.devices.save_camera(garage);
     RTF_ASSERT(!taken(ring));
+}
+
+static size_t _count_in(const fs::path& dir)
+{
+    return (size_t)std::distance(fs::directory_iterator(dir), fs::directory_iterator());
+}
+
+static string _why_not_made(const fs::path& nts, const fs::path& mdb, int64_t blocks = 4)
+{
+    try { create_camera_files(nts.string(), 1024 * 1024, blocks, 1.0, mdb.string()); }
+    catch(const std::exception& e) { return e.what(); }
+    return string();
+}
+
+// Adding a camera makes its files together. One that can't be made is told to the person, and leaves nothing behind.
+void test_r_storage_ops::test_a_new_cameras_files_are_all_made_or_none()
+{
+    create_camera_files((_to / "cam.nts").string(), 1024 * 1024, 4, 1.0, (_to / "cam.mdb").string());
+    for(const auto& made : {_to / "cam.nts", _to / "cam.db", _to / "cam.mdb", _to / "cam.mdnts"})
+        RTF_ASSERT(fs::exists(made));
+    for(const auto& picture : {r_storage::thumb_file_path((_to / "cam.nts").string()), r_storage::event_pictures_file_path((_to / "cam.nts").string())})
+        RTF_ASSERT(fs::exists(picture));
+
+    // The motion files can't be made, once the recording is: their folder isn't there.
+    auto why = _why_not_made(_from / "cam.nts", _from / "gone" / "cam.mdb");
+    RTF_ASSERT(why.find("couldn't make this camera's motion files in " + (_from / "gone").string()) != string::npos);
+    RTF_ASSERT_EQUAL(_count_in(_from), (size_t)0);
+
+    // Nor can the recording.
+    why = _why_not_made(_from / "gone" / "cam.nts", _from / "cam.mdb");
+    RTF_ASSERT(why.find("couldn't make this camera's recording file") != string::npos && why.find((_from / "gone").string()) != string::npos);
+    RTF_ASSERT_EQUAL(_count_in(_from), (size_t)0);
+}
+
+// A file that was there before is another camera's, or was: a new camera doesn't get its name, and doesn't touch it.
+void test_r_storage_ops::test_a_new_camera_leaves_what_is_there()
+{
+    for(const char* end : {".nts", ".db", ".db-wal", "_sub.nts", "_sub.db", ".thumbs", ".thumbs.db", ".pics", ".pics.db", ".best", ".mdb", ".mdnts", ".mdnts.db"})
+    {
+        teardown();
+        setup();
+        const auto there = _from / (string("Garage") + end);
+        _write(there, "before");
+        const auto why = _why_not_made(_from / "Garage.nts", _from / "Garage.mdb");
+        RTF_ASSERT(why.find(there.filename().string() + " in ") != string::npos && why.find("already. Choose another name.") != string::npos);
+        RTF_ASSERT_EQUAL(_read(there), string("before"));
+        RTF_ASSERT_EQUAL(_count_in(_from), (size_t)1);
+        // The name that is suggested isn't that one.
+        RTF_ASSERT_EQUAL(free_recording_name(_from.string(), "Garage", {}, "new"), string("Garage_1.nts"));
+    }
+
+    // In a folder with ".nts" in its name the indexes would be files beside the folder.
+    fs::create_directories(_root / "cams.nts");
+    _write(_root / "cams.db", "before");
+    RTF_ASSERT(_why_not_made(_root / "cams.nts" / "Garage.nts", _root / "cams.nts" / "Garage.mdb").find("in its name doesn't work") != string::npos);
+    RTF_ASSERT_THROWS(create_motion_files((_root / "cams.nts" / "Garage.mdb").string()), std::exception);
+    RTF_ASSERT_THROWS(r_storage::r_md_storage_file::allocate((_root / "cams.nts" / "Garage.mdb").string(), 65536, 4), std::exception);
+    RTF_ASSERT_EQUAL(_read(_root / "cams.db"), string("before"));
+    RTF_ASSERT_EQUAL(_count_in(_root / "cams.nts"), (size_t)0);
+
+    // A name that doesn't end in .nts names another file.
+    fs::create_directories(_root / "ann" / ".local" / "video");
+    RTF_ASSERT(!_why_not_made(_root / "ann" / ".local" / "video" / "Front", _root / "ann" / ".local" / "video" / "Front.mdb").empty());
+    RTF_ASSERT(!fs::exists(_root / "ann" / ".nts") && fs::is_empty(_root / "ann" / ".local" / "video"));
+}
+
+// Turning motion detection on, for a camera that has some of its files.
+void test_r_storage_ops::test_motion_files_that_are_there_stay()
+{
+    const auto mdb = (_from / "cam.mdb").string();
+    _write(_from / "cam.mdnts", "old analytics");
+    _write(_from / "cam.mdnts.db", "old index");
+    create_motion_files(mdb);
+    RTF_ASSERT(fs::file_size(mdb) > 28000000);
+    RTF_ASSERT(_read(_from / "cam.mdnts") == "old analytics" && _read(_from / "cam.mdnts.db") == "old index");
+
+    // The index alone: its analytics may be somewhere, so it isn't replaced, and the person is told which file it is.
+    fs::remove(mdb);
+    fs::remove(_from / "cam.mdnts");
+    string why;
+    try { create_motion_files(mdb); }
+    catch(const std::exception& e) { why = e.what(); }
+    RTF_ASSERT(why.find("there is cam.mdnts.db, but not") != string::npos);
+    RTF_ASSERT_EQUAL(_read(_from / "cam.mdnts.db"), string("old index"));
+    RTF_ASSERT_EQUAL(_count_in(_from), (size_t)1);
+
+    // The storage code asks for itself too.
+    RTF_ASSERT_THROWS(r_storage::r_md_storage_file::allocate(mdb, 65536, 4), std::exception);
+    fs::rename(_from / "cam.mdnts.db", _from / "cam.mdnts");
+    RTF_ASSERT_THROWS(r_storage::r_md_storage_file::allocate(mdb, 65536, 4), std::exception);
+    RTF_ASSERT_EQUAL(_read(_from / "cam.mdnts"), string("old index"));
+}
+
+// A disk too full for the motion file: said as an error. It used to go on and write to the part that isn't there, which
+// ends the whole recorder. The same for the recording.
+void test_r_storage_ops::test_files_a_disk_cant_hold()
+{
+#ifdef IS_LINUX
+    // A limit on how large this program's files may get stands for the full disk: the file can't be made that long.
+    auto old_handler = signal(SIGXFSZ, SIG_IGN);
+    struct rlimit old_limit {};
+    RTF_ASSERT(getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    auto at_most = [&](rlim_t mb) { auto l = old_limit; l.rlim_cur = mb * 1024 * 1024; return setrlimit(RLIMIT_FSIZE, &l) == 0; };
+
+    // Analytics that were there before without the motion ring stay.
+    _write(_from / "cam.mdnts", "old analytics");
+    const bool small = at_most(8);
+    bool threw = false;
+    try { create_motion_files((_from / "cam.mdb").string()); }
+    catch(const std::exception&) { threw = true; }
+    const auto left = _read(_from / "cam.mdnts");
+    const auto files = _count_in(_from);
+
+    // The recording fits, the motion files (28.5 MB is the largest) don't.
+    const auto why_motion = _why_not_made(_to / "cam.nts", _to / "cam.mdb", 4);
+    const auto files_motion = _count_in(_to);
+    // The other way round.
+    const bool larger = at_most(40);
+    const auto why = _why_not_made(_to / "cam.nts", _to / "cam.mdb", 64);
+    const auto files_to = _count_in(_to);
+    setrlimit(RLIMIT_FSIZE, &old_limit);
+    signal(SIGXFSZ, old_handler);
+
+    RTF_ASSERT(small && larger);
+    RTF_ASSERT(threw);
+    RTF_ASSERT_EQUAL(left, string("old analytics"));
+    RTF_ASSERT_EQUAL(files, (size_t)1);
+    RTF_ASSERT(why_motion.find("couldn't make this camera's motion files") != string::npos);
+    RTF_ASSERT_EQUAL(files_motion, (size_t)0);
+    RTF_ASSERT(why.find("couldn't make this camera's recording file") != string::npos);
+    RTF_ASSERT_EQUAL(files_to, (size_t)0);
+#else
+    RTF_SKIP("needs a limit on the size of files, set on Linux");
+#endif
+}
+
+// The recording is kept in a file ending in .nts whatever a person types, so that is the name to ask about: "Garage" passed
+// every check beside a camera that records to Garage.nts, and making it emptied that camera's recording.
+void test_r_storage_ops::test_a_typed_name_never_empties_a_recording()
+{
+    RTF_ASSERT_EQUAL(typed_recording_name("Garage.nts"), string("Garage.nts"));
+    RTF_ASSERT_EQUAL(typed_recording_name("Garage"), string("Garage.nts"));
+    RTF_ASSERT_EQUAL(typed_recording_name("Garage.NTS"), string("Garage.nts"));
+    RTF_ASSERT_EQUAL(typed_recording_name("Garage.mp4"), string("Garage.mp4.nts"));
+    RTF_ASSERT_EQUAL(typed_recording_name("Cam 1.5"), string("Cam 1.5.nts"));
+    for(const char* no : {"a/b", "..\\b", "C:b", "a:b", "what?", "a*", "a\"b", "<a>", "a|b", "a\nb", "Garage.nts2", "Garage.nts.nts"})
+        RTF_ASSERT_THROWS(typed_recording_name(no), std::exception);
+
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    RTF_ASSERT(_why_not_made(_from / "Garage.nts", _from / "Garage.mdb").find("already") != string::npos);
+    for(const char* name : {"Garage", "Garage.mp4"})   // by a caller that didn't ask typed_recording_name
+        RTF_ASSERT(!_why_not_made(_from / name, _from / "Garage.mdb").empty());
+    RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+    RTF_ASSERT(!fs::exists(_from / "Garage.mdb") && !fs::exists(_from / "Garage.mdnts"));
+
+    // Nor one that is another file of a camera's, whose index would be that file's: "Gate.pics.nts" has its at "Gate.pics.db",
+    // and so have the pictures of a camera "Gate", also when they are only made later. In any case of the letters.
+    for(const string end : {".db", ".thumbs", ".thumbs.db", ".thumbs.new", ".pics", ".pics.db", ".best", ".best.db", ".mdb", ".mdnts", ".mdnts.db", ".PICS", ".Best", ".MDNTS"})
+    {
+        string why;
+        try { typed_recording_name("Gate" + end); }
+        catch(const std::exception& e) { why = e.what(); }
+        RTF_ASSERT(why.find("can't end in " + end + ", because Revere uses that ending") != string::npos);
+        RTF_ASSERT(_why_not_made(_to / ("Gate" + end + ".nts"), _to / ("Gate" + end + ".mdb")).find("uses that ending") != string::npos);
+        const auto name = free_recording_name(_to.string(), "Gate" + end, {}, "new");
+        RTF_ASSERT_EQUAL(typed_recording_name(name), name);
+        RTF_ASSERT(name.find("Gate_") == 0);
+    }
+    RTF_ASSERT(fs::is_empty(_to));
+
+    // A name suggested from a camera's is one that can be typed.
+    for(const char* camera : {"Front/Back", "10:30 cam", "a.nts.b", "Hall.NTSC", ""})
+    {
+        const auto name = free_recording_name(_from.string(), camera, {}, "new");
+        RTF_ASSERT_EQUAL(typed_recording_name(name), name);
+    }
+}
+
+// Cameras were added with such names, and their recordings are where they are. In a folder like ~/.local the last dot is the
+// folder's, so "Front" in it is kept in "~/.nts".
+void test_r_storage_ops::test_a_camera_with_an_odd_name_goes_on()
+{
+    ops_rig rig(_root.string());
+    const auto dir = _root / "ann" / ".local" / "video";
+    fs::create_directories(dir);
+    const auto path = (dir / "Front").string();
+    const auto really = _root / "ann" / ".nts";
+    auto front = _with_smaller_stream(_entry("front", "assigned", path));
+    front.n_record_file_blocks.set_value(10);
+    front.record_file_block_size.set_value(65536);
+    rig.devices.save_camera(front);
+    auto newest = _record(path, AN_HOUR_AGO);
+    RTF_ASSERT(fs::exists(really));
+    RTF_ASSERT_EQUAL(_newest(path), newest);
+
+    // Its smaller stream would be kept in the same file, and was, emptying it each time it started.
+    auto answer = substream_file_check(rig.top, {front}, front);
+    RTF_ASSERT(!answer.ok && answer.note.find("both would be kept in one file") != string::npos && answer.note.find("Start fresh") == string::npos);
+    ensure_substream_ring(substream_ring_path(path));
+    RTF_ASSERT_EQUAL(_newest(path), newest);
+
+    // Where that has happened the file is as small as a smaller stream's, which is still its recording. The person is told how
+    // it gets its size back and what that costs, but not where it isn't smaller than set, or can't be started fresh.
+    {
+        const auto was = _root / "ben" / ".local" / "video";
+        fs::create_directories(was);
+        auto ben = _with_smaller_stream(_entry("ben", "assigned", (was / "Yard").string()));
+        ensure_substream_ring(substream_ring_path((was / "Yard").string()));
+        ben.record_file_block_size.set_value((int64_t)SUBSTREAM_RING_BLOCK_SIZE);
+        ben.n_record_file_blocks.set_value(1000);
+        answer = substream_file_check(rig.top, {ben}, ben);
+        RTF_ASSERT(!answer.ok && answer.note.find("choose Start fresh. That deletes what this camera has recorded so far.") != string::npos);
+        const auto twin = _entry("twin", "assigned", (was / "Gate").string());
+        RTF_ASSERT(substream_file_check(rig.top, {ben, twin}, ben).note.find("Start fresh") == string::npos);
+        ben.n_record_file_blocks.set_value((int64_t)SUBSTREAM_RING_BLOCKS);
+        answer = substream_file_check(rig.top, {ben}, ben);
+        RTF_ASSERT(!answer.ok && answer.note.find("Start fresh") == string::npos);
+    }
+
+    // A move would leave the recording behind: refused before the camera is even stopped.
+    {
+        r_storage_op op;
+        storage_move(rig.top, *rig.sk, rig.devices, front, _to.string(), op);
+        RTF_ASSERT(op.error && op.get_status().find("recording goes on as before") != string::npos);
+        RTF_ASSERT_EQUAL(_newest(path), newest);
+        RTF_ASSERT(fs::is_empty(_to));
+    }
+
+    // A new camera gets neither its recording nor its name.
+    RTF_ASSERT_EQUAL(free_recording_name(dir.string(), "Front", {front}, "new"), string("Front_1.nts"));
+    RTF_ASSERT(r_disco::record_file_owner({front}, (dir / "Front.nts").string(), "new") != nullptr);
+
+    // Start fresh and a new retention empty its own recording, as a person asked, by the same path.
+    RTF_ASSERT_THROWS(r_storage::r_storage_file::allocate(path, 65536, 12), std::exception);
+    RTF_ASSERT_EQUAL(_newest(path), newest);
+    r_storage::r_storage_file::allocate(path, 65536, 12, true);
+    uint32_t block_size = 0, blocks = 0;
+    RTF_ASSERT(recording_file_geometry(really.string(), block_size, blocks) && blocks == 12);
+    RTF_ASSERT_EQUAL(_newest(path), (int64_t)0);
+
+    // Starting fresh in a folder where its file would really be another camera's: refused before anything is deleted.
+    fs::create_directories(_root / "new.disk");
+    const auto there = _record(_root / "new.nts", AN_HOUR_AGO);
+    newest = _record(really, AN_HOUR_AGO);
+    {
+        r_storage_op op;
+        storage_reset(rig.top, *rig.sk, rig.devices, front, (_root / "new.disk").string(), op);
+        RTF_ASSERT(op.error && op.get_status().find("already exists") != string::npos);
+        RTF_ASSERT_EQUAL(_newest(_root / "new.nts"), there);
+        RTF_ASSERT_EQUAL(_newest(path), newest);
+    }
+    // Nor in one where no recording can be made.
+    fs::create_directories(_root / "a.nts.b");
+    {
+        r_storage_op op;
+        storage_reset(rig.top, *rig.sk, rig.devices, front, (_root / "a.nts.b").string(), op);
+        RTF_ASSERT(op.error && op.get_status().find("in its name") != string::npos);
+        RTF_ASSERT_EQUAL(_newest(path), newest);
+    }
+
+    // Two such cameras are in one file already. Neither's recordings can be deleted or made anew: they're the other's too.
+    rig.devices.save_camera(_entry("back", "assigned", (dir / "Back").string()));
+    {
+        r_storage_op op;
+        storage_change_retention(rig.top, *rig.sk, rig.devices, front, 5, 65536, 1.0, op);
+        RTF_ASSERT(op.error && op.get_status().find("back name") != string::npos);
+        RTF_ASSERT_EQUAL(_newest(path), newest);
+    }
+
+    // Deleted: its other files go, and the person is told that the recording stays, and where.
+    for(const char* end : {".db", ".thumbs"})
+        _write(dir / (string("Front") + end), "x");
+    RTF_ASSERT(recording_stays_note(rig.top, front).find(really.string()) != string::npos);
+    const auto garage = _entry("garage", "assigned", (dir / "Front.nts").string());
+    RTF_ASSERT(!delete_camera_files(rig.top, {front, garage}, front).empty());
+    RTF_ASSERT(fs::exists(dir / "Front.db") && fs::exists(dir / "Front.thumbs"));   // a camera named Front.nts has the same
+    RTF_ASSERT(!delete_camera_files(rig.top, {front, garage}, garage).empty());
+    RTF_ASSERT_EQUAL(delete_camera_files(rig.top, {front}, front), recording_stays_note(rig.top, front));
+    RTF_ASSERT(fs::is_empty(dir));
+    RTF_ASSERT_EQUAL(_newest(path), newest);
+    RTF_ASSERT_EQUAL(recording_stays_note(rig.top, garage), string());
+}
+
+// A name with ".nts" before its end, which Revere used to take: "Front.nts.2" is kept in Front.nts.nts, with its index at
+// Front.db, where a camera "Front.nts" has its own. It can't be made again, there or anywhere, so nothing is deleted for that.
+void test_r_storage_ops::test_a_name_with_nts_inside_is_not_made_again()
+{
+    ops_rig rig(_root.string());
+    auto odd = _with_smaller_stream(_entry("odd", "assigned", (_from / "Front.nts.2").string()));
+    odd.n_record_file_blocks.set_value(4);
+    odd.record_file_block_size.set_value(65536);
+    rig.devices.save_camera(odd);
+    for(const char* there : {"Front.nts.nts", "Front.nts", "Front.db", "Front.nts.thumbs"})
+        _write(_from / there, "before");
+    r_storage_op in_place, elsewhere, days;
+    storage_reset(rig.top, *rig.sk, rig.devices, odd, string(), in_place);
+    storage_reset(rig.top, *rig.sk, rig.devices, odd, _to.string(), elsewhere);
+    storage_change_retention(rig.top, *rig.sk, rig.devices, odd, 5, 65536, 1.0, days);
+    for(auto* o : {&in_place, &elsewhere, &days})
+        RTF_ASSERT(o->error && o->get_status().find("remove the camera and add it again") != string::npos);
+    for(const char* there : {"Front.nts.nts", "Front.nts", "Front.db", "Front.nts.thumbs"})
+        RTF_ASSERT_EQUAL(_read(_from / there), string("before"));
+    RTF_ASSERT(_count_in(_from) == (size_t)4 && fs::is_empty(_to));
+    RTF_ASSERT(!substream_file_check(rig.top, {odd}, odd).ok);
+}
+
+// No camera is moved to a folder its index can't be in.
+void test_r_storage_ops::test_a_folder_with_nts_in_its_name_is_refused()
+{
+    ops_rig rig(_root.string());
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    const auto garage = _entry("garage", "assigned", (_from / "Garage.nts").string());
+    rig.devices.save_camera(garage);
+    const auto dir = _root / "disk.nts1";
+    fs::create_directories(dir);
+    r_storage_op op;
+    storage_move(rig.top, *rig.sk, rig.devices, garage, dir.string(), op);
+    RTF_ASSERT(op.error && op.get_status().find("in its name doesn't work") != string::npos);
+    RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+    RTF_ASSERT(fs::is_empty(dir));
+
+    // One that is in such a folder already, with motion detection or without: its files couldn't be made again, or their
+    // indexes would be beside the folder, where another file is. So nothing is deleted, and no smaller stream begun.
+    _write(_root / "disk.db", "before");
+    _make_files(dir, "Yard");
+    for(const string motion : {(dir / "Yard.mdb").string(), string()})
+    {
+        const auto yard = _with_smaller_stream(_entry("yard", "assigned", (dir / "Yard.nts").string(), motion));
+        rig.devices.save_camera(yard);
+        r_storage_op fresh, days;
+        storage_reset(rig.top, *rig.sk, rig.devices, yard, string(), fresh);
+        storage_change_retention(rig.top, *rig.sk, rig.devices, yard, 5, 65536, 1.0, days);
+        for(auto* o : {&fresh, &days})
+            RTF_ASSERT(o->error && o->get_status().find("in its name doesn't work") != string::npos);
+        RTF_ASSERT_EQUAL(_files_left(dir, "Yard"), CAMERA_FILE_ENDS.size());
+        const auto answer = substream_file_check(rig.top, {garage, yard}, yard);
+        RTF_ASSERT(!answer.ok && answer.note.find("\".nts\" inside the name of the folder") != string::npos);
+    }
+    RTF_ASSERT_THROWS(ensure_substream_ring((dir / "Gate_sub.nts").string()), std::exception);
+    RTF_ASSERT_THROWS(r_storage::r_thumb_storage_file::allocate((dir / "Gate.pics").string(), 2), std::exception);
+    RTF_ASSERT(!fs::exists(dir / "Gate_sub.nts") && !fs::exists(dir / "Gate.pics"));
+    RTF_ASSERT_EQUAL(_read(_root / "disk.db"), string("before"));
 }
 
 void test_r_storage_ops::test_another_cameras_video_is_not_played_as_the_smaller_stream()
