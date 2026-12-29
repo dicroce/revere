@@ -1,5 +1,6 @@
 #include "r_vss/r_teardown_queue.h"
 #include "r_utils/r_logger.h"
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -136,8 +137,12 @@ bool r_teardown_queue::pending(const string& key) const
     return false;
 }
 
-bool r_teardown_queue::wait_gone(const string& key, milliseconds timeout) const
+bool r_teardown_queue::wait_gone(const string& key, milliseconds timeout, const function<bool()>& give_up) const
 {
+    // How soon a wait ends once give_up says so.
+    static const milliseconds ASK_EVERY {100};
+
+    const auto deadline = steady_clock::now() + timeout;
     unique_lock<mutex> g(_state->lock);
     auto gone = [&]() {
         for(auto& it : _state->items)
@@ -145,7 +150,18 @@ bool r_teardown_queue::wait_gone(const string& key, milliseconds timeout) const
                 return false;
         return true;
     };
-    _state->done_cv.wait_for(g, timeout, [&]() { return _state->abandoned || gone(); });
+    auto over = [&]() { return _state->abandoned || gone(); };
+    if(!give_up)
+        _state->done_cv.wait_until(g, deadline, over);
+    while(give_up && !over() && steady_clock::now() < deadline)
+    {
+        g.unlock();
+        const bool enough = give_up();
+        g.lock();
+        if(enough)
+            break;
+        _state->done_cv.wait_until(g, (min)(deadline, steady_clock::now() + ASK_EVERY), over);
+    }
     return gone();
 }
 

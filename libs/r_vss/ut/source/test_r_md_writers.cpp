@@ -231,7 +231,7 @@ void test_r_md_writers::test_the_keeper_lends_its_writers_and_lets_them_go()
     RTF_ASSERT(released != string::npos && torn_down != string::npos && released < torn_down);
     auto resume = src.find("cmd.first.cmd == R_SK_RESUME");
     RTF_ASSERT(resume != string::npos && torn_down < resume);
-    auto suspending = src.find("void r_stream_keeper::suspend(");
+    auto suspending = src.find("bool r_stream_keeper::suspend(");
     RTF_ASSERT(suspending != string::npos);
     auto waited = src.find("_teardowns.wait_gone(camera_id", suspending);
     RTF_ASSERT(waited != string::npos && waited < src.find("void r_stream_keeper::resume("));

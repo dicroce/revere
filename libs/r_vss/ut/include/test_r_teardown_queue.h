@@ -14,6 +14,7 @@ public:
       TEST(test_r_teardown_queue::test_giving_up_while_another_holds_it);
       TEST(test_r_teardown_queue::test_wait_gone);
       TEST(test_r_teardown_queue::test_wait_gone_ends_when_finish_gives_up);
+      TEST(test_r_teardown_queue::test_wait_gone_can_be_given_up);
     RTF_FIXTURE_END();
 
     virtual ~test_r_teardown_queue() throw() {}
@@ -31,4 +32,5 @@ public:
     void test_giving_up_while_another_holds_it();
     void test_wait_gone();
     void test_wait_gone_ends_when_finish_gives_up();
+    void test_wait_gone_can_be_given_up();
 };

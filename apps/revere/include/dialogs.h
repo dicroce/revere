@@ -1330,6 +1330,7 @@ void new_file_name_modal(
 
 // While a storage operation runs: what's happening, a progress bar and the
 // worker's status line.
+// Cancel is there all along, and can be pressed while the operation can still stop.
 inline int storage_progress(dialog_frame& d, const char* what, float progress, const std::string& status, bool cancellable)
 {
     d.body(what, r_ui_utils::theme::text_primary);
@@ -1337,7 +1338,7 @@ inline int storage_progress(dialog_frame& d, const char* what, float progress, c
     d.progress(progress);
     if(!status.empty())
         d.body(status);
-    return cancellable ? d.actions({{"Cancel"}}) : dialog_frame::none;
+    return d.actions({{"Cancel", button_kind::normal, cancellable}});
 }
 
 // Resize a camera's recording file for a new number of days. The file is a
@@ -1358,6 +1359,7 @@ void change_retention_modal(
     int64_t& out_block_size,
     float progress,
     bool running,
+    bool waiting,   // for the camera's recording to finish: Cancel still works
     bool done,
     bool error,
     const std::string& status,
@@ -1372,7 +1374,7 @@ void change_retention_modal(
         return;
 
     d.heading(camera_name);
-    if(!running && !done)
+    if(!running && !done && !error)
     {
         if(d.appearing())
             confirm_delete = false;
@@ -1429,7 +1431,7 @@ void change_retention_modal(
     }
     else if(running)
     {
-        if(storage_progress(d, "Resizing the recording file...", progress, status, true) == 0)
+        if(storage_progress(d, "Resizing the recording file...", progress, status, waiting) == 0)
             cancel_op_cb();
     }
     else if(done && !error)
@@ -1463,6 +1465,7 @@ void move_storage_modal(
     bool& delete_confirmed,
     float progress,
     bool running,
+    bool waiting,   // for the camera's recording to finish: Cancel still works
     bool done,
     bool error,
     const std::string& status,
@@ -1477,7 +1480,7 @@ void move_storage_modal(
         return;
 
     d.heading(camera_name);
-    if(!running && !done)
+    if(!running && !done && !error)
     {
         if(d.appearing())
         {
@@ -1518,7 +1521,7 @@ void move_storage_modal(
     }
     else if(running)
     {
-        if(storage_progress(d, start_fresh ? "Creating new recording files..." : "Moving the recording files...", progress, status, true) == 0)
+        if(storage_progress(d, start_fresh ? "Creating new recording files..." : "Moving the recording files...", progress, status, waiting || !start_fresh) == 0)
             cancel_op_cb();
     }
     else if(done && !error)
@@ -1545,7 +1548,7 @@ void move_storage_modal(
 //           another disk); its geometry comes from the file, and a motion file
 //           next to it is reused or created.
 // Either way the stream keeper restarts the camera afterwards.
-template<typename START_CB, typename CLOSE_CB>
+template<typename START_CB, typename CLOSE_CB, typename CANCEL_OP_CB>
 void repair_storage_modal(
     ImGuiContext*,
     const std::string& name,
@@ -1555,11 +1558,13 @@ void repair_storage_modal(
     std::string& locate_path,
     float progress,
     bool running,
+    bool waiting,   // for the camera's recording to finish: Cancel still works
     bool done,
     bool error,
     const std::string& status,
     START_CB start_cb,
-    CLOSE_CB close_cb
+    CLOSE_CB close_cb,
+    CANCEL_OP_CB cancel_op_cb
 )
 {
     using namespace r_ui_utils::theme;
@@ -1615,7 +1620,10 @@ void repair_storage_modal(
             start_cb();
     }
     else if(running)
-        storage_progress(d, mode == 1 ? "Checking the recording file..." : "Re-creating the recording files...", progress, status, false);
+    {
+        if(storage_progress(d, mode == 1 ? "Checking the recording file..." : "Re-creating the recording files...", progress, status, waiting) == 0)
+            cancel_op_cb();
+    }
     else if(done && !error)
     {
         d.close();

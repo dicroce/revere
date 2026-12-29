@@ -11,7 +11,9 @@
 #include "r_db/r_sqlite_conn.h"
 #include "r_vss/r_query.h"
 #include "r_vss/r_stream_keeper.h"
+#include "r_vss/r_teardown_queue.h"
 #include "r_disco/r_camera.h"
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +21,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #ifdef IS_LINUX
@@ -1451,4 +1454,206 @@ void test_r_storage_ops::test_another_cameras_video_is_not_played_as_the_smaller
     r_storage::r_storage_file::allocate(ring, 65536, 4);
     rig.devices.save_camera(_entry("sub", "assigned", ring));
     RTF_ASSERT(!played());
+}
+
+namespace
+{
+const string WAITING = "Waiting for this camera's recording to finish. The change then goes on by itself. This camera isn't recording until then.";
+
+// A camera's recording that is closing, for as long as `held` says, and an operation that waits for it as storage_move and
+// the others do: with the queue the stream keeper closes recordings on.
+struct closing_recording
+{
+    shared_ptr<atomic<bool>> held = make_shared<atomic<bool>>(true);
+    r_teardown_queue closing;
+    r_storage_op op;
+    std::chrono::milliseconds asked_to_wait {0};
+
+    closing_recording()
+    {
+        op.running = true;   // as whoever starts one sets it
+        auto h = held;
+        closing.push("cam", "Cam", shared_ptr<void>(new int(0), [h](void* p) {
+            while(*h)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            delete static_cast<int*>(p);
+        }));
+    }
+    ~closing_recording() { *held = false; }
+
+    std::function<bool(std::chrono::milliseconds, const std::function<bool()>&)> suspend()
+    {
+        return [this](std::chrono::milliseconds wait, const std::function<bool()>& give_up) {
+            asked_to_wait = wait;
+            return closing.wait_gone("cam", wait, give_up);
+        };
+    }
+    // Once the wait has begun, on another thread.
+    template<typename F> std::thread then(F f)
+    {
+        return std::thread([this, f]() {
+            while(!op.waiting)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            f();
+        });
+    }
+};
+}
+
+void test_r_storage_ops::test_an_operation_waits_for_the_recording_to_end()
+{
+    closing_recording rec;
+    string said;
+    auto t = rec.then([&]() { said = rec.op.get_status(); *rec.held = false; });
+    RTF_ASSERT(wait_for_recording_to_end(rec.op, rec.suspend()));
+    t.join();
+    RTF_ASSERT(!rec.closing.pending("cam"));
+    RTF_ASSERT_EQUAL(said, WAITING);
+    RTF_ASSERT(rec.asked_to_wait == std::chrono::minutes(5));
+    // The operation goes on: still running, and no longer said to wait.
+    RTF_ASSERT(!rec.op.waiting && rec.op.running && !rec.op.done && !rec.op.error);
+    RTF_ASSERT_EQUAL(rec.op.get_status(), string());
+}
+
+void test_r_storage_ops::test_cancel_ends_the_wait_with_nothing_changed()
+{
+    closing_recording rec;
+    auto t = rec.then([&]() { rec.op.cancel_requested = true; });
+    const auto began = std::chrono::steady_clock::now();
+    RTF_ASSERT(!wait_for_recording_to_end(rec.op, rec.suspend()));
+    RTF_ASSERT(std::chrono::steady_clock::now() - began < std::chrono::seconds(3));
+    t.join();
+    RTF_ASSERT(rec.closing.pending("cam"));   // the recording closes on, by itself
+    // Ended, and not as an error. Whoever starts the next one isn't cancelled by this.
+    RTF_ASSERT(!rec.op.waiting && !rec.op.running && rec.op.done && !rec.op.error && !rec.op.cancel_requested);
+    RTF_ASSERT_EQUAL(rec.op.get_status(), string("Cancelled. Recording will resume."));
+
+    // Asked for in the moment the recording ended: still cancelled, as the operation would delete recordings next.
+    r_storage_op op;
+    op.running = true;
+    RTF_ASSERT(!wait_for_recording_to_end(op, [&](std::chrono::milliseconds, const std::function<bool()>& give_up) {
+        op.cancel_requested = true;
+        return give_up();   // closed all the same
+    }));
+    RTF_ASSERT(op.done && !op.error);
+}
+
+void test_r_storage_ops::test_a_recording_that_never_ends_is_an_error()
+{
+    closing_recording rec;
+    string why;
+    try { wait_for_recording_to_end(rec.op, rec.suspend(), std::chrono::milliseconds(200)); }
+    catch(const std::exception& e) { why = e.what(); }
+    RTF_ASSERT_EQUAL(why, string("This camera's recording didn't finish, so its files weren't changed. Restart Revere, then try again."));
+    RTF_ASSERT(!rec.op.waiting);
+
+    // Nor is it said to wait when asking for it failed.
+    r_storage_op op;
+    try { wait_for_recording_to_end(op, [](std::chrono::milliseconds, const std::function<bool()>&) -> bool { throw std::runtime_error("no"); }); }
+    catch(const std::exception&) {}
+    RTF_ASSERT(!op.waiting);
+}
+
+// As r_ws::stop() ends the web UI's: cancelled, then joined. It mustn't take the minutes the wait may.
+void test_r_storage_ops::test_quitting_ends_the_wait()
+{
+    closing_recording rec;
+    std::thread op([&]() { wait_for_recording_to_end(rec.op, rec.suspend()); });
+    while(!rec.op.waiting)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto began = std::chrono::steady_clock::now();
+    rec.op.cancel_requested = true;
+    op.join();
+    RTF_ASSERT(std::chrono::steady_clock::now() - began < std::chrono::seconds(3));
+
+    // In that order, in the web UI's server.
+    std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_ws.cpp");
+    RTF_ASSERT(in.good());
+    const string src((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());
+    const auto stopping = src.find("void r_ws::stop()");
+    RTF_ASSERT(stopping != string::npos);
+    const auto cancelled = src.find("_storage_op.cancel_requested = true;", stopping);
+    const auto joined = src.find("_storage_th.join();", stopping);
+    RTF_ASSERT(cancelled != string::npos && joined != string::npos && cancelled < joined);
+}
+
+namespace
+{
+// With a keeper that runs, so that suspend() and resume() are answered. Its cameras are stopped ones: it connects to none.
+struct running_rig : ops_rig
+{
+    explicit running_rig(const string& t) : ops_rig(t) { sk->start(); }
+    ~running_rig() { sk->stop(); }
+    void save(r_disco::r_camera camera)
+    {
+        devices.save_camera(camera);
+        devices.set_camera_stopped(camera.id, true, "person");
+    }
+};
+}
+
+// Each operation is given the camera as it was when it was started. What the database says once the wait is over counts.
+void test_r_storage_ops::test_a_camera_removed_during_the_wait_is_left_alone()
+{
+    running_rig rig(_root.string());
+    const auto nts = (_from / "Garage.nts").string(), mdb = (_from / "Garage.mdb").string();
+    const auto camera = _entry("garage", "assigned", nts, mdb);
+    _make_files(_from, "Garage");
+    rig.save(_entry("garage", "discovered", nts, mdb));
+    auto left_alone = [&](const std::function<void(r_storage_op&)>& run) {
+        r_storage_op op;
+        op.running = true;
+        run(op);
+        const auto now = rig.devices.get_camera_by_id("garage");
+        return op.done && !op.error && !op.running && _files_left(_from, "Garage") == CAMERA_FILE_ENDS.size() && fs::is_empty(_to) &&
+               !now.is_null() && now.value().state == "discovered" && now.value().record_file_path.value() == nts;
+    };
+    RTF_ASSERT(left_alone([&](r_storage_op& op) { storage_move(rig.top, *rig.sk, rig.devices, camera, _to.string(), op); }));
+    RTF_ASSERT(left_alone([&](r_storage_op& op) { storage_reset(rig.top, *rig.sk, rig.devices, camera, _to.string(), op); }));
+    RTF_ASSERT(left_alone([&](r_storage_op& op) { storage_change_retention(rig.top, *rig.sk, rig.devices, camera, 5, 65536, 1.0, op); }));
+    RTF_ASSERT(left_alone([&](r_storage_op& op) { storage_locate(rig.top, *rig.sk, rig.devices, camera, nts, op); }));
+}
+
+void test_r_storage_ops::test_what_is_in_the_way_after_the_wait_stops_it()
+{
+    running_rig rig(_root.string());
+    const auto nts = (_from / "Garage.nts").string();
+    // As it was when the operation was started: nothing is in the way of that one.
+    const auto before = _entry("garage", "assigned", (_from / "Old.nts").string());
+    rig.save(_entry("garage", "assigned", nts));
+    _make_files(_from, "Garage");
+    auto refused = [&](const string& why, const std::function<void(r_storage_op&)>& run) {
+        r_storage_op op;
+        op.running = true;
+        run(op);
+        return op.error && !op.running && op.get_status().find(why) != string::npos && _files_left(_from, "Garage") == CAMERA_FILE_ENDS.size();
+    };
+
+    _write(_to / "Garage.nts", "another camera's");
+    RTF_ASSERT(refused("already exists", [&](r_storage_op& op) { storage_move(rig.top, *rig.sk, rig.devices, before, _to.string(), op); }));
+    RTF_ASSERT(refused("already exists", [&](r_storage_op& op) { storage_reset(rig.top, *rig.sk, rig.devices, before, _to.string(), op); }));
+    RTF_ASSERT_EQUAL(_read(_to / "Garage.nts"), string("another camera's"));
+
+    rig.save(_entry("twin", "assigned", nts));
+    RTF_ASSERT(refused("uses the same files", [&](r_storage_op& op) { storage_change_retention(rig.top, *rig.sk, rig.devices, before, 5, 65536, 1.0, op); }));
+    rig.save(_entry("twin", "discovered", nts));
+
+    // Nothing in the way any more: the files it has by now are moved, and what was changed in it meanwhile stays.
+    for(const auto& f : fs::directory_iterator(_from))
+        fs::remove(f.path());
+    fs::remove(_to / "Garage.nts");
+    r_storage::r_storage_file::allocate(nts, 65536, 4);
+    auto changed = _entry("garage", "assigned", nts);
+    changed.friendly_name.set_value("Workshop");
+    rig.save(changed);
+    r_storage_op op;
+    op.running = true;
+    storage_move(rig.top, *rig.sk, rig.devices, before, _to.string(), op);
+    RTF_ASSERT_EQUAL(op.get_status(), string("Move complete. Recording will resume."));
+    RTF_ASSERT(op.done && !op.error && !op.running);
+    RTF_ASSERT(!fs::exists(nts) && fs::exists(_to / "Garage.nts"));
+    const auto now = rig.devices.get_camera_by_id("garage").value();
+    RTF_ASSERT_EQUAL(now.record_file_path.value(), (_to / "Garage.nts").string());
+    RTF_ASSERT_EQUAL(now.friendly_name.value(), string("Workshop"));
 }

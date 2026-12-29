@@ -476,9 +476,10 @@ public:
     R_API const health_event_log& health_events() const { return _health_events; }
 
     // Stops recording the camera until resume(). When it returns, nothing of the keeper's has the camera's files open: they
-    // may be moved or deleted. Throws when a recording of it (this one, or one that ended before) hasn't closed them after
-    // SUSPEND_WAIT_MS; the camera is then not suspended, and records on by itself once they are closed.
-    R_API void suspend(const std::string& camera_id);
+    // may be moved or deleted: true. False when a recording of it (this one, or one that ended before) hasn't closed them
+    // after `wait`, or when give_up said so first; the camera is then not suspended, and records on by itself once they are
+    // closed. It can't before that: closing, once begun, isn't taken back.
+    R_API bool suspend(const std::string& camera_id, std::chrono::milliseconds wait, const std::function<bool()>& give_up);
     R_API void resume(const std::string& camera_id);
 
     R_API static std::string create_restream_launch_string(r_pipeline::r_encoding video_encoding, int video_format, r_utils::r_nullable<r_pipeline::r_encoding> maybe_audio_encoding, int audio_format);

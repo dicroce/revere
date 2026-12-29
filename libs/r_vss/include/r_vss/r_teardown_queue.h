@@ -4,6 +4,7 @@
 #include "r_utils/r_macro.h"
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -53,8 +54,9 @@ public:
     R_API bool pending(const std::string& key) const;
 
     // Waits until none is pending for this key: true. False when one still is
-    // after timeout, or once finish() has given up on it.
-    R_API bool wait_gone(const std::string& key, std::chrono::milliseconds timeout) const;
+    // after timeout, once finish() has given up on it, or soon after give_up
+    // (asked now and then, on the caller's thread) says so.
+    R_API bool wait_gone(const std::string& key, std::chrono::milliseconds timeout, const std::function<bool()>& give_up = nullptr) const;
 
     // Every one pending (queued or tearing down) for at least min_ms.
     R_API std::vector<stuck_item> stuck(int64_t min_ms) const;

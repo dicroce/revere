@@ -330,3 +330,37 @@ void test_r_teardown_queue::test_wait_gone_ends_when_finish_gives_up()
     RTF_ASSERT(steady_clock::now() - began < seconds(5));
     g->release();
 }
+
+// Whoever waits can give up; the teardown goes on by itself.
+void test_r_teardown_queue::test_wait_gone_can_be_given_up()
+{
+    auto rec = make_shared<recorder>();
+    auto g = make_shared<gate>();
+    r_teardown_queue q;
+    q.push("cam", "Cam", make("cam", rec, g));
+    RTF_ASSERT(wait_until([&]() { return g->entered.load(); }));
+
+    atomic<bool> enough {false};
+    atomic<int> asked {0};
+    auto give_up = [&]() { ++asked; return enough.load(); };
+
+    // Never given up: the time runs out, as without it.
+    auto began = steady_clock::now();
+    RTF_ASSERT(!q.wait_gone("cam", milliseconds(350), give_up));
+    RTF_ASSERT(steady_clock::now() - began >= milliseconds(350));
+    RTF_ASSERT(asked >= 2 && asked <= 6);   // now and then, not all the time
+
+    thread quitter([&]() { this_thread::sleep_for(milliseconds(150)); enough = true; });
+    began = steady_clock::now();
+    RTF_ASSERT(!q.wait_gone("cam", seconds(20), give_up));
+    RTF_ASSERT(steady_clock::now() - began < seconds(2));
+    quitter.join();
+    RTF_ASSERT(q.pending("cam"));
+
+    // Gone while waited for with one: said at once.
+    enough = false;
+    thread opener([g]() { this_thread::sleep_for(milliseconds(100)); g->release(); });
+    RTF_ASSERT(q.wait_gone("cam", seconds(20), give_up));
+    RTF_ASSERT(destroyed(rec, "cam"));
+    opener.join();
+}

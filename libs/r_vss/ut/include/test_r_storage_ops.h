@@ -40,6 +40,12 @@ public:
       TEST(test_r_storage_ops::test_whether_it_may_record_is_asked_now_and_then);
       TEST(test_r_storage_ops::test_a_file_in_use_is_not_taken_by_another_camera);
       TEST(test_r_storage_ops::test_another_cameras_video_is_not_played_as_the_smaller_stream);
+      TEST(test_r_storage_ops::test_an_operation_waits_for_the_recording_to_end);
+      TEST(test_r_storage_ops::test_cancel_ends_the_wait_with_nothing_changed);
+      TEST(test_r_storage_ops::test_a_recording_that_never_ends_is_an_error);
+      TEST(test_r_storage_ops::test_quitting_ends_the_wait);
+      TEST(test_r_storage_ops::test_a_camera_removed_during_the_wait_is_left_alone);
+      TEST(test_r_storage_ops::test_what_is_in_the_way_after_the_wait_stops_it);
     RTF_FIXTURE_END();
 
     virtual ~test_r_storage_ops() throw() {}
@@ -83,4 +89,10 @@ public:
     void test_whether_it_may_record_is_asked_now_and_then();
     void test_a_file_in_use_is_not_taken_by_another_camera();
     void test_another_cameras_video_is_not_played_as_the_smaller_stream();
+    void test_an_operation_waits_for_the_recording_to_end();
+    void test_cancel_ends_the_wait_with_nothing_changed();
+    void test_a_recording_that_never_ends_is_an_error();
+    void test_quitting_ends_the_wait();
+    void test_a_camera_removed_during_the_wait_is_left_alone();
+    void test_what_is_in_the_way_after_the_wait_stops_it();
 };

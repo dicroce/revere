@@ -111,11 +111,20 @@ void test_r_settings_change::test_what_starts_a_recording_again()
         {"the smaller stream's address", [](r_camera& c) { c.sub_rtsp_url.set_value("rtsp://10.0.0.5:554/sub2"); }},
         {"motion in the smaller stream", [](r_camera& c) { c.sub_analysis.set_value(1); }},
         {"TCP or UDP", [](r_camera& c) { c.rtsp_transport.set_value("UDP"); }},
-        {"its login", [](r_camera& c) { c.rtsp_password.set_value("new"); }},
+        {"its password", [](r_camera& c) { c.rtsp_password.set_value("new"); }},
+        {"its user name", [](r_camera& c) { c.rtsp_username.set_value("other"); }},
         {"its address", [](r_camera& c) { c.rtsp_url.set_value("rtsp://10.0.0.6:554/main"); }},
         {"its name, which the live address is made from", [](r_camera& c) { c.friendly_name.set_value("Gate"); }},
         {"its recording file", [](r_camera& c) { c.record_file_path.set_value("other.nts"); }},
         {"its stream's setup", [](r_camera& c) { c.stream_config_hash = "other"; }},
+        {"its place in the network", [](r_camera& c) { c.ipv4.set_value("10.0.0.6"); }},
+        {"where ONVIF finds it", [](r_camera& c) { c.xaddrs.set_value("http://10.0.0.6/onvif/device_service"); }},
+        {"its ONVIF port", [](r_camera& c) { c.onvif_port.set_value(8000); }},
+        {"its ONVIF identity", [](r_camera& c) { c.address.set_value("urn:uuid:other"); }},
+        {"its video format", [](r_camera& c) { c.video_codec.set_value("h265"); }},
+        {"the smaller stream's format", [](r_camera& c) { c.sub_video_codec.set_value("h265"); }},
+        {"the smaller stream's key frames", [](r_camera& c) { c.sub_key_interval_ms.set_value(4000); }},
+        {"how much storage it has", [](r_camera& c) { c.n_record_file_blocks.set_value(500); }},
     };
     for(const auto& [what, change] : starts_it)
     {

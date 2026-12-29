@@ -51,8 +51,6 @@ using namespace std;
 // longer) and shown as the camera's failure. On quit, the wait for teardowns.
 static const int64_t TEARDOWN_STUCK_MS = 30000;
 static const int TEARDOWN_FINISH_S = 10;
-// How long suspend() waits for a camera's files to be closed: past this a teardown is called stuck.
-static const int64_t SUSPEND_WAIT_MS = TEARDOWN_STUCK_MS;
 // A stream quiet for this long gets a fresh start when its settings are saved, even if nothing changed: a person's way to
 // get a stuck camera going, without waiting for it to be found dead.
 static const int64_t SETTINGS_QUIET_MS = 10000;
@@ -2227,7 +2225,7 @@ bool r_stream_keeper::records_audio(const std::string& camera_id) const
     return _audio_policy.records_audio(camera_id);
 }
 
-void r_stream_keeper::suspend(const std::string& camera_id)
+bool r_stream_keeper::suspend(const std::string& camera_id, std::chrono::milliseconds wait, const std::function<bool()>& give_up)
 {
     r_stream_keeper_cmd cmd;
     cmd.cmd = R_SK_SUSPEND;
@@ -2237,8 +2235,8 @@ void r_stream_keeper::suspend(const std::string& camera_id)
 
     // Whatever recorded it closes its files on a thread of _teardowns. Waited for here, on the caller's thread, so a camera
     // that takes long holds up no other.
-    if(_teardowns.wait_gone(camera_id, std::chrono::milliseconds(SUSPEND_WAIT_MS)))
-        return;
+    if(_teardowns.wait_gone(camera_id, wait, give_up))
+        return true;
 
     // The caller never got its suspend, so it won't resume. (Unless another did: that one still has it.)
     if(suspended_now)
@@ -2246,8 +2244,7 @@ void r_stream_keeper::suspend(const std::string& camera_id)
         std::lock_guard<std::mutex> lock(_streams_mutex);
         _suspended_cameras.erase(camera_id);
     }
-    throw std::runtime_error("This camera's recording is still being closed, so its files can't be moved or deleted now. "
-                             "It goes on recording by itself once that's done. Please try again then.");
+    return false;
 }
 
 void r_stream_keeper::resume(const std::string& camera_id)
