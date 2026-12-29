@@ -130,6 +130,10 @@ R_API bool move_camera_files(const std::string& top_dir, r_disco::r_camera camer
                              const std::function<void(const r_disco::r_camera&)>& save,
                              const std::function<bool(const std::string&, const std::string&)>& try_rename = {});
 
+// The save storage_move gives it: the camera's entry points at the moved files, and what else was changed in it since
+// `before` was read stays. Throws when that couldn't be stored, or the camera was added or removed meanwhile.
+R_API void save_moved_camera(r_disco::r_devices& devices, const r_disco::r_camera& before, const r_disco::r_camera& moved);
+
 // How many blocks a recording has in its index, or -1 when it can't be recorded to where it is: opened as the recorder
 // opens it, with no camera needed.
 R_API int64_t recorded_blocks(const std::string& nts_path);
