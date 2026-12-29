@@ -137,9 +137,9 @@ class Api:
             time.sleep(1.0)
 
     def add_camera(self, name: str, username: str, password: str, profile_token: str = "main",
-                   retention_days: float = 0.02, motion: bool = True) -> dict:
-        """Add a discovered camera to the recorder."""
-        cam = self.wait_for_camera(name)
+                   retention_days: float = 0.02, motion: bool = True, find_s: float = 30.0) -> dict:
+        """Add a discovered camera to the recorder, which has `find_s` seconds to find it."""
+        cam = self.wait_for_camera(name, find_s)
         camera_id = cam["id"]
 
         # Get profiles
@@ -149,8 +149,16 @@ class Api:
         if profile_token not in tokens:
             raise ApiError(0, f"Profile token '{profile_token}' not found")
 
+        return self._measure_and_record(camera_id, name, username, password, retention_days, motion, profile_token=profile_token) | {"profiles": profiles}
+
+    def add_camera_by_address(self, name: str, rtsp_url: str, username: str, password: str, retention_days: float = 0.02, motion: bool = True) -> dict:
+        """Add a camera by its RTSP address, as a person does for one that Revere doesn't find by itself."""
+        added = self.post_json("/add_rtsp_camera", body={"camera_name": name, "rtsp_url": rtsp_url, "rtsp_username": username, "rtsp_password": password})
+        return self._measure_and_record(added["camera_id"], name, username, password, retention_days, motion)
+
+    def _measure_and_record(self, camera_id: str, name: str, username: str, password: str, retention_days: float, motion: bool, **profile: str) -> dict:
         # Measure camera
-        measure_resp = self.get_json("/measure_camera", camera_id=camera_id, username=username, password=password, profile_token=profile_token)
+        measure_resp = self.get_json("/measure_camera", camera_id=camera_id, username=username, password=password, **profile)
         job_id = measure_resp["id"]
 
         # Poll progress
@@ -187,7 +195,6 @@ class Api:
             "camera_id": camera_id,
             "byte_rate": byte_rate,
             "video_codec": video_codec,
-            "profiles": profiles,
         }
 
     def sign_in(self) -> str:

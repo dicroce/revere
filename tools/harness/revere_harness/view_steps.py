@@ -79,6 +79,7 @@ class ViewTest:
         self.view: ViewWindow | None = None
         # A camera has spec.index, fault(name) and stall(on).
         self.cameras: dict = {}
+        self.shown = CHANGED        # the camera View is opened for
         self.ids: dict[str, str] = {}
         self.periods: list[Period] = []
         self.change: tuple[float, float] | None = None  # when the last change was asked for, and the gap it left
@@ -106,7 +107,7 @@ class ViewTest:
     def look(self, what: str, stream: str, when: Live | Moment) -> list[view_checks.Problem]:
         view = self.need_view()
         shots, pictures = view.look(SIZES)
-        found = view_checks.problems(shots, self.cameras[CHANGED].spec.index, stream, when)
+        found = view_checks.problems(shots, self.cameras[self.shown].spec.index, stream, when)
         self.looks += 1
         # The first picture always, for whoever reads the report; every one when something is wrong.
         for i, picture in enumerate(pictures if found else pictures[:1]):
@@ -212,7 +213,7 @@ class ViewTest:
 
     def open_view(self) -> None:
         self.need_recording()
-        self.view = self.make_view(self.ids[CHANGED])
+        self.view = self.make_view(self.ids[self.shown])
         self.view.open()
         self.ctx.sampler.watch("view", self.view.proc.pid)
         waited = self.view.wait_for_code(FIRST_PICTURE_S)

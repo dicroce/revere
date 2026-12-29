@@ -245,3 +245,95 @@ def test_program_files_are_compared_both_ways(tmp_path):
     (tmp_path / "a" / "b").write_bytes(b"x")
     assert list(recorder.files_in(tmp_path)) == ["a/b"]
     assert recorder.files_in(tmp_path / "nothing") == {}
+
+
+class Recorder:
+    """The local interface, as far as adding cameras goes. It finds only what is in `finds`."""
+    def __init__(self, finds: set[str]) -> None:
+        self.finds, self.asked = finds, []
+
+    def add_camera(self, name, username, password, find_s, retention_days, motion):
+        self.asked.append(("find", name, find_s))
+        if name not in self.finds:
+            raise RuntimeError(f"Timeout waiting for camera '{name}'")
+        return {"camera_id": f"id of {name}"}
+
+    def add_camera_by_address(self, name, rtsp_url, username, password, retention_days, motion):
+        self.asked.append(("address", name, rtsp_url))
+        return {"camera_id": f"id of {name}"}
+
+
+def _probe(monkeypatch, tmp_path, finds: set[str]) -> tuple[Recorder, list[str], list[str], list[str]]:
+    """Runs the short trial. Returns the recorder, the steps that didn't pass, the cameras View was opened for, and the notes."""
+    opened, notes = [], []
+
+    class Notes(Quiet):
+        def note(self, text): notes.append(text)
+
+    class Desk(Quiet):
+        def picture(self): return Quiet()
+
+    class Shows(Quiet):
+        proc = Quiet()
+        def wait_for_code(self, timeout): return 1.0
+        def log(self): return ""
+
+    class Camera:
+        def __init__(self, spec, relay, ffmpeg, work_dir):
+            self.spec, self.address = spec, f"rtsp://127.0.0.1:18554/{spec.name}/main"
+        def start(self): ...
+        def hears_a_search(self): return False
+
+    class Test(suite.ReleaseTest):
+        def see_desktop(self): self.desk = Desk()
+        def install(self, package): ...
+        def is_version(self, found, wanted): ...
+        def answer(self, when): ...
+        def make_view(self, camera_id):
+            opened.append(camera_id)
+            return Shows()
+        def expect_live(self, stream): self.need_recording()
+
+    api = Recorder(finds)
+    computer = MadeUp()
+    computer.api = lambda: api
+    computer.log = "a pairing code: 123456\nonvif: cameras answer multicast discovery again\nWS-Discovery on 10.0.0.4 failed: no route\n"
+    monkeypatch.setattr(suite, "CodeCamera", Camera)
+    monkeypatch.setattr(suite, "Relay", lambda *a: Quiet())
+    monkeypatch.setattr(view_steps, "smaller_stream_ready", lambda run, test: [run_step(run, test, name) for name in suite.BEGIN[-2:]])
+    run = Run("probe", Quiet())
+    suite.probe(Test(run, suite.Context(tmp_path, Notes(), Quiet()), SETTINGS, computer))
+    assert {r.name for r in run.results} == set(suite.expected(suite.PARTS["probe"], computer, SETTINGS))
+    return api, [r.name for r in run.results if r.status != "passed"], opened, notes
+
+
+def run_step(run, test, name):
+    with run.step(name):
+        test.need_recording()
+
+
+def test_one_camera_is_found_and_the_other_gets_its_address(monkeypatch, tmp_path):
+    api, failed, opened, notes = _probe(monkeypatch, tmp_path, {"cam1"})
+    assert failed == [] and opened == ["id of cam1"] and not [n for n in notes if "search" in n]
+    assert api.asked == [("find", "cam1", suite.FIND_S), ("address", "cam2", "rtsp://127.0.0.1:18554/cam2/main")]
+    assert suite.FIND_S > 60, "Revere looks only every 60 seconds"
+
+
+def test_a_camera_that_isnt_found_is_a_failure_but_view_is_tried_with_the_other(monkeypatch, tmp_path):
+    api, failed, opened, notes = _probe(monkeypatch, tmp_path, set())
+    assert failed == ["Revere records cam1", *suite.BEGIN[-2:]] and opened == ["id of cam2"]
+    assert notes[1:] == ["a search by the test itself reaches cam1: no", "Revere's log: onvif: cameras answer multicast discovery again",
+                     "Revere's log: WS-Discovery on 10.0.0.4 failed: no route"]
+
+
+def test_only_lines_about_the_search_are_printed():
+    lines = [f"onvif: {i}" for i in range(20)]
+    assert suite.about_the_search("\n".join(["code 1234", *lines, "token abc"])) == lines[-12:]
+
+
+def test_a_camera_without_onvif_opens_no_port_and_keeps_no_log(tmp_path):
+    relay = camera.Relay(pathlib.Path("m"), tmp_path, "u", "p")
+    silent = camera.CodeCamera(camera.CodeSpec("cam2", 2, onvif=False), relay, "ffmpeg", tmp_path)
+    assert silent.address == "rtsp://127.0.0.1:18554/cam2/main" and silent._onvif is None
+    silent.stop()
+    assert list(tmp_path.glob("*onvif*")) == []

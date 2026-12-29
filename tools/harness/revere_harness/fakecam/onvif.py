@@ -63,6 +63,11 @@ class _SoapServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
+def local_ips() -> list[str]:
+    """Every IPv4 address of this computer but the loopback one."""
+    return [a.address for addrs in psutil.net_if_addrs().values() for a in addrs if a.family == socket.AF_INET and not a.address.startswith("127.")]
+
+
 class OnvifResponder:
     def __init__(self, config: OnvifConfig, log: Callable[[str], None]):
         self.config = config
@@ -176,13 +181,7 @@ class OnvifResponder:
             self._soap_server.serve_forever()
 
     def _get_local_ips(self) -> list[str]:
-        # Every non-loopback IPv4 address; the camera's interface may get its address after start.
-        ips = []
-        for addrs in psutil.net_if_addrs().values():
-            for addr in addrs:
-                if addr.family == socket.AF_INET and not addr.address.startswith("127."):
-                    ips.append(addr.address)
-        return ips
+        return local_ips()      # asked again each time: the camera's interface may get its address after start
 
     def _build_probe_reply(self, relates_to: str, sender_ip: str) -> str:
         endpoint_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, self.config.serial).hex

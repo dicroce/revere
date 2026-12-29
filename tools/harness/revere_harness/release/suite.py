@@ -8,10 +8,12 @@ import argparse
 import dataclasses
 import pathlib
 import platform
+import re
 import time
 from typing import Callable
 
 from revere_harness import recorded, view_steps
+from revere_harness.api import Api
 from revere_harness.release import guard, recorder
 from revere_harness.release.camera import CodeCamera, CodeSpec, Relay
 from revere_harness.release.computer import Computer
@@ -25,11 +27,12 @@ from revere_harness.view_window import ViewWindow
 BACK_AFTER_UPDATE_S = 90.0      # from Revere's start until every camera has new video
 QUIT_S = 30.0
 QUESTION_S = 30.0               # how long the system may take to ask
+FIND_S = 80.0                   # Revere looks for cameras at its start and then every 60 seconds
 NOT_TESTED = (
     "a real camera and a real graphics card",
     "Revere's own windows: this test sets everything through the local interface, and only View is operated with the mouse",
     "Revere Cloud",
-    "more than two cameras",
+    "more than two cameras, and more than one that Revere finds by itself",
 )
 
 # What /cameras says about a camera and only a person changes. An older release may know fewer of them.
@@ -70,6 +73,11 @@ class Part:
     steps: list[str]
     run: Callable
     updates: bool = False       # it needs both packages
+
+
+def about_the_search(log: str, most: int = 12) -> list[str]:
+    """The last lines of Revere's log that are about looking for cameras, and no others: this is printed where anybody can read it."""
+    return [line.strip()[:220] for line in log.splitlines() if re.search(r"WS-Discovery|ONVIF discovery|\bonvif:", line)][-most:]
 
 
 def view_step_names() -> list[str]:
@@ -120,6 +128,10 @@ class ReleaseTest(ViewTest):
         self.relay: Relay | None = None
         self.asked: list[str] = []      # what the system asked, for the report
         self.questions = 0
+        self.any_camera = False         # one that records is enough
+
+    def need_recording(self) -> Api:
+        return self.api if self.any_camera and self.api is not None and self.ids else super().need_recording()
 
     def make_view(self, camera_id: str) -> ViewWindow:
         return self.computer.view(self.desk, camera_id, self.ctx.out_dir / "view.log")
@@ -161,7 +173,9 @@ class ReleaseTest(ViewTest):
         self.add_cameras()
 
     def start_cameras(self, sub_video: str = "h264") -> None:
-        for spec in (CodeSpec(CHANGED, 1, video="h265", sub_video=sub_video), CodeSpec(UNTOUCHED, 2)):
+        # In one search Revere takes one camera from each address, and here every camera has this computer's. So it finds
+        # the first by itself and is given the address of the second.
+        for spec in (CodeSpec(CHANGED, 1, video="h265", sub_video=sub_video), CodeSpec(UNTOUCHED, 2, onvif=False)):
             with self.run.step(f"camera {spec.name} starts"):
                 if self.relay is None:
                     self.relay = Relay(self.settings.mediamtx, self.ctx.out_dir / "cameras", spec.username, spec.password)
@@ -169,13 +183,18 @@ class ReleaseTest(ViewTest):
                 camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras")
                 self.cameras[spec.name] = camera
                 camera.start()
+                if self.computer.asks and spec.onvif:
+                    camera.hears_a_search()
 
     def add_cameras(self) -> None:
         for name, camera in self.cameras.items():
             with self.run.step(f"Revere records {name}"):
                 if self.api is None:
                     self.run.skip("Revere didn't start")
-                self.ids[name] = self.api.add_camera(name, camera.spec.username, camera.spec.password, retention_days=view_steps.RETENTION_DAYS, motion=False)["camera_id"]
+                spec, kept = camera.spec, {"retention_days": view_steps.RETENTION_DAYS, "motion": False}
+                added = (self.api.add_camera(name, spec.username, spec.password, find_s=FIND_S, **kept) if spec.onvif
+                         else self.api.add_camera_by_address(name, camera.address, spec.username, spec.password, **kept))
+                self.ids[name] = added["camera_id"]
 
     def change_settings(self) -> str:
         """Give a camera and the web page values of their own, so that an update that brings back the defaults is seen.
@@ -207,6 +226,17 @@ class ReleaseTest(ViewTest):
     def see_question(self) -> None:
         self.questions += 1
         self.desk.picture().save(self.ctx.out_dir / "view" / f"question-{self.questions}.png")
+
+    def why_not_found(self) -> None:
+        """For the report: does a search from this computer reach the camera, and what does Revere's log say about its own?"""
+        note = self.ctx.reporter.note
+        try:
+            note(f"a search by the test itself reaches {CHANGED}: {'yes' if self.cameras[CHANGED].hears_a_search() else 'no'}")
+            for line in about_the_search(self.computer.read_log(self.computer.newest_log())) or ["nothing about a search"]:
+                note(f"Revere's log: {line}")
+            self.desk.picture().save(self.ctx.out_dir / "view" / "not-found.png")
+        except Exception as error:
+            note(f"no more is known: {error}")
 
     # --- what several parts check
 
@@ -250,10 +280,15 @@ class ReleaseTest(ViewTest):
 def probe(test: ReleaseTest) -> None:
     """Can View draw on this machine at all? Whatever the answer, the report has a picture and what View's log says."""
     test.begin()
+    # A camera that isn't found is a failure above. View can still be tried with the other one.
+    test.any_camera = True
+    test.shown = next((name for name in test.cameras if name in test.ids), test.shown)
     with test.run.step("View opens and shows a picture"):
         test.open_view()
     with test.run.step("the picture in View is right"):
         test.expect_live("main")
+    if CHANGED not in test.ids:
+        test.why_not_found()
 
 
 def view(test: ReleaseTest) -> None:

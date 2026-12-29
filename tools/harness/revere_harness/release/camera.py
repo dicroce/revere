@@ -8,9 +8,10 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 
 from revere_harness import pattern
-from revere_harness.fakecam.onvif import OnvifConfig, OnvifResponder
+from revere_harness.fakecam.onvif import OnvifConfig, OnvifResponder, local_ips
 
 RTSP_PORT = 18554               # Revere has 8554 for itself
 ONVIF_PORTS = 18080             # and one more for each camera
@@ -22,6 +23,7 @@ class CodeSpec:
     index: int
     video: str = "h264"
     sub_video: str = ""         # "": no smaller stream
+    onvif: bool = True          # False: Revere can't find it and gets its address
     fps: int = 15
     keyframe_s: float = 4.0
     username: str = "admin"
@@ -151,6 +153,21 @@ class _Stream:
             self.proc.wait(timeout=10.0)
 
 
+def search() -> list[str]:
+    """Ask for cameras on each of this computer's networks. Returns what went wrong."""
+    failed = []
+    ask = f"""<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"><e:Header>\
+<a:MessageID>urn:uuid:{uuid.uuid4()}</a:MessageID></e:Header><e:Body><d:Probe xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"/></e:Body></e:Envelope>"""
+    for ip in local_ips():
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                s.sendto(ask.encode(), ("239.255.255.250", 3702))
+        except OSError as error:
+            failed.append(f"{ip}: {error}")
+    return failed
+
+
 class CodeCamera:
     """One camera with the code in its picture: main stream, smaller stream, ONVIF. The same controls as camera.FakeCamera."""
 
@@ -158,6 +175,10 @@ class CodeCamera:
         self.spec = spec
         work_dir.mkdir(parents=True, exist_ok=True)
         self._streams = [_Stream(spec, s, ffmpeg, relay, work_dir / f"{spec.name}-{s['token']}.log") for s in spec.streams]
+        self.address = f"rtsp://127.0.0.1:{relay.port}{spec.streams[0]['path']}"
+        self._onvif = None
+        if not spec.onvif:
+            return
         self._log = open(work_dir / f"{spec.name}-onvif.log", "a", encoding="utf-8", buffering=1)
         self._onvif = OnvifResponder(
             OnvifConfig(name=spec.name, serial=f"CODE{spec.index:04d}", manufacturer="Harness", model="CodeCam", username=spec.username, password=spec.password,
@@ -167,11 +188,24 @@ class CodeCamera:
     def start(self, settle: float = 3.0) -> None:
         for stream in self._streams:
             stream.start()
-        self._onvif.start()
+        if self._onvif:
+            self._onvif.start()
         time.sleep(settle)
         problem = self.problem()
         if problem:
             raise RuntimeError(problem)
+
+    def hears_a_search(self, wait: float = 2.0) -> bool:
+        """Whether a search from this same computer reaches the camera, as Revere's has to. On a Mac it also brings up the
+        question whether this test may use the local network: without a yes to that, the camera may hear nobody."""
+        before = len(self._onvif.requests_seen)
+        failed = search()
+        until = time.monotonic() + wait
+        while len(self._onvif.requests_seen) == before and time.monotonic() < until:
+            time.sleep(0.1)
+        if failed:
+            self._log.write(f"the test's own search failed: {'; '.join(failed)}\n")
+        return len(self._onvif.requests_seen) > before
 
     def problem(self) -> str:
         """What is wrong with the camera itself, or "": without this a broken camera would look like a broken Revere."""
@@ -187,7 +221,9 @@ class CodeCamera:
             stream.stalled.set() if on else stream.stalled.clear()
 
     def stop(self) -> None:
-        self._onvif.stop()
+        if self._onvif:
+            self._onvif.stop()
         for stream in self._streams:
             stream.stop()
-        self._log.close()
+        if self._onvif:
+            self._log.close()
