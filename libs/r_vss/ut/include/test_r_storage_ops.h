@@ -8,6 +8,7 @@ public:
       TEST(test_r_storage_ops::test_copy_keeps_sources_until_commit);
       TEST(test_r_storage_ops::test_cancel_partway_puts_everything_back);
       TEST(test_r_storage_ops::test_cancel_between_files);
+      TEST(test_r_storage_ops::test_cancel_as_a_copy_ends);
       TEST(test_r_storage_ops::test_failed_save_puts_everything_back);
       TEST(test_r_storage_ops::test_failed_copy_leaves_no_partial_file);
       TEST(test_r_storage_ops::test_a_read_error_is_not_the_end_of_the_file);
@@ -42,6 +43,7 @@ public:
     void test_copy_keeps_sources_until_commit();
     void test_cancel_partway_puts_everything_back();
     void test_cancel_between_files();
+    void test_cancel_as_a_copy_ends();
     void test_failed_save_puts_everything_back();
     void test_failed_copy_leaves_no_partial_file();
     void test_a_read_error_is_not_the_end_of_the_file();

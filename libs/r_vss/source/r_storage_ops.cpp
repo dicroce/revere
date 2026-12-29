@@ -18,6 +18,7 @@
 #include "r_utils/r_string_utils.h"
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -400,19 +401,25 @@ static void _sync_to_disk(const string& path)
 {
     auto f = r_file::open(path, "rb+");
 #ifdef IS_WINDOWS
-    const bool failed = _commit(_fileno(f)) != 0;
+    if(_commit(_fileno(f)) == 0)
+        return;
+    // errno is the same whatever the reason; the system's own code tells a disk that has no flush from one that failed.
+    unsigned long why = 0;
+    _get_doserrno(&why);
+    constexpr unsigned long no_such_function = 1, not_supported = 50;
+    if(why == no_such_function || why == not_supported)
+        return;
 #else
+    auto cant_say = []() { return errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOTTY; };
 #ifdef IS_MACOS
     // fsync on macOS doesn't reach the platter; F_FULLFSYNC does, where the filesystem has it.
-    const bool failed = fcntl(::fileno(f), F_FULLFSYNC) != 0 && fsync(::fileno(f)) != 0;
-#else
-    const bool failed = fsync(::fileno(f)) != 0;
+    if(fcntl(::fileno(f), F_FULLFSYNC) != 0 && !cant_say())
+        R_THROW(("Write error on %s", path.c_str()));
 #endif
-    if(failed && (errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP))
+    if(fsync(::fileno(f)) == 0 || cant_say())
         return;
 #endif
-    if(failed)
-        R_THROW(("Write error on %s", path.c_str()));
+    R_THROW(("Write error on %s", path.c_str()));
 }
 
 // Copy src to dst in chunks, all of it and onto the disk, or throw: the caller deletes src once the camera is saved.
@@ -540,8 +547,10 @@ void r_vss::move_storage_files(
                     if(src != dst) std::filesystem::remove(dst, rec);
                     throw;
                 }
-                if(op.cancel_requested) R_THROW(("Cancelled"));
+                // First, so that a cancel that came after the last chunk takes the copy away again (a cancel before that
+                // already has).
                 done.push_back({src, dst, true});
+                if(op.cancel_requested) R_THROW(("Cancelled"));
             }
 
             bytes_done += file_size;
