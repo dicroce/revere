@@ -30,7 +30,7 @@ class Mac(Computer):
     """The .dmg for Apple's chips."""
     package = "-macos-app.dmg"
     vision_file = "Vision.app/Contents/MacOS/vision"
-    asks = True
+    asks = refuses = True
     not_tested = ("a restart, signing out and in, and sleep", "macOS stopping a downloaded app at first (System Settings, Open Anyway)")
 
     def __init__(self, out_dir: pathlib.Path, ffmpeg: str) -> None:

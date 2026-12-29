@@ -87,11 +87,13 @@ def test_a_mac_takes_all_pictures_before_it_reads_one(monkeypatch, tmp_path):
     assert order == ["taken"] * 4 + ["read"] * 4
 
 
-def test_only_a_mac_asks_and_only_an_appimage_is_a_new_file():
+def test_macs_and_windows_ask_and_only_an_appimage_is_a_new_file():
     settings = suite.Settings(pathlib.Path("a"), pathlib.Path("b"), "0.0.58", "1.0.0", pathlib.Path("m"), "ffmpeg")
     kinds = (Windows, linux.Deb, linux.AppImage, mac.Mac, mac.IntelMac)
     update = {kind: suite.expected(suite.PARTS["update"], kind, settings) for kind in kinds}
-    assert [k for k in kinds if suite.ASKED_UPDATED in update[k]] == [mac.Mac, mac.IntelMac]
+    assert [k for k in kinds if suite.ASKED_UPDATED in update[k]] == [Windows, mac.Mac, mac.IntelMac]
+    # Only a Mac refuses the test's own program, so only there does root answer for the camera.
+    assert [k for k in kinds if k.refuses] == [mac.Mac, mac.IntelMac]
     assert [k for k in kinds if suite.LOGIN_NEW in update[k]] == [linux.AppImage]
 
 

@@ -5,13 +5,14 @@ import pathlib
 import shutil
 import sys
 import time
+from typing import Callable
 
 import psutil
 
 from revere_harness.desk import Desk
 from revere_harness.release.computer import Computer
 from revere_harness.view_window import ViewWindow
-from revere_harness.windows import revere
+from revere_harness.windows import questions, revere
 from revere_harness.windows.command import run
 
 # The program behind Windows' pages at the first sign-in ("Choose privacy settings for your device"). They fill the screen, and
@@ -22,6 +23,7 @@ FIRST_PAGES = "wwahost.exe"
 class Windows(Computer):
     package = "-windows-app-setup.exe"
     vision_file = "vision.exe"
+    asks = True     # its firewall, on Windows 11
     not_tested = ("Windows' permission question and the Smart Screen warning",
                   "a restart, pulling the plug, and signing out and in on Windows 11 (on Windows Server the part \"signin\" does it)")
 
@@ -31,12 +33,12 @@ class Windows(Computer):
 
     def make_desk(self) -> Desk:
         from revere_harness.desk.windows import WindowsDesk
-        return WindowsDesk()
+        self.desk = WindowsDesk()
+        return self.desk
 
     def make_ready(self, desk: Desk, cameras: pathlib.Path) -> list[str]:
         for program in (cameras, pathlib.Path(sys.executable)):
-            # Otherwise the firewall asks about the simulated cameras, in a window over everything. If it asks about Revere, that
-            # is still seen.
+            # Otherwise the firewall asks about the simulated cameras, too. What it asks about Revere is answered in a step of its own.
             run("netsh", "advfirewall", "firewall", "add", "rule", f"name=harness: {program.stem}", "dir=in", "action=allow", f"program={program}")
         said = []
         for _ in range(5):
@@ -53,6 +55,9 @@ class Windows(Computer):
                 break
             time.sleep(2.0)     # another of its pages may follow
         return said
+
+    def answer_questions(self, wait: float, seen: Callable[[], None]) -> list[str]:
+        return questions.answer_all(self.desk, wait, seen)
 
     def install(self, package: pathlib.Path) -> None:
         revere.install(package, self.out_dir / f"setup-{self.version_of(package)}.log")

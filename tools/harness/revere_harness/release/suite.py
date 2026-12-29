@@ -136,6 +136,12 @@ class ReleaseTest(ViewTest):
     def make_view(self, camera_id: str) -> ViewWindow:
         return self.computer.view(self.desk, camera_id, self.ctx.out_dir / "view.log")
 
+    def open_view(self) -> None:
+        # A question that came after its own step would be over View.
+        if self.computer.asks:
+            self.answer("before View opened", wait=0.0)
+        super().open_view()
+
     # --- the steps every part begins with
 
     def see_desktop(self) -> None:
@@ -182,7 +188,7 @@ class ReleaseTest(ViewTest):
                 if self.relay is None:
                     self.relay = Relay(self.settings.mediamtx, self.ctx.out_dir / "cameras", spec.username, spec.password)
                     self.relay.start()
-                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras", by_root=self.computer.asks)
+                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras", by_root=self.computer.refuses)
                 self.cameras[spec.name] = camera
                 camera.start()
 
@@ -217,9 +223,9 @@ class ReleaseTest(ViewTest):
             out[f"{name}, days kept"] = round(api.get_json("/storage_info", camera_id=self.ids[name])["retention_days"], 3)
         return out
 
-    def answer(self, when: str) -> None:
+    def answer(self, when: str, wait: float = QUESTION_S) -> None:
         """Say yes to what the system asks. Whether it asked at all is a result, not a failure."""
-        for words in self.computer.answer_questions(QUESTION_S, self.see_question) or ["nothing"]:
+        for words in self.computer.answer_questions(wait, self.see_question) or (["nothing"] if wait else []):
             self.asked.append(f"{when}: {words}")
             self.ctx.reporter.note(f"{when}, the system asked: {words}")
 

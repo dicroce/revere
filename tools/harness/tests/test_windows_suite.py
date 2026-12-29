@@ -1,6 +1,7 @@
 """The parts of the Windows test that can be checked without Windows: the second account, the second session, the second drive."""
 from __future__ import annotations
 
+import json
 import pathlib
 import subprocess
 import sys
@@ -8,7 +9,7 @@ import traceback
 
 import pytest
 
-from revere_harness.windows import NotHere, account, command, computer, disk, guard, session, suite
+from revere_harness.windows import NotHere, account, command, computer, disk, guard, questions, session, suite
 
 
 def test_it_refuses_a_computer_somebody_uses(monkeypatch):
@@ -129,3 +130,119 @@ def test_only_windows_first_pages_are_closed(monkeypatch, tmp_path, fronts, left
     assert all(p.killed == (p.name() == "WWAHost.exe") for p in shown[:5] if p)
     # Revere isn't among them: a question about it has to be seen.
     assert len(ran) == 2 and "program=mediamtx.exe" in ran[0] and f"program={sys.executable}" in ran[1]
+
+
+# --- the firewall's question about Revere
+
+SHELL, REVERE = r"C:\Windows\System32\ShellHost.exe", r"C:\Program Files\Revere\revere.exe"
+ASKED = {"window": 66, "title": "Windows Security", "buttons": ["", "Allow", "Cancel"], "processes": [7, 7], "x": 415, "y": 1319,
+         "texts": ["Do you want to allow public and private networks to access this app?",
+                   "Windows Firewall has blocked some features of revere on all public and private networks.", "revere", "Publisher", "Unknown"]}
+
+
+def _question(**other) -> questions.Question:
+    [question] = questions.parse(json.dumps([ASKED | other]))
+    return question
+
+
+def _programs(monkeypatch, programs: dict[int, str]) -> None:
+    class Process:
+        def __init__(self, number):
+            if number not in programs:
+                raise questions.psutil.NoSuchProcess(number)
+            self.number = number
+        def exe(self): return programs[self.number]
+    monkeypatch.setattr(questions.psutil, "Process", Process)
+
+
+def test_the_firewalls_question_is_read():
+    question = _question()
+    assert question.words.startswith("Windows Security Do you want to allow") and "features of revere on" in question.words
+    assert (question.window, question.x, question.y, question.processes) == (66, 415, 1319, (7, 7))
+    assert questions.parse("[]") == questions.parse("") == []
+
+
+@pytest.mark.parametrize("program, own", [
+    (SHELL, True), (r"c:\windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe", True),
+    (r"C:\Program Files\WindowsApps\Microsoft.SecHealthUI_1000.1_arm64__8wekyb3d8bbwe\SecHealthUI.exe", True),
+    (r"C:\Program Files\WindowsApps\Somebody.App_1.0_x64__abc\app.exe", False), (REVERE, False), (r"C:\Windows2\a.exe", False),
+    (r"C:\Windows\..\Users\a.exe", False), ("", False)])
+def test_which_programs_are_windows_own(monkeypatch, program, own):
+    monkeypatch.delenv("SystemRoot", raising=False)
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    assert questions.is_windows_own(program) is own
+
+
+@pytest.mark.parametrize("other, programs", [
+    ({"texts": ["Windows Firewall has blocked some features of mediamtx on all public and private networks."]}, {7: SHELL}),
+    ({"texts": ["revere", "Do you want to allow this app to make changes to your device?"]}, {7: SHELL}),
+    ({"buttons": ["Yes", "No"]}, {7: SHELL}), ({}, {7: REVERE}), ({"processes": [7, 8]}, {7: SHELL, 8: REVERE}), ({}, {}), ({"processes": []}, {7: SHELL})])
+def test_whatever_else_asks_gets_no_answer(monkeypatch, other, programs):
+    _programs(monkeypatch, {7: SHELL})
+    questions.refuse_others(_question())
+    _programs(monkeypatch, programs)
+    done = []
+    monkeypatch.setattr(questions, "open_now", lambda: [_question(**other)])
+    monkeypatch.setattr(questions, "_script", lambda text: done.append("pressed"))
+
+    class Desk:
+        def click(self, x, y): done.append("clicked")
+
+    with pytest.raises(RuntimeError, match="something else asks, and gets no answer"):
+        questions.answer_all(Desk(), 30.0, lambda: done.append("picture"))
+    assert done == ["picture"]
+
+
+def _answered(monkeypatch, waiting: list[tuple[float, int, str]], wait: float = 30.0) -> tuple[list[str], list[str]]:
+    """answer_all on a made-up clock. `waiting`: when a window appears, its number, and what closes it."""
+    clock, done = [0.0], []
+    _programs(monkeypatch, {7: SHELL})
+    monkeypatch.setattr(questions.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(questions.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(questions, "open_now", lambda: [_question(window=number) for at, number, _ in waiting if at <= clock[0]])
+
+    def press(how: str) -> None:
+        done.append(how)
+        if waiting[0][2] == how.split()[0]:
+            waiting.pop(0)
+
+    class Desk:
+        def click(self, x, y): press(f"mouse {x},{y}")
+
+    def script(text: str) -> str:
+        assert "[IntPtr]" + str(waiting[0][1]) + ")" in text and "-eq 'Allow'" in text
+        press("script")
+        return ""
+    monkeypatch.setattr(questions, "_script", script)
+    return questions.answer_all(Desk(), wait, lambda: done.append("picture")), done
+
+
+def test_revere_is_allowed_and_the_question_is_seen_once(monkeypatch):
+    words, done = _answered(monkeypatch, [(3.0, 66, "script")])
+    assert len(words) == 1 and "features of revere" in words[0] and done == ["picture", "script"]
+    words, done = _answered(monkeypatch, [(3.0, 66, "mouse"), (4.0, 67, "script")])
+    assert len(words) == 2 and done == ["picture", "script", "mouse 415,1319", "picture", "script"]
+    assert _answered(monkeypatch, []) == ([], []) and _answered(monkeypatch, [], 0.0) == ([], [])
+
+
+def test_a_question_that_doesnt_go_away_is_an_error(monkeypatch):
+    with pytest.raises(RuntimeError, match='still asks after 6 times "Allow"'):
+        _answered(monkeypatch, [(0.0, 66, "nothing")])
+
+
+def test_a_late_question_is_answered_before_view_opens(monkeypatch, tmp_path):
+    monkeypatch.setattr(computer.revere, "data_dir", lambda: tmp_path)
+    waits, order = [], []
+
+    class Answers(computer.Windows):
+        def answer_questions(self, wait, seen):
+            waits.append(wait)
+            return []
+
+    class Notes:
+        def note(self, message): order.append(message)
+
+    monkeypatch.setattr(suite.suite.ViewTest, "open_view", lambda self: order.append("View"))
+    test = suite.WindowsTest(None, suite.suite.Context(tmp_path, Notes(), None), None, Answers(tmp_path, "ffmpeg"))
+    test.open_view()
+    assert waits == [0.0] and order == ["View"], "a note only when something was asked"

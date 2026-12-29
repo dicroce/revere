@@ -16,8 +16,10 @@ class Computer(abc.ABC):
     package: str
     # Vision's program among program_files().
     vision_file: str
-    # The system asks somebody before Revere may look for cameras.
+    # The system asks somebody whether Revere may use the local network.
     asks = False
+    # It refuses that to this test's own program (see onvif_process.py).
+    refuses = False
     # A new version is another file than the old one, so "Start at login" has to follow it.
     new_file = False
     not_tested: tuple[str, ...] = ()
