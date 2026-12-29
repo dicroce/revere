@@ -475,6 +475,13 @@ public:
 
     R_API r_disco::r_devices& get_devices();
 
+    // The assigned cameras that keep their event subscription, their stream up or not: all but one held for a different
+    // device at its address (its subscription is made again once its recording starts again).
+    R_API std::set<std::string> cameras_with_events();
+
+    // Talks to cameras (r_talk_manager.h): none with a camera held for a different device at its address.
+    R_API r_talk_manager& talks() { return *_talk; }
+
     // Whether a camera can talk (r_talk_manager::talk_capable): 1 yes, 0 no, -1 not known yet.
     R_API int talk_capable(const std::string& camera_id) const;
 
@@ -599,7 +606,8 @@ private:
     // removed are ended, after the lock is let go: those tell the context what's open, and it tells the plugins.
     r_camera_events_keeper _camera_events {
         [](const r_disco::r_camera& camera, r_cameras::r_camera_events::transition_fn t) { return r_cameras::make_camera_events(camera, std::move(t)); },
-        [this](const std::string& camera_id, const r_cameras::r_camera_transition& t) { camera_transition(camera_id, t); }
+        [this](const std::string& camera_id, const r_cameras::r_camera_transition& t) { camera_transition(camera_id, t); },
+        [this](const std::string& camera_id, const std::string& ipv4) { return _devices.may_contact_at(camera_id, ipv4); }
     };
     std::vector<std::weak_ptr<r_recording_context>> _events_to_attach;   // under _streams_mutex
     std::vector<r_disco::r_camera> _events_to_ensure;                      // under _streams_mutex

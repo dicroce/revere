@@ -111,6 +111,7 @@ struct fake_events : public r_camera_events
     ~fake_events() noexcept override { if (_destroyed) ++*_destroyed; }
     void start() override { ++*_started; }
     void request_stop() override {}
+    void request_stop_silently() override { if (silent_stops) ++*silent_stops; }
     r_camera_events_status status() const override
     {
         r_camera_events_status s;
@@ -127,6 +128,7 @@ struct fake_events : public r_camera_events
     int* _destroyed;
     string _source;
     r_utils::r_nullable<int64_t> clock_offset_ms;
+    int* silent_stops {nullptr};
     int* clock_reads {nullptr};
 };
 
@@ -180,6 +182,27 @@ void test_r_reolink::test_chain_falls_back_and_returns()
     RTF_ASSERT(chain.fallback_running());
     RTF_ASSERT_EQUAL(probes, 1);
     RTF_ASSERT_EQUAL(reolink_started, 2);
+}
+
+void test_r_reolink::test_chain_stops_both_silently()
+{
+    bool onvif_up = false, reolink_up = true;
+    int started = 0, silent = 0;
+    auto make = [&](bool* up, const string& source) {
+        auto e = make_unique<fake_events>(up, &started, nullptr, source);
+        e->silent_stops = &silent;
+        return e;
+    };
+    r_camera_events_chain chain(
+        [&](r_camera_events::transition_fn) -> unique_ptr<r_camera_events> { return make(&onvif_up, "onvif"); },
+        [&](r_camera_events::transition_fn) -> unique_ptr<r_camera_events> { return make(&reolink_up, "reolink"); },
+        []() { return true; }, {}, "test");
+    chain.start_without_thread();
+    chain.tick(1000);
+    chain.tick(1000 + r_camera_events_chain::FALLBACK_AFTER_MS);
+    RTF_ASSERT(chain.fallback_running());
+    chain.request_stop_silently();
+    RTF_ASSERT_EQUAL(silent, 2);
 }
 
 void test_r_reolink::test_chain_probe_fails()

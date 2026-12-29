@@ -75,6 +75,7 @@ static substream_setup_hooks _substream_setup_hooks(r_devices& devices, r_agent&
 {
     substream_setup_hooks hooks;
     hooks.get_camera = [&devices](const string& camera_id) { return devices.get_camera_by_id(camera_id); };
+    hooks.address_held = [&devices](const string& camera_id) { return !devices.get_address_check(camera_id).is_null(); };
     hooks.find = [&devices, &agent](r_camera& camera) {
         auto creds = devices.get_credentials(camera.id);
         pair<uint16_t, uint16_t> size {0, 0};
@@ -3863,6 +3864,9 @@ r_http::r_server_response r_ws::_get_camera_profiles(r_utils::r_socket_base&, co
 
         if(camera.ipv4.is_null() || camera.xaddrs.is_null())
             R_STHROW(r_http_400_exception, ("Camera is missing ipv4/xaddrs (not an ONVIF discovery)."));
+        // Held for a different device at its address: nothing is asked there.
+        if(!_devices.get_address_check(args["camera_id"]).is_null())
+            R_STHROW(r_http_400_exception, ("A different device answers at this camera's address; confirm it is your camera first."));
 
         r_nullable<string> username, password;
         if(args.find("username") != args.end()) username.set_value(args["username"]);
@@ -4717,7 +4721,8 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
 // Turning it off puts a camera that records from it back on its main stream. Nothing else about the camera changes.
 // The reply is {"ok": true, "state": {sub_mode, sub_status, sub_profile, record_from, record_from_effective,
 // sub_analysis, analysis_effective, analysis_reason}} or
-// {"ok": false, "code": "no_camera" | "busy" | "no_substream"}; a body that asks for nothing it can do is a 400.
+// {"ok": false, "code": "no_camera" | "busy" | "no_substream" | "address_held"}; address_held: a different device
+// answers at the camera's address, so it can't be asked. A body that asks for nothing it can do is a 400.
 r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);

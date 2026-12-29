@@ -69,6 +69,9 @@ struct substream_setup_hooks
 {
     // The camera as stored now; null when there is none.
     std::function<r_utils::r_nullable<r_disco::r_camera>(const std::string& camera_id)> get_camera;
+    // Whether a different device answers at the camera's address (r_disco/r_address_check.h): it isn't asked then, and
+    // a change that needs asking is refused ("address_held"). None: never.
+    std::function<bool(const std::string& camera_id)> address_held;
     // Looks for the camera's smaller stream and records the outcome on it (r_agent::find_camera_substream with the
     // camera's credentials). Blocks for seconds. May throw: the camera then has none ("couldn't ask the camera").
     std::function<void(r_disco::r_camera& camera)> find;
