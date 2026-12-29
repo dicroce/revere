@@ -4,6 +4,7 @@
 #include "r_utils/r_blob_tree.h"
 #include "r_utils/r_logger.h"
 #include "r_utils/r_file.h"
+#include "r_utils/r_recording_file.h"
 #include "r_utils/3rdparty/json/json.h"
 #include <algorithm>
 #include <memory>
@@ -33,10 +34,7 @@ bool r_storage::read_stream_or_warn(const char* stream_tag, int64_t start_ts, in
 r_storage_file_reader::r_storage_file_reader(const string& file_name) :
     _file_name(file_name)
 {
-    auto base_name = file_name.substr(0, (file_name.find_last_of('.')));
-
-    // Use .nts extension for nanots files
-    auto nanots_file_name = base_name + ".nts";
+    auto nanots_file_name = recording_file(file_name);
 
     // Guard against a truncated / zero-length .nts before handing it to nanots.
     // nanots mmaps the header block and memcmps the "NTS\0" magic at offset 0
@@ -74,8 +72,7 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
     bool has_video_metadata = false;
     bool has_audio_metadata = false;
     
-    auto base_name = _file_name.substr(0, (_file_name.find_last_of('.')));
-    auto nanots_file_name = base_name + ".nts";
+    auto nanots_file_name = recording_file(_file_name);
     
     // Track where the video keyframe backup landed so audio can be aligned to it.
     int64_t video_actual_start_ts = start_ts;
@@ -241,8 +238,7 @@ vector<uint8_t> r_storage_file_reader::query_key(r_storage_media_type media_type
     string video_codec_name, video_codec_parameters;
     string audio_codec_name, audio_codec_parameters;
     
-    auto base_name = _file_name.substr(0, (_file_name.find_last_of('.')));
-    auto nanots_file_name = base_name + ".nts";
+    auto nanots_file_name = recording_file(_file_name);
     vector<uint8_t> frame_data;
     try {
         string stream_tag = (media_type == R_STORAGE_MEDIA_TYPE_VIDEO) ? "video" : "audio";
@@ -344,8 +340,7 @@ vector<int64_t> r_storage_file_reader::key_frame_start_times(r_storage_media_typ
     if (media_type >= R_STORAGE_MEDIA_TYPE_MAX)
         R_THROW(("Invalid storage media type."));
     
-    auto base_name = _file_name.substr(0, (_file_name.find_last_of('.')));
-    auto nanots_file_name = base_name + ".nts";
+    auto nanots_file_name = recording_file(_file_name);
     
     try {
         string stream_tag = (media_type == R_STORAGE_MEDIA_TYPE_VIDEO) ? "video" : "audio";
@@ -370,8 +365,7 @@ r_nullable<int64_t> r_storage_file_reader::last_ts()
 {
     r_nullable<int64_t> result;
 
-    auto base_name = _file_name.substr(0, (_file_name.find_last_of('.')));
-    auto nanots_file_name = base_name + ".nts";
+    auto nanots_file_name = recording_file(_file_name);
 
     auto check_stream = [&](const std::string& stream_tag) {
         try {
@@ -395,7 +389,7 @@ r_nullable<int64_t> r_storage_file_reader::last_ts()
 static r_nullable<int64_t> _oldest_in_stream(const std::string& file_name, const std::string& stream_tag)
 {
     r_nullable<int64_t> result;
-    auto nanots_file_name = file_name.substr(0, (file_name.find_last_of('.'))) + ".nts";
+    auto nanots_file_name = recording_file(file_name);
     try {
         nanots_iterator it(nanots_file_name, stream_tag);
         if (it.valid())
@@ -458,8 +452,7 @@ int64_t r_storage_file_reader::_find_closest_key_frame(r_storage_media_type medi
 {
     string stream_tag = (media_type == R_STORAGE_MEDIA_TYPE_VIDEO) ? "video" : "audio";
     
-    auto base_name = _file_name.substr(0, (_file_name.find_last_of('.')));
-    auto nanots_file_name = base_name + ".nts";
+    auto nanots_file_name = recording_file(_file_name);
     
     try {
         nanots_iterator iterator(nanots_file_name, stream_tag);
