@@ -136,12 +136,6 @@ class ReleaseTest(ViewTest):
     def make_view(self, camera_id: str) -> ViewWindow:
         return self.computer.view(self.desk, camera_id, self.ctx.out_dir / "view.log")
 
-    def open_view(self) -> None:
-        # A question that came after its own step would be over View.
-        if self.computer.asks:
-            self.answer("before View opened", wait=0.0)
-        super().open_view()
-
     # --- the steps every part begins with
 
     def see_desktop(self) -> None:
@@ -154,8 +148,10 @@ class ReleaseTest(ViewTest):
 
     def install(self, package: pathlib.Path) -> None:
         started = time.monotonic()
-        self.computer.install(package)
+        said = self.computer.install(package)
         self.ctx.reporter.note(f"installed in {time.monotonic() - started:.0f} s")
+        for line in said or []:
+            self.ctx.reporter.note(line)
 
     def is_version(self, found: dict, wanted: str) -> None:
         self.ctx.reporter.note(f"Revere {found.get('version')}, commit {found.get('git_revision')}")
@@ -188,7 +184,7 @@ class ReleaseTest(ViewTest):
                 if self.relay is None:
                     self.relay = Relay(self.settings.mediamtx, self.ctx.out_dir / "cameras", spec.username, spec.password)
                     self.relay.start()
-                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras", by_root=self.computer.refuses)
+                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, self.ctx.out_dir / "cameras", by_root=self.computer.asks)
                 self.cameras[spec.name] = camera
                 camera.start()
 
@@ -223,9 +219,9 @@ class ReleaseTest(ViewTest):
             out[f"{name}, days kept"] = round(api.get_json("/storage_info", camera_id=self.ids[name])["retention_days"], 3)
         return out
 
-    def answer(self, when: str, wait: float = QUESTION_S) -> None:
+    def answer(self, when: str) -> None:
         """Say yes to what the system asks. Whether it asked at all is a result, not a failure."""
-        for words in self.computer.answer_questions(wait, self.see_question) or (["nothing"] if wait else []):
+        for words in self.computer.answer_questions(QUESTION_S, self.see_question) or ["nothing"]:
             self.asked.append(f"{when}: {words}")
             self.ctx.reporter.note(f"{when}, the system asked: {words}")
 

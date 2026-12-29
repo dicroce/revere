@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import subprocess
 import time
 
@@ -77,6 +78,17 @@ def firewall_rules() -> list[str]:
     """Which of Revere's firewall rules are there."""
     return [rule for rule in RULES
             if subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule}"], capture_output=True, timeout=60).returncode == 0]
+
+
+def rules_for_our_programs(listed: str) -> list[str]:
+    """What Windows' firewall has for the programs in Revere's folder, a line for each rule, from `netsh ... show rule name=all verbose`."""
+    out, folder = [], str(app_dir()).lower()
+    for block in re.split(r"(?m)^(?=Rule Name:)", listed):
+        rule = dict(re.findall(r"(?m)^(\S[^:\n]*):[ \t]*(.*?)[ \t\r]*$", block))
+        if rule.get("Program", "").lower().startswith(folder):
+            what = ("Action", "Direction", "Protocol", "LocalPort", "RemoteIP", "Profiles", "Enabled")
+            out.append(f"{rule['Rule Name']}: {pathlib.PureWindowsPath(rule['Program']).name}, " + ", ".join(f"{name} {rule.get(name, '?')}" for name in what))
+    return out
 
 
 def start_entry() -> str | None:

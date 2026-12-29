@@ -5,14 +5,13 @@ import pathlib
 import shutil
 import sys
 import time
-from typing import Callable
 
 import psutil
 
 from revere_harness.desk import Desk
 from revere_harness.release.computer import Computer
 from revere_harness.view_window import ViewWindow
-from revere_harness.windows import questions, revere
+from revere_harness.windows import revere
 from revere_harness.windows.command import run
 
 # The program behind Windows' pages at the first sign-in ("Choose privacy settings for your device"). They fill the screen, and
@@ -20,11 +19,16 @@ from revere_harness.windows.command import run
 FIRST_PAGES = "wwahost.exe"
 
 
+def allow(program: pathlib.Path) -> None:
+    """What "Allow" does when the firewall asks about a program, in a window over everything. With this it doesn't ask."""
+    run("netsh", "advfirewall", "firewall", "add", "rule", f"name=harness: {program.stem}", "dir=in", "action=allow", f"program={program}")
+
+
 class Windows(Computer):
     package = "-windows-app-setup.exe"
     vision_file = "vision.exe"
-    asks = True     # its firewall, on Windows 11
     not_tested = ("Windows' permission question and the Smart Screen warning",
+                  "what the firewall of Windows 11 asks about Revere: the test allows Revere beforehand, as a person's \"Allow\" does",
                   "a restart, pulling the plug, and signing out and in on Windows 11 (on Windows Server the part \"signin\" does it)")
 
     def __init__(self, out_dir: pathlib.Path, ffmpeg: str) -> None:
@@ -33,13 +37,11 @@ class Windows(Computer):
 
     def make_desk(self) -> Desk:
         from revere_harness.desk.windows import WindowsDesk
-        self.desk = WindowsDesk()
-        return self.desk
+        return WindowsDesk()
 
     def make_ready(self, desk: Desk, cameras: pathlib.Path) -> list[str]:
         for program in (cameras, pathlib.Path(sys.executable)):
-            # Otherwise the firewall asks about the simulated cameras, too. What it asks about Revere is answered in a step of its own.
-            run("netsh", "advfirewall", "firewall", "add", "rule", f"name=harness: {program.stem}", "dir=in", "action=allow", f"program={program}")
+            allow(program)
         said = []
         for _ in range(5):
             name = "nothing"
@@ -56,11 +58,15 @@ class Windows(Computer):
             time.sleep(2.0)     # another of its pages may follow
         return said
 
-    def answer_questions(self, wait: float, seen: Callable[[], None]) -> list[str]:
-        return questions.answer_all(self.desk, wait, seen)
-
-    def install(self, package: pathlib.Path) -> None:
+    def install(self, package: pathlib.Path) -> list[str]:
         revere.install(package, self.out_dir / f"setup-{self.version_of(package)}.log")
+        try:
+            rules = revere.rules_for_our_programs(run("netsh", "advfirewall", "firewall", "show", "rule", "name=all", "verbose", timeout=120.0)) or ["none"]
+        except RuntimeError as error:
+            rules = [f"they can't be read: {error}"]
+        # Every time: the installer first takes away whatever rule there is for Revere.
+        allow(revere.app_dir() / "revere.exe")
+        return [f"the installer's own firewall rules: {rule}" for rule in rules]
 
     def update(self, package: pathlib.Path) -> None:
         # The installer asks the running Revere to quit. It starts the new one only when a person clicks through its pages.

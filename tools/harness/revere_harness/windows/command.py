@@ -8,7 +8,7 @@ def run(*command: str, may_fail: bool = False, secret: str | None = None, timeou
     """What the program printed. An error names its first two words only, and never shows `secret`."""
     name = " ".join(command[:2])
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         # Its own message holds the whole command, so it isn't passed on either.
         raise RuntimeError(f"{name} hasn't ended after {timeout:.0f} s") from None

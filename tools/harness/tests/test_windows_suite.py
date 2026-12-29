@@ -1,7 +1,6 @@
 """The parts of the Windows test that can be checked without Windows: the second account, the second session, the second drive."""
 from __future__ import annotations
 
-import json
 import pathlib
 import subprocess
 import sys
@@ -9,7 +8,7 @@ import traceback
 
 import pytest
 
-from revere_harness.windows import NotHere, account, command, computer, disk, guard, questions, session, suite
+from revere_harness.windows import NotHere, account, command, computer, disk, guard, session, suite
 
 
 def test_it_refuses_a_computer_somebody_uses(monkeypatch):
@@ -128,146 +127,57 @@ def test_only_windows_first_pages_are_closed(monkeypatch, tmp_path, fronts, left
     said = computer.Windows(tmp_path, "ffmpeg").make_ready(Desk(), pathlib.Path("mediamtx.exe"))
     assert said[-1] == f"in the middle of the screen: {left}" and len(said) == min(5, len(fronts))
     assert all(p.killed == (p.name() == "WWAHost.exe") for p in shown[:5] if p)
-    # Revere isn't among them: a question about it has to be seen.
+    # Revere isn't among them: that comes after installing it, or the installer would take it away.
     assert len(ran) == 2 and "program=mediamtx.exe" in ran[0] and f"program={sys.executable}" in ran[1]
 
 
-# --- the firewall's question about Revere
+LISTED = """
+Rule Name:                            Revere local plugin ports (TCP)
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private
+RemoteIP:                             10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+Protocol:                             TCP
+LocalPort:                            51830-51929
+Program:                              C:\\Program Files\\Revere Surveillance\\revere.exe
+Action:                               Allow
 
-SHELL, REVERE = r"C:\Windows\System32\ShellHost.exe", r"C:\Program Files\Revere\revere.exe"
-ASKED = {"window": 66, "title": "Windows Security", "buttons": ["", "Allow", "Cancel"], "processes": [7, 7], "x": 415, "y": 1319,
-         "texts": ["Do you want to allow public and private networks to access this app?",
-                   "Windows Firewall has blocked some features of revere on all public and private networks.", "revere", "Publisher", "Unknown"]}
+Rule Name:                            Somebody else's: Allow
+----------------------------------------------------------------------
+Enabled:                              Yes
+Program:                              C:\\Program Files\\Another\\revere.exe
+Action:                               Allow
 
-
-def _question(**other) -> questions.Question:
-    [question] = questions.parse(json.dumps([ASKED | other]))
-    return question
-
-
-def _programs(monkeypatch, programs: dict[int, str]) -> None:
-    class Process:
-        def __init__(self, number):
-            if number not in programs:
-                raise questions.psutil.NoSuchProcess(number)
-            self.number = number
-        def exe(self): return programs[self.number]
-    monkeypatch.setattr(questions.psutil, "Process", Process)
-
-
-def test_the_firewalls_question_is_read():
-    question = _question()
-    assert question.words.startswith("Windows Security Do you want to allow") and "features of revere on" in question.words
-    assert (question.window, question.x, question.y, question.processes) == (66, 415, 1319, (7, 7))
-    assert questions.parse("[]") == questions.parse("") == []
-    assert all(questions.ABOUT_REVERE.search(f"Firewall has blocked some features of {name} on all networks.") for name in ("revere", "Revere.exe"))
-    assert not any(questions.ABOUT_REVERE.search(f"Firewall has blocked some features of {name} on all networks.") for name in ("revere2", "my revere", "mediamtx"))
+Rule Name:                            Core Networking
+----------------------------------------------------------------------
+Enabled:                              Yes
+Action:                               Allow
+Ok.
+"""
 
 
-@pytest.mark.parametrize("program, own", [
-    (SHELL, True), (r"c:\windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe", True),
-    (r"C:\Program Files\WindowsApps\Microsoft.SecHealthUI_1000.1_arm64__8wekyb3d8bbwe\SecHealthUI.exe", True),
-    (r"C:\Program Files\WindowsApps\Somebody.App_1.0_x64__abc\app.exe", False), (REVERE, False), (r"C:\Windows2\a.exe", False),
-    (r"C:\Windows\..\Users\a.exe", False), ("", False)])
-def test_which_programs_are_windows_own(monkeypatch, program, own):
-    monkeypatch.delenv("SystemRoot", raising=False)
-    monkeypatch.delenv("ProgramFiles", raising=False)
-    assert questions.is_windows_own(program) is own
-
-
-@pytest.mark.parametrize("other, programs", [
-    ({"texts": ["Windows Firewall has blocked some features of mediamtx on all public and private networks."]}, {7: SHELL}),
-    ({"texts": ["revere", "Do you want to allow this app to make changes to your device?"]}, {7: SHELL}),
-    ({"buttons": ["Yes", "No"]}, {7: SHELL}), ({}, {7: REVERE}), ({"processes": [7, 8]}, {7: SHELL, 8: REVERE}), ({}, {}), ({"processes": []}, {7: SHELL})])
-def test_whatever_else_asks_gets_no_answer(monkeypatch, other, programs):
-    _programs(monkeypatch, {7: SHELL})
-    questions.refuse_others(_question())
-    _programs(monkeypatch, programs)
-    done = []
-    monkeypatch.setattr(questions, "open_now", lambda: [_question(**other)])
-    monkeypatch.setattr(questions, "_script", lambda text: done.append("pressed"))
-
-    class Desk:
-        def click(self, x, y): done.append("clicked")
-
-    with pytest.raises(RuntimeError, match="something else asks, and gets no answer"):
-        questions.answer_all(Desk(), 30.0, lambda: done.append("picture"))
-    assert done == ["picture"]
-
-
-def _answered(monkeypatch, waiting: list[tuple[float, int, str]], wait: float = 30.0) -> tuple[list[str], list[str]]:
-    """answer_all on a made-up clock. `waiting`: when a window appears, its number, and what closes it."""
-    clock, done = [0.0], []
-    _programs(monkeypatch, {7: SHELL})
-    monkeypatch.setattr(questions.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(questions.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
-    monkeypatch.setattr(questions, "open_now", lambda: [_question(window=number) for at, number, _ in waiting if at <= clock[0]])
-
-    def press(how: str) -> None:
-        done.append(how)
-        if waiting[0][2] == how.split()[0]:
-            waiting.pop(0)
-
-    class Desk:
-        def click(self, x, y): press(f"mouse {x},{y}")
-
-    def script(text: str) -> str:
-        assert "[IntPtr]" + str(waiting[0][1]) + ")" in text and "-eq 'Allow'" in text
-        press("script")
-        if waiting and waiting[0][2] == "mouse":
-            raise RuntimeError("it can't be pressed")
-        return ""
-    monkeypatch.setattr(questions, "_script", script)
-    return questions.answer_all(Desk(), wait, lambda: done.append("picture")), done
-
-
-def test_revere_is_allowed_and_the_question_is_seen_once(monkeypatch):
-    words, done = _answered(monkeypatch, [(3.0, 66, "script")])
-    assert len(words) == 1 and "features of revere" in words[0] and done == ["picture", "script"]
-    words, done = _answered(monkeypatch, [(3.0, 66, "mouse"), (4.0, 67, "script")])
-    assert len(words) == 2 and done == ["picture", "script", "mouse 415,1319", "picture", "script"]
-    assert _answered(monkeypatch, []) == ([], []) and _answered(monkeypatch, [], 0.0) == ([], [])
-
-
-def test_windows_own_powershell_starts_clean_and_its_errors_can_be_read(monkeypatch):
-    monkeypatch.setenv("PSModulePath", "from pwsh")
+@pytest.mark.parametrize("listed, said", [
+    (LISTED, ["Revere local plugin ports (TCP): revere.exe, Action Allow, Direction In, Protocol TCP, LocalPort 51830-51929, "
+              "RemoteIP 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16, Profiles Domain,Private, Enabled Yes"]),
+    ("Ok.\n", ["none"]), (None, ["they can't be read: netsh advfirewall hasn't ended after 120 s"])])
+def test_the_installers_rules_are_read_before_the_test_adds_its_own(monkeypatch, tmp_path, listed, said):
+    monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
+    monkeypatch.setattr(computer.revere, "app_dir", lambda: pathlib.PureWindowsPath(r"C:\Program Files\Revere Surveillance"))
+    monkeypatch.setattr(computer.revere, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(computer.revere, "install", lambda package, log: ran.append("the installer"))
     ran = []
 
-    def run(command, **kwargs):
-        assert kwargs["stdin"] is subprocess.DEVNULL, "PowerShell may wait for an open input"
-        ran.append((command, kwargs["env"]))
-        return subprocess.CompletedProcess(command, 1, "", "no such type")
-    monkeypatch.setattr(questions.subprocess, "run", run)
-    with pytest.raises(RuntimeError, match="no such type"):
-        questions._script("a script")
-    assert ran[0][0][3:5] == ["-OutputFormat", "Text"] and "PSModulePath" not in ran[0][1] and "PATH" in ran[0][1]
-
-    def hangs(command, **kwargs):
-        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-    monkeypatch.setattr(questions.subprocess, "run", hangs)
-    with pytest.raises(RuntimeError) as error:
-        questions._script("a script")
-    assert str(error.value) == "the windows on the screen weren't read or clicked within 90 s"
-
-
-def test_a_question_that_doesnt_go_away_is_an_error(monkeypatch):
-    with pytest.raises(RuntimeError, match='still asks after 6 times "Allow"'):
-        _answered(monkeypatch, [(0.0, 66, "nothing")])
-
-
-def test_a_late_question_is_answered_before_view_opens(monkeypatch, tmp_path):
-    monkeypatch.setattr(computer.revere, "data_dir", lambda: tmp_path)
-    waits, order = [], []
-
-    class Answers(computer.Windows):
-        def answer_questions(self, wait, seen):
-            waits.append(wait)
-            return []
-
-    class Notes:
-        def note(self, message): order.append(message)
-
-    monkeypatch.setattr(suite.suite.ViewTest, "open_view", lambda self: order.append("View"))
-    test = suite.WindowsTest(None, suite.suite.Context(tmp_path, Notes(), None), None, Answers(tmp_path, "ffmpeg"))
-    test.open_view()
-    assert waits == [0.0] and order == ["View"], "a note only when something was asked"
+    def run(*command, timeout=60.0):
+        ran.append(" ".join(command[3:5]))
+        if command[3] == "show" and listed is None:
+            raise RuntimeError(f"netsh advfirewall hasn't ended after {timeout:.0f} s")
+        if command[3] == "add":
+            assert command[-1] == r"program=C:\Program Files\Revere Surveillance\revere.exe" and command[-2] == "action=allow"
+        return listed if command[3] == "show" else ""
+    monkeypatch.setattr(computer, "run", run)
+    test = computer.Windows(tmp_path, "ffmpeg")
+    assert test.install(pathlib.Path("revere-v1.0.0-windows-app-setup.exe")) == [f"the installer's own firewall rules: {line}" for line in said]
+    assert ran == ["the installer", "show rule", "add rule"]
+    test.update(pathlib.Path("revere-v1.0.1-windows-app-setup.exe"))
+    assert ran == ["the installer", "show rule", "add rule"] * 2
