@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
 
 import pytest
 
+from revere_harness import view_steps
 from revere_harness.release import linux, recorder
 
 SOURCE = pathlib.Path(__file__).resolve().parents[3]
@@ -55,6 +57,30 @@ def test_an_appimage_is_read_where_it_runs(monkeypatch, tmp_path):
     monkeypatch.setattr(recorder, "running", lambda: [Process(), Process()])
     with pytest.raises(RuntimeError):
         computer.program_files()
+
+
+def test_the_services_view_finds_its_key_and_its_log(monkeypatch, tmp_path):
+    """View asks the system for the home folder, so the key has to be in the account's real one, whatever $HOME says."""
+    home, out = tmp_path / "home", tmp_path / "out"
+    monkeypatch.setattr(pathlib.Path, "home", lambda: home)
+    monkeypatch.setattr(linux.Deb, "_key", lambda self: "the key")
+    ran = []
+
+    def run(args, **_):
+        ran.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout='vision: main says "Connecting to camera..."\nvision: main is playing\n')
+    monkeypatch.setattr(linux.subprocess, "run", run)
+
+    class Desk:
+        width, height, top, display_name = 1920, 1080, 0, ":200"
+    computer = linux.Deb(out, "ffmpeg")
+    computer.desk = Desk()
+    view = computer.view(Desk(), "1", tmp_path / "log")
+    key = home / "Documents/revere/revere/local_api_token"
+    assert key.read_text() == "the key" and key.stat().st_mode & 0o077 == 0
+    assert view.data_dir == key.parent and view.env["HOME"] == str(home)
+    assert view_steps.pane_says(view.log()) == ["Connecting to camera...", "is playing"]
+    assert ran[0][0] == "journalctl" and ran[0][-1] == linux.Deb.vision_file
 
 
 def test_the_service_is_updated_while_it_runs_and_started_only_after_a_stop(monkeypatch, tmp_path):

@@ -99,7 +99,7 @@ def test_the_window_fits_the_screen_with_the_mouse_beside_it():
 
 
 class _Desk:
-    width, height = 1400, 900
+    width, height, top = 1400, 900, 0
 
     def __init__(self) -> None:
         self.did: list[tuple] = []

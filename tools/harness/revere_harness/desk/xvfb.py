@@ -61,9 +61,10 @@ class XvfbDesk(Desk):
                 self.close()
                 raise DeskError(f"Xvfb didn't start; see {self.work_dir / 'xvfb.log'}")
             time.sleep(0.05)
+        # The socket is there before the screen is. It answers once the screen's file is there too.
+        self._connect()
         with open(self.work_dir / "Xvfb_screen0", "rb") as f:
             self._screen = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        self._connect()
         self.move(self.width - 2, self.height - 2)
 
     def _connect(self) -> None:

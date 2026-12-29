@@ -34,6 +34,14 @@ def command(*args: str, timeout: float = 600.0, cwd: pathlib.Path | None = None)
     return done.stdout
 
 
+class JournalView(ViewWindow):
+    """On Linux, Vision writes its log to the system's."""
+
+    def log(self) -> str:
+        done = subprocess.run(["journalctl", "--no-pager", "-o", "cat", "-t", "vision"], capture_output=True, text=True, errors="replace", timeout=60)
+        return "\n".join((done.stdout, super().log()))
+
+
 class _Linux(Computer):
     def make_desk(self) -> Desk:
         self.desk = XvfbDesk(self.out_dir / "screen", 1920, 1080)
@@ -103,15 +111,16 @@ class Deb(_Linux):
             return recorder.files_in(pathlib.Path(folder) / "opt" / "revere")
 
     def view(self, desk: Desk, camera_id: str, log_path: pathlib.Path) -> ViewWindow:
-        # View looks for the key in this account's own folder; the service's folder is closed to it.
-        home = self.out_dir / "view-home"
+        # View looks for the key in this account's own folder; the service's folder is closed to it. It asks the system where
+        # that is and not $HOME, so another folder wouldn't do.
+        home = pathlib.Path.home()
         data = view_window.linux_home(home)
         data.mkdir(parents=True, exist_ok=True)
         key = data / "local_api_token"
         key.touch(mode=0o600)
         key.write_text(self._key())
         program = self.FOLDER / "vision"
-        return ViewWindow(desk, program, data, camera_id, log_path, env=view_window.linux_env(home, program, self.desk.display_name))
+        return JournalView(desk, program, data, camera_id, log_path, env=view_window.linux_env(home, program, self.desk.display_name))
 
 
 class DebArm(Deb):
@@ -173,7 +182,7 @@ class AppImage(_Linux):
     def view(self, desk: Desk, camera_id: str, log_path: pathlib.Path) -> ViewWindow:
         # As Revere's own View button does it: the Vision beside it, with what Revere itself was started with.
         process = self._process()
-        return ViewWindow(desk, pathlib.Path(process.exe()).parent / "vision", self.data, camera_id, log_path, env=process.environ())
+        return JournalView(desk, pathlib.Path(process.exe()).parent / "vision", self.data, camera_id, log_path, env=process.environ())
 
     def set_login_entry(self) -> None:
         # As r_startup::set_autostart writes it.

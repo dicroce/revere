@@ -44,7 +44,7 @@ ONLY = {ASKED_FIRST: "asks", ASKED_UPDATED: "asks", LOGIN_ON: "new_file", LOGIN_
 
 RECORDS = ["the desktop can be seen", "{first} installs", "Revere starts and says it is {first}", "camera cam1 starts", "camera cam2 starts",
            ASKED_FIRST, "Revere records cam1", "Revere records cam2"]
-BEGIN = [*RECORDS, "the smaller stream is ready"]
+BEGIN = [*RECORDS, "the smaller stream is ready", "the recording goes on after that"]
 SEE_VIEW = "View opens and shows a picture"
 
 

@@ -9,7 +9,7 @@ on:
   # TAKE OUT BEFORE THE MERGE: the short trial on every push to this one branch, because GitHub offers "Run workflow" only
   # for a file that is on main.
   push:
-    branches: [feat/windows-release-test]
+    branches: [feat/release-test-linux-mac]
   workflow_dispatch:
     inputs:
       new:
@@ -24,6 +24,11 @@ on:
         options: [probe, all, updates]
         default: probe
 
+# TAKE OUT BEFORE THE MERGE, with the push above: a newer push stops the runs of the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -35,6 +40,7 @@ jobs:
     # Never for a tag, not even one picked by hand in "Run workflow".
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
     steps:
@@ -101,7 +107,8 @@ jobs:
             Add-Content $env:GITHUB_ENV "$($which)_SETUP=$setup"
           }
 
-      # The simulated cameras: MediaMTX serves what ffmpeg encodes. Fixed versions, and nothing runs with another checksum.
+      # The simulated cameras: MediaMTX serves what ffmpeg encodes. Both only run with the checksum written here. rich and
+      # psutil have a fixed version but no checksum.
       - name: Get what the cameras need
         shell: pwsh
         run: |

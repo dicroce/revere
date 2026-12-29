@@ -123,7 +123,8 @@ class Sampler:
                         rss_mb = mem.rss / (1024 * 1024)
                         vms_mb = mem.vms / (1024 * 1024)
                         threads = proc.num_threads()
-                        fds = proc.num_fds()
+                        # Windows counts handles instead.
+                        fds = proc.num_fds() if hasattr(proc, "num_fds") else proc.num_handles()
 
                         row = {
                             "time": round(elapsed, 2),
