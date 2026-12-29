@@ -22,7 +22,7 @@ from revere_harness.desk import Desk
 YES = "Allow"
 # A window with one of these asks something.
 ASKING = (YES, "Allow access", "Yes", "Run anyway")
-ABOUT_REVERE = re.compile(r"\bfirewall has blocked some features of revere on\b", re.IGNORECASE)
+ABOUT_REVERE = re.compile(r"\bfirewall has blocked some features of revere(\.exe)? on\b", re.IGNORECASE)
 # Where Windows' own programs are. Its security app is a package beside other apps, in a folder that only Windows writes to.
 SECURITY_APP = "Microsoft.SecHealthUI_"
 TRIES = 6
@@ -79,9 +79,13 @@ class Question:
 
 
 def _script(text: str) -> str:
-    # Windows' own PowerShell: the one named pwsh doesn't have these libraries.
-    done = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.b64encode(text.encode("utf-16-le")).decode()],
-                          capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+    # Windows' own PowerShell: the one named pwsh doesn't have these libraries, and leaves the way to its own modules behind.
+    environment = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
+    try:
+        done = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", base64.b64encode(text.encode("utf-16-le")).decode()],
+                              stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=90, env=environment)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("the windows on the screen weren't read or clicked within 90 s") from None
     if done.returncode != 0:
         raise RuntimeError(f"the windows on the screen can't be read or clicked: {done.stderr.strip()[:300]}")
     return done.stdout
@@ -123,7 +127,7 @@ def answer_all(desk: Desk, wait: float, seen: Callable[[], None]) -> list[str]:
     """Allow Revere what the firewall asks within `wait` seconds. Returns the question's words, once for each window. `seen` is
     called while it's on the screen."""
     words: list[str] = []
-    until, last, tries = time.monotonic() + wait, None, 0
+    until, last, tries, problem = time.monotonic() + wait, None, 0, ""
     while True:
         found = open_now()
         for question in found[:1]:
@@ -133,9 +137,12 @@ def answer_all(desk: Desk, wait: float, seen: Callable[[], None]) -> list[str]:
                 seen()
             refuse_others(question)
             if tries >= TRIES:
-                raise RuntimeError(f"it still asks after {tries} times \"{YES}\": {question.words[:300]!r}")
+                raise RuntimeError(f"it still asks after {tries} times \"{YES}\": {question.words[:300]!r} {problem}".rstrip())
             if tries % 2 == 0:
-                _script(_PRESS.replace("WINDOW", str(int(question.window))))
+                try:
+                    _script(_PRESS.replace("WINDOW", str(int(question.window))))
+                except RuntimeError as error:
+                    problem = f"({error})"
             else:
                 desk.click(question.x, question.y)     # a window that takes only the mouse
             tries += 1

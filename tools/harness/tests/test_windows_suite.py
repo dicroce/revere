@@ -160,6 +160,8 @@ def test_the_firewalls_question_is_read():
     assert question.words.startswith("Windows Security Do you want to allow") and "features of revere on" in question.words
     assert (question.window, question.x, question.y, question.processes) == (66, 415, 1319, (7, 7))
     assert questions.parse("[]") == questions.parse("") == []
+    assert all(questions.ABOUT_REVERE.search(f"Firewall has blocked some features of {name} on all networks.") for name in ("revere", "Revere.exe"))
+    assert not any(questions.ABOUT_REVERE.search(f"Firewall has blocked some features of {name} on all networks.") for name in ("revere2", "my revere", "mediamtx"))
 
 
 @pytest.mark.parametrize("program, own", [
@@ -212,6 +214,8 @@ def _answered(monkeypatch, waiting: list[tuple[float, int, str]], wait: float = 
     def script(text: str) -> str:
         assert "[IntPtr]" + str(waiting[0][1]) + ")" in text and "-eq 'Allow'" in text
         press("script")
+        if waiting and waiting[0][2] == "mouse":
+            raise RuntimeError("it can't be pressed")
         return ""
     monkeypatch.setattr(questions, "_script", script)
     return questions.answer_all(Desk(), wait, lambda: done.append("picture")), done
@@ -223,6 +227,27 @@ def test_revere_is_allowed_and_the_question_is_seen_once(monkeypatch):
     words, done = _answered(monkeypatch, [(3.0, 66, "mouse"), (4.0, 67, "script")])
     assert len(words) == 2 and done == ["picture", "script", "mouse 415,1319", "picture", "script"]
     assert _answered(monkeypatch, []) == ([], []) and _answered(monkeypatch, [], 0.0) == ([], [])
+
+
+def test_windows_own_powershell_starts_clean_and_its_errors_can_be_read(monkeypatch):
+    monkeypatch.setenv("PSModulePath", "from pwsh")
+    ran = []
+
+    def run(command, **kwargs):
+        assert kwargs["stdin"] is subprocess.DEVNULL, "PowerShell may wait for an open input"
+        ran.append((command, kwargs["env"]))
+        return subprocess.CompletedProcess(command, 1, "", "no such type")
+    monkeypatch.setattr(questions.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="no such type"):
+        questions._script("a script")
+    assert ran[0][0][3:5] == ["-OutputFormat", "Text"] and "PSModulePath" not in ran[0][1] and "PATH" in ran[0][1]
+
+    def hangs(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+    monkeypatch.setattr(questions.subprocess, "run", hangs)
+    with pytest.raises(RuntimeError) as error:
+        questions._script("a script")
+    assert str(error.value) == "the windows on the screen weren't read or clicked within 90 s"
 
 
 def test_a_question_that_doesnt_go_away_is_an_error(monkeypatch):
