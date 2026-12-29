@@ -5,7 +5,13 @@
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_time_utils.h"
 
+#include <algorithm>
+#include <chrono>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <vector>
 
 using namespace r_http;
 using namespace r_utils;
@@ -129,15 +135,11 @@ string r_server_response::get_additional_header(const string& headerName)
     return string();
 }
 
-void r_server_response::write_response(r_socket_base& socket, uint64_t timeout_millis)
+// The status line and headers of an answer that says how long its body is.
+string r_server_response::_header_for(uint64_t body_size) const
 {
-    _responseWritten = true;
-
     // RStrip to remove \n added by ctime
     string timeString = r_string_utils::rstrip(r_time_utils::to_ctime_string(time(0)));
-
-    if( (_body.size() > 0) && (_contentType.length() <= 0) )
-        R_STHROW(r_http_exception_generic, ("Please set Content-Type: before calling write_response()."));
 
     string responseHeader = r_string_utils::format("HTTP/1.1 %d %s\r\nDate: %s\r\n",
                                              _status,
@@ -150,7 +152,7 @@ void r_server_response::write_response(r_socket_base& socket, uint64_t timeout_m
         responseHeader += r_string_utils::format( "Content-Type: %s\r\n",
                                             _contentType.c_str() );
 
-    responseHeader += r_string_utils::format("Content-Length: %d\r\n", _body.size());
+    responseHeader += "Content-Length: " + to_string(body_size) + "\r\n";
 
     auto i = _additionalHeaders.begin(), end = _additionalHeaders.end();
     while( i != end )
@@ -160,7 +162,17 @@ void r_server_response::write_response(r_socket_base& socket, uint64_t timeout_m
     }
 
     responseHeader += r_string_utils::format("\r\n");
+    return responseHeader;
+}
 
+void r_server_response::write_response(r_socket_base& socket, uint64_t timeout_millis)
+{
+    _responseWritten = true;
+
+    if( (_body.size() > 0) && (_contentType.length() <= 0) )
+        R_STHROW(r_http_exception_generic, ("Please set Content-Type: before calling write_response()."));
+
+    const auto responseHeader = _header_for(_body.size());
     r_networking::r_send(socket, responseHeader.c_str(), responseHeader.length(), timeout_millis);
     if( !socket.valid() )
         R_STHROW( r_http_io_exception, ("Socket invalid."));
@@ -171,6 +183,66 @@ void r_server_response::write_response(r_socket_base& socket, uint64_t timeout_m
         if( !socket.valid() )
             R_STHROW( r_http_io_exception, ("Socket invalid."));
     }
+}
+
+// All of it, or false: the client is gone, or has taken nothing for stalled_millis.
+static bool _send_all(r_socket_base& socket, const char* data, size_t size, uint64_t stalled_millis)
+{
+    const size_t MOST_AT_ONCE = 16384;   // so that a send doesn't wait long for room, and a TLS record at most
+    auto last_taken = chrono::steady_clock::now();
+    while(size > 0 && socket.valid())
+    {
+        const auto stalled = (uint64_t)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - last_taken).count();
+        if(stalled >= stalled_millis)
+            return false;
+        uint64_t wait = stalled_millis - stalled;
+        if(!socket.wait_till_send_wont_block(wait))
+            continue;
+
+        const int sent = socket.send(data, min(size, MOST_AT_ONCE));
+        if(sent > 0)
+        {
+            data += sent;
+            size -= (size_t)sent;
+            last_taken = chrono::steady_clock::now();
+            continue;
+        }
+
+        // The client may be gone. If it isn't, TLS only wants the same bytes again.
+        uint64_t now = 0;
+        char c;
+        if(socket.wait_till_recv_wont_block(now) && socket.recv(&c, 1) <= 0)
+            return false;
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    return size == 0;
+}
+
+bool r_server_response::write_file(r_socket_base& socket, const string& path, uint64_t stalled_millis)
+{
+    const auto file = filesystem::u8path(path);
+    uint64_t left = filesystem::file_size(file);
+    ifstream in(file, ios::in | ios::binary);
+    if(!in)
+        R_THROW(("Unable to open: %s", path.c_str()));
+    if(_contentType.empty())
+        R_STHROW(r_http_exception_generic, ("Please set Content-Type: before calling write_file()."));
+
+    _responseWritten = true;
+    const auto header = _header_for(left);
+    if(!_send_all(socket, header.data(), header.size(), stalled_millis))
+        return false;
+
+    vector<char> piece(256 * 1024);
+    while(left > 0)
+    {
+        in.read(piece.data(), (streamsize)min<uint64_t>(left, piece.size()));
+        const auto got = in.gcount();
+        if(got <= 0 || !_send_all(socket, piece.data(), (size_t)got, stalled_millis))
+            return false;
+        left -= (uint64_t)got;
+    }
+    return true;
 }
 
 void r_server_response::write_chunk(r_socket_base& socket, size_t sizeChunk, const void* bits, uint64_t timeout_millis)
