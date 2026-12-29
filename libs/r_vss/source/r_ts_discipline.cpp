@@ -122,8 +122,20 @@ int64_t r_sound_place::sound(int64_t ts_ms, int64_t now_ms, int64_t steady_ms)
         const auto fits = [&](int64_t at) { return at <= latest && at >= earliest; };
         const auto off = [&](int64_t at) { return at > picture_ms ? at - picture_ms : picture_ms - at; };
         const int64_t kept = ts_ms + _shift_ms;
-        if(fits(ts_ms) && (!fits(kept) || off(ts_ms) < off(kept)))
-            _shift_ms = 0;   // its own time is right again: after a clock jump, once the picture's correction has followed
+        // Its own time is right again, after a clock jump, once the picture's correction has followed: the kept time doesn't
+        // fit any more, or the own one is the nearer of two that fit. Nearer has to stay so for AGAIN_MS, though. Sound that
+        // waited while nothing came (a stall, a recorder that was held up) arrives late and in one go, the picture has moved
+        // on since it was made, and for those packets the own time of a clock that runs fast looks like the right one.
+        const bool nearer = fits(ts_ms) && fits(kept) && off(ts_ms) < off(kept);
+        if(!nearer)
+            _nearer_since_ms = INT64_MIN;
+        else if(_nearer_since_ms == INT64_MIN)
+            _nearer_since_ms = steady_ms;
+        if(fits(ts_ms) && (!fits(kept) || (nearer && steady_ms - _nearer_since_ms >= AGAIN_MS)))
+        {
+            _shift_ms = 0;
+            _nearer_since_ms = INT64_MIN;
+        }
         else if(!fits(kept))
         {
             _shift_ms = place - ts_ms;
