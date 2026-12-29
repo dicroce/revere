@@ -1190,51 +1190,65 @@ void pipeline_host::control_bar_export_cb(const std::string& stream_name, const 
             fmt_for_file(end).c_str()
         );
 
-        auto sok = revere_connect(revere_ip);
-
-        r_http::r_client_request req(revere_ip, revere_port(revere_ip));
-        req.set_uri(
-            r_string_utils::format(
-                "/export?camera_id=%s&start_time=%s&end_time=%s&file_name=%s",
-                found_si->second.camera_id.c_str(),
-                r_time_utils::tp_to_iso_8601(start, false).c_str(),
-                r_time_utils::tp_to_iso_8601(end, false).c_str(),
-                file_name.c_str()
-            )
-        );
-        authorize(req, revere_ip);
-        req.write_request(*sok);
-
-        r_http::r_client_response res;
-        res.read_response(*sok);
-        note_status(revere_ip, res.get_status());
-
-        if(res.is_success())
+        try
         {
-            auto body = res.get_body_as_string();
-            if(!body.is_null())
-                cbs.export_id = json::parse(body.value())["id"].get<string>();
-            cbs.export_percent_complete = 0;
-            cbs.exp_state = EXPORT_STATE_IN_PROGRESS;
-            R_LOG_INFO("Export enqueued, id=%s", cbs.export_id.c_str());
+            auto sok = revere_connect(revere_ip);
+
+            r_http::r_client_request req(revere_ip, revere_port(revere_ip));
+            req.set_uri(
+                r_string_utils::format(
+                    "/export?camera_id=%s&start_time=%s&end_time=%s&file_name=%s",
+                    found_si->second.camera_id.c_str(),
+                    r_time_utils::tp_to_iso_8601(start, false).c_str(),
+                    r_time_utils::tp_to_iso_8601(end, false).c_str(),
+                    file_name.c_str()
+                )
+            );
+            authorize(req, revere_ip);
+            req.write_request(*sok);
+
+            r_http::r_client_response res;
+            res.read_response(*sok);
+            note_status(revere_ip, res.get_status());
+
+            if(res.is_success())
+            {
+                auto body = res.get_body_as_string();
+                if(!body.is_null())
+                    cbs.export_id = json::parse(body.value())["id"].get<string>();
+                cbs.export_percent_complete = 0;
+                cbs.exp_state = EXPORT_STATE_IN_PROGRESS;
+                R_LOG_INFO("Export enqueued, id=%s", cbs.export_id.c_str());
+            }
+            else
+            {
+                cbs.exp_state = EXPORT_STATE_FINISHED_ERROR;
+                R_LOG_INFO("Export request failed.");
+            }
         }
-        else
+        catch(const std::exception& e)
         {
+            // Revere can't be reached, or doesn't answer in time.
+            R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
             cbs.exp_state = EXPORT_STATE_FINISHED_ERROR;
-            R_LOG_INFO("Export request failed.");
         }
     }
 }
 
 void pipeline_host::control_bar_export_progress_cb(const std::string& /*stream_name*/, control_bar_state& cbs)
 {
-    int percent = query_export_progress(_cfg, cbs.export_id);
-    if(percent < 0)
+    auto progress = query_export_progress(_cfg, cbs.export_id);
+    if(progress.is_null())
         return;  // transient error, retry next poll
 
-    cbs.export_percent_complete = percent;
+    cbs.export_percent_complete = progress.value().percent;
 
-    if(percent >= 100)
+    if(progress.value().failed)
+    {
+        R_LOG_ERROR("Export %s failed, or Revere doesn't know it any more.", cbs.export_id.c_str());
+        cbs.exp_state = EXPORT_STATE_FINISHED_ERROR;
+    }
+    else if(progress.value().percent >= 100)
         cbs.exp_state = EXPORT_STATE_FINISHED_SUCCESS;
 }
 
