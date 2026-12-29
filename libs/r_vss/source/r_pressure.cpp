@@ -32,7 +32,7 @@ bool r_vss::load_pressure_enabled(const string& top_dir)
     auto path = _pressure_config_path(top_dir);
     try
     {
-        // The file is written only when somebody uses the switch, so without one nobody has.
+        // Without a file nobody has changed the setting.
         if(!r_utils::r_fs::file_exists(path))
             return true;
         auto buf = r_utils::r_fs::read_file(path);

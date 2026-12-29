@@ -371,10 +371,11 @@ reboot_reply r_stream_keeper::camera_reboot_request(const string& body)
 void r_stream_keeper::set_pressure_enabled(bool enabled)
 {
     std::lock_guard<std::mutex> g(_pressure_switch_lock);
+    // Saved even if it changes nothing: somebody chose it, and it has to outlast another default.
+    save_pressure_enabled(_top_dir, enabled);
     if(enabled == _pressure_enabled)
         return;
     _pressure_enabled = enabled;
-    save_pressure_enabled(_top_dir, enabled);
     if(_pressure && _pressure_may_run)
     {
         if(enabled)
