@@ -140,8 +140,10 @@ void _stream_at(r_stream_config& sc, const string& url)
 }
 }
 
+// Windows needs WSAStartup before any socket call.
 void test_r_moved_camera::setup()
 {
+    r_raw_socket::socket_startup();
     if(r_fs::file_exists("top_dir"))
         filesystem::remove_all("top_dir");
     r_fs::mkdir("top_dir");
@@ -151,6 +153,7 @@ void test_r_moved_camera::setup()
 
 void test_r_moved_camera::teardown()
 {
+    r_raw_socket::socket_cleanup();
     filesystem::remove_all("top_dir");
 }
 

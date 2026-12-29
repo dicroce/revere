@@ -18,8 +18,8 @@ public:
 
     virtual ~test_r_reolink() throw() {}
 
-    virtual void setup() {}
-    virtual void teardown() {}
+    virtual void setup();
+    virtual void teardown();
 
     void test_parse_state();
     void test_state_tracker();

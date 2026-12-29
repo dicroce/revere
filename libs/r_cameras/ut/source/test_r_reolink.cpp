@@ -17,6 +17,17 @@ using namespace std;
 
 REGISTER_TEST_FIXTURE(test_r_reolink);
 
+// Windows needs WSAStartup before any socket call.
+void test_r_reolink::setup()
+{
+    r_utils::r_raw_socket::socket_startup();
+}
+
+void test_r_reolink::teardown()
+{
+    r_utils::r_raw_socket::socket_cleanup();
+}
+
 // Shaped like Driveway's responses (2026-10-20, RLC-810A, ONVIF down at the time).
 static const char* MD_QUIET = "[ { \"cmd\" : \"GetMdState\", \"code\" : 0, \"value\" : { \"state\" : 0 } } ]";
 static const char* MD_MOTION = "[ { \"cmd\" : \"GetMdState\", \"code\" : 0, \"value\" : { \"state\" : 1 } } ]";
