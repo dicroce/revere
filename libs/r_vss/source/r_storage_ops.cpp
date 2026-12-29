@@ -17,6 +17,8 @@
 #include "r_utils/r_exception.h"
 #include "r_utils/r_string_utils.h"
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +26,12 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#ifdef IS_WINDOWS
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace r_utils;
 using namespace r_disco;
@@ -387,7 +395,35 @@ static bool _sqlite_sidecar(const string& path)
     return false;
 }
 
-// Copy src to dst in chunks. progress_cb returns false to cancel.
+// Waits until what was written to path is on its disk: a write the disk refuses can come out only here, and without it a
+// power cut can take a copy whose original is already deleted. A filesystem that has no way to say is taken at its word.
+static void _sync_to_disk(const string& path)
+{
+    auto f = r_file::open(path, "rb+");
+#ifdef IS_WINDOWS
+    if(_commit(_fileno(f)) == 0)
+        return;
+    // errno is the same whatever the reason; the system's own code tells a disk that has no flush from one that failed.
+    unsigned long why = 0;
+    _get_doserrno(&why);
+    constexpr unsigned long no_such_function = 1, not_supported = 50;
+    if(why == no_such_function || why == not_supported)
+        return;
+#else
+    auto cant_say = []() { return errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOTTY; };
+#ifdef IS_MACOS
+    // fsync on macOS doesn't reach the platter; F_FULLFSYNC does, where the filesystem has it.
+    if(fcntl(::fileno(f), F_FULLFSYNC) != 0 && !cant_say())
+        R_THROW(("Write error on %s", path.c_str()));
+#endif
+    if(fsync(::fileno(f)) == 0 || cant_say())
+        return;
+#endif
+    R_THROW(("Write error on %s", path.c_str()));
+}
+
+// Copy src to dst in chunks, all of it and onto the disk, or throw: the caller deletes src once the camera is saved.
+// progress_cb returns false to cancel.
 static void _copy_file_chunked(const string& src, const string& dst, std::function<bool(uint64_t, uint64_t)> progress_cb)
 {
     constexpr size_t CHUNK = 4 * 1024 * 1024; // 4 MB
@@ -416,6 +452,14 @@ static void _copy_file_chunked(const string& src, const string& dst, std::functi
             return; // cancelled
         }
     }
+
+    // A read that failed ends the loop as the end of the file does. Windows doesn't set bad() for it, so the length says it too.
+    if(in.bad() || copied < file_size)
+        throw std::runtime_error("Revere could read only part of " + src + " (" + to_string(copied) + " of " + to_string(file_size) +
+                                 " bytes), so nothing was moved. The disk it's on may be failing.");
+    out.close();
+    if(!out) R_THROW(("Write error on %s", dst.c_str()));
+    _sync_to_disk(dst);
 }
 
 void r_vss::move_storage_files(
@@ -503,8 +547,10 @@ void r_vss::move_storage_files(
                     if(src != dst) std::filesystem::remove(dst, rec);
                     throw;
                 }
-                if(op.cancel_requested) R_THROW(("Cancelled"));
+                // First, so that a cancel that came after the last chunk takes the copy away again (a cancel before that
+                // already has).
                 done.push_back({src, dst, true});
+                if(op.cancel_requested) R_THROW(("Cancelled"));
             }
 
             bytes_done += file_size;
