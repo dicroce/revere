@@ -382,10 +382,11 @@ bool r_raw_socket::wait_till_recv_wont_block( uint64_t& millis ) const
 
     auto before = std::chrono::steady_clock::now();
 
-#ifdef IS_WINDOWS
-    // shutdown() doesn't wake a select() here, as it does elsewhere, so a thread stopping this one would wait out the
-    // whole timeout. Wait in slices instead, and answer "won't block" as soon as shutdown() has been called: the
-    // caller's recv() then sees the end of the connection, as it does after the wake-up on the other platforms.
+#if defined(IS_WINDOWS) || defined(IS_MACOS)
+    // A thread stopping this one would wait out the whole timeout here. On Windows shutdown() doesn't wake a select().
+    // On macOS it does wake a poll(), but not when close() comes right behind it, as in close() above. Wait in slices
+    // instead, and answer "won't block" as soon as shutdown() has been called: the caller's recv() then sees the end of
+    // the connection, as it does after the wake-up on Linux.
     int fds_with_data = 0;
     uint64_t left = millis;
     for(;;)
@@ -405,6 +406,7 @@ bool r_raw_socket::wait_till_recv_wont_block( uint64_t& millis ) const
         }
 
         const uint64_t slice = (left < 100) ? left : 100;
+#ifdef IS_WINDOWS
         struct timeval slice_timeout;
         slice_timeout.tv_sec = (uint32_t)(slice / 1000);
         slice_timeout.tv_usec = (uint32_t)((slice % 1000) * 1000);
@@ -414,6 +416,9 @@ bool r_raw_socket::wait_till_recv_wont_block( uint64_t& millis ) const
         FD_SET((int)sok, &recv_fds);
 
         fds_with_data = select((int)(sok + 1), &recv_fds, NULL, NULL, &slice_timeout);
+#else
+        fds_with_data = _wait_for_socket(sok, POLLIN, slice);
+#endif
 
         if(fds_with_data != 0 || slice >= left)
             break;
