@@ -46,9 +46,12 @@ public:
     inline std::chrono::system_clock::time_point play_end() const {return _play_end;}
     inline std::chrono::system_clock::duration range_width() const {return _range_end - _range_start;}
 
-    // Bumped by every play()/play_live()/stop(), so a caller that released the
-    // lock can tell whether the pipe it inspected is still the one it sees.
-    inline uint32_t play_generation() const {return _play_generation;}
+    // A new number with every play()/play_live()/stop(), never the same as another
+    // pane's, so a caller that released the lock can tell whether the pipe it
+    // inspected is still the one it sees, and a picture which play it's from.
+    inline uint32_t play_generation() const {return _play_generation.load();}
+
+    inline std::chrono::steady_clock::duration since_play() const {return std::chrono::steady_clock::now() - _last_play_time;}
 
     inline bool received_frame_since_play() const {return _frames_since_play.load() > 0;}
 
@@ -236,7 +239,7 @@ private:
     bool _playback {false};
     std::chrono::system_clock::time_point _play_start;
     std::chrono::system_clock::time_point _play_end;
-    uint32_t _play_generation {0};
+    std::atomic<uint32_t> _play_generation {0}; // read on the source's thread too
     std::atomic<uint32_t> _frames_since_play {0};
     std::atomic<int64_t> _last_v_arrival_ms {0}; // steady_clock ms, video callback thread
     std::atomic<int64_t> _last_picture_ms {0};   // steady_clock ms, decode thread and a play's first frame

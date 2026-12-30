@@ -43,6 +43,12 @@ struct control_bar_state
     float volume_gain {0.0f};
     bool denoise {false};
     int playhead_pos {1000};
+    // The pane this bar belongs to follows live video, or is about to: set every frame from pipeline_host::follows_live().
+    // The playhead at the right edge doesn't say so by itself, a recording can bring it there too.
+    bool follows_live {true};
+    // When the recorded picture is from that is still on the pane while live starts: set every frame from
+    // pipeline_host::old_picture_time(), null otherwise.
+    r_utils::r_nullable<std::chrono::system_clock::time_point> old_picture;
     uint16_t playhead_x {4};
     uint16_t playhead_width {3};
     bool dragging {false};
@@ -196,6 +202,36 @@ struct control_bar_state
     {
         set_range(std::chrono::system_clock::now());
         playhead_pos = 1000;  // Ensure playhead goes to the right edge when going live
+    }
+
+    bool at_live() const
+    {
+        return follows_live && playhead_pos >= 1000;
+    }
+
+    // The picture on the pane is from t: the playhead goes with it. With live video that's the right edge, also when a
+    // recording has caught up with live. A recording takes the range along when it runs off the right edge, and when the
+    // bar stood at the right edge while the recording is from before the range. Otherwise someone is looking at a later
+    // part of the timeline, and the range stays.
+    void follow_picture(const std::chrono::system_clock::time_point& t)
+    {
+        if(dragging)
+            return;
+        if(follows_live)
+        {
+            if(!at_live())
+                live();
+        }
+        else if(tr.time_is_in_range(t))
+            playhead_pos = tr.time_to_range(t, 0, 1000);
+        else if(t > tr.get_end() || playhead_pos >= 1000)
+            follow_playhead(t);
+    }
+
+    // The time to show beside the picture: when the picture is from.
+    std::chrono::system_clock::time_point picture_time() const
+    {
+        return old_picture.is_null() ? playhead_time() : old_picture.value();
     }
 
     // Playback has moved past the visible range (gap skip, or just reaching the

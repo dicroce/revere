@@ -285,6 +285,7 @@ pipeline_state::pipeline_state(const stream_info& si, pipeline_host* ph, uint16_
         s.buffer = move(buffer);
         s.media_type = VIDEO_MEDIA;
         s.format = _stream_format;
+        s.play = _play_generation;
         // Calculate absolute timestamp: stream start + pts
         s.pts = sc.stream_start_ts() + pts;
         this->_last_v_pts = s.pts;
@@ -470,12 +471,18 @@ void pipeline_state::resize(uint16_t w, uint16_t h)
     }
 }
 
+static uint32_t _next_play_generation()
+{
+    static atomic<uint32_t> last {0};
+    return ++last;
+}
+
 void pipeline_state::play_live()
 {
     _denoise_reset.store(true);
     _last_play_time = steady_clock::now();
     _playback = false;
-    _play_generation++;
+    _play_generation = _next_play_generation();
     _frames_since_play.store(0);
     _got_live_sample = false;
     _live = true;
@@ -531,7 +538,7 @@ void pipeline_state::play(const system_clock::time_point& start, const system_cl
     _play_start = start;
     _play_end = end;
     _playback = true;
-    _play_generation++;
+    _play_generation = _next_play_generation();
     _denoise_reset.store(true);
     _frames_since_play.store(0);
 
@@ -566,9 +573,10 @@ bool pipeline_state::codec_check_due()
 
 void pipeline_state::stop()
 {
-    _play_generation++;
     _live = false;
     _source.stop();
+    // Only now: a frame that arrives while the source is stopping still belongs to the play that ends.
+    _play_generation = _next_play_generation();
 }
 
 void pipeline_state::request_poster()
@@ -662,6 +670,7 @@ void pipeline_state::control_bar(const system_clock::time_point& pos)
                     s.buffer = move(buffer);
                     s.media_type = VIDEO_MEDIA;
                     s.still = true;
+                    s.play = _play_generation;
                     // As the recording says it is there, which may not be what live is, or what the last still was.
                     if(bt.has_key("video_codec_name"))
                     {
@@ -777,7 +786,8 @@ void pipeline_state::_entry_point()
                                 dest_height,
                                 input_width,
                                 input_height,
-                                s.pts
+                                s.pts,
+                                s.play
                             );
                         }
                     }
