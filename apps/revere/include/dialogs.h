@@ -729,6 +729,7 @@ void remove_camera_modal(
     const std::string& name,
     const std::string& camera_name,
     const std::string& files_kept_note,   // why its files can't be deleted with it, or ""
+    const std::string& recording_stays_note,   // that its recording stays when they are, or ""
     bool& delete_files,
     DELETE_FILES_CB delete_files_cb,
     KEEP_FILES_CB keep_files_cb,
@@ -748,7 +749,8 @@ void remove_camera_modal(
         d.body(files_kept_note);
     }
     else d.toggle("##delete_files", "Also delete its recordings",
-        "Permanently deletes this camera's video and motion data from disk. This can't be undone.",
+        recording_stays_note.empty() ? "Permanently deletes this camera's video and motion data from disk. This can't be undone."
+                                     : ("Permanently deletes this camera's motion data and pictures from disk. This can't be undone. " + recording_stays_note).c_str(),
         &delete_files);
 
     int a = d.actions({{"Cancel"}, {delete_files ? "Remove and delete" : "Remove camera", button_kind::destructive}});

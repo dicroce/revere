@@ -2,6 +2,7 @@
 #define r_disco_r_record_file_h
 
 #include "r_disco/r_camera.h"
+#include "r_utils/r_recording_file.h"
 #include <algorithm>
 #include <cctype>
 #include <functional>
@@ -59,6 +60,20 @@ inline bool same_record_file(const std::string& a, const std::string& b)
     return leaf(full) == bare && parent_name(full) == "video";
 }
 
+// Whether recordings of these two paths would be one, or be in each other's way: kept in one file (r_utils::recording_file:
+// "Garage" is kept in "Garage.nts"), or of one name, which the motion and picture files beside them are named after. For a
+// camera being added; two that are there already go on as they are (record_file_blocked_by).
+inline bool same_recording(const std::string& a, const std::string& b)
+{
+    if(a.empty() || b.empty())
+        return false;
+    auto name = [](const std::string& p) {
+        const auto slash = p.find_last_of("/\\"), dot = p.rfind('.');
+        return (dot == std::string::npos || (slash != std::string::npos && dot < slash)) ? p : p.substr(0, dot);
+    };
+    return same_record_file(r_utils::recording_file(a), r_utils::recording_file(b)) || same_record_file(name(a), name(b));
+}
+
 // The camera in `assigned`, other than `except_id`, that records to `path` (nullptr when none does).
 inline const r_camera* record_file_owner(const std::vector<r_camera>& assigned, const std::string& path, const std::string& except_id)
 {
@@ -66,7 +81,7 @@ inline const r_camera* record_file_owner(const std::vector<r_camera>& assigned, 
     {
         if(c.id == except_id || c.state != "assigned" || c.record_file_path.is_null())
             continue;
-        if(same_record_file(c.record_file_path.value(), path))
+        if(same_recording(c.record_file_path.value(), path))
             return &c;
     }
     return nullptr;
@@ -89,7 +104,7 @@ inline const r_camera* substream_file_owner(const std::vector<r_camera>& assigne
     {
         if(c.id == except_id || c.state != "assigned" || c.record_file_path.is_null() || !substream_on(c))
             continue;
-        if(same_record_file(substream_file_path(c.record_file_path.value()), path))
+        if(same_recording(substream_file_path(c.record_file_path.value()), path))
             return &c;
     }
     return nullptr;
@@ -106,8 +121,8 @@ inline const r_camera* new_record_file_clash(const std::vector<r_camera>& assign
     {
         if(c.id == except_id || c.state != "assigned" || c.record_file_path.is_null())
             continue;
-        if(same_record_file(substream_file_path(c.record_file_path.value()), path) ||
-           same_record_file(c.record_file_path.value(), substream_file_path(path)))
+        if(same_recording(substream_file_path(c.record_file_path.value()), path) ||
+           same_recording(c.record_file_path.value(), substream_file_path(path)))
             return &c;
     }
     return nullptr;
