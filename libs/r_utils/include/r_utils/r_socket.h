@@ -110,7 +110,7 @@ public:
     R_API virtual void close();
     /// Ends the connection from another thread and wakes whoever is waiting on it. Once called, wait_till_recv_wont_block()
     /// answers true at once (until create() makes a new socket), so a reader goes on to recv() and sees the end. On
-    /// Windows select() isn't woken by it, so the wait looks at that flag between short slices.
+    /// Windows and macOS the wait looks at that flag between short slices, because the system may not wake it.
     R_API virtual void shutdown() override;
 
     R_API virtual bool wait_till_recv_wont_block( uint64_t& millis ) const;
