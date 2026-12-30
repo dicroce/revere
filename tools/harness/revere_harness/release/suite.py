@@ -12,11 +12,11 @@ import re
 import socket
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from revere_harness import recorded, view_checks, view_steps
-from revere_harness.api import Api
+from revere_harness.api import Api, iso
 from revere_harness.release import guard, recorder
 from revere_harness.release.camera import CodeCamera, CodeSpec, Relay
 from revere_harness.release.computer import Computer
@@ -60,6 +60,8 @@ ALLOWED = re.compile("|".join((
     r"ingest lag\[", r"live restream", r"recording time\[", r"slow nanots write", r"storage[ :]", r"RTSP (protocols|connection|error)", r"Retrying RTSP", r"SDP parsing",
     r"GStreamer error", r"Error in keeper", r"r_agent::stop", r"Pressure: ", r"motion (tier|probe|of) ?", r"Motion detection queue",
     r"no (camera|segments found) for playback restream", r"Unrecognized audio codec",
+    # an error with its trace, from the files that get recorded video ready
+    r"\S*[/\\](r_stream_keeper|r_playback_restream|r_query|r_storage_file_reader|r_stream_info)\.cpp:\d+ ",
     # View
     r"Vision (Starting|overlay mode)", r"vision: \S+ (says|is playing)", r"vision_(pair|stats|net)\[", r"playback\[", r"\s*Playback URL: ", r"pipeline_host: ", r"Pipeline s",
     r"overlay: ", r"post_video_frame", r"Decod(ed|ing) ", r"Stream(ing texture| info)", r"r_av: ", r"Creating (render context|pipeline)", r"Failed to (create|resize) ",
@@ -372,6 +374,7 @@ class ReleaseTest(ViewTest):
                 self.expect_recorded(period)
             except Exception:
                 self.does_it_start_late()
+                self.what_revere_has()
                 raise
             finally:
                 self.timing = False
@@ -423,6 +426,39 @@ class ReleaseTest(ViewTest):
             note(f"whether it starts later isn't known: {error}")
         finally:
             self.desk.picture().save(self.ctx.out_dir / "view" / "later.png")
+
+    def what_revere_has(self) -> None:
+        """For the report: what Revere's local interface says about the video that View was asked for. Revere looks at the
+        first 5 seconds of its first stretch to get a playback ready."""
+        note = self.ctx.reporter.note
+        try:
+            asked = view_steps.utc(self.played.wanted), view_steps.utc(self.played.pressed_at)
+            camera_id = self.ids[self.shown]
+            stretches = self.need_recording().contents(camera_id, *asked)
+            note(f"asked for {asked[0]:%H:%M:%S.%f} to {asked[1]:%H:%M:%S.%f}; Revere has {len(stretches)} stretches")
+            for start, end in stretches[:4]:
+                status, body = self.api.request("GET", "/video", query={"camera_id": camera_id, "start_time": iso(start), "end_time": iso(start + timedelta(seconds=5))}, timeout=60.0)
+                said = f"answer {status}"
+                if status == 200:
+                    tree = recorded.blob_tree(body)
+                    frames, main = tree.get("frames", []), []
+                    main = [f for f in frames if recorded._text(f["stream_id"]) != "1"]
+                    named = {name: recorded._text(tree.get(name, b"none"))[:60] for name in ("video_codec_name", "has_audio", "audio_codec_name")}
+                    said = f"{len(main)} pictures, {len(frames) - len(main)} pieces of sound, {named}, {len(tree.get('video_codec_parameters', b''))} bytes about its format"
+                note(f"from {start:%H:%M:%S.%f} to {end:%H:%M:%S.%f}, its first 5 s: {said}")
+            shot = recorded.still(self.api, camera_id, asked[0])
+            note("Revere's own picture of the chosen moment " + (f"shows {shot.shows - self.played.wanted:+.1f} s" if shot.reading is not None else "can't be read"))
+        except Exception as error:
+            note(f"what Revere has isn't known: {type(error).__name__}")
+
+    def ask_again(self) -> None:
+        """For the report, after Revere has started once more: its log then says whether it gets the same video ready now."""
+        if self.played is not None:
+            try:
+                took = playback_wait(self.shown, self.played.wanted, self.played.pressed_at)
+                self.ctx.reporter.note(f"the same old video, asked for again at {datetime.now(timezone.utc):%H:%M:%S}: {took:.2f} s")
+            except (OSError, RuntimeError) as error:
+                self.ctx.reporter.note(f"the same old video, asked for again: {type(error).__name__}")
 
     def keep_logs(self) -> None:
         """What View and Revere wrote, for whoever looks for the reason of a failure."""
@@ -546,6 +582,7 @@ def update(test: ReleaseTest) -> None:
         names = {c.get("camera_name") for c in test.api.cameras()}
         run.check(names >= set(test.cameras), f"it knows only {sorted(n for n in names if n)}")
         test.record_again(started)
+        test.ask_again()
     files_are_the_installers(test, after)
     with run.step("an update that changed nothing would be noticed"):
         # The check above, on the files from before the update: it has to complain.

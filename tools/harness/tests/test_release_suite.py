@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import types
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -584,12 +584,14 @@ SHOWN = [
     "Playback URL: rtsp://127.0.0.1:8554/cam1_2026-12-30T06:34:14.747_2026-12-30T06:34:56.747", "playback[cam1]: advancing to 2026-12-30 - 2026-12-30 (streak 1)",
     "Starting camera stream: cam1 (59300d55-20da-32a2-464b-a71e5758890b) over RTSP/TCP", "The network changed: ending 2 camera sessions to connect again",
     "teardown 59300d55: storage", "vision_pair[overlay_0] pts_d=33", "vision: overlay_0 is playing", "slow nanots write: 900 ms (media_type=0, ts=1, 5 bytes queued behind it)",
-    "0:00:00.565008300       8948       6680 ERROR                default gstrtspconnection.c:1299: failed to connect", "[CUDA @ 0x563a30cbbdc0] Cannot load libcuda.so.1"]
+    "0:00:00.565008300       8948       6680 ERROR                default gstrtspconnection.c:1299: failed to connect", "[CUDA @ 0x563a30cbbdc0] Cannot load libcuda.so.1",
+    "/home/runner/work/revere/revere/libs/r_vss/source/r_stream_keeper.cpp:2620 Unknown encoding: ", r"D:\a\revere\libs\r_vss\source\r_stream_keeper.cpp:2620 [#1] ??? @ 0x7f"]
 NOT_SHOWN = [
     "Revere Cloud Auth: User code: ABCD-1234 (valid 900s)", "the code is QRST", "WXYZ-9876", "wrong password for x", "a camera's login was kept", "Pairing again", "[CLOUD] hello",
     "Anything new that nobody has thought of", "r_ws: TLS certificate fingerprint (SHA-256) 11:22",
     # on the list, but with something private in it
-    "onvif: the token is hunter2", "Dead stream detected ABCD-1234", "Starting camera stream: Revere Cloud"]
+    "onvif: the token is hunter2", "Dead stream detected ABCD-1234", "Starting camera stream: Revere Cloud", "/x/libs/r_vss/source/r_stream_keeper.cpp:2620 the password is hunter2",
+    "/x/libs/r_vss/source/r_web_password.cpp:20 something"]
 
 
 @pytest.mark.parametrize("before,after", [("", None), ("2026-12-30T07:00:01.250000-03:30 host revere[41]: ", "2026-12-30T07:00:01.250000-03:30 "), ("2026-12-30 07:00:01.250 ", "2026-12-30 07:00:01.250 ")])
@@ -679,6 +681,7 @@ def test_a_picture_that_stood_still_is_watched_further_and_still_fails(monkeypat
         raise RuntimeError("still")
 
     test.expect_recorded = stands_still
+    test.what_revere_has = lambda: None
     with pytest.raises(RuntimeError, match="still"):
         test.old_video_plays()
     assert not test.timing and len(saved) == 1
@@ -700,3 +703,32 @@ def test_the_answers_are_timed_only_after_play_and_only_where_old_video_is_playe
     assert not asked        # View's own request comes first
     test.asking.join(5.0)
     assert asked and set(asked) == {("cam1", 500.0, pressed)} and all(re.fullmatch(r"[01]\.\d s: 0\.50", a) for a in test.answers)
+
+
+def test_a_failure_says_what_revere_has_of_the_old_video(monkeypatch, tmp_path):
+    from test_recorded import _tree
+    notes, asked = [], []
+    t = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    frames = [{"ts": 1, "stream_id": "0"}, {"ts": 2, "stream_id": "0"}, {"ts": 2, "stream_id": "1"}]
+    answers = [(200, bytes(8) + _tree({"frames": frames, "video_codec_name": "", "has_audio": "true", "audio_codec_name": "PCMU", "video_codec_parameters": "abcd"})), (404, b"no")]
+
+    class Api:
+        def contents(self, camera_id, start, end): return [(t, t + timedelta(seconds=40)), (t + timedelta(seconds=42), t + timedelta(seconds=60))]
+
+        def request(self, method, path, query, timeout):
+            asked.append((path, query["start_time"], query["end_time"]))
+            return answers.pop(0)
+
+    test = object.__new__(suite.ReleaseTest)
+    test.ctx = types.SimpleNamespace(out_dir=tmp_path, reporter=types.SimpleNamespace(note=notes.append))
+    test.api, test.ids, test.shown = Api(), {"cam1": "1"}, "cam1"
+    test.need_recording = lambda: test.api
+    test.played = suite.Moment(t.timestamp() + 10, t.timestamp() + 60, 1.0, 1.0)
+    monkeypatch.setattr(suite.recorded, "still", lambda *_: types.SimpleNamespace(reading=1, shows=t.timestamp() + 9.5))
+    test.what_revere_has()
+    assert "Revere has 2 stretches" in notes[0] and "2 pictures, 1 pieces of sound" in notes[1] and "'video_codec_name': ''" in notes[1] and "4 bytes" in notes[1]
+    assert notes[2].endswith("answer 404") and notes[3].endswith("shows -0.5 s")
+    assert asked[0] == ("/video", "2026-12-30T12:00:00.000Z", "2026-12-30T12:00:05.000Z")
+    test.api = None
+    test.what_revere_has()
+    assert notes[4].startswith("what Revere has isn't known")
