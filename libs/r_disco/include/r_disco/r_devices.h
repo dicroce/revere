@@ -38,7 +38,8 @@ enum r_devices_cmd_type
     GET_CREDENTIALS_BY_ID = 9,
     GET_TALK_CAPABILITIES = 10,
     SET_TALK_CAPABILITY = 11,
-    SET_CAMERA_STOPPED = 12
+    SET_CAMERA_STOPPED = 12,
+    SET_CAMERA_FILES = 13
 };
 
 struct r_devices_cmd
@@ -113,6 +114,12 @@ public:
     // and doesn't start it again until it is started.
     R_API bool set_camera_stopped(const std::string& camera_id, bool stopped, const std::string& by);
 
+    // Points a camera at the files its recording and motion files were moved to, and leaves everything else in its entry
+    // as it is stored: a move can take hours, and the camera may be changed meanwhile. `from` is the camera as it was when
+    // the move began, `to` the same with the new paths. False, with nothing stored, when the camera has been added or
+    // removed since, or records to another file. Throws when it couldn't be stored.
+    R_API bool set_camera_files(const r_camera& from, const r_camera& to);
+
     // In-memory per-camera alerts. Used by r_agent to flag a camera that needs
     // user attention (e.g. the camera was reconfigured in a way that the
     // background re-interrogation can't safely auto-apply). Not persisted —
@@ -176,6 +183,7 @@ private:
     r_devices_cmd_result _get_credentials(const r_db::r_sqlite_conn& conn, const std::string& id);
     r_devices_cmd_result _get_talk_capabilities(const r_db::r_sqlite_conn& conn) const;
     r_devices_cmd_result _set_camera_stopped(const r_db::r_sqlite_conn& conn, const std::string& id, bool stopped, const std::string& by) const;
+    r_devices_cmd_result _set_camera_files(const r_db::r_sqlite_conn& conn, const r_camera& from, const r_camera& to) const;
     r_devices_cmd_result _set_talk_capability(const r_db::r_sqlite_conn& conn, const std::string& id, const r_camera_talk& talk) const;
 
     // Credential encryption helpers
