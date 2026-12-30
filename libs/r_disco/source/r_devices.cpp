@@ -1046,6 +1046,7 @@ void r_devices::_insert_or_update_device(const r_db::r_sqlite_conn& conn, const 
         }
     }
     cols.add("rtsp_url", rtsp_url);
+    cols.add("onvif_profile_token", stream_config.onvif_profile_token);
     cols.add("video_codec", stream_config.video_codec);
     cols.add("video_codec_parameters", stream_config.video_codec_parameters);
     cols.add("video_timebase", stream_config.video_timebase);

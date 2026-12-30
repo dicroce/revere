@@ -891,6 +891,7 @@ void r_agent::_follow(const std::string& id, _held_move held, const std::string&
         std::lock_guard<std::mutex> g(_reinterrogation_mutex);
         auto& st = _reinterrogation_state_by_id[id];
         st.moved_to = held.move.new_ipv4;
+        st.misfit_since_ms = -1;
         st.attempt_count = 0;
         st.next_attempt_ms = 0;
     }
@@ -1337,6 +1338,23 @@ static void _follow_substream(r_camera& camera, const shared_ptr<r_onvif::r_onvi
     }
 }
 
+// The profile an added camera is recorded from, asked of the camera (r_disco::recorded_profile).
+static r_nullable<string> _recorded_profile(const r_camera& camera, const shared_ptr<r_onvif::r_onvif_interrupt>& interrupt)
+{
+    auto m = _ask_camera(camera, camera.rtsp_username, camera.rtsp_password, interrupt);
+    return recorded_profile(camera, m.profiles, [&](const r_onvif::onvif_profile_token& token){ return m.cam->get_stream_uri(m.oms, token); });
+}
+
+int64_t r_agent::_misfit_ms(const std::string& id)
+{
+    std::lock_guard<std::mutex> g(_reinterrogation_mutex);
+    auto& st = _reinterrogation_state_by_id[id];
+    const auto now = _steady_ms();
+    if(st.misfit_since_ms < 0)
+        st.misfit_since_ms = now;
+    return now - st.misfit_since_ms;
+}
+
 void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera stored,
                                   const shared_ptr<r_onvif::r_onvif_interrupt>& interrupt)
 {
@@ -1366,23 +1384,51 @@ void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera
         std::string preferred_profile;
         if(!stored.onvif_profile_token.is_null())
             preferred_profile = stored.onvif_profile_token.value();
+        // None stored (added before that was): the one it's recorded from, never a guess.
+        bool known_profile = true;
+        if(preferred_profile.empty())
+        {
+            auto found = _find_profile ? _find_profile(stored) : _recorded_profile(stored, interrupt);
+            known_profile = !found.is_null();
+            if(known_profile)
+                preferred_profile = found.value();
+        }
 
-        if(_interrogate)
-            _interrogate(sc, stored.rtsp_username, stored.rtsp_password, preferred_profile);
-        else
-            _onvif_provider->interrogate_camera(sc, stored.rtsp_username, stored.rtsp_password, preferred_profile, /*force=*/true, interrupt);
+        if(known_profile)
+        {
+            if(_interrogate)
+                _interrogate(sc, stored.rtsp_username, stored.rtsp_password, preferred_profile);
+            else
+                _onvif_provider->interrogate_camera(sc, stored.rtsp_username, stored.rtsp_password, preferred_profile, /*force=*/true, interrupt);
+            // The camera no longer has it, and gave another one's stream.
+            known_profile = sc.onvif_profile_token.is_null() || sc.onvif_profile_token.value() == preferred_profile;
+        }
 
         // Diff vs stored. Pure URL/host changes are auto-applied; anything else
         // surfaces as an alert and the stored record stays untouched.
-        std::string diff_reason;
+        std::string diff_reason = "none of its streams is clearly the recorded one";
+        const bool fits = known_profile && _stream_config_compat(stored, sc, &diff_reason);
         if(current().is_null())
             discarded = true;
-        else if(!_stream_config_compat(stored, sc, &diff_reason))
+        else if(!fits)
         {
-            std::string msg = "Camera reconfigured (codec or profile changed). Remove + re-add to reconfigure.";
-            R_LOG_WARNING("Re-interrogation of %s succeeded but config changed beyond URL — %s [diff: %s]",
-                discovered_sc.id.c_str(), msg.c_str(), diff_reason.c_str());
-            _camera_alert_cb(discovered_sc.id, msg);
+            // An alert stops the camera, and it may only not have started at its new address yet. So it's asked again at the
+            // next passes, until its video arrives or it has had its time.
+            const auto misfit_ms = _receiving_video_cb ? _misfit_ms(discovered_sc.id) : MISFIT_WAIT_MS;
+            if(misfit_ms > 0 && _receiving_video_cb && _receiving_video_cb(discovered_sc.id))
+                R_LOG_WARNING("Re-interrogation of %s: config changed beyond URL [diff: %s], but its video arrives, so it stays as it is", discovered_sc.id.c_str(), diff_reason.c_str());
+            else if(misfit_ms < MISFIT_WAIT_MS)
+            {
+                R_LOG_WARNING("Re-interrogation of %s: config changed beyond URL [diff: %s]; asked again while its video may still come", discovered_sc.id.c_str(), diff_reason.c_str());
+                discarded = true;
+            }
+            else
+            {
+                std::string msg = "Camera reconfigured (codec or profile changed). Remove + re-add to reconfigure.";
+                R_LOG_WARNING("Re-interrogation of %s succeeded but config changed beyond URL — %s [diff: %s]",
+                    discovered_sc.id.c_str(), msg.c_str(), diff_reason.c_str());
+                _camera_alert_cb(discovered_sc.id, msg);
+            }
         }
         else
         {
@@ -1399,6 +1445,7 @@ void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera
             if(!sc.model.is_null())                     stored.model = sc.model;
             if(!sc.firmware_version.is_null())          stored.firmware_version = sc.firmware_version;
             if(!sc.rtsp_url.is_null())                  stored.rtsp_url = sc.rtsp_url;
+            stored.onvif_profile_token = preferred_profile;
             if(!sc.video_codec.is_null())               stored.video_codec = sc.video_codec;
             if(!sc.video_codec_parameters.is_null())    stored.video_codec_parameters = sc.video_codec_parameters;
             if(!sc.video_timebase.is_null())            stored.video_timebase = sc.video_timebase;
@@ -1424,6 +1471,7 @@ void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera
                 camera.model = stored.model;
                 camera.firmware_version = stored.firmware_version;
                 camera.rtsp_url = stored.rtsp_url;
+                camera.onvif_profile_token = stored.onvif_profile_token;
                 camera.video_codec = stored.video_codec;
                 camera.video_codec_parameters = stored.video_codec_parameters;
                 camera.video_timebase = stored.video_timebase;
@@ -1448,7 +1496,7 @@ void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera
         }
         succeeded = !discarded;
         if(discarded)
-            R_LOG_INFO("Re-interrogation of %s: the camera was removed, moved or changed meanwhile, so the answer isn't used", discovered_sc.id.c_str());
+            R_LOG_INFO("Re-interrogation of %s: its answer isn't used", discovered_sc.id.c_str());
     }
     catch(const std::exception& e)
     {
@@ -1467,6 +1515,7 @@ void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera
         if(succeeded)
         {
             st.answered_at = discovered_sc.ipv4.is_null() ? std::string() : discovered_sc.ipv4.value();
+            st.misfit_since_ms = -1;
             if(st.moved_to == st.answered_at)   // else it moved again meanwhile
                 st.moved_to.clear();
             st.attempt_count = 0;

@@ -229,6 +229,65 @@ size_t r_disco::main_profile_index(const vector<r_onvif::onvif_profile_info>& pr
     return best_idx;
 }
 
+// What a stream's URL names on its host: everything after the login, host and port.
+static string _path_on_host(const string& url)
+{
+    const auto scheme_end = url.find("://");
+    const auto path = url.find_first_of("/?", scheme_end == string::npos ? 0 : scheme_end + 3);
+    return path == string::npos ? string() : url.substr(path);
+}
+
+r_utils::r_nullable<string> r_disco::recorded_profile(
+    const r_camera& camera,
+    const vector<r_onvif::onvif_profile_info>& profiles,
+    const function<string(const r_onvif::onvif_profile_token&)>& stream_uri
+)
+{
+    r_utils::r_nullable<string> token;
+    if(profiles.size() == 1)
+        token.set_value(profiles[0].token);
+    if(profiles.size() <= 1)
+        return token;
+
+    // Several profiles may give one address (the camera tells them apart some other way): those are compared further.
+    vector<r_onvif::onvif_profile_info> at_address;
+    if(!camera.rtsp_url.is_null())
+    {
+        const auto path = _path_on_host(camera.rtsp_url.value());
+        for(auto& p : profiles)
+        {
+            try
+            {
+                if(_path_on_host(stream_uri(p.token)) == path)
+                    at_address.push_back(p);
+            }
+            catch(const exception& e)
+            {
+                R_LOG_INFO("Camera %s gives no address for its profile %s: %s", camera.id.c_str(), p.token.c_str(), e.what());
+            }
+        }
+    }
+    if(at_address.size() == 1)
+    {
+        token.set_value(at_address[0].token);
+        return token;
+    }
+
+    if(camera.video_codec.is_null() || camera.video_codec_parameters.is_null())
+        return token;
+    const auto codec = r_utils::r_string_utils::to_lower(camera.video_codec.value());
+    const auto size = main_picture_size(codec, camera.video_codec_parameters.value());
+    if(size.first == 0 || size.second == 0)
+        return token;
+    vector<string> same;
+    for(auto& p : (at_address.empty() ? profiles : at_address))
+        if(r_utils::r_string_utils::to_lower(p.encoding) == codec && stored_size_is(p.width, size.first) && stored_size_is(p.height, size.second))
+            same.push_back(p.token);
+    if(same.size() == 1)
+        token.set_value(same[0]);
+    return token;
+}
+
 string r_disco::stream_title(const string& codec, int width, int height)
 {
     string name;
