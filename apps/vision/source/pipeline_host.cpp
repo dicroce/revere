@@ -1278,6 +1278,10 @@ void pipeline_host::_check_playback_advance()
         system_clock::time_point pos;         // where playback stopped
         system_clock::time_point search_from; // where to look for footage
         bool skip_containing {false};
+        // Frames arrive, but no picture comes of them: they are from about `arriving`, and the play was told `codec`.
+        bool unreadable {false};
+        std::string codec;
+        system_clock::time_point arriving;
     };
     std::vector<candidate> cands;
 
@@ -1290,7 +1294,13 @@ void pipeline_host::_check_playback_advance()
 
             bool got_frames = pipe->received_frame_since_play();
             auto quiet = pipe->since_last_video_frame();
-            if(quiet.count() < (got_frames ? PLAYBACK_END_STALL_MS : PLAYBACK_EMPTY_RANGE_MS))
+            bool flowing = quiet.count() < (got_frames ? PLAYBACK_END_STALL_MS : PLAYBACK_EMPTY_RANGE_MS);
+            // A play is told one codec, the one its range begins with. Past a change of the camera's stream ("Record
+            // from") the recording can go on in another, and what arrives then can't be decoded. Whether it is that is
+            // looked up below.
+            auto no_picture = pipe->since_last_picture();
+            bool unreadable = flowing && got_frames && no_picture.count() >= PLAYBACK_END_STALL_MS && pipe->codec_check_due();
+            if(flowing && !unreadable)
             {
                 // Playing fine. Enough footage shown since this play started
                 // means the last advance worked: forget the no-progress streak.
@@ -1311,7 +1321,7 @@ void pipeline_host::_check_playback_advance()
             if(got_frames && rc_it != end(_render_contexts) && rc_it->second->pts > 0)
                 pos = system_clock::time_point(milliseconds(rc_it->second->pts));
 
-            if(pipe->auto_advance_streak() >= PLAYBACK_MAX_ADVANCE_STREAK)
+            if(!unreadable && pipe->auto_advance_streak() >= PLAYBACK_MAX_ADVANCE_STREAK)
             {
                 R_LOG_WARNING("playback[%s]: %d advances without progress, stopping", name.c_str(), pipe->auto_advance_streak());
                 _pause_pipe(name, pipe);
@@ -1335,6 +1345,13 @@ void pipeline_host::_check_playback_advance()
             // "jump to the segment end"), so pass over the containing segment.
             c.skip_containing = pipe->auto_advance_streak() > 0 &&
                 c.search_from <= pipe->last_auto_advance_pos() + seconds(1);
+            if(unreadable)
+            {
+                c.unreadable = true;
+                c.codec = r_pipeline::encoding_to_str(pipe->playing_encoding());
+                c.arriving = pos + no_picture + seconds(1);
+                c.search_from = pipe->play_start();
+            }
             if(c.camera_id.empty())
                 continue;
             cands.push_back(std::move(c));
@@ -1350,13 +1367,39 @@ void pipeline_host::_check_playback_advance()
         r_nullable<segment> next;
         try
         {
-            auto first_end = (std::min)(now, c.search_from + hours(PLAYBACK_SEGMENT_LOOKAHEAD_H));
+            auto first_end = (std::min)(now, (c.unreadable ? c.arriving : c.search_from) + hours(PLAYBACK_SEGMENT_LOOKAHEAD_H));
             auto cr = query_segments(_cfg, c.camera_id, c.search_from - seconds(2), first_end);
-            next = pick_segment(cr.segments, c.search_from, c.skip_containing);
-            if(next.is_null() && first_end < now)
+            if(c.unreadable)
             {
-                cr = query_segments(_cfg, c.camera_id, first_end, now);
+                // On to where another codec begins, if what arrives is from there. Anything else that can't be decoded
+                // (a damaged stretch) plays on as it is: it may get better, and nothing is passed over for it.
+                auto revere_ipv4 = _cfg.get_revere_ipv4();
+                if(revere_ipv4.is_null())
+                    continue;
+                std::vector<system_clock::time_point> starts;
+                for(const auto& s : cr.segments)
+                    starts.push_back(s.start);
+                std::string codec;
+                auto change = r_vss::codec_change_start(starts, c.search_from, c.arriving, c.codec, [&](const system_clock::time_point& at)
+                {
+                    auto there = r_vss::key_frame_reply_codec(query_key(revere_ipv4.value(), c.camera_id, r_time_utils::tp_to_iso_8601(at, false)));
+                    if(!there.empty() && there != c.codec)
+                        codec = there;
+                    return there;
+                });
+                if(change.is_null())
+                    continue;
+                next.set_value(*std::find_if(begin(cr.segments), end(cr.segments), [&](const segment& s) {return s.start == change.value();}));
+                R_LOG_INFO("playback[%s]: the recording goes on in %s instead of %s", c.name.c_str(), codec.c_str(), c.codec.c_str());
+            }
+            else
+            {
                 next = pick_segment(cr.segments, c.search_from, c.skip_containing);
+                if(next.is_null() && first_end < now)
+                {
+                    cr = query_segments(_cfg, c.camera_id, first_end, now);
+                    next = pick_segment(cr.segments, c.search_from, c.skip_containing);
+                }
             }
         }
         catch(const std::exception& e)

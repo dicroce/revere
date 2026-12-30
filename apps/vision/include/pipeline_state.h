@@ -5,7 +5,7 @@
 #include "r_pipeline/r_gst_source.h"
 #include "r_utils/r_work_q.h"
 #include "r_utils/r_nullable.h"
-#include "r_av/r_video_decoder.h"
+#include "r_av/r_format_decoder.h"
 #include "r_av/r_audio_decoder.h"
 #include <SDL.h>
 #include <atomic>
@@ -63,6 +63,21 @@ public:
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
         return std::chrono::milliseconds(now_ms - _last_v_arrival_ms.load());
     }
+
+    // Time since a picture was last decoded, or since the play's first frame if none was yet. It goes on growing when
+    // frames arrive that can't be decoded.
+    inline std::chrono::milliseconds since_last_picture() const
+    {
+        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        return std::chrono::milliseconds(now_ms - _last_picture_ms.load());
+    }
+
+    // The codec of the stream the source plays, as its SDP gives it.
+    inline r_pipeline::r_encoding playing_encoding() const {return _playing_encoding.load();}
+
+    // For pipeline_host, under its lock: true once in PLAYBACK_END_STALL_MS, so what it asks the recorder about frames
+    // that can't be decoded isn't asked at every look.
+    bool codec_check_due();
 
     // Gap-skip bookkeeping (pipeline_host, under its lock): consecutive
     // auto-advances that made no progress, and where the last one started.
@@ -172,14 +187,17 @@ private:
     std::thread _process_th;
     r_utils::r_work_q<sample, bool> _process_q;
     r_utils::r_nullable<sample> _last_video_sample;
-    // Makes _video_decoder, once, with the parameter sets in codec_parameters (an SDP's fmtp, or the recording's
-    // as revere stores them) as Annex-B extradata. Called by whichever comes first: a video sample from the source
-    // (live or playback), or a still from the timeline (control_bar), which a camera that has never sent this pane
-    // video needs. _decoder_lok covers making it; the decode thread uses it only for samples posted after it exists.
-    void _make_video_decoder(r_pipeline::r_encoding encoding, const std::string& codec_parameters);
-    std::mutex _decoder_lok;
-    std::atomic<bool> _have_video_decoder {false};
-    r_utils::r_nullable<r_av::r_video_decoder> _video_decoder;
+    // The decode thread's alone. Live and the recording can differ in their codec, and so can two parts of the
+    // recording (the camera's main and smaller stream), so each sample says what it is (sample::format).
+    r_av::r_format_decoder _video_decoder;
+    // Before a sample is decoded: false when there's no decoder for it.
+    bool _choose_video_decoder(const sample& s);
+    std::shared_ptr<const r_av::r_video_format> _no_decoder_for;
+    // The format of the stream the source plays, made again when its SDP says something else. The video callback's alone.
+    std::shared_ptr<const r_av::r_video_format> _stream_format;
+    r_pipeline::r_encoding _stream_encoding {};
+    std::string _stream_codec_parameters;
+    std::atomic<r_pipeline::r_encoding> _playing_encoding {r_pipeline::H264_ENCODING};
     r_utils::r_nullable<r_av::r_audio_decoder> _audio_decoder;
     SDL_AudioDeviceID _sdl_audio_device;
     std::atomic<float> _volume_gain;
@@ -221,6 +239,8 @@ private:
     uint32_t _play_generation {0};
     std::atomic<uint32_t> _frames_since_play {0};
     std::atomic<int64_t> _last_v_arrival_ms {0}; // steady_clock ms, video callback thread
+    std::atomic<int64_t> _last_picture_ms {0};   // steady_clock ms, decode thread and a play's first frame
+    std::chrono::steady_clock::time_point _last_codec_check;
     int _auto_advance_streak {0};
     std::chrono::system_clock::time_point _last_auto_advance_pos;
 
