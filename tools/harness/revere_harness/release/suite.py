@@ -12,6 +12,7 @@ import re
 import socket
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Callable
 
 from revere_harness import recorded, view_checks, view_steps
@@ -46,10 +47,31 @@ KEPT = ("camera_name", "friendly_name", "do_motion_detection", "do_motion_prunin
         "sub_mode", "onvif_profile", "record_file_path")
 RTSP_PORT = 8554                # where View gets its video from Revere
 LATE_S = 30.0                   # how long after Play a picture that stood still is watched further
-ASKED_S = 8.0                   # how long after Play the answers of Revere's RTSP server are timed
-# Never in a report, which everybody can read: Revere's log names the code to pair it with, for one.
+ASKED_S = 4.0                   # how long after Play Revere is asked for it too: View tries again after 5, and that must not wait for the test
+# Everybody can read a report. So of Revere's and View's logs it only has lines that begin like one of these, about cameras,
+# recordings and playback. Any other line is only counted, with its time: Revere writes its pairing code to the log, for one.
+ALLOWED = re.compile("|".join((
+    # Revere
+    r"Revere \d+\.\d+\.\d+ ", r"Starting (up|Revere: )", r"Revere running headless", r"Stopping(:| |\.\.\.)", r"Shutdown complete", r"Received signal \d",
+    r"(Quitting m|M)ain loop", r"Joining ", r"Rtsp (server|sessions)", r"Ending rtsp", r"(Stream keeper|Discovery agent|Prune|Web server|Motion [a-z ]+) (thread joined|stopped)",
+    r"Starting camera stream: ", r"Camera (\S+): (.{0,60}; reconnecting|its smaller stream is not|audio is )", r"Camera \S+ (answered but|changes streams|records from|sent no video|streamed for|is stopped|moved )",
+    r"Camera (answered but|interrogation|teardowns)", r"Waiting for camera teardowns", r"Dead stream detected", r"The network changed: ", r"Network change detected",
+    r"(Background r|R)e-interrogation ", r"teardown \S+", r"substream", r"onvif events ", r"onvif: ", r"HTTP interact: ", r"SOAP \d", r"Selected ONVIF profile",
+    r"ingest lag\[", r"live restream", r"recording time\[", r"slow nanots write", r"storage[ :]", r"RTSP (protocols|connection|error)", r"Retrying RTSP", r"SDP parsing",
+    r"GStreamer error", r"Error in keeper", r"r_agent::stop", r"Pressure: ", r"motion (tier|probe|of) ?", r"Motion detection queue",
+    r"no (camera|segments found) for playback restream", r"Unrecognized audio codec",
+    # View
+    r"Vision (Starting|overlay mode)", r"vision: \S+ (says|is playing)", r"vision_(pair|stats|net)\[", r"playback\[", r"\s*Playback URL: ", r"pipeline_host: ", r"Pipeline s",
+    r"overlay: ", r"post_video_frame", r"Decod(ed|ing) ", r"Stream(ing texture| info)", r"r_av: ", r"Creating (render context|pipeline)", r"Failed to (create|resize) ",
+    # what the video libraries print
+    r"\d+:\d\d:\d\d\.\d+ +\d+ .{0,40}(ERROR|WARN)", r"\[[A-Za-z0-9]+ @ (0x)?[0-9a-f]+\] ",
+)))
+# The time before a line, and on Linux which program on which computer wrote it.
+WRITTEN = re.compile(r"(?P<time>\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\S*) (?:\S+ (?:revere|vision)(?:\[\d+\])?: )?")
+# And not even then with one of these in it.
 PRIVATE = re.compile(r"cloud|\bcodes?\b|\bpair(ing|ed)?\b|claim|token|password|passwd|log(ged )?in\b|login|secret|credential", re.IGNORECASE)
 LIKE_A_CODE = re.compile(r"(?<![-\w])[A-Z0-9]{3,5}-[A-Z0-9]{3,5}(?![-\w])")
+LONGEST = 400
 HOURS = 37                      # a value nobody has by default
 
 # Steps that only some systems have, and what in Computer says so.
@@ -93,20 +115,35 @@ def about_the_search(log: str, most: int = 12) -> list[str]:
 
 
 def for_everybody(log: str) -> str:
-    """A log without the lines that aren't for everybody. What is left out is counted, so that nobody takes it for the whole log."""
-    lines = log.splitlines()
-    kept = [redact(line) for line in lines if not PRIVATE.search(line) and not LIKE_A_CODE.search(line)]
-    return "\n".join([f"({len(lines) - len(kept)} of {len(lines)} lines left out: they are about the cloud, codes, logins or keys)", *kept]) + "\n"
+    """The lines of a log that may be in a report. Of every other only its time is left, so that nobody takes this for the whole log."""
+    out, left_out = [], 0
+    for line in log.splitlines():
+        written = WRITTEN.match(line)
+        text = line[written.end():] if written else line
+        when = f"{written['time']} " if written else ""
+        if ALLOWED.match(text) and not PRIVATE.search(text) and not LIKE_A_CODE.search(text):
+            out.append(when + redact(text)[:LONGEST])
+        elif text.strip():
+            left_out += 1
+            if when:
+                out.append(when + "(not shown)")
+    return "\n".join([f"({left_out} lines not shown: a report only has the kinds of lines that are on the test's list)", *out]) + "\n"
 
 
-def playback_answer(camera: str, start: float, end: float, timeout: float = 5.0) -> float:
-    """Seconds until Revere answers the first request of a playback, as View sends it."""
+def playback_wait(camera: str, start: float, end: float, timeout: float = 5.0) -> float:
+    """Seconds Revere needs to get the video of a playback ready when it is asked as View asks. It answers that request before
+    it does so, and the next one on the same connection after it: so a second one, for nothing, tells."""
     when = [time.strftime("%Y-%m-%dT%H:%M:%S.000", time.localtime(t)) for t in (start, end)]
+    paths = (f"{camera}_{when[0]}_{when[1]}", "x")
     with socket.create_connection(("127.0.0.1", RTSP_PORT), timeout=timeout) as s:
-        asked = time.monotonic()
-        s.sendall(f"OPTIONS rtsp://127.0.0.1:{RTSP_PORT}/{camera}_{when[0]}_{when[1]} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
-        if not s.recv(200).startswith(b"RTSP/1.0"):
-            raise RuntimeError("no RTSP answer")
+        asked, got = time.monotonic(), b""
+        for number, path in enumerate(paths, 1):
+            s.sendall(f"OPTIONS rtsp://127.0.0.1:{RTSP_PORT}/{path} RTSP/1.0\r\nCSeq: {number}\r\n\r\n".encode())
+        while not re.search(rb"CSeq: 2\r\n", got, re.IGNORECASE):
+            more = s.recv(2000)
+            if not more:
+                raise RuntimeError("no second answer")
+            got += more
         return time.monotonic() - asked
 
 
@@ -355,7 +392,7 @@ class ReleaseTest(ViewTest):
         time.sleep(0.3)
         while (after := time.time() - when.pressed_at) < ASKED_S:
             try:
-                answers.append(f"{after:.1f} s: {playback_answer(self.shown, when.wanted, when.pressed_at):.2f}")
+                answers.append(f"{after:.1f} s: {playback_wait(self.shown, when.wanted, when.pressed_at):.2f}")
             except (OSError, RuntimeError) as error:
                 answers.append(f"{after:.1f} s: {type(error).__name__}")
             time.sleep(0.5)
@@ -363,8 +400,8 @@ class ReleaseTest(ViewTest):
     def say_the_answers(self) -> None:
         if self.played is not None:
             self.asking.join(ASKED_S + 6.0)
-            pressed = time.strftime("%H:%M:%S", time.gmtime(self.played.pressed_at))
-            self.ctx.reporter.note(f"Play was pressed at {pressed} UTC; seconds until Revere answered a request for the same video, by the time after Play: {', '.join(self.answers)}")
+            pressed = datetime.fromtimestamp(self.played.pressed_at, timezone.utc).isoformat(timespec="milliseconds")
+            self.ctx.reporter.note(f"Play was pressed at {pressed}; seconds Revere needed to get the same video ready, by the time after Play: {', '.join(self.answers)}")
 
     def does_it_start_late(self) -> None:
         """The picture was wrong right after Play. For the report: does it move later, by itself? Never a pass."""
@@ -389,7 +426,8 @@ class ReleaseTest(ViewTest):
 
     def keep_logs(self) -> None:
         """What View and Revere wrote, for whoever looks for the reason of a failure."""
-        for name, read in (("vision-full.log", lambda: self.computer.program_log("vision")), ("revere-full.log", lambda: self.computer.program_log("revere"))):
+        for name, read in (("vision-full.log", lambda: self.computer.program_log("vision")), ("revere-full.log", lambda: self.computer.program_log("revere")),
+                           ("view.log", lambda: (self.ctx.out_dir / "view.log").read_text(encoding="utf-8", errors="replace"))):
             try:
                 (self.ctx.out_dir / name).write_text(for_everybody(read()), encoding="utf-8")
             except Exception as error:

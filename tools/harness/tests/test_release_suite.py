@@ -580,24 +580,38 @@ def test_every_picture_of_view_is_looked_at_for_windows_over_it(monkeypatch, tmp
 
 # --- what a failure of recorded video leaves for whoever looks for its reason
 
-def test_a_kept_log_has_nothing_private():
-    log = "\n".join(["12:00:01 Playback URL: rtsp://127.0.0.1:8554/cam1_2026-12-30T06:34:14.747_2026-12-30T06:34:56.747", "Revere Cloud Auth: User code: ABCD-1234 (valid 900s)",
-                     "the code is QRST", "open rtsp://admin:harness-pw@127.0.0.1/main", "WXYZ-9876", "wrong password for x", "a camera's login was kept", "Pairing again", "[CLOUD] hello",
-                     "Starting camera stream: cam1 (59300d55-20da-32a2-464b-a71e5758890b) over RTSP/TCP", "vision_pair[overlay_0] codec 173", "teardown 59300d55: storage"])
-    kept = suite.for_everybody(log)
-    assert kept.startswith("(7 of 12 lines left out")
-    for gone in ("ABCD", "QRST", "WXYZ", "harness-pw", "wrong", "login was", "Pairing", "hello"):
-        assert gone not in kept
-    for there in ("Playback URL: rtsp://127.0.0.1:8554/cam1_2026", "rtsp://***:***@127.0.0.1/main", "a71e5758890b", "vision_pair[overlay_0]", "teardown"):
-        assert there in kept
+SHOWN = [
+    "Playback URL: rtsp://127.0.0.1:8554/cam1_2026-12-30T06:34:14.747_2026-12-30T06:34:56.747", "playback[cam1]: advancing to 2026-12-30 - 2026-12-30 (streak 1)",
+    "Starting camera stream: cam1 (59300d55-20da-32a2-464b-a71e5758890b) over RTSP/TCP", "The network changed: ending 2 camera sessions to connect again",
+    "teardown 59300d55: storage", "vision_pair[overlay_0] pts_d=33", "vision: overlay_0 is playing", "slow nanots write: 900 ms (media_type=0, ts=1, 5 bytes queued behind it)",
+    "0:00:00.565008300       8948       6680 ERROR                default gstrtspconnection.c:1299: failed to connect", "[CUDA @ 0x563a30cbbdc0] Cannot load libcuda.so.1"]
+NOT_SHOWN = [
+    "Revere Cloud Auth: User code: ABCD-1234 (valid 900s)", "the code is QRST", "WXYZ-9876", "wrong password for x", "a camera's login was kept", "Pairing again", "[CLOUD] hello",
+    "Anything new that nobody has thought of", "r_ws: TLS certificate fingerprint (SHA-256) 11:22",
+    # on the list, but with something private in it
+    "onvif: the token is hunter2", "Dead stream detected ABCD-1234", "Starting camera stream: Revere Cloud"]
+
+
+@pytest.mark.parametrize("before,after", [("", None), ("2026-12-30T07:00:01.250000-03:30 host revere[41]: ", "2026-12-30T07:00:01.250000-03:30 "), ("2026-12-30 07:00:01.250 ", "2026-12-30 07:00:01.250 ")])
+def test_a_report_only_has_the_lines_on_the_list(before, after):
+    kept = suite.for_everybody("\n".join(before + line for line in (*SHOWN, *NOT_SHOWN))).splitlines()
+    assert kept[0].startswith(f"({len(NOT_SHOWN)} lines not shown")
+    assert kept[1:] == [(after or "") + line for line in SHOWN] + ([after + "(not shown)"] * len(NOT_SHOWN) if after else [])
+
+
+def test_a_shown_line_has_no_password_and_isnt_endless():
+    kept = suite.for_everybody("GStreamer error: rtsp://admin:harness-pw@127.0.0.1/main " + "x" * 5000)
+    assert "harness-pw" not in kept and "rtsp://***:***@127.0.0.1/main" in kept and len(kept) < 600
 
 
 def test_the_logs_are_kept_and_one_that_isnt_there_doesnt_stop_the_other(tmp_path):
     notes = []
+    (tmp_path / "view.log").write_text("[CUDA @ 0x5] none\nUser code: ABCD")
     test = types.SimpleNamespace(ctx=types.SimpleNamespace(out_dir=tmp_path, reporter=types.SimpleNamespace(note=notes.append)),
-                                 computer=types.SimpleNamespace(program_log=lambda program: {"revere": "hello\nUser code: ABCD"}[program]))
+                                 computer=types.SimpleNamespace(program_log=lambda program: {"revere": "Shutdown complete\nUser code: ABCD"}[program]))
     suite.ReleaseTest.keep_logs(test)
-    assert (tmp_path / "revere-full.log").read_text().splitlines()[1:] == ["hello"] and "ABCD" not in (tmp_path / "revere-full.log").read_text()
+    assert (tmp_path / "revere-full.log").read_text().splitlines()[1:] == ["Shutdown complete"]
+    assert (tmp_path / "view.log").read_text().splitlines()[1:] == ["[CUDA @ 0x5] none"]
     assert not (tmp_path / "vision-full.log").exists() and notes == ["vision-full.log couldn't be kept: KeyError"]
 
 
@@ -612,8 +626,8 @@ def test_both_programs_logs_are_read_the_oldest_first(tmp_path):
         Computer.program_log(types.SimpleNamespace(data=tmp_path / "none"), "vision")
 
 
-@pytest.mark.parametrize("answer", [b"RTSP/1.0 200 OK\r\n\r\n", b"HTTP/1.0 400\r\n\r\n"])
-def test_the_request_is_the_one_view_sends_and_its_answer_is_timed(monkeypatch, answer):
+@pytest.mark.parametrize("second", [True, False])
+def test_the_wait_is_seen_although_the_first_answer_comes_before_it(monkeypatch, second):
     asked = []
     with socket.create_server(("127.0.0.1", 0)) as server:
         monkeypatch.setattr(suite, "RTSP_PORT", server.getsockname()[1])
@@ -621,22 +635,26 @@ def test_the_request_is_the_one_view_sends_and_its_answer_is_timed(monkeypatch, 
         def serve() -> None:
             connection, _ = server.accept()
             with connection:
-                asked.append(connection.recv(500).decode())
+                while "".join(asked).count("\r\n\r\n") < 2:
+                    asked.append(connection.recv(500).decode())
+                connection.sendall(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n")
                 time.sleep(0.3)
-                connection.sendall(answer)
+                if second:
+                    connection.sendall(b"RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n")
 
         thread = threading.Thread(target=serve)
         thread.start()
         try:
-            if answer.startswith(b"RTSP"):
-                assert 0.25 <= suite.playback_answer("cam1", 1.8e9, 1.8e9 + 60) < 2.0
+            if second:
+                assert 0.25 <= suite.playback_wait("cam1", 1.8e9, 1.8e9 + 60) < 2.0
             else:
-                with pytest.raises(RuntimeError):
-                    suite.playback_answer("cam1", 1.8e9, 1.8e9 + 60)
+                with pytest.raises(RuntimeError, match="no second answer"):
+                    suite.playback_wait("cam1", 1.8e9, 1.8e9 + 60)
         finally:
             thread.join()
     t = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000"
-    assert re.fullmatch(rf"OPTIONS rtsp://127\.0\.0\.1:\d+/cam1_{t}_{t} RTSP/1\.0\r\nCSeq: 1\r\n\r\n", asked[0])
+    host = r"OPTIONS rtsp://127\.0\.0\.1:\d+"
+    assert re.fullmatch(rf"{host}/cam1_{t}_{t} RTSP/1\.0\r\nCSeq: 1\r\n\r\n{host}/x RTSP/1\.0\r\nCSeq: 2\r\n\r\n", "".join(asked))
 
 
 @pytest.mark.parametrize("moves_after", [None, 7.0])
@@ -665,13 +683,13 @@ def test_a_picture_that_stood_still_is_watched_further_and_still_fails(monkeypat
         test.old_video_plays()
     assert not test.timing and len(saved) == 1
     assert notes[0].startswith("the picture still doesn't move 30 s after Play" if moves_after is None else "the picture moves 8 s after Play")
-    assert notes[1].endswith("by the time after Play: 0.3 s: 1.00")
+    assert "pressed at 1970-01-01T00:16:40.000+00:00;" in notes[1] and notes[1].endswith("by the time after Play: 0.3 s: 1.00")
 
 
 def test_the_answers_are_timed_only_after_play_and_only_where_old_video_is_played(monkeypatch):
     monkeypatch.setattr(suite, "ASKED_S", 1.0)
     asked = []
-    monkeypatch.setattr(suite, "playback_answer", lambda camera, start, end: asked.append((camera, start, end)) or 0.5)
+    monkeypatch.setattr(suite, "playback_wait", lambda camera, start, end: asked.append((camera, start, end)) or 0.5)
     monkeypatch.setattr(view_steps.ViewTest, "play_from", lambda self, moment: suite.Moment(moment, time.time(), 1.0, 1.0))
     test = object.__new__(suite.ReleaseTest)
     test.shown, test.timing, test.played, test.answers, test.asking = "cam1", False, None, [], None
