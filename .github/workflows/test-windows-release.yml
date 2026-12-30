@@ -55,16 +55,15 @@ jobs:
         id: plan
         working-directory: tools/harness
         env:
-          WHAT: ${{ inputs.what || 'all' }}
+          WHAT: ${{ inputs.what || 'probe' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
-          # TAKE OUT BEFORE THE MERGE, with the line that uses it (and make "probe" what's tested without a choice): a push tries
-          # only this part, and only on Windows Server: the short test doesn't pass on Windows 11 yet.
-          ONLY: ${{ github.event_name == 'push' && 'update' || '' }}
+          # TAKE OUT BEFORE THE MERGE, with the line that uses it: a push tries only this machine.
+          ONLY: ${{ github.event_name == 'push' && 'windows-11-arm' || '' }}
         run: |
           set -euo pipefail
           jobs="$(python3 -m revere_harness.release.versions jobs --system windows --what "$WHAT" --new "$NEW" --first "$FIRST")"
-          if [ -n "$ONLY" ]; then jobs="$(jq -ce --arg part "$ONLY" 'map(select(.part == $part and .os != "windows-11-arm")) | select(length > 0)' <<< "$jobs")"; fi
+          if [ -n "$ONLY" ]; then jobs="$(jq -ce --arg os "$ONLY" 'map(select(.os == $os)) | select(length > 0)' <<< "$jobs")"; fi
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   test:
