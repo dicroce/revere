@@ -732,3 +732,21 @@ def test_a_failure_says_what_revere_has_of_the_old_video(monkeypatch, tmp_path):
     test.api = None
     test.what_revere_has()
     assert notes[4].startswith("what Revere has isn't known")
+    assert suite.NO_FIRST_KEY_FRAME not in notes
+
+
+def test_the_report_names_the_known_fault_only_where_a_stretch_has_no_pictures_and_no_codec(monkeypatch, tmp_path):
+    from test_recorded import _tree
+    t = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    sound = [{"ts": 2, "stream_id": "1"}]
+    for frames, codec, known in (([], "", True), (sound, "", True), ([], "H265", False), ([{"ts": 1, "stream_id": "0"}], "", False)):
+        notes = []
+        answer = 200, bytes(8) + _tree({"frames": frames, "video_codec_name": codec, "has_audio": "false", "audio_codec_name": "", "video_codec_parameters": ""})
+        test = object.__new__(suite.ReleaseTest)
+        test.ctx = types.SimpleNamespace(out_dir=tmp_path, reporter=types.SimpleNamespace(note=notes.append))
+        test.api = types.SimpleNamespace(contents=lambda *_: [(t, t + timedelta(seconds=40))], request=lambda *_, **__: answer)
+        test.ids, test.shown, test.need_recording = {"cam1": "1"}, "cam1", lambda: test.api
+        test.played = suite.Moment(t.timestamp() + 10, t.timestamp() + 60, 1.0, 1.0)
+        monkeypatch.setattr(suite.recorded, "still", lambda *_: types.SimpleNamespace(reading=None))
+        test.what_revere_has()
+        assert notes.count(suite.NO_FIRST_KEY_FRAME) == known, (frames, codec, notes)

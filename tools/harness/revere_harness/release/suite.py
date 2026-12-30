@@ -68,6 +68,9 @@ ALLOWED = re.compile("|".join((
     # what the video libraries print
     r"\d+:\d\d:\d\d\.\d+ +\d+ .{0,40}(ERROR|WARN)", r"\[[A-Za-z0-9]+ @ (0x)?[0-9a-f]+\] ",
 )))
+# What the update to 1.0.0 fails on. It is right to fail: the step stays as it is, and passes with 1.0.1.
+NO_FIRST_KEY_FRAME = ("a stretch with no pictures and no codec: up to 1.0.0 this is a known fault, fixed in 1.0.1. A recording that begins between two "
+                      "key frames can't be played from its first block. The update doesn't cause it. With 1.0.1 or newer, look for a new cause.")
 # The time before a line, and on Linux which program on which computer wrote it.
 WRITTEN = re.compile(r"(?P<time>\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\S*) (?:\S+ (?:revere|vision)(?:\[\d+\])?: )?")
 # And not even then with one of these in it.
@@ -431,6 +434,7 @@ class ReleaseTest(ViewTest):
         """For the report: what Revere's local interface says about the video that View was asked for. Revere looks at the
         first 5 seconds of its first stretch to get a playback ready."""
         note = self.ctx.reporter.note
+        unread = False
         try:
             asked = view_steps.utc(self.played.wanted), view_steps.utc(self.played.pressed_at)
             camera_id = self.ids[self.shown]
@@ -444,8 +448,11 @@ class ReleaseTest(ViewTest):
                     frames, main = tree.get("frames", []), []
                     main = [f for f in frames if recorded._text(f["stream_id"]) != "1"]
                     named = {name: recorded._text(tree.get(name, b"none"))[:60] for name in ("video_codec_name", "has_audio", "audio_codec_name")}
+                    unread = unread or (not main and not named["video_codec_name"])
                     said = f"{len(main)} pictures, {len(frames) - len(main)} pieces of sound, {named}, {len(tree.get('video_codec_parameters', b''))} bytes about its format"
                 note(f"from {start:%H:%M:%S.%f} to {end:%H:%M:%S.%f}, its first 5 s: {said}")
+            if unread:
+                note(NO_FIRST_KEY_FRAME)
             shot = recorded.still(self.api, camera_id, asked[0])
             note("Revere's own picture of the chosen moment " + (f"shows {shot.shows - self.played.wanted:+.1f} s" if shot.reading is not None else "can't be read"))
         except Exception as error:
