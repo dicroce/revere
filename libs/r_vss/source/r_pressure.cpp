@@ -32,14 +32,15 @@ bool r_vss::load_pressure_enabled(const string& top_dir)
     auto path = _pressure_config_path(top_dir);
     try
     {
+        // Without a file nobody has changed the setting.
         if(!r_utils::r_fs::file_exists(path))
-            return false;
+            return true;
         auto buf = r_utils::r_fs::read_file(path);
         return parse_pressure_enabled(string((char*)buf.data(), buf.size()));
     }
     catch(const exception& ex)
     {
-        R_LOG_WARNING("Pressure: couldn't read %s, so it stays off: %s", path.c_str(), ex.what());
+        R_LOG_WARNING("Pressure: couldn't read %s, so it is off: %s", path.c_str(), ex.what());
         return false;
     }
 }

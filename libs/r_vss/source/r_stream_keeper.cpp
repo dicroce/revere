@@ -227,7 +227,7 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         };
         _pressure = std::make_unique<r_pressure_monitor>(std::move(sources));
         _motionEngine.set_pressure(_pressure.get());
-        // Off unless it was turned on (r_pressure.h): nothing samples until then.
+        // On unless it was turned off (r_pressure.h). start() starts the sampling.
         _pressure_enabled = load_pressure_enabled(top_dir);
     }
     _motionEngine.start();
@@ -372,10 +372,11 @@ reboot_reply r_stream_keeper::camera_reboot_request(const string& body)
 void r_stream_keeper::set_pressure_enabled(bool enabled)
 {
     std::lock_guard<std::mutex> g(_pressure_switch_lock);
+    // Saved even if it changes nothing: somebody chose it, and it has to outlast another default.
+    save_pressure_enabled(_top_dir, enabled);
     if(enabled == _pressure_enabled)
         return;
     _pressure_enabled = enabled;
-    save_pressure_enabled(_top_dir, enabled);
     if(_pressure && _pressure_may_run)
     {
         if(enabled)
