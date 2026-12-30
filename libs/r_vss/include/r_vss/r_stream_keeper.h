@@ -634,7 +634,7 @@ private:
     // is still pending. _stuck_warned: per camera, the 30 s steps of a stuck
     // teardown already logged (keeper thread only).
     r_teardown_queue _teardowns;
-    r_network_watch _network_watch;
+    r_camera_network_watches _network_watches;
     // PTZ view pictures (ptz_view_frame).
     r_frame_taps _frame_taps;
     // Before _system_plugin_host, which reads from it until it's destroyed.

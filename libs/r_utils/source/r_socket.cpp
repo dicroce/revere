@@ -1063,6 +1063,36 @@ string r_utils::r_networking::r_local_ip_for(const string& remote_ip)
     return out;
 }
 
+bool r_utils::r_networking::r_is_own_ip(const string& ipv4)
+{
+    struct sockaddr_in me;
+    memset(&me, 0, sizeof(me));
+    me.sin_family = AF_INET;
+    if(inet_pton(AF_INET, ipv4.c_str(), &me.sin_addr) != 1)
+        return false;
+
+    r_raw_socket::socket_startup();
+    sock_t s = (sock_t)::socket(AF_INET, SOCK_DGRAM, 0);
+    if(s == kInvalidSock)
+        return true;
+
+    bool own = true;
+    if(::bind(s, (struct sockaddr*)&me, sizeof(me)) != 0)
+    {
+#ifdef IS_WINDOWS
+        own = ::WSAGetLastError() != WSAEADDRNOTAVAIL;
+#else
+        own = errno != EADDRNOTAVAIL;
+#endif
+    }
+#ifdef IS_WINDOWS
+    ::closesocket(s);
+#else
+    ::close(s);
+#endif
+    return own;
+}
+
 vector<string> r_utils::r_networking::r_ipv4_subnet_hosts(const string& ipv4_addr, const string& netmask, size_t max_hosts)
 {
     vector<string> hosts;
