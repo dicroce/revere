@@ -70,8 +70,9 @@ def newest_log(data: pathlib.Path | None = None) -> str:
 
 
 def program_files() -> dict[str, str]:
-    """Every file of the program and its checksum, but the uninstaller's own, which differ from one install to the next."""
-    return {name: digest for name, digest in recorder.files_in(app_dir()).items() if not name.startswith("unins")}
+    """Every file of the program and its checksum, but the uninstaller's own, which differ from one install to the next, and
+    imgui.ini: Revere and View write that themselves into the folder they are started in, where they may."""
+    return {name: digest for name, digest in recorder.files_in(app_dir()).items() if not name.startswith("unins") and name != "imgui.ini"}
 
 
 def firewall_rules() -> list[str]:

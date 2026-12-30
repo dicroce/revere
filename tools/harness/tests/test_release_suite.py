@@ -137,7 +137,7 @@ class MadeUp(Computer):
     def cameras(self): return [self.camera("cam1"), self.camera("cam2")]
     def camera(self, name): return {"camera_name": name, "do_motion_detection": False, "min_continuous_recording_hours": self.hours, "state": self.says}
     def sign_in(self): self.password = self.web_password = "from before"
-    def get_json(self, path, **query): return {"retention_days": self.days}
+    def get_json(self, path, **query): return {"retention_days": self.days, "byte_rate": 500_000}
 
     def post_json(self, path, body):
         if path == "/login":
@@ -217,6 +217,29 @@ def test_an_update_gone_wrong_is_noticed(monkeypatch, fault, noticed):
     computer = MadeUp()
     fault(computer)
     assert set(_update(monkeypatch, computer)) == noticed
+
+
+def test_the_size_for_recordings_is_the_same_at_any_rate(monkeypatch):
+    now, answers = [0.0], []
+    monkeypatch.setattr(suite.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(suite.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    computer, run = MadeUp(), Run("update", Quiet())
+    test = suite.ReleaseTest(run, suite.Context(pathlib.Path("/nowhere"), Quiet(), Quiet()), SETTINGS, computer)
+    test.api, test.cameras, test.ids = computer, {"cam1": None}, {"cam1": "1"}
+    computer.get_json = lambda path, **query: answers.pop(0) if len(answers) > 1 else answers[0]
+
+    def at(size, rate): return {"retention_days": size / rate / 86400 if rate else 0.0, "byte_rate": rate}
+    # As on GitHub: the days differ by a few percent with the rate, and right after the start there is no rate yet.
+    answers[:] = [at(2_000_000_000, 540_000)]
+    assert test.size_kept("cam1") == 2000
+    answers[:] = [at(2_000_000_000, 0), at(2_000_000_000, 0), at(2_000_000_000, 512_345)]
+    assert test.size_kept("cam1") == 2000 and now[0] == 2.0
+    answers[:] = [at(1_000_000_000, 512_345)]
+    assert test.size_kept("cam1") == 1000
+    answers[:] = [at(2_000_000_000, 0)]
+    with run.step("no rate"):
+        test.size_kept("cam1")
+    assert run.results[-1].status == "failed" and "doesn't say how fast cam1 records" in run.results[-1].detail
 
 
 def test_an_update_of_a_revere_that_didnt_run_is_no_result(monkeypatch):

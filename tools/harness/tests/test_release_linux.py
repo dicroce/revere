@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
+import time
+from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from revere_harness import view_steps
@@ -97,6 +101,39 @@ def test_the_service_is_updated_while_it_runs_and_started_only_after_a_stop(monk
     assert ran[1:] == ["sudo -n systemctl start revere"]
 
 
-def test_the_newest_log_is_reveres_own(monkeypatch, tmp_path):
-    monkeypatch.setattr(linux, "command", lambda *args, **k: "revere_tray_log_9\nrevere_log_2\nrevere_log_1\n")
-    assert linux.Deb(tmp_path, "ffmpeg").newest_log() == "revere_log_2"
+def test_reveres_log_is_what_this_revere_wrote_to_the_systems(monkeypatch, tmp_path):
+    asked, says = [], {"41": "Shutdown complete\n", "42": ""}
+
+    def command(*args, **_):
+        asked.append(args)
+        return says[args[-1].removeprefix("_PID=")] if args[-1].startswith("_PID=") else ""
+    monkeypatch.setattr(linux, "command", command)
+    for computer in (linux.Deb(tmp_path, "ffmpeg"), linux.AppImage(tmp_path, "ffmpeg")):
+        monkeypatch.setattr(recorder, "running", lambda: [SimpleNamespace(pid=41)])
+        assert computer.newest_log() == "41" and computer.read_log("41") == "Shutdown complete\n"
+        assert asked[-1][:3] == ("sudo", "-n", "journalctl") and asked[-1][-1] == "_PID=41" and asked[-2][-1] == "--sync"
+        monkeypatch.setattr(recorder, "running", lambda: [SimpleNamespace(pid=42)])
+        assert computer.newest_log() == "", "it wrote nothing"
+        monkeypatch.setattr(recorder, "running", lambda: [])
+        assert computer.newest_log() == ""
+
+
+def test_a_program_that_has_ended_isnt_running_any_more():
+    """Without a wait for its end, Linux goes on listing it, and the test took a Revere that had quit for one that hangs."""
+    program = recorder.start_apart([sys.executable, "-c", "import time; time.sleep(0.3)"], start_new_session=True)
+    assert psutil.pid_exists(program.pid)
+    until = time.monotonic() + 10.0
+    while psutil.pid_exists(program.pid) and time.monotonic() < until:     # and nothing else is started meanwhile: that clears the list, too
+        time.sleep(0.05)
+    assert not psutil.pid_exists(program.pid)
+
+
+def test_the_appimage_is_started_so_that_its_end_is_seen(monkeypatch, tmp_path):
+    monkeypatch.setattr(recorder, "running", lambda: [])
+    monkeypatch.setattr(recorder, "wait_until_it_answers", lambda *a: {"version": "1.0.0"})
+    started = []
+    monkeypatch.setattr(recorder, "start_apart", lambda command, **how: started.append((command, how["start_new_session"])))
+    computer = linux.AppImage(tmp_path, "ffmpeg")
+    computer.desk, computer.file = SimpleNamespace(display_name=":200"), tmp_path / "revere.AppImage"
+    computer.start()
+    assert started == [([str(computer.file)], True)]

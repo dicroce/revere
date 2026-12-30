@@ -5,6 +5,8 @@ import hashlib
 import json
 import pathlib
 import socket
+import subprocess
+import threading
 import time
 import urllib.request
 
@@ -18,6 +20,13 @@ PORTS = (8088, 8443)            # the page, and the same over HTTPS
 
 def running() -> list[psutil.Process]:
     return [p for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() in ("revere", "revere.exe")]
+
+
+def start_apart(command: list[str], **how: object) -> subprocess.Popen:
+    """Start a program that goes on by itself. Someone has to wait for its end, or Linux and macOS go on listing it as running."""
+    program = subprocess.Popen(command, **how)
+    threading.Thread(target=program.wait, daemon=True).start()
+    return program
 
 
 def version() -> dict | None:

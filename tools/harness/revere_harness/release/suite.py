@@ -26,6 +26,7 @@ from revere_harness.view_window import ViewWindow
 
 BACK_AFTER_UPDATE_S = 90.0      # from Revere's start until every camera has new video
 QUIT_S = 30.0
+RATE_S = 60.0                   # until Revere has measured how fast a new camera records
 FIRST_LOOK_S = 10.0             # until View's window is there
 QUESTION_S = 30.0               # how long the system may take to ask
 FIND_S = 80.0                   # Revere looks for cameras at its start and then every 60 seconds
@@ -238,8 +239,19 @@ class ReleaseTest(ViewTest):
         for name in self.cameras:
             entry = api.camera(name) or {}
             out |= {f"{name}, {key}": entry[key] for key in KEPT if key in entry}
-            out[f"{name}, days kept"] = round(api.get_json("/storage_info", camera_id=self.ids[name])["retention_days"], 3)
+            out[f"{name}, MB for recordings"] = self.size_kept(name)
         return out
+
+    def size_kept(self, name: str) -> int:
+        """How large the camera's recordings may get. Revere says how many days that is at the rate it measures now, so the days
+        alone are another number every time."""
+        deadline = time.monotonic() + RATE_S
+        while True:
+            said = self.need_recording().get_json("/storage_info", camera_id=self.ids[name])
+            if said["byte_rate"] > 0 and said["retention_days"] > 0:
+                return round(said["retention_days"] * 86400 * said["byte_rate"] / 1e6)
+            self.run.check(time.monotonic() < deadline, f"Revere doesn't say how fast {name} records: {said['byte_rate']} bytes a second, {said['retention_days']} days")
+            time.sleep(1.0)
 
     def answer(self, when: str) -> None:
         """Say yes to what the system asks. Whether it asked at all is a result, not a failure."""

@@ -48,6 +48,16 @@ class _Linux(Computer):
         self.desk.start()
         return self.desk
 
+    # Here Revere writes to the system's log and to no file. What one Revere wrote is found by its number.
+
+    def newest_log(self) -> str:
+        found = recorder.running()
+        return str(found[0].pid) if len(found) == 1 and self.read_log(str(found[0].pid)).strip() else ""
+
+    def read_log(self, name: str) -> str:
+        command("sudo", "-n", "journalctl", "--sync")
+        return command("sudo", "-n", "journalctl", "-b", "--no-pager", "-q", "-o", "cat", f"_PID={name}")
+
 
 class Deb(_Linux):
     """Installed with apt, run by systemd as its own user: our help page's way for a computer that records day and night."""
@@ -95,13 +105,6 @@ class Deb(_Linux):
 
     def api(self) -> Api:
         return Api(recorder.PAGE, self._key())
-
-    def newest_log(self) -> str:
-        names = command("sudo", "-n", "ls", "-t", f"{self.DATA}/logs").split()
-        return next((n for n in names if n.startswith("revere_log_")), "")
-
-    def read_log(self, name: str) -> str:
-        return command("sudo", "-n", "cat", f"{self.DATA}/logs/{name}")
 
     def program_files(self) -> dict[str, str]:
         return recorder.files_in(self.FOLDER)
@@ -153,7 +156,7 @@ class AppImage(_Linux):
         env = {**os.environ, **SOFTWARE, "DISPLAY": self.desk.display_name}
         env.pop("WAYLAND_DISPLAY", None)
         with open(self.out_dir / "appimage.log", "ab") as log:
-            subprocess.Popen([str(self.file)], cwd=self.file.parent, env=env, stdout=log, stderr=log, start_new_session=True)
+            recorder.start_apart([str(self.file)], cwd=self.file.parent, env=env, stdout=log, stderr=log, start_new_session=True)
         return recorder.wait_until_it_answers()
 
     def update(self, package: pathlib.Path) -> None:
