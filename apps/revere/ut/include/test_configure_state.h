@@ -9,6 +9,7 @@ public:
       TEST(test_configure_state::test_truncated_file_kept);
       TEST(test_configure_state::test_bad_answers_kept);
       TEST(test_configure_state::test_save_leaves_no_temp);
+      TEST(test_configure_state::test_a_save_that_fails_is_tried_again);
     RTF_FIXTURE_END();
 
     virtual ~test_configure_state() throw() {}
@@ -21,6 +22,7 @@ public:
     void test_truncated_file_kept();
     void test_bad_answers_kept();
     void test_save_leaves_no_temp();
+    void test_a_save_that_fails_is_tried_again();
 
 private:
     std::string _top_dir;
