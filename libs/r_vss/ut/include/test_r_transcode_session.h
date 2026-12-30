@@ -13,6 +13,7 @@ public:
       TEST(test_r_transcode_session::test_the_sound_between_two_windows);
       TEST(test_r_transcode_session::test_an_encoder_that_holds_pictures_back);
       TEST(test_r_transcode_session::test_a_gap_in_the_recording);
+      TEST(test_r_transcode_session::test_sound_that_cant_be_converted_costs_no_picture);
     RTF_FIXTURE_END();
 
     virtual ~test_r_transcode_session() throw() {}
@@ -29,4 +30,5 @@ public:
     void test_the_sound_between_two_windows();
     void test_an_encoder_that_holds_pictures_back();
     void test_a_gap_in_the_recording();
+    void test_sound_that_cant_be_converted_costs_no_picture();
 };
