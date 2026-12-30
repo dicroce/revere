@@ -152,6 +152,7 @@ vector<r_stream_config> r_onvif_provider::poll(const std::function<bool()>& shou
 
 void r_onvif_provider::invalidate_cache(const std::string& id)
 {
+    lock_guard<mutex> g(_known_lock);
     _cache.erase(id);
 }
 
@@ -528,14 +529,13 @@ void r_onvif_provider::interrogate_camera(
     r_utils::r_nullable<std::string> username,
     r_utils::r_nullable<std::string> password,
     const std::string& preferred_profile_token,
-    bool force
+    bool force,
+    std::shared_ptr<r_onvif::r_onvif_interrupt> interrupt
 )
 {
-    _cache_check_expiration(sc.id);
-
-    auto it = _cache.find(sc.id);
-
-    if(it == _cache.end())
+    auto go_on = [&interrupt]() { return !interrupt || !interrupt->interrupted(); };
+    r_stream_config known;
+    if(!_cached(sc.id, known))
     {
         // Normal polling avoids interrupting a recording stream, but background
         // re-interrogation (force=true) explicitly wants to re-query — that's
@@ -554,23 +554,19 @@ void r_onvif_provider::interrogate_camera(
                     int delay_ms = 3000 * (1 << (attempt - 1)); // 3s, 6s
                     R_LOG_INFO("Camera interrogation attempt %d/%d, retrying after %dms...",
                                attempt + 1, max_attempts, delay_ms);
-                    this_thread::sleep_for(chrono::milliseconds(delay_ms));
+                    for(int waited = 0; waited < delay_ms && go_on(); waited += 100)
+                        this_thread::sleep_for(chrono::milliseconds(100));
                 }
 
-                r_onvif::soap_version soap_hint = r_onvif::soap_version::unknown;
-                r_onvif::auth_mode auth_hint = r_onvif::auth_mode::unknown;
-                auto hint_it = _negotiated_params.find(sc.id);
-                if (hint_it != _negotiated_params.end())
-                {
-                    soap_hint = hint_it->second.soap_ver;
-                    auth_hint = hint_it->second.auth_mode;
-                }
+                const auto hints = _hints(sc.id);
+                const r_onvif::soap_version soap_hint = hints.soap_ver;
+                const r_onvif::auth_mode auth_hint = hints.auth_mode;
 
                 // Discovery and re-interrogation pass a freshly discovered port;
                 // find it only when it is missing.
                 if(sc.port.is_null())
                 {
-                    auto ep = r_onvif::find_device_service(sc.ipv4.value(), sc.xaddrs.value());
+                    auto ep = r_onvif::find_device_service(sc.ipv4.value(), sc.xaddrs.value(), r_nullable<int>(), r_nullable<string>(), go_on);
                     if(ep.is_null())
                         R_THROW(("No ONVIF device service answers at %s.", sc.ipv4.value().c_str()));
                     sc.port = ep.value().port;
@@ -579,7 +575,7 @@ void r_onvif_provider::interrogate_camera(
                 }
                 int port = sc.port.value();
                 string protocol = sc.protocol.is_null() ? "http" : sc.protocol.value();
-                r_onvif::r_onvif_cam cam(sc.ipv4.value(), port, protocol, sc.xaddrs.value(), username, password, soap_hint, auth_hint);
+                r_onvif::r_onvif_cam cam(sc.ipv4.value(), port, protocol, sc.xaddrs.value(), username, password, soap_hint, auth_hint, interrupt);
 
                 auto caps = cam.get_camera_capabilities();
 
@@ -636,7 +632,7 @@ void r_onvif_provider::interrogate_camera(
                 auto stream_uri = cam.get_stream_uri(oms, profile_tokens[selected_idx].token);
                 sc.rtsp_url = stream_uri;
 
-                auto sdp_media = fetch_sdp_media(stream_uri, username, password);
+                auto sdp_media = fetch_sdp_media(stream_uri, username, password, go_on);
 
                 if(sdp_media.find("video") == sdp_media.end())
                     R_THROW(("Unable to fetch video stream information for r_onvif_provider."));
@@ -657,17 +653,14 @@ void r_onvif_provider::interrogate_camera(
                     sc.audio_codec_parameters = codec_parameters;
                 }
 
-                _negotiated_params[sc.id] = {cam.get_soap_version(), cam.get_auth_mode()};
-
-                _r_onvif_provider_cache_entry cache_entry;
-                cache_entry.created = steady_clock::now();
-                cache_entry.config = sc;
-                _cache[sc.id] = cache_entry;
+                _remember(sc.id, sc, {cam.get_soap_version(), cam.get_auth_mode()});
 
                 break;
             }
             catch (const std::exception& ex)
             {
+                if (!go_on())
+                    throw;
                 if (attempt + 1 == max_attempts)
                 {
                     R_LOG_INFO("Camera interrogation failed after %d attempts: %s", max_attempts, ex.what());
@@ -680,7 +673,7 @@ void r_onvif_provider::interrogate_camera(
     }
     else
     {
-        sc = it->second.config;
+        sc = known;
     }
 }
 
@@ -708,11 +701,8 @@ r_utils::r_nullable<r_stream_config> r_onvif_provider::interrogate_camera(
     config.port = onvif_port;
     config.protocol = onvif_protocol;
 
-    _cache_check_expiration(id);
-
-    auto it = _cache.find(id);
-
-    if(it == _cache.end())
+    r_stream_config known;
+    if(!_cached(id, known))
     {
         if(_agent && _agent->_is_recording(config.id))
             return r_nullable<r_stream_config>();
@@ -740,14 +730,9 @@ r_utils::r_nullable<r_stream_config> r_onvif_provider::interrogate_camera(
                     this_thread::sleep_for(chrono::milliseconds(delay_ms));
                 }
 
-                r_onvif::soap_version soap_hint = r_onvif::soap_version::unknown;
-                r_onvif::auth_mode auth_hint = r_onvif::auth_mode::unknown;
-                auto hint_it = _negotiated_params.find(id);
-                if (hint_it != _negotiated_params.end())
-                {
-                    soap_hint = hint_it->second.soap_ver;
-                    auth_hint = hint_it->second.auth_mode;
-                }
+                const auto hints = _hints(id);
+                const r_onvif::soap_version soap_hint = hints.soap_ver;
+                const r_onvif::auth_mode auth_hint = hints.auth_mode;
 
                 r_onvif::r_onvif_cam cam(config.ipv4.value(), config.port.value(), config.protocol.value(), config.xaddrs.value(), username, password, soap_hint, auth_hint);
 
@@ -827,12 +812,7 @@ r_utils::r_nullable<r_stream_config> r_onvif_provider::interrogate_camera(
                     config.audio_codec_parameters = codec_parameters;
                 }
 
-                _negotiated_params[id] = {cam.get_soap_version(), cam.get_auth_mode()};
-
-                _r_onvif_provider_cache_entry cache_entry;
-                cache_entry.created = steady_clock::now();
-                cache_entry.config = config;
-                _cache[id] = cache_entry;
+                _remember(id, config, {cam.get_soap_version(), cam.get_auth_mode()});
 
                 break;
             }
@@ -850,7 +830,7 @@ r_utils::r_nullable<r_stream_config> r_onvif_provider::interrogate_camera(
     }
     else
     {
-        config = it->second.config;
+        config = known;
     }
 
     config_nullable.set_value(config);
@@ -1016,12 +996,33 @@ vector<r_stream_config> r_onvif_provider::_fetch_configs(const string& top_dir, 
     return configs;
 }
 
-void r_onvif_provider::_cache_check_expiration(const string& id)
+bool r_onvif_provider::_cached(const string& id, r_stream_config& config)
 {
+    lock_guard<mutex> g(_known_lock);
     auto it = _cache.find(id);
-    if(it != _cache.end())
+    if(it == _cache.end())
+        return false;
+    if(duration_cast<minutes>(steady_clock::now() - it->second.created).count() > 60 + (rand() % 10))
     {
-        if(duration_cast<minutes>(steady_clock::now() - it->second.created).count() > 60 + (rand() % 10))
-            _cache.erase(it);
+        _cache.erase(it);
+        return false;
     }
+    config = it->second.config;
+    return true;
+}
+
+r_onvif_provider::_r_onvif_cam_hints r_onvif_provider::_hints(const string& id)
+{
+    lock_guard<mutex> g(_known_lock);
+    auto it = _negotiated_params.find(id);
+    if(it == _negotiated_params.end())
+        return {r_onvif::soap_version::unknown, r_onvif::auth_mode::unknown};
+    return it->second;
+}
+
+void r_onvif_provider::_remember(const string& id, const r_stream_config& config, const _r_onvif_cam_hints& hints)
+{
+    lock_guard<mutex> g(_known_lock);
+    _negotiated_params[id] = hints;
+    _cache[id] = {steady_clock::now(), config};
 }

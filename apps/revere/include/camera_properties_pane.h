@@ -45,8 +45,8 @@ inline const tier_choice* tier_choices(size_t& n)
 // "Smaller stream" sets the camera's smaller stream up when it isn't (streams_cb "set_up", and "undo" for going back); streams is the Streams state
 // (see streams_state) and
 // streams_cb(op, token) is called for a click in it: op "off" (use the recording stream), "use" (the smaller stream
-// with that profile token), "find" (look again) or "analysis" (token "1" or "0"). can_sync_time: the camera was found
-// by ONVIF discovery, so its clock can be set. sync_time_cb, move_storage_cb and change_retention_cb open the small
+// with that profile token), "find" (look again) or "analysis" (token "1" or "0"). no_sync_time: why the camera's
+// clock can't be set, empty when it can. sync_time_cb, move_storage_cb and change_retention_cb open the small
 // dialogs for those. On Save with a valid form, min_continuous_retention_hours holds the hours field.
 // press_source is the doorbell's ("onvif" or "reolink_email"); door is what the app last read about its presses and its
 // email setup (doorbell_view), press_test_cb() starts the press test ("Start test"), and new_password_cb() makes a new
@@ -69,7 +69,7 @@ camera_properties_result camera_properties_pane(
     const std::string& record_file_path,
     const std::string& record_folder_note,   // who else can open the recordings there, or ""
     streams_state& streams,
-    bool can_sync_time,
+    const std::string& no_sync_time,
     STREAMS_CB streams_cb,
     SYNC_TIME_CB sync_time_cb,
     MOVE_STORAGE_CB move_storage_cb,
@@ -357,10 +357,10 @@ camera_properties_result camera_properties_pane(
             if(!transport_status.empty())
                 d.body(transport_status, status_warning_text);
             divider(d);
-            ImGui::BeginDisabled(!can_sync_time);
-            const bool sync = action(d, "Camera clock", "Sync Camera Time", can_sync_time
+            ImGui::BeginDisabled(!no_sync_time.empty());
+            const bool sync = action(d, "Camera clock", "Sync Camera Time", no_sync_time.empty()
                 ? "Set the camera's clock to this computer's. Its time zone is left as it is."
-                : "Only a camera Revere found on the network (ONVIF) can have its clock set.");
+                : no_sync_time.c_str());
             ImGui::EndDisabled();
             if(sync)
                 sync_time_cb();

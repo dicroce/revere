@@ -91,7 +91,8 @@ R_API bool rtsp_probe_retry_over_udp(bool answered, bool received_video);
 R_API std::map<std::string, r_sdp_media> fetch_sdp_media(
     const std::string& rtsp_url,
     const r_utils::r_nullable<std::string>& username = r_utils::r_nullable<std::string>(),
-    const r_utils::r_nullable<std::string>& password = r_utils::r_nullable<std::string>()
+    const r_utils::r_nullable<std::string>& password = r_utils::r_nullable<std::string>(),
+    const std::function<bool()>& should_continue = {}   // polled while it waits; false ends the wait
 );
 
 R_API int64_t fetch_bytes_per_second(

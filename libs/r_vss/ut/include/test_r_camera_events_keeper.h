@@ -13,6 +13,8 @@ public:
       TEST(test_r_camera_events_keeper::test_only_the_attached_owner_detaches);
       TEST(test_r_camera_events_keeper::test_a_camera_without_events_has_none);
       TEST(test_r_camera_events_keeper::test_new_settings_with_no_events_still_end_the_old_one);
+      TEST(test_r_camera_events_keeper::test_a_camera_that_may_not_be_contacted_is_not_told);
+      TEST(test_r_camera_events_keeper::test_a_held_camera_has_no_events_and_no_talk);
     RTF_FIXTURE_END();
 
     virtual ~test_r_camera_events_keeper() throw() {}
@@ -28,4 +30,6 @@ public:
     void test_only_the_attached_owner_detaches();
     void test_a_camera_without_events_has_none();
     void test_new_settings_with_no_events_still_end_the_old_one();
+    void test_a_camera_that_may_not_be_contacted_is_not_told();
+    void test_a_held_camera_has_no_events_and_no_talk();
 };

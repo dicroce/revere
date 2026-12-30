@@ -3809,7 +3809,7 @@ int main(int argc, char** argv)
 
         string record_path;
         string record_folder_note;
-        bool can_sync_time = false;
+        string no_sync_time = "Only a camera Revere found on the network (ONVIF) can have its clock set.";
         {
             auto camera_opt = devices.get_camera_by_id(camera_id.value());
             if(!camera_opt.is_null())
@@ -3818,7 +3818,10 @@ int main(int argc, char** argv)
                 if(!c.record_file_path.is_null())
                     record_path = _get_storage_path(c.record_file_path.value());
                 record_folder_note = streamKeeper.recording_folder_note(c);
-                can_sync_time = !c.ipv4.is_null() && !c.xaddrs.is_null();
+                if(!devices.get_address_check(c.id).is_null())
+                    no_sync_time = "Not while a different device answers at this camera's address.";
+                else if(!c.ipv4.is_null() && !c.xaddrs.is_null())
+                    no_sync_time.clear();
             }
         }
 
@@ -3958,11 +3961,11 @@ int main(int argc, char** argv)
         };
 
         auto sync_time = [&](){
-            // Sync Camera Time button
+            // Sync Camera Time button. Nothing is sent while another device has the camera's address.
             auto cid = ui_state.selected_camera_id();
             if(cid.is_null())
                 return;
-            auto maybe_camera = devices.get_camera_by_id(cid.value());
+            auto maybe_camera = devices.get_camera_to_contact(cid.value());
             if(maybe_camera.is_null() || maybe_camera.value().ipv4.is_null() || maybe_camera.value().xaddrs.is_null())
                 return;
             auto camera = maybe_camera.value();
@@ -4032,7 +4035,7 @@ int main(int argc, char** argv)
             record_path,
             record_folder_note,
             streams,
-            can_sync_time,
+            no_sync_time,
             streams_click,
             sync_time,
             move_storage,

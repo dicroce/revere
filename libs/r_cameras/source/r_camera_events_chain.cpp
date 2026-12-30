@@ -65,6 +65,19 @@ void r_camera_events_chain::request_stop()
     _cv.notify_all();
 }
 
+void r_camera_events_chain::request_stop_silently()
+{
+    {
+        lock_guard<mutex> g(_lock);
+        _running = false;   // no fallback starts from here on: it would end aloud
+        if (_primary)
+            _primary->request_stop_silently();
+        if (_fallback)
+            _fallback->request_stop_silently();
+    }
+    request_stop();
+}
+
 void r_camera_events_chain::_entry_point()
 {
     while (true)
