@@ -60,7 +60,7 @@ jobs:
         working-directory: tools/harness
         env:
           # TAKE OUT BEFORE THE MERGE, with the line that uses ONLY (and make it "both" and "probe" without a choice): a push tries
-          # only the updates on Linux.
+          # only the updates of the two .deb packages.
           SYSTEM: ${{ inputs.system || 'linux' }}
           WHAT: ${{ inputs.what || 'all' }}
           ONLY: ${{ github.event_name == 'push' && 'update' || '' }}
@@ -70,7 +70,7 @@ jobs:
           set -euo pipefail
           if [ "$SYSTEM" = both ]; then systems=(--system linux --system mac); else systems=(--system "$SYSTEM"); fi
           jobs="$(python3 -m revere_harness.release.versions jobs "${systems[@]}" --what "$WHAT" --new "$NEW" --first "$FIRST")"
-          if [ -n "$ONLY" ]; then jobs="$(jq -ce --arg part "$ONLY" 'map(select(.part == $part)) | select(length > 0)' <<< "$jobs")"; fi
+          if [ -n "$ONLY" ]; then jobs="$(jq -ce --arg part "$ONLY" 'map(select(.part == $part and .kind != "appimage")) | select(length > 0)' <<< "$jobs")"; fi
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   test:

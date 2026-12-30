@@ -91,6 +91,13 @@ class Computer(abc.ABC):
     def read_log(self, name: str) -> str:
         return (self.data / "logs" / name).read_text(encoding="utf-8", errors="replace")
 
+    def program_log(self, program: str) -> str:
+        """Everything "revere" or "vision" has written so far, every start of it, the oldest first."""
+        found = sorted((self.data / "logs").glob(f"{program}_log_*"), key=lambda f: f.stat().st_mtime)
+        if not found:
+            raise FileNotFoundError(f"{program} has no log")
+        return "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in found)
+
     @abc.abstractmethod
     def program_files(self) -> dict[str, str]:
         """Every file of the program as it is installed, and its checksum."""

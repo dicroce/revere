@@ -59,6 +59,12 @@ class _Linux(Computer):
         return command("sudo", "-n", "journalctl", "-b", "--no-pager", "-q", "-o", "cat", f"_PID={name}")
 
 
+    def program_log(self, program: str) -> str:
+        # With the time of each line, to lay one program's log beside the other's.
+        command("sudo", "-n", "journalctl", "--sync")
+        return command("sudo", "-n", "journalctl", "-b", "--no-pager", "-q", "-o", "short-iso-precise", f"SYSLOG_IDENTIFIER={program}")
+
+
 class Deb(_Linux):
     """Installed with apt, run by systemd as its own user: our help page's way for a computer that records day and night."""
     package = "-linux-amd64.deb"

@@ -6,9 +6,11 @@ import dataclasses
 import inspect
 import io
 import json
+import os
 import pathlib
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -574,3 +576,109 @@ def test_every_picture_of_view_is_looked_at_for_windows_over_it(monkeypatch, tmp
     plain = suite.ReleaseTest(Run("probe", Quiet()), suite.Context(tmp_path, Quiet(), Quiet()), SETTINGS, type("Plain", (Looks,), {"looks_over_view": False})())
     plain.desk = desk()
     assert plain.make_view("1").uncover is None
+
+
+# --- what a failure of recorded video leaves for whoever looks for its reason
+
+def test_a_kept_log_has_nothing_private():
+    log = "\n".join(["12:00:01 Playback URL: rtsp://127.0.0.1:8554/cam1_2026-12-30T06:34:14.747_2026-12-30T06:34:56.747", "Revere Cloud Auth: User code: ABCD-1234 (valid 900s)",
+                     "the code is QRST", "open rtsp://admin:harness-pw@127.0.0.1/main", "WXYZ-9876", "wrong password for x", "a camera's login was kept", "Pairing again", "[CLOUD] hello",
+                     "Starting camera stream: cam1 (59300d55-20da-32a2-464b-a71e5758890b) over RTSP/TCP", "vision_pair[overlay_0] codec 173", "teardown 59300d55: storage"])
+    kept = suite.for_everybody(log)
+    assert kept.startswith("(7 of 12 lines left out")
+    for gone in ("ABCD", "QRST", "WXYZ", "harness-pw", "wrong", "login was", "Pairing", "hello"):
+        assert gone not in kept
+    for there in ("Playback URL: rtsp://127.0.0.1:8554/cam1_2026", "rtsp://***:***@127.0.0.1/main", "a71e5758890b", "vision_pair[overlay_0]", "teardown"):
+        assert there in kept
+
+
+def test_the_logs_are_kept_and_one_that_isnt_there_doesnt_stop_the_other(tmp_path):
+    notes = []
+    test = types.SimpleNamespace(ctx=types.SimpleNamespace(out_dir=tmp_path, reporter=types.SimpleNamespace(note=notes.append)),
+                                 computer=types.SimpleNamespace(program_log=lambda program: {"revere": "hello\nUser code: ABCD"}[program]))
+    suite.ReleaseTest.keep_logs(test)
+    assert (tmp_path / "revere-full.log").read_text().splitlines()[1:] == ["hello"] and "ABCD" not in (tmp_path / "revere-full.log").read_text()
+    assert not (tmp_path / "vision-full.log").exists() and notes == ["vision-full.log couldn't be kept: KeyError"]
+
+
+def test_both_programs_logs_are_read_the_oldest_first(tmp_path):
+    (tmp_path / "logs").mkdir()
+    for i, (name, text) in enumerate((("vision_log_b", "first"), ("vision_log_a", "second"), ("revere_log_a", "other"))):
+        (tmp_path / "logs" / name).write_text(text)
+        os.utime(tmp_path / "logs" / name, (1000 + i, 1000 + i))
+    computer = types.SimpleNamespace(data=tmp_path)
+    assert Computer.program_log(computer, "vision") == "first\nsecond" and Computer.program_log(computer, "revere") == "other"
+    with pytest.raises(FileNotFoundError):
+        Computer.program_log(types.SimpleNamespace(data=tmp_path / "none"), "vision")
+
+
+@pytest.mark.parametrize("answer", [b"RTSP/1.0 200 OK\r\n\r\n", b"HTTP/1.0 400\r\n\r\n"])
+def test_the_request_is_the_one_view_sends_and_its_answer_is_timed(monkeypatch, answer):
+    asked = []
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        monkeypatch.setattr(suite, "RTSP_PORT", server.getsockname()[1])
+
+        def serve() -> None:
+            connection, _ = server.accept()
+            with connection:
+                asked.append(connection.recv(500).decode())
+                time.sleep(0.3)
+                connection.sendall(answer)
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            if answer.startswith(b"RTSP"):
+                assert 0.25 <= suite.playback_answer("cam1", 1.8e9, 1.8e9 + 60) < 2.0
+            else:
+                with pytest.raises(RuntimeError):
+                    suite.playback_answer("cam1", 1.8e9, 1.8e9 + 60)
+        finally:
+            thread.join()
+    t = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000"
+    assert re.fullmatch(rf"OPTIONS rtsp://127\.0\.0\.1:\d+/cam1_{t}_{t} RTSP/1\.0\r\nCSeq: 1\r\n\r\n", asked[0])
+
+
+@pytest.mark.parametrize("moves_after", [None, 7.0])
+def test_a_picture_that_stood_still_is_watched_further_and_still_fails(monkeypatch, tmp_path, moves_after):
+    (tmp_path / "view").mkdir()
+    clock, notes, saved = [1000.0], [], []
+    fake = types.SimpleNamespace(time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s), strftime=time.strftime, gmtime=time.gmtime)
+    monkeypatch.setattr(suite, "time", fake)
+    monkeypatch.setattr(suite.view_checks, "shot", lambda *_: types.SimpleNamespace(
+        reading=1, shows=500.0 + max(0.0, clock[0] - 1000.0 - moves_after if moves_after else 0.0)))
+    test = object.__new__(suite.ReleaseTest)
+    test.ctx = types.SimpleNamespace(out_dir=tmp_path, reporter=types.SimpleNamespace(note=notes.append))
+    test.desk = types.SimpleNamespace(picture=lambda: types.SimpleNamespace(save=saved.append))
+    test.view = types.SimpleNamespace(layout=types.SimpleNamespace(video=None))
+    test.periods, test.shown, test.timing = ["before"], "cam1", False
+
+    def stands_still(period: str) -> None:
+        assert test.timing
+        test.played, test.answers, test.asking = suite.Moment(500.0, 1000.0, 1.0, 1.0), ["0.3 s: 1.00"], threading.Thread(target=lambda: None)
+        test.asking.start()
+        clock[0] += 6.0
+        raise RuntimeError("still")
+
+    test.expect_recorded = stands_still
+    with pytest.raises(RuntimeError, match="still"):
+        test.old_video_plays()
+    assert not test.timing and len(saved) == 1
+    assert notes[0].startswith("the picture still doesn't move 30 s after Play" if moves_after is None else "the picture moves 8 s after Play")
+    assert notes[1].endswith("by the time after Play: 0.3 s: 1.00")
+
+
+def test_the_answers_are_timed_only_after_play_and_only_where_old_video_is_played(monkeypatch):
+    monkeypatch.setattr(suite, "ASKED_S", 1.0)
+    asked = []
+    monkeypatch.setattr(suite, "playback_answer", lambda camera, start, end: asked.append((camera, start, end)) or 0.5)
+    monkeypatch.setattr(view_steps.ViewTest, "play_from", lambda self, moment: suite.Moment(moment, time.time(), 1.0, 1.0))
+    test = object.__new__(suite.ReleaseTest)
+    test.shown, test.timing, test.played, test.answers, test.asking = "cam1", False, None, [], None
+    test.play_from(500.0)
+    assert test.asking is None and test.played is None
+    test.timing = True
+    pressed = test.play_from(500.0).pressed_at
+    assert not asked        # View's own request comes first
+    test.asking.join(5.0)
+    assert asked and set(asked) == {("cam1", 500.0, pressed)} and all(re.fullmatch(r"[01]\.\d s: 0\.50", a) for a in test.answers)

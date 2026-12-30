@@ -9,18 +9,22 @@ import dataclasses
 import pathlib
 import platform
 import re
+import socket
+import threading
 import time
 from typing import Callable
 
-from revere_harness import recorded, view_steps
+from revere_harness import recorded, view_checks, view_steps
 from revere_harness.api import Api
 from revere_harness.release import guard, recorder
 from revere_harness.release.camera import CodeCamera, CodeSpec, Relay
 from revere_harness.release.computer import Computer
 from revere_harness.report import write_reports
+from revere_harness.redact import redact
 from revere_harness.reporter import Reporter
 from revere_harness.sampler import Sampler
 from revere_harness.steps import Run, StepResult
+from revere_harness.view_checks import Moment
 from revere_harness.view_steps import CHANGED, UNTOUCHED, ViewTest
 from revere_harness.view_window import ViewWindow
 
@@ -40,6 +44,12 @@ NOT_TESTED = (
 # What /cameras says about a camera and only a person changes. An older release may know fewer of them.
 KEPT = ("camera_name", "friendly_name", "do_motion_detection", "do_motion_pruning", "min_continuous_recording_hours", "motion_tier_setting",
         "sub_mode", "onvif_profile", "record_file_path")
+RTSP_PORT = 8554                # where View gets its video from Revere
+LATE_S = 30.0                   # how long after Play a picture that stood still is watched further
+ASKED_S = 8.0                   # how long after Play the answers of Revere's RTSP server are timed
+# Never in a report, which everybody can read: Revere's log names the code to pair it with, for one.
+PRIVATE = re.compile(r"cloud|\bcodes?\b|\bpair(ing|ed)?\b|claim|token|password|passwd|log(ged )?in\b|login|secret|credential", re.IGNORECASE)
+LIKE_A_CODE = re.compile(r"(?<![-\w])[A-Z0-9]{3,5}-[A-Z0-9]{3,5}(?![-\w])")
 HOURS = 37                      # a value nobody has by default
 
 # Steps that only some systems have, and what in Computer says so.
@@ -80,6 +90,24 @@ class Part:
 def about_the_search(log: str, most: int = 12) -> list[str]:
     """The last lines of Revere's log that are about looking for cameras, and no others: this is printed where anybody can read it."""
     return [line.strip()[:220] for line in log.splitlines() if re.search(r"WS-Discovery|ONVIF discovery|\bonvif: ", line)][-most:]
+
+
+def for_everybody(log: str) -> str:
+    """A log without the lines that aren't for everybody. What is left out is counted, so that nobody takes it for the whole log."""
+    lines = log.splitlines()
+    kept = [redact(line) for line in lines if not PRIVATE.search(line) and not LIKE_A_CODE.search(line)]
+    return "\n".join([f"({len(lines) - len(kept)} of {len(lines)} lines left out: they are about the cloud, codes, logins or keys)", *kept]) + "\n"
+
+
+def playback_answer(camera: str, start: float, end: float, timeout: float = 5.0) -> float:
+    """Seconds until Revere answers the first request of a playback, as View sends it."""
+    when = [time.strftime("%Y-%m-%dT%H:%M:%S.000", time.localtime(t)) for t in (start, end)]
+    with socket.create_connection(("127.0.0.1", RTSP_PORT), timeout=timeout) as s:
+        asked = time.monotonic()
+        s.sendall(f"OPTIONS rtsp://127.0.0.1:{RTSP_PORT}/{camera}_{when[0]}_{when[1]} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
+        if not s.recv(200).startswith(b"RTSP/1.0"):
+            raise RuntimeError("no RTSP answer")
+        return time.monotonic() - asked
 
 
 def view_step_names() -> list[str]:
@@ -131,6 +159,10 @@ class ReleaseTest(ViewTest):
         self.asked: list[str] = []      # what the system asked, for the report
         self.questions = 0
         self.any_camera = False         # one that records is enough
+        self.timing = False             # time Revere's answers after Play
+        self.played: Moment | None = None
+        self.answers: list[str] = []
+        self.asking: threading.Thread | None = None
 
     def need_recording(self) -> Api:
         return self.api if self.any_camera and self.api is not None and self.ids else super().need_recording()
@@ -298,7 +330,70 @@ class ReleaseTest(ViewTest):
 
     def old_video_plays(self) -> None:
         for period in self.periods[:3]:
-            self.expect_recorded(period)
+            self.played, self.timing = None, True
+            try:
+                self.expect_recorded(period)
+            except Exception:
+                self.does_it_start_late()
+                raise
+            finally:
+                self.timing = False
+                self.say_the_answers()
+
+    def play_from(self, moment: float) -> Moment:
+        when = super().play_from(moment)
+        if not self.timing:
+            return when
+        self.played = when
+        # Only after View has asked: these requests must not change what it meets.
+        self.answers = []
+        self.asking = threading.Thread(target=self._time_answers, args=(when, self.answers), daemon=True)
+        self.asking.start()
+        return when
+
+    def _time_answers(self, when: Moment, answers: list[str]) -> None:
+        time.sleep(0.3)
+        while (after := time.time() - when.pressed_at) < ASKED_S:
+            try:
+                answers.append(f"{after:.1f} s: {playback_answer(self.shown, when.wanted, when.pressed_at):.2f}")
+            except (OSError, RuntimeError) as error:
+                answers.append(f"{after:.1f} s: {type(error).__name__}")
+            time.sleep(0.5)
+
+    def say_the_answers(self) -> None:
+        if self.played is not None:
+            self.asking.join(ASKED_S + 6.0)
+            pressed = time.strftime("%H:%M:%S", time.gmtime(self.played.pressed_at))
+            self.ctx.reporter.note(f"Play was pressed at {pressed} UTC; seconds until Revere answered a request for the same video, by the time after Play: {', '.join(self.answers)}")
+
+    def does_it_start_late(self) -> None:
+        """The picture was wrong right after Play. For the report: does it move later, by itself? Never a pass."""
+        note = self.ctx.reporter.note
+        if self.played is None or self.view is None:
+            return
+        try:
+            first = None
+            while (after := time.time() - self.played.pressed_at) < LATE_S:
+                shot = view_checks.shot(self.desk.picture(), self.view.layout.video, view_steps.SIZES)
+                if shot.reading is not None:
+                    first = shot.shows if first is None else first
+                    if abs(shot.shows - first) > 0.5:
+                        note(f"the picture moves {after:.0f} s after Play, {shot.shows - self.played.wanted:+.0f} s from the chosen moment")
+                        return
+                time.sleep(0.5)
+            note(f"the picture still doesn't move {LATE_S:.0f} s after Play")
+        except Exception as error:
+            note(f"whether it starts later isn't known: {error}")
+        finally:
+            self.desk.picture().save(self.ctx.out_dir / "view" / "later.png")
+
+    def keep_logs(self) -> None:
+        """What View and Revere wrote, for whoever looks for the reason of a failure."""
+        for name, read in (("vision-full.log", lambda: self.computer.program_log("vision")), ("revere-full.log", lambda: self.computer.program_log("revere"))):
+            try:
+                (self.ctx.out_dir / name).write_text(for_everybody(read()), encoding="utf-8")
+            except Exception as error:
+                self.ctx.reporter.note(f"{name} couldn't be kept: {type(error).__name__}")
 
     def closing(self) -> list[Callable[[], object]]:
         return ([self.view.close] if self.view else []) + [c.stop for c in self.cameras.values()] + ([self.relay.stop] if self.relay else [])
@@ -475,6 +570,7 @@ def main(argv: list[str] | None, kinds: dict[str, type[Computer]], parts: dict[s
         meta["suite_error"] = f"{type(error).__name__}: {error}"
     finally:
         test.close()
+        test.keep_logs()
         sampler.stop()
         run.results += missing(args.part, expected(part, computer, chosen), run.results)
         meta["minutes"] = round((time.time() - started) / 60, 1)
