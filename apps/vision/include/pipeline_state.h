@@ -92,6 +92,9 @@ public:
     void control_bar(const std::chrono::system_clock::time_point& pos);
 
     inline std::string name() const {return _si.name;}
+    inline std::string url() const {return _si.rtsp_url;}
+    // Used from the next play_live() or play() on. Call with the host's lock held, as those are.
+    inline void set_url(const std::string& url) {_si.rtsp_url = url;}
     inline uint16_t width() const {return _w;}
     inline uint16_t height() const {return _h;}
 
