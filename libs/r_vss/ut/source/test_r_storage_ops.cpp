@@ -239,6 +239,25 @@ void test_r_storage_ops::test_failed_save_puts_everything_back()
     }
 }
 
+void test_r_storage_ops::test_cancel_as_a_copy_ends()
+{
+    // A cancel is looked for after each chunk, and then the copy is written out to the disk, which can take long. One that
+    // came after the last look left the whole copy there, and the next move was refused because of it. An empty file has no
+    // chunk to look after.
+    auto moves = _camera_files();
+    std::ofstream((_from / "cam.mdb").string(), std::ios::binary | std::ios::trunc).close();
+    r_storage_op op;
+    bool committed = false;
+    string why;
+    auto cancel_at_the_second = [&](const string& src, const string&) { op.cancel_requested = src == moves[1].first; return false; };
+    try { move_storage_files(moves, op, [&]() { committed = true; }, cancel_at_the_second); }
+    catch(const std::exception& e) { why = e.what(); }
+    RTF_ASSERT(why.find("Cancelled") != string::npos);
+    RTF_ASSERT(!committed);
+    RTF_ASSERT(fs::exists(_from / "cam.nts") && fs::exists(_from / "cam.mdb"));
+    RTF_ASSERT(!fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb"));
+}
+
 void test_r_storage_ops::test_failed_copy_leaves_no_partial_file()
 {
     // The second file can't be read: the first file's copy is removed, its original kept.
@@ -253,6 +272,44 @@ void test_r_storage_ops::test_failed_copy_leaves_no_partial_file()
     RTF_ASSERT(!committed);
     RTF_ASSERT(fs::exists(_from / "cam.nts") && fs::exists(_from / "cam.mdb"));
     RTF_ASSERT(!fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb") && !fs::exists(_to / "missing.mdnts"));
+}
+
+// Copies the camera's files with a recording that can't be read whole in the place of cam.nts, and says whether the
+// move was refused with nothing saved, no original gone and no copy left.
+static bool _refused_and_put_back(const string& unreadable)
+{
+    auto moves = _camera_files();
+    fs::remove(_from / "cam.nts");
+    fs::create_symlink(unreadable, _from / "cam.nts");
+    std::swap(moves[0], moves[1]);   // the motion file is copied before it
+    r_storage_op op;
+    bool committed = false;
+    bool threw = false;
+    try { move_storage_files(moves, op, [&]() { committed = true; }, _no_rename); }
+    catch(const std::exception& e) { threw = string(e.what()).find("could read only part of") != string::npos; }
+    return threw && !committed && fs::is_symlink(_from / "cam.nts") && _read(_from / "cam.mdb") == "motion" &&
+           !fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb");
+}
+
+// A disk that has begun to fail: a read returns an error, and what was copied up to there must not be taken for the
+// recording. Here it's the first read, of a file whose length says nothing; the next test has the length.
+void test_r_storage_ops::test_a_read_error_is_not_the_end_of_the_file()
+{
+    // Reading its first byte is a read error (EIO) for everybody: nothing is mapped there.
+    if(!fs::exists("/proc/self/mem"))
+        RTF_SKIP("needs a file whose reads fail, which only Linux has");
+    RTF_ASSERT(_refused_and_put_back("/proc/self/mem"));
+}
+
+// The same where the read only comes back short, with no error to see (Windows).
+void test_r_storage_ops::test_a_short_copy_is_not_a_copy()
+{
+    // Said to be 4096 bytes long, and at its end after a few.
+    std::error_code ec;
+    const string shorter = "/sys/class/net/lo/mtu";
+    if(!fs::exists(shorter, ec) || fs::file_size(shorter, ec) <= _read(shorter).size())
+        RTF_SKIP("needs a file that ends before its size, which only Linux has");
+    RTF_ASSERT(_refused_and_put_back(shorter));
 }
 
 // A camera's substream ring (<name>_sub.nts, 130 MiB) goes with its other files when they're deleted, and only that
