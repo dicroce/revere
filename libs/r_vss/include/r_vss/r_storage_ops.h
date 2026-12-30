@@ -123,7 +123,7 @@ R_API size_t bring_back_indexes(const std::string& top_dir, const std::vector<r_
 // Each (src, dst) pair is renamed, or, when rename fails (another filesystem),
 // copied in chunks with the source kept. Then commit() runs (storage_move saves
 // the camera there). Only once it returns are the copied sources deleted.
-// A cancel, a failed copy or a commit that throws undoes every move made so far
+// A cancel, a failed copy (a source that couldn't be read whole is one) or a commit that throws undoes every move made so far
 // (renames renamed back, copies deleted) and rethrows; the originals are never
 // removed before the commit. try_rename defaults to std::filesystem::rename.
 R_API void move_storage_files(
