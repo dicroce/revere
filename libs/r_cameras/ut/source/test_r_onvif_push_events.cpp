@@ -66,6 +66,7 @@ struct fake_camera
     int fail_pulls {0};           // the next this many PullMessages answer with a fault, then they work again
     int hold_pull_s {0};          // each PullMessages is answered only after this long, as a long pull with nothing
     vector<int> pull_waits;       // the wait each PullMessages asked for (its Timeout), in seconds
+    int hold_clock_s {0};         // each GetSystemDateAndTime but the first is answered only after this long
     bool has_clock {false};       // GetSystemDateAndTime gives a time (else an empty answer, as it always did)
     int clock_ahead_s {0};        // ... this far ahead of this computer's clock
     mutex lock;
@@ -132,6 +133,15 @@ struct fake_camera
             // Held outside the lock, so the test and the camera's other requests go on meanwhile.
             this_thread::sleep_for(chrono::seconds(hold));
             return _soap("<tev:PullMessagesResponse/>");
+        }
+        if(op == "GetSystemDateAndTime" && hold_clock_s > 0 && count(op) > 0)
+        {
+            {
+                lock_guard<mutex> g(lock);
+                ++calls[op];
+            }
+            this_thread::sleep_for(chrono::seconds(hold_clock_s));
+            return _soap("<tds:GetSystemDateAndTimeResponse/>");
         }
         lock_guard<mutex> g(lock);
         ++calls[op];
@@ -572,6 +582,39 @@ void test_r_onvif_push_events::test_a_long_pull_is_cut_short_by_a_stop()
     RTF_ASSERT(ms < 3000);
     RTF_ASSERT_EQUAL(cam.count("Unsubscribe"), 1);
     RTF_ASSERT_EQUAL(cam.count("CreatePullPointSubscription"), 1);
+}
+
+void test_r_onvif_push_events::test_a_silent_stop_sends_nothing()
+{
+    // Another device may be at the camera's address: the subscription isn't ended there: that address isn't
+    // contacted. A pull point, then push.
+    for(const bool pull : {true, false})
+    {
+        fake_camera cam(RTF_NEXT_PORT());
+        cam.pull_works = pull;
+        cam.pull_support = pull ? "true" : "false";
+        cam.hold_pull_s = pull ? 20 : 0;
+        auto rig = make_unique<events_rig>(cam.port);
+        RTF_ASSERT(_until([&]() { return cam.count(pull ? "PullMessages" : "Subscribe") >= 1 && rig->events->status().up; }));
+        rig->events->request_stop_silently();
+        auto t0 = chrono::steady_clock::now();
+        rig.reset();
+        RTF_ASSERT(chrono::steady_clock::now() - t0 < chrono::seconds(3));
+        this_thread::sleep_for(chrono::milliseconds(200));
+        RTF_ASSERT_EQUAL(cam.count("Unsubscribe"), 0);
+    }
+}
+
+void test_r_onvif_push_events::test_a_stop_does_not_wait_for_a_camera_that_never_answers()
+{
+    // It says it's there, then nothing more: the first question of the session, its clock, can wait 30 s, several times.
+    fake_camera cam(RTF_NEXT_PORT());
+    cam.hold_clock_s = 8;
+    auto rig = make_unique<events_rig>(cam.port);
+    RTF_ASSERT(_until([&]() { return cam.count("GetSystemDateAndTime") >= 2; }));
+    auto t0 = chrono::steady_clock::now();
+    rig.reset();
+    RTF_ASSERT(chrono::steady_clock::now() - t0 < chrono::seconds(3));
 }
 
 void test_r_onvif_push_events::test_a_camera_that_answers_pulls_at_once_is_not_asked_in_a_loop()

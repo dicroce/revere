@@ -18,6 +18,7 @@ public:
       TEST(test_r_substream_setup::test_motion_in_it_needs_it_on);
       TEST(test_r_substream_setup::test_a_saved_change_reads_as_restarting_for_a_while);
       TEST(test_r_substream_setup::test_an_unknown_camera);
+      TEST(test_r_substream_setup::test_a_camera_whose_address_another_device_has);
     RTF_FIXTURE_END();
 
     virtual ~test_r_substream_setup() throw() {}
@@ -39,4 +40,5 @@ public:
     void test_motion_in_it_needs_it_on();
     void test_a_saved_change_reads_as_restarting_for_a_while();
     void test_an_unknown_camera();
+    void test_a_camera_whose_address_another_device_has();
 };

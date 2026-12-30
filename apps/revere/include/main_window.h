@@ -1929,10 +1929,11 @@ inline void main_window(
                 ImGui::PushFont(font(fonts.key_18));
                 wrapped_text(status_warning_text, item.address_notice);
                 ImGui::PopFont();
+                // With a move that waits as well, the question is the one below: whether the camera is at its new address.
                 action_row h;
-                if(flow_button(h.row, "It's my camera", button_kind::primary) && actions.address_confirm)
+                if(!item.move_held && flow_button(h.row, "It's my camera", button_kind::primary) && actions.address_confirm)
                     actions.address_confirm(sel_index);
-                if(ImGui::IsItemHovered())
+                if(!item.move_held && ImGui::IsItemHovered())
                     ImGui::SetTooltip("Learn this device's hardware address as the camera's, and record it again, signing in to it with this camera's credentials");
             }
 

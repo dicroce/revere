@@ -234,9 +234,10 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
     _system_plugin_host.connect_detection_bus(_meph);
     // Plugins may talk to doorbells (r_system_plugin.h's talk functions).
     _talk = std::make_unique<r_talk_manager>(
-        [this](const string& camera_id) { return _devices.get_camera_by_id(camera_id); },
+        // Neither opened nor asked while another device has the camera's address.
+        [this](const string& camera_id) { return _devices.get_camera_to_contact(camera_id); },
         // Only the cameras assigned here are asked: a discovered one nobody added isn't streaming, and may not answer.
-        [this]() { return _devices.get_assigned_cameras(); });
+        [this]() { return _devices.get_assigned_cameras_to_contact(); });
     // Whether each camera can talk is asked once, when it's paired, and kept with it (cameras.db's camera_talk).
     _talk->set_store([this]() { return _devices.get_talk_capabilities(); },
                      [this](const string& id, const r_disco::r_camera_talk& t) { _devices.set_talk_capability(id, t); });
@@ -2033,6 +2034,14 @@ void r_stream_keeper::_update_retention_cache()
     }
 }
 
+std::set<std::string> r_stream_keeper::cameras_with_events()
+{
+    std::set<std::string> ids;
+    for(const auto& c : _devices.get_assigned_cameras_to_contact())
+        ids.insert(c.id);
+    return ids;
+}
+
 int r_stream_keeper::talk_capable(const string& camera_id) const
 {
     return _talk ? _talk->talk_capable(camera_id) : -1;
@@ -2472,7 +2481,7 @@ void r_stream_keeper::_entry_point()
                 for(const auto& c : assigned)
                     assigned_ids.insert(c.id);
                 // A camera no longer assigned has no subscription, whether or not its stream was up.
-                _reap_events(_camera_events.drop_except(assigned_ids));
+                _reap_events(_camera_events.drop_except(cameras_with_events()));
                 // Nor an analytics writer: one whose stream was down when it was forgotten would otherwise hold its
                 // .mdnts open (r_md_writers).
                 _md_writers.release_except(assigned_ids);
