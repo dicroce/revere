@@ -23,7 +23,7 @@ public:
       TEST(test_r_pressure::test_monitor_json);
       TEST(test_r_pressure::test_write_delay_recorder);
       TEST(test_r_pressure::test_real_cpu_reading);
-      TEST(test_r_pressure::test_pressure_is_off_unless_turned_on);
+      TEST(test_r_pressure::test_pressure_is_on_unless_turned_off);
       TEST(test_r_pressure::test_start_forgets_what_was_noted_while_off);
     RTF_FIXTURE_END();
 
@@ -51,6 +51,6 @@ public:
     void test_monitor_json();
     void test_write_delay_recorder();
     void test_real_cpu_reading();
-    void test_pressure_is_off_unless_turned_on();
+    void test_pressure_is_on_unless_turned_off();
     void test_start_forgets_what_was_noted_while_off();
 };
