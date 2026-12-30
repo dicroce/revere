@@ -178,6 +178,8 @@ public:
 private:
     // Adds Revere's RTSP credential for url's host (revere_api.h), if available.
     void _add_rtsp_credentials(std::vector<r_pipeline::r_arg>& arguments, const std::string& url);
+
+    void _forget_sound();
     void _entry_point();
     void _poster_entry_point(std::string revere_ip, uint16_t w, uint16_t h);
 
