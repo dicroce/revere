@@ -775,6 +775,49 @@ void test_r_storage_ops::test_a_move_keeps_what_was_changed_meanwhile()
     devices.stop();
 }
 
+// How many days are kept is worked out from the recording's size, which is stored with the camera: starting the recording over
+// makes a file of that size, and the settings show the days it holds.
+void test_r_storage_ops::test_a_move_leaves_how_much_is_kept()
+{
+    _record(_from / "Garage.nts", AN_HOUR_AGO);
+    uint32_t block_size = 0, blocks = 0;
+    RTF_ASSERT(recording_file_geometry((_from / "Garage.nts").string(), block_size, blocks));
+    RTF_ASSERT(block_size > 0 && blocks > 0);
+    r_disco::r_devices devices(_root.string());
+    devices.start();
+    auto camera = _entry("garage", "assigned", (_from / "Garage.nts").string());
+    camera.record_file_block_size.set_value(block_size);
+    camera.n_record_file_blocks.set_value(blocks);
+    camera.do_motion_pruning.set_value(true);
+    camera.min_continuous_recording_hours.set_value(72);
+    devices.save_camera(camera);
+
+    RTF_ASSERT_EQUAL(_move_copying(devices, []() {}), string());
+
+    const auto after = devices.get_camera_by_id("garage").value();
+    RTF_ASSERT((fs::path(after.record_file_path.value()) == _to / "Garage.nts"));
+    RTF_ASSERT_EQUAL(after.record_file_block_size.value(), (int64_t)block_size);
+    RTF_ASSERT_EQUAL(after.n_record_file_blocks.value(), (int64_t)blocks);
+    RTF_ASSERT(after.do_motion_pruning.value());
+    RTF_ASSERT_EQUAL(after.min_continuous_recording_hours.value(), 72);
+    uint32_t size_after = 0, blocks_after = 0;
+    RTF_ASSERT(recording_file_geometry((_to / "Garage.nts").string(), size_after, blocks_after));
+    RTF_ASSERT_EQUAL(size_after, block_size);
+    RTF_ASSERT_EQUAL(blocks_after, blocks);
+
+    // A camera without the numbers gets none from a move either.
+    auto without = after;
+    without.record_file_block_size.clear();
+    without.n_record_file_blocks.clear();
+    devices.save_camera(without);
+    std::swap(_from, _to);
+    RTF_ASSERT_EQUAL(_move_copying(devices, []() {}), string());
+    const auto last = devices.get_camera_by_id("garage").value();
+    RTF_ASSERT((fs::path(last.record_file_path.value()) == _to / "Garage.nts"));
+    RTF_ASSERT(last.record_file_block_size.is_null() && last.n_record_file_blocks.is_null());
+    devices.stop();
+}
+
 void test_r_storage_ops::test_a_camera_removed_during_a_move_stays_removed()
 {
     const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
