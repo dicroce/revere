@@ -1555,20 +1555,22 @@ int main(int argc, char** argv)
             if(!configure_wizard.active())
                 _remote_auth_ui(cfg_state, remote_auth, update_ui);
             
+            // Asked first: an export that turns out to have failed must not reach the progress window, which takes 100 percent
+            // for a finished file.
+            if(ui_state.mcs.obos.cbs.exp_state == EXPORT_STATE_IN_PROGRESS)
+            {
+                static auto last_poll = std::chrono::steady_clock::time_point{};
+                auto now = std::chrono::steady_clock::now();
+                if(now - last_poll >= std::chrono::milliseconds(500))
+                {
+                    last_poll = now;
+                    ph.control_bar_export_progress_cb(ui_state.mcs.selected_stream_name, ui_state.mcs.obos.cbs);
+                }
+            }
+
             if(ui_state.mcs.obos.cbs.exp_state == EXPORT_STATE_IN_PROGRESS ||
                ui_state.mcs.obos.cbs.exp_state == EXPORT_STATE_FINISHED_SUCCESS)
             {
-                if(ui_state.mcs.obos.cbs.exp_state == EXPORT_STATE_IN_PROGRESS)
-                {
-                    static auto last_poll = std::chrono::steady_clock::time_point{};
-                    auto now = std::chrono::steady_clock::now();
-                    if(now - last_poll >= std::chrono::milliseconds(500))
-                    {
-                        last_poll = now;
-                        ph.control_bar_export_progress_cb(ui_state.mcs.selected_stream_name, ui_state.mcs.obos.cbs);
-                    }
-                }
-
                 ImGui::OpenPopup("Exporting...");
                 vision::progress_modal(
                     GImGui,

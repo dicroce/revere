@@ -297,8 +297,9 @@ ptz_result vision::query_ptz(const string& ip_address, const string& camera_id, 
     return result;
 }
 
-int vision::query_export_progress(const configure_state& cs, const string& export_id)
+r_nullable<export_progress> vision::query_export_progress(const configure_state& cs, const string& export_id)
 {
+    r_nullable<export_progress> unknown;
     try
     {
         auto maybe_revere_ipv4 = cs.get_revere_ipv4();
@@ -316,18 +317,8 @@ int vision::query_export_progress(const configure_state& cs, const string& expor
         note_status(ip, resp.get_status());
         sok->close();
 
-        if(resp.get_status() == 404)
-            return 100;
-
-        if(!resp.is_success())
-            return -1;
-
         auto body = resp.get_body_as_string();
-        if(body.is_null())
-            return -1;
-
-        auto j = json::parse(body.value());
-        return j["percent_complete"].get<int>();
+        return parse_export_progress(resp.get_status(), body.is_null() ? string() : body.value());
     }
-    catch(...) { return -1; }
+    catch(...) { return unknown; }
 }
