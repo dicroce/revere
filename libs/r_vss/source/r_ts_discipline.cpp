@@ -88,6 +88,94 @@ int64_t r_ts_discipline::video_frame(int64_t raw_ts_ms, int64_t now_ms, bool bac
     return correction;
 }
 
+void r_sound_place::picture(int64_t ts_ms, int64_t steady_ms)
+{
+    lock_guard<mutex> g(_lock);
+    if(_has_picture)
+        _quiet_ms += (std::max)((int64_t)0, (std::min)(steady_ms - _picture_steady_ms, (int64_t)HOP_MS));
+    _has_picture = true;
+    _picture_ts_ms = ts_ms;
+    _picture_steady_ms = steady_ms;
+}
+
+int64_t r_sound_place::sound(int64_t ts_ms, int64_t now_ms, int64_t steady_ms)
+{
+    lock_guard<mutex> g(_lock);
+    _placed = false;
+    const bool after_quiet = _quiet_ms >= FAR_MS;
+    _quiet_ms = 0;
+    if(_has_picture)
+    {
+        // Where the picture has got to by now: its newest frame's time, and what has passed since that arrived.
+        const int64_t picture_ms = _picture_ts_ms + (std::max)((int64_t)0, steady_ms - _picture_steady_ms);
+        const int64_t latest = (std::max)(now_ms, picture_ms) + BACK_MS;
+        int64_t earliest = _picture_ts_ms - (after_quiet ? FAR_MS : STALE_MS);
+        int64_t place = picture_ms;
+        // Not further back than the storage goes along with, unless our own clock went back: that step is the storage's.
+        const int64_t back = _last_ms - BACK_MS;
+        if(back <= latest)
+        {
+            earliest = (std::max)(earliest, back);
+            place = (std::max)(place, back);
+        }
+
+        const auto fits = [&](int64_t at) { return at <= latest && at >= earliest; };
+        const auto off = [&](int64_t at) { return at > picture_ms ? at - picture_ms : picture_ms - at; };
+        const int64_t kept = ts_ms + _shift_ms;
+        // Its own time is right again, after a clock jump, once the picture's correction has followed: the kept time doesn't
+        // fit any more, or the own one is the nearer of two that fit. Nearer has to stay so for AGAIN_MS, though. Sound that
+        // waited while nothing came (a stall, a recorder that was held up) arrives late and in one go, the picture has moved
+        // on since it was made, and for those packets the own time of a clock that runs fast looks like the right one.
+        const bool nearer = fits(ts_ms) && fits(kept) && off(ts_ms) < off(kept);
+        if(!nearer)
+            _nearer_since_ms = INT64_MIN;
+        else if(_nearer_since_ms == INT64_MIN)
+            _nearer_since_ms = steady_ms;
+        if(fits(ts_ms) && (!fits(kept) || (nearer && steady_ms - _nearer_since_ms >= AGAIN_MS)))
+        {
+            _shift_ms = 0;
+            _nearer_since_ms = INT64_MIN;
+        }
+        else if(!fits(kept))
+        {
+            _shift_ms = place - ts_ms;
+            _placed = true;
+        }
+    }
+
+    const int64_t at = ts_ms + _shift_ms;
+    _last_ms = at >= _last_ms - BACK_MS ? (std::max)(_last_ms, at) : at;
+    return _shift_ms;
+}
+
+bool r_sound_watch::picture(int64_t steady_ms)
+{
+    lock_guard<mutex> g(_lock);
+    if(!_started)
+    {
+        _started = true;
+        _last_ms = steady_ms;
+    }
+    if(_away || steady_ms - _last_ms < AWAY_MS)
+        return false;
+    _away = true;
+    _broke_off = _heard && _last_ms - _steady_since_ms >= STEADY_MS;
+    return true;
+}
+
+int64_t r_sound_watch::sound(int64_t steady_ms)
+{
+    lock_guard<mutex> g(_lock);
+    const int64_t away_ms = _away ? steady_ms - _last_ms : 0;
+    if(!_heard || steady_ms - _last_ms > PAUSE_MS)
+        _steady_since_ms = steady_ms;
+    _heard = true;
+    _started = true;
+    _away = false;
+    _last_ms = steady_ms;
+    return away_ms;
+}
+
 string r_vss::drift_message(int64_t drift_ms, int64_t over_ms)
 {
     const double secs = (double)(drift_ms < 0 ? -drift_ms : drift_ms) / 1000.0;
