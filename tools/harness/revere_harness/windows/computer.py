@@ -20,7 +20,12 @@ from revere_harness.windows.command import run
 FIRST_PAGES = "wwahost.exe"
 # Windows 11 opens its Start menu when those are gone, over everything else.
 START_MENU = "startmenuexperiencehost.exe"
-COVERED_S = 10.0
+# Windows 11 with nothing of its Linux part but the program asks to install it, in a console window, minutes after the sign-in.
+LINUX_ASKS = r"c:\windows\system32\wsl.exe"
+CONSOLES = {"windowsterminal.exe", "openconsole.exe", "conhost.exe", "wsl.exe"}
+OURS = {"revere.exe", "vision.exe"}
+MOST_CLOSED = 3                 # in one test: a computer that goes on opening windows isn't one to test on
+CLOSES_S = 5.0
 
 
 def allow(program: pathlib.Path) -> None:
@@ -31,6 +36,7 @@ def allow(program: pathlib.Path) -> None:
 class Windows(Computer):
     package = "-windows-app-setup.exe"
     vision_file = "vision.exe"
+    looks_over_view = True
     not_tested = ("Windows' permission question and the Smart Screen warning",
                   "what the firewall of Windows 11 asks about Revere: the test allows Revere beforehand, as a person's \"Allow\" does",
                   "a restart, pulling the plug, and signing out and in on Windows 11 (on Windows Server the part \"signin\" does it)")
@@ -38,6 +44,7 @@ class Windows(Computer):
     def __init__(self, out_dir: pathlib.Path, ffmpeg: str) -> None:
         super().__init__(out_dir, ffmpeg)
         self.data = revere.data_dir()
+        self.closed = 0             # windows of Windows itself, by this test
 
     def make_desk(self) -> Desk:
         from revere_harness.desk.windows import WindowsDesk
@@ -48,49 +55,83 @@ class Windows(Computer):
             allow(program)
         said = []
         for _ in range(5):
-            name = "nothing"
+            name, title = "nothing", ""
             try:
                 if (front := desk.program_at(desk.width // 2, desk.height // 2)) is not None:
                     name = front.name()
+                    title = desk.title_at(desk.width // 2, desk.height // 2)
                     if name.lower() == FIRST_PAGES:
                         front.kill()
             except psutil.Error as error:
                 name = f"{name} ({error})"
-            said.append(f"in the middle of the screen: {name}")
+            said.append(f"in the middle of the screen: {name} ({title or 'without a title'})")
             if name.lower() != FIRST_PAGES:
                 break
             time.sleep(2.0)     # another of its pages may follow
         return said
 
     def ready_for_view(self, desk: Desk) -> list[str]:
-        said = []
-        for _ in range(3):
-            if self._names(desk, [(desk.width // 2, desk.height // 2)]) != [START_MENU]:
-                break
-            desk.key("Escape")
-            said.append("closed Windows' Start menu")
-            time.sleep(2.0)
+        said, middle = [], (desk.width // 2, desk.height // 2)
+        while self.closed < MOST_CLOSED and self._whose(desk, *middle)[0] == START_MENU:
+            said.append(f"{self._close(desk, *middle, START_MENU)} Windows' Start menu")
         return said
 
-    def _names(self, desk: Desk, points: list[tuple[int, int]], but: int | None = None) -> list[str]:
-        """Whose windows are at these points, without the program with the number `but`."""
-        found = set()
-        for x, y in points:
-            try:
-                front = desk.program_at(x, y)
-                if front is None or front.pid != but:
-                    found.add(front.name().lower() if front else "nothing")
-            except psutil.Error as error:
-                found.add(f"a program that can't be read ({type(error).__name__})")
-        return sorted(found)
+    def _whose(self, desk: Desk, x: int, y: int) -> tuple[str, int | None]:
+        """The program whose window is there, and its number."""
+        try:
+            front = desk.program_at(x, y)
+            return (front.name().lower(), front.pid) if front else ("nothing", None)
+        except psutil.Error as error:
+            return f"a program that can't be read ({type(error).__name__})", None
 
-    def covers(self, desk: Desk, view: ViewWindow) -> str:
-        v = view.layout.video
+    def _of_the_computer(self, desk: Desk, x: int, y: int, name: str) -> str:
+        """What to call it in the report when Windows itself has opened that window, "" for every other one. Only what is known
+        by name: a window about a crash, the firewall or a program that Windows doesn't trust can be about Revere."""
+        if name == START_MENU:
+            return "Windows' Start menu"
+        # A console belongs to Windows' terminal, whatever runs in it, so what counts is the program inside.
+        if name not in CONSOLES or desk.title_at(x, y).lower().removeprefix("administrator: ") != LINUX_ASKS:
+            return ""
+        try:
+            inside = [p for p in psutil.process_iter() if p.name().lower() == "wsl.exe"]
+            started_by = [[q.name().lower() for q in p.parents()] for p in inside]
+            if not inside or any(p.exe().lower() != LINUX_ASKS for p in inside) or any(OURS & set(names) for names in started_by):
+                return ""
+        except (psutil.Error, OSError):
+            return ""
+        return f"Windows' question about its Linux part (wsl.exe, started by {', '.join(sorted({n[0] if n else 'a program that has ended' for n in started_by}))})"
+
+    def _close(self, desk: Desk, x: int, y: int, name: str) -> str:
+        self.closed += 1        # also one that stays: it was tried
+        if name == START_MENU:
+            desk.key("Escape")
+        else:
+            desk.close_at(x, y)
+        until = time.monotonic() + CLOSES_S
+        while time.monotonic() < until:
+            if self._whose(desk, x, y)[0] != name:
+                return "closed"
+            time.sleep(0.1)
+        return "couldn't close"
+
+    def uncover(self, desk: Desk, view: ViewWindow, wait: float = 0.0) -> tuple[list[str], str]:
+        v, said = view.layout.video, []
         points = [(v.x + v.w * i // 10, v.y + v.h * j // 10) for i in range(1, 10, 2) for j in range(1, 10, 2)]
-        until = time.monotonic() + COVERED_S     # View's window needs a moment to be there at all
-        while (names := self._names(desk, points, view.proc.pid)) and view.running and time.monotonic() < until:
-            time.sleep(0.2)
-        return ", ".join(names) if view.running else ""
+        until = time.monotonic() + wait
+        while view.running:
+            over = [(x, y, name) for x, y in points for name, pid in [self._whose(desk, x, y)] if pid is None or pid != view.proc.pid]
+            if not over:
+                break
+            x, y, name = over[0]
+            if what := self._of_the_computer(desk, x, y, name):
+                if self.closed >= MOST_CLOSED:
+                    return said, f"{what}, after {self.closed} attempts to close such windows in this test"
+                said.append(f"{self._close(desk, x, y, name)} a window of the computer itself over View: {what}")
+            elif time.monotonic() >= until:
+                return said, ", ".join(sorted({f"{name} ({desk.title_at(x, y) or 'without a title'})" for x, y, name in over}))
+            else:
+                time.sleep(0.2)
+        return said, ""
 
     def about_running(self, desk: Desk) -> list[str]:
         # The firewall asks because of one of these ports, and its window would be in the middle of the screen.

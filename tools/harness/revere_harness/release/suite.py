@@ -26,6 +26,7 @@ from revere_harness.view_window import ViewWindow
 
 BACK_AFTER_UPDATE_S = 90.0      # from Revere's start until every camera has new video
 QUIT_S = 30.0
+FIRST_LOOK_S = 10.0             # until View's window is there
 QUESTION_S = 30.0               # how long the system may take to ask
 FIND_S = 80.0                   # Revere looks for cameras at its start and then every 60 seconds
 NOT_TESTED = (
@@ -134,7 +135,20 @@ class ReleaseTest(ViewTest):
         return self.api if self.any_camera and self.api is not None and self.ids else super().need_recording()
 
     def make_view(self, camera_id: str) -> ViewWindow:
-        return self.computer.view(self.desk, camera_id, self.ctx.out_dir / "view.log")
+        view = self.computer.view(self.desk, camera_id, self.ctx.out_dir / "view.log")
+        if self.computer.looks_over_view:
+            view.uncover = self.uncover_view
+        return view
+
+    def uncover_view(self, wait: float = 0.0) -> bool:
+        """Nothing is over View's picture, or the step fails. True when something had to be closed for that."""
+        closed, covered = self.computer.uncover(self.desk, self.view, wait)
+        for said in closed:
+            self.ctx.reporter.note(said)
+        if covered:
+            self.desk.picture().save(self.ctx.out_dir / "view" / "covered.png")
+            self.run.check(False, f"View can't be seen, there is: {covered}")
+        return bool(closed)
 
     def open_view(self) -> None:
         for said in self.computer.ready_for_view(self.desk):
@@ -142,9 +156,7 @@ class ReleaseTest(ViewTest):
         super().open_view()
 
     def before_first_picture(self) -> None:
-        if covered := self.computer.covers(self.desk, self.view):
-            self.desk.picture().save(self.ctx.out_dir / "view" / "covered.png")
-            self.run.check(False, f"View can't be seen, there is: {covered}")
+        self.uncover_view(FIRST_LOOK_S)     # its window needs a moment to be there at all
 
     # --- the steps every part begins with
 

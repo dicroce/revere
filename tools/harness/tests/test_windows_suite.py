@@ -125,11 +125,14 @@ def test_only_windows_first_pages_are_closed(monkeypatch, tmp_path, fronts, left
             assert (x, y) == (512, 384)
             return next(waiting)
 
+        def title_at(self, x, y):
+            return "A title"
+
     monkeypatch.setattr(computer, "run", lambda *command: ran.append(" ".join(command)))
     monkeypatch.setattr(computer.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(computer.revere, "data_dir", lambda: tmp_path)
     said = computer.Windows(tmp_path, "ffmpeg").make_ready(Desk(), pathlib.Path("mediamtx.exe"))
-    assert said[-1] == f"in the middle of the screen: {left}" and len(said) == min(5, len(fronts))
+    assert said[-1] == f"in the middle of the screen: {left} ({'without a title' if left == 'nothing' else 'A title'})" and len(said) == min(5, len(fronts))
     assert all(p.killed == (p.name() == "WWAHost.exe") for p in shown[:5] if p)
     # Revere isn't among them: that comes after installing it, or the installer would take it away.
     assert len(ran) == 2 and "program=mediamtx.exe" in ran[0] and f"program={sys.executable}" in ran[1]
@@ -211,19 +214,30 @@ def test_the_report_says_where_revere_waits(monkeypatch, tmp_path):
 
 
 class _Screen:
-    """A screen of 1000x800 whose windows are (program, number, rectangle), the front one first."""
+    """A screen of 1000x800 whose windows are (program, number, rectangle, title), the front one first."""
     width, height = 1000, 800
 
     def __init__(self, *windows):
-        self.windows, self.keys, self.closes_after = list(windows), [], 1
+        self.windows, self.keys, self.closes_after, self.closed, self.stubborn = list(windows), [], 1, [], False
+
+    def _at(self, x, y):
+        return next((w for w in self.windows if w[2][0] <= x < w[2][2] and w[2][1] <= y < w[2][3]), None)
 
     def program_at(self, x, y):
-        for name, pid, (left, top, right, bottom) in self.windows:
-            if left <= x < right and top <= y < bottom:
-                if name == "protected":
-                    raise psutil.AccessDenied(pid)
-                return SimpleNamespace(pid=pid, name=lambda: name)
-        return None
+        if (window := self._at(x, y)) is None:
+            return None
+        if window[0] == "protected":
+            raise psutil.AccessDenied(window[1])
+        return SimpleNamespace(pid=window[1], name=lambda: window[0])
+
+    def title_at(self, x, y):
+        window = self._at(x, y)
+        return window[3] if window and len(window) > 3 else ""
+
+    def close_at(self, x, y):
+        self.closed.append(self._at(x, y)[0])
+        if not self.stubborn:
+            self.windows.remove(self._at(x, y))
 
     def key(self, name):
         self.keys.append(name)
@@ -248,30 +262,121 @@ def test_only_the_start_menu_is_closed_before_view(monkeypatch, tmp_path):
     assert test.ready_for_view(screen) == ["closed Windows' Start menu"] and screen.keys == ["Escape"]
     slow = _Screen(START, EXPLORER)
     slow.closes_after = 99
-    assert len(test.ready_for_view(slow)) == 3 == len(slow.keys)
+    test.closed = 0
+    assert test.ready_for_view(slow) == ["couldn't close Windows' Start menu"] * 3 and len(slow.keys) == 3
+    test.closed = 0
     for other in (EXPLORER, ("SecurityHealthHost.exe", 9, (0, 0, 1000, 800)), ("protected", 9, (0, 0, 1000, 800))):
         screen = _Screen(other)
         assert test.ready_for_view(screen) == [] and screen.keys == []
     assert test.ready_for_view(_Screen()) == []
 
 
+TITLE = "C:\\Windows\\system32\\wsl.exe"
+CONSOLE = ("WindowsTerminal.exe", 20, (100, 100, 1000, 800), TITLE)
+
+
+def _view():
+    return SimpleNamespace(layout=SimpleNamespace(video=Rect(10, 10, 960, 540)), proc=SimpleNamespace(pid=7), running=True)
+
+
+def _programs(monkeypatch, *programs):
+    """What runs: (name, its file, the programs that started it, the nearest first)."""
+    def one(name, file, *parents):
+        return SimpleNamespace(name=lambda: name, exe=lambda: file, parents=lambda: [SimpleNamespace(name=lambda n=n: n) for n in parents])
+    monkeypatch.setattr(computer.psutil, "process_iter", lambda: [one("explorer.exe", "C:\\Windows\\explorer.exe")] + [one(*p) for p in programs])
+
+
 def test_a_window_over_views_picture_is_found(monkeypatch, tmp_path):
     test, now = _windows(monkeypatch, tmp_path)
-    view = SimpleNamespace(layout=SimpleNamespace(video=Rect(10, 10, 960, 540)), proc=SimpleNamespace(pid=7), running=True)
-    assert test.covers(_Screen(VISION, START, EXPLORER), view) == "" and now[0] == 0.0
+    view = _view()
+    assert test.uncover(_Screen(VISION, START, EXPLORER), view, 10.0) == ([], "") and now[0] == 0.0
     # Whatever is outside its picture doesn't matter.
-    assert test.covers(_Screen(("other.exe", 9, (0, 600, 1000, 800)), VISION, EXPLORER), view) == ""
-    for windows, found in (((START, VISION, EXPLORER), "startmenuexperiencehost.exe"), ((EXPLORER,), "explorer.exe"), ((), "nothing"),
-                           ((("other.exe", 9, (700, 400, 900, 500)), VISION), "other.exe"),
-                           # Another window of the same name isn't this View.
-                           ((("vision.exe", 8, (300, 100, 700, 400)), VISION), "vision.exe"),
-                           ((("protected", 9, (300, 100, 700, 400)), VISION), "a program that can't be read (AccessDenied)")):
-        now[0] = 0.0
-        assert test.covers(_Screen(*windows), view) == found
-        assert now[0] >= computer.COVERED_S
+    assert test.uncover(_Screen(("other.exe", 9, (0, 600, 1000, 800)), VISION, EXPLORER), view) == ([], "")
+    for windows, found in (((EXPLORER,), "explorer.exe (without a title)"), ((), "nothing (without a title)"),
+                           ((("other.exe", 9, (700, 400, 900, 500), "Other"), VISION), "other.exe (Other)"),
+                           # Another window of the same name isn't this View, and a window of Revere stays.
+                           ((("vision.exe", 8, (300, 100, 700, 400)), VISION), "vision.exe (without a title)"),
+                           ((("revere.exe", 6, (300, 100, 700, 400), "Revere"), VISION), "revere.exe (Revere)"),
+                           ((("protected", 9, (300, 100, 700, 400)), VISION), "a program that can't be read (AccessDenied) (without a title)")):
+        for wait in (10.0, 0.0):
+            now[0], screen = 0.0, _Screen(*windows)
+            assert test.uncover(screen, view, wait) == ([], found) and screen.keys == screen.closed == []
+            assert now[0] >= wait and (wait or now[0] == 0.0)
     # View's window comes late, or View ends: that's no window over it.
     late, now[0] = _Screen(EXPLORER), 0.0
     monkeypatch.setattr(computer.time, "sleep", lambda s: (now.__setitem__(0, now[0] + s), late.windows.insert(0, VISION)))
-    assert test.covers(late, view) == "" and now[0] < 1.0
+    assert test.uncover(late, view, 10.0) == ([], "") and now[0] < 1.0
     view.running = False
-    assert test.covers(_Screen(EXPLORER), view) == ""
+    assert test.uncover(_Screen(EXPLORER), view) == ([], "")
+
+
+def test_windows_own_windows_over_view_are_closed_and_said(monkeypatch, tmp_path):
+    test, _ = _windows(monkeypatch, tmp_path)
+    _programs(monkeypatch, ("wsl.exe", TITLE, "svchost.exe", "services.exe"))
+    for name, title in (("WindowsTerminal.exe", TITLE), ("conhost.exe", TITLE), ("wsl.exe", f"Administrator: {TITLE}")):
+        test.closed, screen = 0, _Screen((name, 20, CONSOLE[2], title), VISION, EXPLORER)
+        assert test.uncover(screen, _view()) == (["closed a window of the computer itself over View: Windows' question about its Linux part (wsl.exe, started by svchost.exe)"], "")
+        assert screen.closed == [name] and test.closed == 1
+    # What was under it counts then.
+    test.closed, screen = 0, _Screen(CONSOLE, START, ("WerFault.exe", 9, (300, 100, 700, 400), "vision.exe"), VISION)
+    said, covered = test.uncover(screen, _view())
+    assert len(said) == 2 == test.closed and covered == "werfault.exe (vision.exe)" and screen.keys == ["Escape"]
+
+
+def test_a_console_nobody_knows_stays_open(monkeypatch, tmp_path):
+    test, _ = _windows(monkeypatch, tmp_path)
+    good = ("wsl.exe", TITLE, "svchost.exe")
+    for title, programs in (("C:\\Program Files\\Revere Surveillance\\revere.exe", [good]), ("", [good]), ("cmd.exe", [good]), (f"{TITLE} --update", [good]),
+                            # The title alone isn't enough: such a program runs, it is Windows' own, and not Revere has started it.
+                            (TITLE, []), (TITLE, [("wsl.exe", "C:\\Temp\\wsl.exe", "svchost.exe")]),
+                            (TITLE, [("wsl.exe", TITLE, "cmd.exe", "revere.exe", "explorer.exe")]), (TITLE, [good, ("wsl.exe", TITLE, "Vision.exe")])):
+        _programs(monkeypatch, *programs)
+        screen = _Screen((*CONSOLE[:3], title), VISION)
+        assert test.uncover(screen, _view()) == ([], f"windowsterminal.exe ({title or 'without a title'})"), (title, programs)
+        assert screen.closed == [] and test.closed == 0
+
+    def gone():
+        raise psutil.AccessDenied(1)
+    monkeypatch.setattr(computer.psutil, "process_iter", lambda: [SimpleNamespace(name=gone)])
+    assert test.uncover(_Screen(CONSOLE, VISION), _view())[1] == f"windowsterminal.exe ({TITLE})"
+
+
+def test_windows_that_may_be_about_revere_are_never_closed(monkeypatch, tmp_path):
+    test, _ = _windows(monkeypatch, tmp_path)
+    _programs(monkeypatch, ("wsl.exe", TITLE, "svchost.exe"))
+    for name in ("WerFault.exe", "smartscreen.exe", "SecurityHealthHost.exe", "rundll32.exe", "consent.exe", "explorer.exe", "ShellExperienceHost.exe"):
+        for title in ("", "vision.exe", TITLE):
+            screen = _Screen((name, 9, (300, 100, 700, 400), title), VISION)
+            assert test.uncover(screen, _view()) == ([], f"{name.lower()} ({title or 'without a title'})")
+            assert screen.closed == screen.keys == [] and test.closed == 0
+
+
+def test_three_windows_are_closed_in_one_test_and_no_more(monkeypatch, tmp_path):
+    test, _ = _windows(monkeypatch, tmp_path)
+    _programs(monkeypatch, ("wsl.exe", TITLE, "svchost.exe"))
+    assert test.ready_for_view(_Screen(START, EXPLORER)) == ["closed Windows' Start menu"]
+    for _ in range(2):
+        assert test.uncover(_Screen(CONSOLE, VISION), _view())[1] == ""
+    screen = _Screen(CONSOLE, VISION)
+    said, covered = test.uncover(screen, _view())
+    assert said == screen.closed == [] and covered.startswith("Windows' question about its Linux part") and "after 3 attempts" in covered
+    # The Start menu, too; and one that doesn't close is asked three times, and found then.
+    screen = _Screen(START, VISION)
+    assert test.uncover(screen, _view())[1].startswith("Windows' Start menu, after 3") and screen.keys == []
+    test.closed, screen = 0, _Screen(CONSOLE, VISION)
+    screen.stubborn = True
+    said, covered = test.uncover(screen, _view())
+    assert len(said) == 3 == len(screen.closed) and all(s.startswith("couldn't close") for s in said) and "after 3 attempts" in covered
+
+
+def test_a_picture_is_taken_again_when_something_came_over_view(tmp_path):
+    from revere_harness.view_window import ViewWindow
+    taken = []
+    desk = SimpleNamespace(width=1024, height=768, top=0, picture=lambda: taken.append(len(taken)) or len(taken))
+    view = ViewWindow(desk, tmp_path, tmp_path, "cam", tmp_path / "log")
+    assert view.picture() == 1 and taken == [0]
+    looks = iter([False, False, True, True, False])     # before; after the first; before; after the next; after the last
+    view.uncover = lambda: next(looks)
+    assert view.picture() == 2
+    assert view.picture() == 4 and next(looks, "no more") == "no more"
+

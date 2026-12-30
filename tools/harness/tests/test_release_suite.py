@@ -500,3 +500,54 @@ def test_a_camera_without_onvif_opens_no_port_and_keeps_no_log(tmp_path):
     assert silent.address == "rtsp://127.0.0.1:18554/cam2/main" and silent._onvif is None
     silent.stop()
     assert list(tmp_path.glob("*onvif*")) == []
+
+
+# --- windows over View
+
+def test_every_picture_of_view_is_looked_at_for_windows_over_it(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from revere_harness import view_window
+    monkeypatch.setattr(view_window.time, "sleep", lambda s: None)
+    monkeypatch.setattr(view_window.view_checks, "shot", lambda picture, video, sizes: picture)
+    looked, saved, notes = [], [], []
+
+    def desk():
+        made = view_window.Desk.__new__(type("Made", (view_window.Desk,), {
+            "picture": lambda self: SimpleNamespace(save=saved.append, number=len(looked)), "move": lambda self, x, y: None, "button": None, "key": None}))
+        made.width, made.height = 1024, 768
+        return made
+
+    class Looks(MadeUp):
+        looks_over_view = True
+
+        def view(self, desk, camera_id, log_path): return view_window.ViewWindow(desk, tmp_path, tmp_path, camera_id, log_path)
+
+        def uncover(self, desk, view, wait=0.0):
+            looked.append(wait)
+            return self.now.get(len(looked), ([], ""))
+
+    def test(**now):
+        looked.clear(), saved.clear(), notes.clear()
+        computer = Looks()
+        computer.now = {int(k[1:]): v for k, v in now.items()}
+        run = Run("probe", Quiet())
+        one = suite.ReleaseTest(run, suite.Context(tmp_path, SimpleNamespace(note=notes.append, step_started=lambda *a: None, step_finished=lambda *a: None), Quiet()), SETTINGS, computer)
+        one.desk = desk()
+        one.view = one.make_view("1")
+        with run.step("looking"):
+            shots, _ = one.view.look({}, count=3, within=0.0)
+            assert len(shots) == 3
+        return run.results[0]
+
+    # Before and after each of the three.
+    assert test().status == "passed" and len(looked) == 6 and notes == saved == []
+    # One of the computer's own came during the second picture: said, and that picture is taken again.
+    assert test(n4=(["closed it"], "")).status == "passed" and len(looked) == 7 and notes == ["closed it"]
+    wrong = test(n5=(["closed one"], "WerFault.exe (vision.exe)"))
+    assert wrong.status == "failed" and "there is: WerFault.exe (vision.exe)" in wrong.detail and len(looked) == 5
+    assert notes == ["closed one"] and [p.name for p in saved] == ["covered.png"]
+    # On the other systems, nothing changes.
+    plain = suite.ReleaseTest(Run("probe", Quiet()), suite.Context(tmp_path, Quiet(), Quiet()), SETTINGS, type("Plain", (Looks,), {"looks_over_view": False})())
+    plain.desk = desk()
+    assert plain.make_view("1").uncover is None

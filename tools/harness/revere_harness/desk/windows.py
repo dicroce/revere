@@ -19,6 +19,8 @@ MOVE, LEFT_DOWN, LEFT_UP, ABSOLUTE = 0x0001, 0x0002, 0x0004, 0x8000
 KEY_UP = 0x0002
 KEYS = {"Escape": 0x1B, "Return": 0x0D, "Tab": 0x09}
 PER_MONITOR_AWARE_V2 = -4
+WHOLE_WINDOW = 2                # GA_ROOT: not the button or the text in it that is at a point
+CLOSE = 0x0010                  # WM_CLOSE: as a click on its X
 
 
 class _MouseInput(ctypes.Structure):
@@ -55,6 +57,9 @@ class WindowsDesk(Desk):
                 (self._user32, "SetProcessDpiAwarenessContext", wintypes.BOOL, [ctypes.c_void_p]),
                 (self._user32, "WindowFromPoint", wintypes.HWND, [wintypes.POINT]),
                 (self._user32, "GetWindowThreadProcessId", wintypes.DWORD, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]),
+                (self._user32, "GetAncestor", wintypes.HWND, [wintypes.HWND, wintypes.UINT]),
+                (self._user32, "GetWindowTextW", ctypes.c_int, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]),
+                (self._user32, "PostMessageW", wintypes.BOOL, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
                 (self._user32, "SendInput", wintypes.UINT, [wintypes.UINT, ctypes.POINTER(_Input), ctypes.c_int]),
                 (self._gdi32, "CreateCompatibleDC", wintypes.HDC, [wintypes.HDC]),
                 (self._gdi32, "CreateDIBSection", wintypes.HBITMAP, [wintypes.HDC, ctypes.POINTER(_BitmapHeader), wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]),
@@ -105,6 +110,22 @@ class WindowsDesk(Desk):
             return psutil.Process(number.value)
         except psutil.NoSuchProcess:
             return None
+
+    def _window_at(self, x: int, y: int) -> int | None:
+        window = self._user32.WindowFromPoint(wintypes.POINT(x, y))
+        return self._user32.GetAncestor(window, WHOLE_WINDOW) if window else None
+
+    def title_at(self, x: int, y: int) -> str:
+        """What the window there says it is, "" when it says nothing."""
+        text = ctypes.create_unicode_buffer(512)
+        if window := self._window_at(x, y):
+            self._user32.GetWindowTextW(window, text, len(text))
+        return text.value
+
+    def close_at(self, x: int, y: int) -> None:
+        """Ask the window there to close, as a click on its X does."""
+        if window := self._window_at(x, y):
+            self._user32.PostMessageW(window, CLOSE, 0, 0)
 
     def _send(self, item: _Input) -> None:
         if self._user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_Input)) != 1:

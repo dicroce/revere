@@ -64,9 +64,13 @@ class Computer(abc.ABC):
         """Take away what the system itself has opened where View will be. Returns what to say about it in the report."""
         return []
 
-    def covers(self, desk: Desk, view: ViewWindow) -> str:
-        """Which other programs are over View's picture, "" when none is."""
-        return ""
+    # Set where such windows come: called before and after each picture of View.
+    looks_over_view = False
+
+    def uncover(self, desk: Desk, view: ViewWindow, wait: float = 0.0) -> tuple[list[str], str]:
+        """Close what the computer itself has opened over View's picture, and only that. Returns what was closed, for the
+        report, and which other programs are over it after `wait` seconds, "" when none is."""
+        return [], ""
 
     def start_updated(self) -> dict:
         """After update(), where that doesn't start the new version by itself."""

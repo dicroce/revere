@@ -13,6 +13,7 @@ import pathlib
 import re
 import subprocess
 import time
+from collections.abc import Callable
 
 from revere_harness import pattern, view_checks
 from revere_harness.desk import Desk
@@ -109,6 +110,8 @@ class ViewWindow:
         self.proc: subprocess.Popen | None = None
         self._end: float | None = None  # where the timeline ends since live was left; None while live
         self._chosen: int | None = None  # where on it the last click was
+        # Makes sure that nothing else is over the picture; True when something had to be closed.
+        self.uncover: Callable[[], bool] | None = None
 
     def open(self) -> None:
         # View comes back where it was last time, so that says where it will be.
@@ -160,11 +163,22 @@ class ViewWindow:
             self.desk.click(*self.layout.go_live)
             self._end = None
 
+    def picture(self) -> Picture:
+        """The screen with nothing over View. Looked at before and after, as a window can open in between."""
+        if self.uncover is None:
+            return self.desk.picture()
+        self.uncover()
+        while True:
+            picture = self.desk.picture()
+            if not self.uncover():
+                return picture
+
     def look(self, sizes: dict[str, tuple[int, int]], count: int = 10, within: float = 2.0) -> tuple[list[view_checks.Shot], list[Picture]]:
         """Take the mouse away, wait until the controls are gone, and take a row of pictures."""
         self.desk.move(*self.layout.outside)
         time.sleep(CONTROLS_AWAY_S)
-        pictures = self.desk.burst(count, within, seed=int(time.time()))
+        seed = int(time.time())
+        pictures = self.desk.burst(count, within, seed) if self.uncover is None else self.desk.burst(count, within, seed, self.picture)
         video = self.layout.video
         return [view_checks.shot(p, video, sizes) for p in pictures], pictures
 
@@ -172,7 +186,7 @@ class ViewWindow:
         """Seconds until the window first shows a readable picture, or None."""
         started = time.monotonic()
         while time.monotonic() - started < timeout and self.running:
-            if pattern.read(self.desk.picture(), self.layout.video) is not None:
+            if pattern.read(self.picture(), self.layout.video) is not None:
                 return time.monotonic() - started
             time.sleep(0.2)
         return None

@@ -169,7 +169,7 @@ class ViewTest:
         asked, _ = self.change
         view.go_live()
         while True:
-            shot = view_checks.shot(self.desk.picture(), view.layout.video, SIZES)
+            shot = view_checks.shot(view.picture(), view.layout.video, SIZES)
             after = shot.taken_at - asked
             if shot.reading is not None and shot.reading.stream == stream and abs(shot.taken_at - shot.shows) < 2.0:
                 break

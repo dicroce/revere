@@ -7,6 +7,7 @@ from __future__ import annotations
 import abc
 import random
 import time
+from collections.abc import Callable
 
 from revere_harness.image import Picture
 
@@ -53,13 +54,14 @@ class Desk(abc.ABC):
         time.sleep(0.1)
         return pressed
 
-    def burst(self, count: int = 10, within: float = 2.0, seed: int = 1) -> list[Picture]:
-        """Pictures at uneven intervals: at even ones, video that only shows every tenth picture could look right."""
+    def burst(self, count: int = 10, within: float = 2.0, seed: int = 1, take: Callable[[], Picture] | None = None) -> list[Picture]:
+        """Pictures at uneven intervals: at even ones, video that only shows every tenth picture could look right. `take`
+        takes each of them, in place of picture()."""
         started = time.monotonic()
         out = []
         for at in uneven(count, within, seed):
             time.sleep(max(0.0, started + at - time.monotonic()))
-            out.append(self.picture())
+            out.append((take or self.picture)())
         return out
 
 
