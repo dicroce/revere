@@ -41,6 +41,10 @@ namespace r_disco
 // is remembered: a camera that missed that one is passed on again when it's next heard.
 constexpr size_t MAX_REMEMBERED_CONFIGS = 1024;
 
+// How long a camera whose answer doesn't fit what's stored has to send video before it gets a notice, which stops it. One
+// that starts slowly is tried again every two minutes at the longest (r_vss's r_restart_backoff).
+constexpr int64_t MISFIT_WAIT_MS = 5 * 60 * 1000;
+
 typedef std::function<void(const std::vector<std::pair<r_stream_config, std::string>>&)> changed_streams_cb;
 typedef std::function<std::pair<r_utils::r_nullable<std::string>, r_utils::r_nullable<std::string>>(const std::string&)> credential_cb;
 typedef std::function<bool(const std::string&)> is_recording_cb;
@@ -87,6 +91,10 @@ typedef std::function<r_utils::r_nullable<std::string>(const std::string& ipv4, 
 typedef std::function<void(r_stream_config& config, const r_utils::r_nullable<std::string>& username, const r_utils::r_nullable<std::string>& password,
                            const std::string& preferred_profile)> interrogate_fn;
 
+// Which of the camera's profiles it is recorded from (recorded_profile), for one whose profile isn't stored; null when
+// none clearly is. Throws when the camera can't be asked.
+typedef std::function<r_utils::r_nullable<std::string>(const r_camera& camera)> find_profile_fn;
+
 // Now, in milliseconds since the epoch. Replaceable for tests.
 typedef std::function<int64_t()> clock_ms;
 
@@ -110,6 +118,7 @@ public:
     R_API void set_address_check_cb(address_check_cb cb) {_address_check_cb = cb;}
     R_API void set_mac_lookup(mac_lookup l) {_mac_lookup = l;}
     R_API void set_interrogate(interrogate_fn f) {_interrogate = f;}
+    R_API void set_find_profile(find_profile_fn f) {_find_profile = f;}
     // Whether to follow, with no pause, a move to an address that can't be checked (no MAC stored, none readable
     // there) rather than hold it until a person confirms (r_camera_move.h's load_camera_move_policy). Off by default.
     // A different MAC at the new address is held whatever this says.
@@ -380,10 +389,14 @@ private:
         bool in_flight {false};
         std::string moved_to;
         std::string answered_at;
+        int64_t misfit_since_ms {-1};  // since when its answers don't fit what's stored; -1 when they do (_misfit_ms)
         int attempt_count {0};
         int64_t next_attempt_ms {0};   // _steady_ms()
     };
     int64_t _steady_ms() const;
+    // Notes that a camera's answer doesn't fit what's stored for it. For how long that's been so since it moved or last
+    // fitted: 0 the first time.
+    int64_t _misfit_ms(const std::string& id);
     std::mutex _reinterrogation_mutex;
     std::map<std::string, _reinterrogation_state> _reinterrogation_state_by_id;
     // The workers that ask cameras, each by what cuts it short. They use the agent and the host's callbacks: stop() lets
@@ -415,6 +428,7 @@ private:
     void _save_address_holds();
     mac_lookup _mac_lookup;
     interrogate_fn _interrogate;
+    find_profile_fn _find_profile;
     clock_ms _clock_ms;
     int64_t _now() const;
     mutable std::mutex _moves_mutex;

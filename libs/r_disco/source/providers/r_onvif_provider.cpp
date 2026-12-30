@@ -535,7 +535,7 @@ void r_onvif_provider::interrogate_camera(
 {
     auto go_on = [&interrupt]() { return !interrupt || !interrupt->interrupted(); };
     r_stream_config known;
-    if(!_cached(sc.id, known))
+    if(!_cached(sc.id, preferred_profile_token, known))
     {
         // Normal polling avoids interrupting a recording stream, but background
         // re-interrogation (force=true) explicitly wants to re-query — that's
@@ -631,6 +631,7 @@ void r_onvif_provider::interrogate_camera(
 
                 auto stream_uri = cam.get_stream_uri(oms, profile_tokens[selected_idx].token);
                 sc.rtsp_url = stream_uri;
+                sc.onvif_profile_token = profile_tokens[selected_idx].token;
 
                 auto sdp_media = fetch_sdp_media(stream_uri, username, password, go_on);
 
@@ -653,7 +654,7 @@ void r_onvif_provider::interrogate_camera(
                     sc.audio_codec_parameters = codec_parameters;
                 }
 
-                _remember(sc.id, sc, {cam.get_soap_version(), cam.get_auth_mode()});
+                _remember(sc.id, preferred_profile_token, sc, {cam.get_soap_version(), cam.get_auth_mode()});
 
                 break;
             }
@@ -702,7 +703,7 @@ r_utils::r_nullable<r_stream_config> r_onvif_provider::interrogate_camera(
     config.protocol = onvif_protocol;
 
     r_stream_config known;
-    if(!_cached(id, known))
+    if(!_cached(id, preferred_profile_token, known))
     {
         if(_agent && _agent->_is_recording(config.id))
             return r_nullable<r_stream_config>();
@@ -790,6 +791,7 @@ r_utils::r_nullable<r_stream_config> r_onvif_provider::interrogate_camera(
 
                 auto stream_uri = cam.get_stream_uri(oms, profile_tokens[selected_idx].token);
                 config.rtsp_url = stream_uri;
+                config.onvif_profile_token = profile_tokens[selected_idx].token;
 
                 auto sdp_media = fetch_sdp_media(stream_uri, username, password);
 
@@ -812,7 +814,7 @@ r_utils::r_nullable<r_stream_config> r_onvif_provider::interrogate_camera(
                     config.audio_codec_parameters = codec_parameters;
                 }
 
-                _remember(id, config, {cam.get_soap_version(), cam.get_auth_mode()});
+                _remember(id, preferred_profile_token, config, {cam.get_soap_version(), cam.get_auth_mode()});
 
                 break;
             }
@@ -996,11 +998,11 @@ vector<r_stream_config> r_onvif_provider::_fetch_configs(const string& top_dir, 
     return configs;
 }
 
-bool r_onvif_provider::_cached(const string& id, r_stream_config& config)
+bool r_onvif_provider::_cached(const string& id, const string& preferred_profile_token, r_stream_config& config)
 {
     lock_guard<mutex> g(_known_lock);
     auto it = _cache.find(id);
-    if(it == _cache.end())
+    if(it == _cache.end() || it->second.preferred_profile_token != preferred_profile_token)
         return false;
     if(duration_cast<minutes>(steady_clock::now() - it->second.created).count() > 60 + (rand() % 10))
     {
@@ -1020,9 +1022,9 @@ r_onvif_provider::_r_onvif_cam_hints r_onvif_provider::_hints(const string& id)
     return it->second;
 }
 
-void r_onvif_provider::_remember(const string& id, const r_stream_config& config, const _r_onvif_cam_hints& hints)
+void r_onvif_provider::_remember(const string& id, const string& preferred_profile_token, const r_stream_config& config, const _r_onvif_cam_hints& hints)
 {
     lock_guard<mutex> g(_known_lock);
     _negotiated_params[id] = hints;
-    _cache[id] = {steady_clock::now(), config};
+    _cache[id] = {steady_clock::now(), preferred_profile_token, config};
 }
