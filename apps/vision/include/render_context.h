@@ -30,11 +30,12 @@ struct render_context final
     bool done;
     bool nv12;    // tex is an NV12 texture
     int64_t pts;  // Presentation timestamp of current frame
+    uint32_t play {0};       // the current frame's, see struct frame
+    bool recorded {false};
 
     // Pixels of the frame currently on the texture, kept for snapshots. Only
     // the UI thread (load_video_textures) writes these, and only the UI thread
-    // reads them, so no lock is needed. The dims are the frame's own: rc->w/h
-    // may already hold a pending resize the texture hasn't caught up with.
+    // reads them, so no lock is needed.
     std::shared_ptr<std::vector<uint8_t>> last_frame;
     bool last_frame_nv12 {false};
     uint16_t last_frame_w {0};
