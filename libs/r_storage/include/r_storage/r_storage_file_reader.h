@@ -68,12 +68,19 @@ public:
     //
     // claim: asked before each frame is loaded, with its size; false stops the query with r_storage_busy_exception
     // (a caller's limit on what all its queries hold at once).
+    //
+    // An answer begins with a picture, and its sound with that picture. Where the first picture from end_ts on is a key
+    // frame, the sound up to it is in this answer, a little past end_ts: a query from end_ts on begins there.
     R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false,
                                      int64_t max_key_backup_bytes = 0, int64_t extend_to_ts = 0,
                                      const std::function<bool(int64_t)>& claim = {});
 
     // How far before start_ts the newest frame may be for newest_gop_past_end to answer.
     static constexpr int64_t NEWEST_GOP_REACH_MS = 60000;
+
+    // How far the key frame after an answer's last picture may be for the sound between them to be in it. Longer, and the
+    // video has a gap there.
+    static constexpr int64_t SOUND_TO_NEXT_KEY_MS = 2000;
 
     // The key frame of the GOP showing at ts: the key frame at or before ts.
     // Past the newest frame (by up to 5 minutes), the newest key frame; before

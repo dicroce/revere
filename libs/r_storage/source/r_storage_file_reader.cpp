@@ -122,8 +122,14 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
                 // Past the end only while still short of a whole GOP (see extend_to_ts).
                 if (video_iterator->timestamp >= end_ts &&
                     (second_key || video_frames.empty() || video_iterator->timestamp >= extend_to_ts ||
-                     (max_key_backup_bytes > 0 && read_bytes > max_key_backup_bytes)))
+                     (max_key_backup_bytes > 0 && read_bytes > max_key_backup_bytes))) {
+                    // A query that goes on from here begins at this key frame, and so does its sound. What is recorded
+                    // up to it belongs to this one, or it would be in neither. Not across a gap in the video.
+                    if (video_iterator->flags != 0 && !video_frames.empty() &&
+                        video_iterator->timestamp - video_frames.back().ts <= SOUND_TO_NEXT_KEY_MS)
+                        audio_end_ts = (max)(audio_end_ts, (int64_t)video_iterator->timestamp);
                     break;
+                }
                 read_bytes += (int64_t)video_iterator->size;
                 if (video_iterator->flags != 0 && !video_frames.empty())
                     second_key = true;
