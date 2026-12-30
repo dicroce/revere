@@ -118,6 +118,8 @@ void pipeline_host::change_layout(int window, layout l)
         std::map<std::string, std::shared_ptr<render_context>> new_rc;
         std::map<std::string, stream_presentation> new_pres;
         std::map<std::string, stream_view> new_views;
+        std::map<std::string, std::chrono::system_clock::time_point> new_start_positions;
+        std::map<std::string, int64_t> new_start_pts;
         std::set<std::string> reused_posting_names;
 
         for(auto& si : sis)
@@ -148,6 +150,16 @@ void pipeline_host::change_layout(int window, layout l)
                         auto view_it = _views.find(map_name);
                         if(view_it != end(_views))
                             new_views[si.name] = view_it->second;
+
+                        // Without these, the pictures of a recording that goes on playing would get the time they
+                        // arrive instead of the time they were recorded.
+                        auto pos_it = _playback_start_positions.find(map_name);
+                        if(pos_it != end(_playback_start_positions))
+                            new_start_positions[si.name] = pos_it->second;
+
+                        auto pts_it = _playback_start_pts.find(map_name);
+                        if(pts_it != end(_playback_start_pts))
+                            new_start_pts[si.name] = pts_it->second;
                         break;
                     }
                 }
@@ -173,6 +185,8 @@ void pipeline_host::change_layout(int window, layout l)
         _render_contexts = std::move(new_rc);
         _presentations = std::move(new_pres);
         _views = std::move(new_views);
+        _playback_start_positions = std::move(new_start_positions);
+        _playback_start_pts = std::move(new_start_pts);
         _posters.clear();
 
         _retry_window = window;
@@ -205,6 +219,8 @@ void pipeline_host::update_stream(int window, stream_info si)
 
         _render_contexts.erase(si.name);
         _presentations.erase(si.name);
+        _playback_start_positions.erase(si.name);
+        _playback_start_pts.erase(si.name);
         _posters.erase(si.name);
         _views.erase(si.name);
         _stream_infos[si.name] = si;
@@ -239,6 +255,8 @@ void pipeline_host::disconnect_stream(int window, const string& name)
         }
 
         _presentations.erase(name);
+        _playback_start_positions.erase(name);
+        _playback_start_pts.erase(name);
         _posters.erase(name);
         _views.erase(name);
         _stream_infos.erase(name);
@@ -993,19 +1011,26 @@ void pipeline_host::sync_pause_cb()
         _pause_pipe(name, pipe);
 }
 
+system_clock::time_point pipeline_host::_resume_pos(const std::string& name, const std::shared_ptr<pipeline_state>& pipe) const
+{
+    // The frame on screen is the one to hold: its display pts is already an
+    // absolute time (ms since epoch; see post_video_frame), so resuming from
+    // it continues exactly where the picture stopped. If this play hasn't
+    // presented anything yet, resume from where it started: what's on screen
+    // then can be a still from an earlier place.
+    auto rc_it = _render_contexts.find(name);
+    if(rc_it != end(_render_contexts) && rc_it->second->pts > 0 &&
+       (rc_it->second->play == pipe->play_generation() || !pipe->is_playback()))
+        return system_clock::time_point(milliseconds(rc_it->second->pts));
+    return pipe->get_last_control_bar_pos();
+}
+
 void pipeline_host::_pause_pipe(const std::string& name, const std::shared_ptr<pipeline_state>& pipe)
 {
     if(!pipe->running())
         return;
 
-    // The frame on screen is the one to hold: its display pts is already an
-    // absolute time (ms since epoch; see post_video_frame), so resuming from
-    // it continues exactly where the picture stopped. If nothing has been
-    // presented yet, resume from where this play started.
-    auto resume_pos = pipe->get_last_control_bar_pos();
-    auto rc_it = _render_contexts.find(name);
-    if(rc_it != end(_render_contexts) && rc_it->second->pts > 0)
-        resume_pos = system_clock::time_point(milliseconds(rc_it->second->pts));
+    auto resume_pos = _resume_pos(name, pipe);
 
     pipe->stop();
 
@@ -1283,9 +1308,8 @@ r_nullable<system_clock::time_point> pipeline_host::old_picture_time(const std::
     r_nullable<system_clock::time_point> t;
     auto found_pipe = _pipes.find(stream_name);
     auto found_rc = _render_contexts.find(stream_name);
-    if(found_pipe == end(_pipes) || found_rc == end(_render_contexts) || !found_pipe->second->live() || !found_rc->second->recorded)
+    if(found_pipe == end(_pipes) || found_rc == end(_render_contexts) || !found_rc->second->recorded)
         return t;
-    // A still from the timeline has no time of its own: it's from where the playhead was put.
     auto pts = found_rc->second->pts;
     auto pos = pts > 0 ? system_clock::time_point(milliseconds(pts)) : found_pipe->second->get_last_control_bar_pos();
     if(pos != system_clock::time_point{})
@@ -1638,10 +1662,7 @@ void pipeline_host::_entry_point()
                         // restart is: a dead source can take seconds to stop. Its render context stays, so the pane
                         // keeps its picture, and lookup_render_context makes the pane again, paused there.
                         R_LOG_WARNING("playback[%s]: no video since the last check, pausing", curr->first.c_str());
-                        auto resume_pos = curr->second->get_last_control_bar_pos();
-                        auto rc_it = _render_contexts.find(curr->first);
-                        if(rc_it != end(_render_contexts) && rc_it->second->pts > 0)
-                            resume_pos = system_clock::time_point(milliseconds(rc_it->second->pts));
+                        auto resume_pos = _resume_pos(curr->first, curr->second);
                         _playback_start_positions.erase(curr->first);
                         _playback_start_pts.erase(curr->first);
                         _reset_presentation(curr->first);
