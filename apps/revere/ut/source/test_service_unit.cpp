@@ -348,9 +348,11 @@ void test_service_unit::test_a_link_into_tmp_counts()
     }
     auto followed = service_paths_with_links_followed({(dir / "video" / "recordings").string()});
     auto places = service_places_of({(dir / "video" / "recordings").string()});
+    // On a Mac /var is a link itself, to /private/var.
+    const auto expected = (fs::canonical("/var/tmp") / "recordings").string();
     fs::remove_all(dir, ec);
 
-    RTF_ASSERT(followed.size() == 2 && followed[1] == "/var/tmp/recordings");
+    RTF_ASSERT(followed.size() == 2 && followed[1] == expected);
     RTF_ASSERT(places.in_tmp);
 
     // One that exists nowhere is kept as written.
