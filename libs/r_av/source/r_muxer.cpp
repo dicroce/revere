@@ -169,7 +169,7 @@ void r_muxer::set_video_extradata(const std::vector<uint8_t>& ed)
         if(_video_stream->codecpar->extradata)
             av_free(_video_stream->codecpar->extradata);
 
-        _video_stream->codecpar->extradata = (uint8_t*)av_malloc(ed.size());
+        _video_stream->codecpar->extradata = (uint8_t*)av_mallocz(ed.size() + AV_INPUT_BUFFER_PADDING_SIZE);
         memcpy(_video_stream->codecpar->extradata, &ed[0], ed.size());
         _video_stream->codecpar->extradata_size = (int)ed.size();
     }
@@ -182,7 +182,7 @@ void r_muxer::set_audio_extradata(const std::vector<uint8_t>& ed)
         if(_audio_stream->codecpar->extradata)
             av_free(_audio_stream->codecpar->extradata);
 
-        _audio_stream->codecpar->extradata = (uint8_t*)av_malloc(ed.size());
+        _audio_stream->codecpar->extradata = (uint8_t*)av_mallocz(ed.size() + AV_INPUT_BUFFER_PADDING_SIZE);
         memcpy(_audio_stream->codecpar->extradata, &ed[0], ed.size());
         _audio_stream->codecpar->extradata_size = (int)ed.size();
     }
