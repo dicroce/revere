@@ -443,14 +443,18 @@ void test_r_h264_frame_num::test_videotoolbox_gap_handling()
 
     r_video_decoder dec(AV_CODEC_ID_H264, r_hw_accel::videotoolbox);
     int newest = -1, shown = 0, worst_step_back = 0;
+    int64_t last_pts = -1;
     for(int i = 0; i < (int)aus.size(); ++i)
     {
         if(find(lost.begin(), lost.end(), i) != lost.end())
             continue;
-        dec.attach_buffer(aus[i].data(), aus[i].size());
+        dec.attach_buffer(aus[i].data(), aus[i].size(), i);
         auto st = dec.decode();
         if(st != R_CODEC_STATE_HAS_OUTPUT && st != R_CODEC_STATE_AGAIN_HAS_OUTPUT)
             continue;
+        // Each picture has its own input's pts, those decoded in software too.
+        RTF_ASSERT(dec.output_pts() != AV_NOPTS_VALUE && dec.output_pts() > last_pts && dec.output_pts() <= i);
+        last_pts = dec.output_pts();
         auto f = frame_shown(*dec.get(AV_PIX_FMT_YUV420P, W, H, 1));
         ++shown;
         if(f < 0)
