@@ -104,6 +104,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { getStorageInfo, moveStorage, changeRetention, getStorageOp, cancelStorageOp } from '../api.js'
 import { storageReady } from '../utils/eraseBody.js'
+import { canCancelStorage } from '../utils/storageCancel.js'
 
 // mode: 'move' (Move storage, including Start fresh) or 'retention'.
 const props = defineProps({
@@ -145,8 +146,7 @@ const runningText = computed(() => {
   if (props.mode === 'retention') return 'Resizing the recording file...'
   return startFresh.value ? 'Creating new recording files...' : 'Moving the recording files...'
 })
-// Only a move's copy to another drive can stop part way.
-const cancellable = computed(() => props.mode === 'move' && !startFresh.value)
+const cancellable = computed(() => canCancelStorage({ mode: props.mode, startFresh: startFresh.value, waiting: op.value.waiting }))
 
 // Backdrop-dismiss only when the press and release both land on the overlay,
 // and never while an operation runs.
@@ -211,7 +211,10 @@ async function start() {
 
 async function cancel() {
   cancelling.value = true
-  try { await cancelStorageOp() } catch { /* the poll reports the outcome */ }
+  try {
+    // Too late: it runs on, so the button stops saying otherwise.
+    if ((await cancelStorageOp()).status === 'too late') cancelling.value = false
+  } catch { /* the poll reports the outcome */ }
 }
 
 onMounted(async () => {

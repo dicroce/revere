@@ -1,5 +1,6 @@
 #include "r_vss/r_teardown_queue.h"
 #include "r_utils/r_logger.h"
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -67,6 +68,20 @@ r_teardown_queue::r_teardown_queue() :
                     id = it->id;
                     // The queue's reference moves here; dropping it below destroys the object.
                     doomed = std::move(it->doomed);
+
+                    // Not the last reference yet: whoever has the other would destroy the object on its own thread, after
+                    // the key stopped being pending. No new one is taken for long: the keeper takes a context out of its
+                    // list before it's pushed, and the weak_ptrs to one (_events_to_attach, the substream governor's
+                    // given_up_context) are only locked for a moment, for a camera in that list. (Watching a weak_ptr here
+                    // wouldn't do: it expires as the destructor begins, not when it's done.)
+                    while(doomed.use_count() > 1 && !st->abandoned)
+                        st->cv.wait_for(g, milliseconds(5));
+                    if(st->abandoned)
+                    {
+                        // revere is exiting: leaked, as finish() does with those not started.
+                        new shared_ptr<void>(std::move(doomed));
+                        return;
+                    }
                 }
 
                 try
@@ -122,6 +137,34 @@ bool r_teardown_queue::pending(const string& key) const
     return false;
 }
 
+bool r_teardown_queue::wait_gone(const string& key, milliseconds timeout, const function<bool()>& give_up) const
+{
+    // How soon a wait ends once give_up says so.
+    static const milliseconds ASK_EVERY {100};
+
+    const auto deadline = steady_clock::now() + timeout;
+    unique_lock<mutex> g(_state->lock);
+    auto gone = [&]() {
+        for(auto& it : _state->items)
+            if(it.key == key)
+                return false;
+        return true;
+    };
+    auto over = [&]() { return _state->abandoned || gone(); };
+    if(!give_up)
+        _state->done_cv.wait_until(g, deadline, over);
+    while(give_up && !over() && steady_clock::now() < deadline)
+    {
+        g.unlock();
+        const bool enough = give_up();
+        g.lock();
+        if(enough)
+            break;
+        _state->done_cv.wait_until(g, (min)(deadline, steady_clock::now() + ASK_EVERY), over);
+    }
+    return gone();
+}
+
 vector<r_teardown_queue::stuck_item> r_teardown_queue::stuck(int64_t min_ms) const
 {
     vector<stuck_item> out;
@@ -168,6 +211,7 @@ bool r_teardown_queue::finish(milliseconds timeout)
                 }
             }
             _state->cv.notify_all();
+            _state->done_cv.notify_all();   // wait_gone()
         }
     }
 
