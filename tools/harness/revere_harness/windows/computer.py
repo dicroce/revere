@@ -26,6 +26,7 @@ CONSOLES = {"windowsterminal.exe", "openconsole.exe", "conhost.exe", "wsl.exe"}
 OURS = {"revere.exe", "vision.exe"}
 MOST_CLOSED = 3                 # in one test: a computer that goes on opening windows isn't one to test on
 CLOSES_S = 5.0
+ENDS_S = 2.0                    # how long View takes to end after an Escape
 
 
 def allow(program: pathlib.Path) -> None:
@@ -114,6 +115,13 @@ class Windows(Computer):
             time.sleep(0.1)
         return "couldn't close"
 
+    def _ends(self, view: ViewWindow) -> bool:
+        """A Start menu that goes by itself leaves the Escape to View, which closes with it."""
+        until = time.monotonic() + ENDS_S
+        while view.running and time.monotonic() < until:
+            time.sleep(0.1)
+        return not view.running
+
     def uncover(self, desk: Desk, view: ViewWindow, wait: float = 0.0) -> tuple[list[str], str]:
         v, said = view.layout.video, []
         points = [(v.x + v.w * i // 10, v.y + v.h * j // 10) for i in range(1, 10, 2) for j in range(1, 10, 2)]
@@ -127,6 +135,8 @@ class Windows(Computer):
                 if self.closed >= MOST_CLOSED:
                     return said, f"{what}, after {self.closed} attempts to close such windows in this test"
                 said.append(f"{self._close(desk, x, y, name)} a window of the computer itself over View: {what}")
+                if name == START_MENU and self._ends(view):
+                    return said, "nothing any more: View ended, probably by the Escape meant for the Start menu"
             elif time.monotonic() >= until:
                 return said, ", ".join(sorted({f"{name} ({desk.title_at(x, y) or 'without a title'})" for x, y, name in over}))
             else:

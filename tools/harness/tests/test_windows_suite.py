@@ -380,3 +380,78 @@ def test_a_picture_is_taken_again_when_something_came_over_view(tmp_path):
     assert view.picture() == 2
     assert view.picture() == 4 and next(looks, "no more") == "no more"
 
+
+def _clicked(tmp_path, comes_at=None):
+    """A View on a made-up desk where a window comes over it at the given moment: the number of the look for one."""
+    from revere_harness.view_window import ViewWindow
+    did, looks = [], [0]
+    desk = SimpleNamespace(width=1024, height=768, top=0, move=lambda x, y: did.append("move"), key=lambda k: did.append(k),
+                           click=lambda x, y: did.append("click") or 5.0, picture=lambda: did.append("picture"))
+    view = ViewWindow(desk, tmp_path, tmp_path, "cam", tmp_path / "log")
+
+    def uncover():
+        looks[0] += 1
+        if closed := looks[0] == comes_at:
+            did.append("closed")
+        return closed
+    view.uncover = uncover
+    return view, did
+
+
+def test_a_window_that_comes_before_play_doesnt_get_the_click(monkeypatch, tmp_path):
+    from revere_harness import view_window
+    monkeypatch.setattr(view_window.time, "sleep", lambda s: None)
+    view, did = _clicked(tmp_path)
+    assert view.play() == 5.0 and did == ["move", "click"]
+    # It came after the last picture, and while the mouse was on its way: closed, and the mouse goes there once more.
+    view, did = _clicked(tmp_path, comes_at=1)
+    assert view.play() == 5.0 and did == ["closed", "move", "click"]
+    view, did = _clicked(tmp_path, comes_at=2)
+    assert view.play() == 5.0 and did == ["move", "closed", "move", "click"]
+
+
+def test_a_click_that_another_window_may_have_got_is_an_error(monkeypatch, tmp_path):
+    from revere_harness import view_window
+    monkeypatch.setattr(view_window.time, "sleep", lambda s: None)
+    now = view_window.time.time()
+
+    def live(view):
+        view._end, view._chosen = now, None
+        view.go_live()
+
+    def live_after_a_choice(view):
+        view._end, view._chosen = now, 500
+        view.go_live()
+    for act in (lambda v: v.play(), lambda v: v.choose(now - 60.0), live, live_after_a_choice):
+        act(_clicked(tmp_path)[0])
+        view, did = _clicked(tmp_path, comes_at=3)
+        with pytest.raises(RuntimeError, match="another window came over View during a click"):
+            act(view)
+        assert did[-2:] == ["click", "closed"]
+
+
+def test_closing_view_leaves_none_behind(tmp_path):
+    class Proc:
+        killed = False
+        def poll(self): return 0 if self.killed else None
+        def kill(self): self.killed = True
+        def wait(self, timeout=None): return 0
+    view, did = _clicked(tmp_path)
+    view.proc = Proc()
+    assert view.close() == 0 and did == ["click", "Escape"] and not view.proc.killed
+    view, did = _clicked(tmp_path, comes_at=2)
+    view.proc = Proc()
+    with pytest.raises(RuntimeError, match="during a click"):
+        view.close()
+    assert view.proc.killed and "Escape" not in did, "the Escape could have gone to the other window"
+
+
+def test_an_escape_that_view_got_instead_of_the_start_menu_is_said(monkeypatch, tmp_path):
+    test, _ = _windows(monkeypatch, tmp_path)
+    view, screen = _view(), _Screen(START, VISION)
+    pressed = screen.key
+    screen.key = lambda name: (pressed(name), setattr(view, "running", False))
+    said, covered = test.uncover(screen, view)
+    assert len(said) == 1 and "View ended" in covered
+    view = _view()
+    assert test.uncover(_Screen(START, VISION), view)[1] == "" and view.running

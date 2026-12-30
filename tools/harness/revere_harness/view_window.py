@@ -133,15 +133,28 @@ class ViewWindow:
     def _approach(self, x: int, y: int) -> None:
         """Move the mouse beside a place among the controls and wait for them, as a person does. While they are away, View
         doesn't hear where the mouse is, and a button clicked right after they came back stays silent."""
-        self.desk.move(x - 8, y)
-        time.sleep(CONTROLS_THERE_S)
+        if self.uncover is not None:
+            self.uncover()
+        while True:
+            self.desk.move(x - 8, y)
+            time.sleep(CONTROLS_THERE_S)
+            if self.uncover is None or not self.uncover():
+                return
+
+    def _click(self, x: int, y: int) -> float:
+        """A click that went to View. Whether another window took it can't be known when one came just then, so that's an error:
+        going on would blame View for what it was never told."""
+        pressed = self.desk.click(x, y)
+        if self.uncover is not None and self.uncover():
+            raise RuntimeError("another window came over View during a click, so View may not have got it")
+        return pressed
 
     def choose(self, moment: float) -> float:
         """Click the timeline at a moment. Returns the moment that View takes from it."""
         self._approach(self.layout.x_at(moment, time.time() if self._end is None else self._end), self.layout.timeline)
         # Following live, the timeline ends now and moves on once a second; from the first click on it stays.
         x = self.layout.x_at(moment, time.time() if self._end is None else self._end)
-        pressed = self.desk.click(x, self.layout.timeline)
+        pressed = self._click(x, self.layout.timeline)
         self._chosen = x
         if self._end is None:
             self._end = pressed
@@ -150,17 +163,17 @@ class ViewWindow:
     def play(self) -> float:
         """Press Play. Returns when."""
         self._approach(*self.layout.play)
-        return self.desk.click(*self.layout.play)
+        return self._click(*self.layout.play)
 
     def go_live(self, while_playing: bool = False) -> None:
         """Press Go live. First a click on the timeline, which stops what plays; `while_playing` leaves that out."""
         if self._end is not None:
             if not while_playing and self._chosen is not None:
                 self._approach(self._chosen, self.layout.timeline)
-                self.desk.click(self._chosen, self.layout.timeline)
+                self._click(self._chosen, self.layout.timeline)
                 time.sleep(1.0)
             self._approach(*self.layout.go_live)
-            self.desk.click(*self.layout.go_live)
+            self._click(*self.layout.go_live)
             self._end = None
 
     def picture(self) -> Picture:
@@ -206,7 +219,14 @@ class ViewWindow:
         if self.proc is None:
             return None
         if self.running:
-            self.desk.click(self.layout.window.x + self.layout.window.w // 2, self.layout.window.y + self.layout.window.h // 2)
+            try:
+                if self.uncover is not None:
+                    self.uncover()
+                self._click(self.layout.window.x + self.layout.window.w // 2, self.layout.window.y + self.layout.window.h // 2)
+            except Exception:
+                self.proc.kill()        # it couldn't be asked to close, and it must not stay
+                self.proc.wait()
+                raise
             self.desk.key("Escape")
             try:
                 return self.proc.wait(timeout=timeout)
