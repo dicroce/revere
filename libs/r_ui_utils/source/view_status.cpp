@@ -46,8 +46,9 @@ pane_check r_ui_utils::check_pane(const pane_progress& p)
 {
     if(!p.running || !p.due)
         return pane_check::fine;
-    bool dead = !p.video_moved || (p.has_audio && !p.audio_moved);
-    if(!dead)
+    // Only the picture decides. A camera may send no sound for minutes while nothing is to be heard, and its picture
+    // goes on all the time: neither a live pane nor a recording is ended for that.
+    if(p.video_moved)
         return pane_check::fine;
     // A recorded range can't be brought back by following live: for a camera
     // that's offline, live has nothing to show either.
