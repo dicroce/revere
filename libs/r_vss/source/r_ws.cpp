@@ -1687,7 +1687,11 @@ void r_ws::_export(export_job& job)
                     ts_first_frame = ts;
 
                 if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
+                {
+                    if(audio)
+                        audio->picture_at(muxer, ts-ts_first_frame);
                     muxer.write_video_frame(frame.data(), frame.size(), ts-ts_first_frame, ts-ts_first_frame, {1, 1000}, key);
+                }
                 else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio)
                     audio->write(muxer, frame.data(), frame.size(), ts-ts_first_frame);
             }
@@ -3291,6 +3295,8 @@ void r_ws::_transcode_export(export_job& job)
                 if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
                 {
                     ++video_in;
+                    if(audio)
+                        audio->picture_at(muxer, rel_ts);
                     decoder->attach_buffer(frame_data.data(), frame_data.size());
                     auto dec_state = decoder->decode();
 
