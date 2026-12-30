@@ -15,6 +15,8 @@ add_executable(
     source/test_view_status.cpp
     include/test_font_scale.h
     source/test_font_scale.cpp
+    include/test_context.h
+    source/test_context.cpp
 )
 
 target_include_directories(

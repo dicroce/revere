@@ -65,6 +65,7 @@
 #include "r_pipeline/r_stream_info.h"
 #include "r_pipeline/r_gst_source.h"
 #include "r_av/r_video_decoder.h"
+#include "r_ui_utils/context.h"
 #include "r_ui_utils/stb_image.h"
 #include "r_ui_utils/font_catalog.h"
 #include "r_ui_utils/theme.h"
@@ -3130,7 +3131,7 @@ int main(int argc, char** argv)
 
     // Setup Dear ImGui context early so we can pass it to stream keeper
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    r_ui_utils::create_context();
 
     r_disco::r_agent agent(r_fs::platform_path(top_dir));
     // Whether a camera that moves to an address that can't be checked (no MAC on file or readable there) is followed
