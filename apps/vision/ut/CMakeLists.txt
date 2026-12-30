@@ -4,6 +4,8 @@ project(vision_ut)
 # The app's own pieces that don't need a window, compiled in directly.
 add_executable(
     vision_ut
+    include/test_stream_info.h
+    source/test_stream_info.cpp
     include/test_control_bar_state.h
     source/test_control_bar_state.cpp
     include/test_export_progress.h
