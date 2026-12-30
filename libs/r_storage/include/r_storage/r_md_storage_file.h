@@ -37,7 +37,8 @@ public:
     // plugins, the detection pass and the camera's own events may all write through it at once.
     R_API void write_metadata(const std::string& stream_tag, const std::string& json_data, int64_t timestamp_ms);
 
-    // Pre-allocate storage space
+    // Pre-allocate storage space: <name>.mdnts and its index, <name>.mdnts.db. Making them empties what is there, so it throws
+    // when either is, and touches nothing.
     R_API static void allocate(const std::string& file_name, size_t block_size, size_t num_blocks);
 
 private:
