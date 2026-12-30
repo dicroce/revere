@@ -85,6 +85,8 @@ add_executable(
     source/test_r_key_frame_reply.cpp
     include/test_r_failure_reason.h
     source/test_r_failure_reason.cpp
+    include/test_r_transcode_session.h
+    source/test_r_transcode_session.cpp
     include/test_r_transcode_check.h
     source/test_r_transcode_check.cpp
     include/test_r_export_output.h
