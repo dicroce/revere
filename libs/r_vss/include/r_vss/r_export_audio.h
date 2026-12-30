@@ -48,6 +48,7 @@ private:
     mode _mode {mode::copy};
     std::string _why_dropped;
     AVCodecID _codec_id {AV_CODEC_ID_NONE};
+    std::vector<uint8_t> _asc;                  // copied AAC: how to decode it (its AudioSpecificConfig), as stored
     int _rate {0};
     int _channels {0};
 

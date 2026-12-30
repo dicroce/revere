@@ -1,4 +1,5 @@
 #include "r_vss/r_export_audio.h"
+#include "r_pipeline/r_stream_info.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_nullable.h"
 #include "r_utils/r_exception.h"
@@ -69,6 +70,8 @@ r_export_audio::r_export_audio(const string& codec_name, const string& codec_par
         _why_dropped = "its sample rate isn't stored";
         return;
     }
+    if(_codec_id == AV_CODEC_ID_AAC)
+        _asc = r_pipeline::get_audio_codec_extradata(codec_params);
     _rate = rate.value();
     _channels = channels.value();
 
@@ -114,7 +117,11 @@ unique_ptr<r_av::r_audio_encoder> r_export_audio::_new_encoder() const
 void r_export_audio::add_stream(r_av::r_muxer& muxer)
 {
     if(_mode == mode::copy)
+    {
         muxer.add_audio_stream(_codec_id, (uint8_t)_channels, (uint32_t)_rate);
+        if(!_asc.empty())
+            muxer.set_audio_extradata(_asc);
+    }
     else if(_mode == mode::aac)
     {
         muxer.add_audio_stream(AV_CODEC_ID_AAC, (uint8_t)_channels, (uint32_t)_rate);

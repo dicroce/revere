@@ -1,8 +1,12 @@
 #include "test_r_export_audio.h"
 #include "r_vss/r_export_audio.h"
+#include "r_av/r_audio_encoder.h"
 #include "r_av/r_muxer.h"
 #include "r_av/r_demuxer.h"
 #include "r_utils/r_file.h"
+#include "r_utils/r_string_utils.h"
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -134,6 +138,58 @@ void test_r_export_audio::test_copied_where_the_container_holds_it()
     // A file type FFmpeg can't name (export_container_holds says -1, not known): copied, as before this, rather than
     // re-encoded or dropped on a guess.
     RTF_ASSERT(r_export_audio("PCMU", "sc_audio_rate=8000", "clip.not-a-type").what() == r_export_audio::mode::copy);
+}
+
+void test_r_export_audio::test_copied_aac_says_how_to_decode_it()
+{
+    // A camera's AAC, stored as its packets and an AudioSpecificConfig (sc_asc). An export needs both: an .mkv can't be
+    // written without the config, and not every player can do without it.
+    for(string ext : {"mov", "mp4", "mkv"})
+    {
+        auto path = _path("aac." + ext);
+        r_av::r_audio_encoder encoder(AV_CODEC_ID_AAC, 64000, 16000, 1, AV_SAMPLE_FMT_FLTP);
+        const auto asc = encoder.get_extradata();
+        RTF_ASSERT(!asc.empty());
+        vector<vector<uint8_t>> in, out;
+        {
+            r_export_audio a("mpeg4-generic", "sc_audio_rate=16000, sc_audio_channels=1, sc_asc=" + r_string_utils::to_base64(asc.data(), asc.size()), "aac." + ext);
+            RTF_ASSERT(a.what() == r_export_audio::mode::copy);
+            r_av::r_muxer m(path);
+            a.add_stream(m);
+            m.open();
+            vector<float> samples((size_t)encoder.get_frame_size());
+            for(int64_t n = 0; n < 20; ++n)
+            {
+                for(size_t i = 0; i < samples.size(); ++i)
+                    samples[i] = 0.4f * (float)sin((double)(n * (int64_t)samples.size() + (int64_t)i) * 0.2);
+                encoder.attach_buffer(reinterpret_cast<const uint8_t*>(samples.data()), samples.size() * sizeof(float), n * (int64_t)samples.size());
+                while(encoder.encode() == r_av::R_CODEC_STATE_HAS_OUTPUT)
+                {
+                    auto pi = encoder.get();
+                    in.push_back(vector<uint8_t>(pi.data, pi.data + pi.size));
+                    a.write(m, pi.data, pi.size, (int64_t)in.size() * 64);
+                }
+            }
+            a.flush(m);
+            m.finalize();
+        }
+        r_av::r_demuxer d(path, false);
+        auto ai = d.get_audio_stream_index();
+        RTF_ASSERT(ai >= 0);
+        RTF_ASSERT(d.get_extradata(ai) == asc);
+        while(d.read_frame())
+        {
+            auto fi = d.get_frame_info();
+            if(fi.index == ai)
+                out.push_back(vector<uint8_t>(fi.data, fi.data + fi.size));
+        }
+        RTF_ASSERT(in.size() >= 15);
+        // The packets as they were. Without the last one in an .mov or .mp4: nothing says how long it is, so it isn't read back.
+        RTF_ASSERT(out.size() + 1 >= in.size() && equal(out.begin(), out.end(), in.begin()));
+    }
+
+    // A recording that has none stored: copied without it, as before.
+    RTF_ASSERT(r_export_audio("mpeg4-generic", "sc_audio_rate=16000", "clip.mov").what() == r_export_audio::mode::copy);
 }
 
 void test_r_export_audio::test_dropped_with_why()
