@@ -49,6 +49,8 @@ public:
         // chime quiet, a second press muted) for long.
         uint64_t first_idle_close_ms {4000};
         uint64_t max_talk_ms {300000};
+        // While the backchannel is open, how often it's checked that the camera is still the one it was opened to.
+        uint64_t camera_check_ms {2000};
         uint64_t io_timeout_ms {5000};
         uint64_t probe_every_ms {60000};
         uint64_t probe_retry_ms {300000};
