@@ -230,7 +230,8 @@ public:
     // Called once per UI frame: picks the due frame (if any) for each stream
     // from its presentation queue and uploads it to that stream's texture.
     // True when it uploaded at least one frame, so the caller has something
-    // new to draw.
+    // new to draw. Call it before lookup_render_context: it lets go of the
+    // pictures of the frame before.
     bool load_video_textures();
 
     bool playing(const std::string& stream_name) const;
@@ -337,6 +338,9 @@ private:
     std::map<std::string, std::shared_ptr<pipeline_state>> _pipes;
 
     std::map<std::string, std::shared_ptr<render_context>> _render_contexts;
+    // What the panes draw in this UI frame. The drawing list only points to the textures, so they stay until it's drawn,
+    // also when a pane loses its camera meanwhile. For the UI thread only: it is emptied without the lock.
+    std::vector<std::shared_ptr<render_context>> _drawing;
     std::map<std::string, stream_presentation> _presentations;
     std::map<std::string, std::string> _name_remap; // pipeline's internal name → current layout name
     std::map<std::string, frame> _posters;          // recorded pictures waiting to be shown (post_poster)

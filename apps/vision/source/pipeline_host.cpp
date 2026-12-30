@@ -554,7 +554,10 @@ r_nullable<shared_ptr<render_context>> pipeline_host::lookup_render_context(cons
 
     // After a change of size this is the picture as it was, in its own proportions, until the next one comes.
     if(found_rc != end(_render_contexts))
+    {
         rc.set_value(found_rc->second);
+        _drawing.push_back(found_rc->second);
+    }
     return rc;
 }
 
@@ -621,6 +624,8 @@ string pipeline_host::view_label(const string& name)
 
 bool pipeline_host::load_video_textures()
 {
+    _drawing.clear(); // the frame before is drawn
+
     // Phase 1 (locked): for each stream, decide which queued frame (if any) is
     // due for presentation and snapshot the render context pointer. All texture
     // work happens after the lock is released so decode threads posting frames
