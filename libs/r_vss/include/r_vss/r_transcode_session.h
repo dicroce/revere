@@ -1,0 +1,86 @@
+#ifndef __r_vss_r_transcode_session_h
+#define __r_vss_r_transcode_session_h
+
+#include "r_av/r_video_decoder.h"
+#include "r_av/r_video_encoder.h"
+#include "r_av/r_audio_decoder.h"
+#include "r_av/r_audio_encoder.h"
+#include "r_utils/r_blob_tree.h"
+#include "r_utils/r_macro.h"
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace r_vss
+{
+
+// A recording being transcoded over several GET /transcode requests, one window of it each. The decoder and encoder
+// live as long as the session, so the windows join up.
+struct r_transcode_session
+{
+    uint16_t output_width;
+    uint16_t output_height;
+    uint32_t bitrate;
+    uint32_t framerate_num;
+    uint32_t framerate_den;
+
+    std::string output_codec_name;
+
+    std::unique_ptr<r_av::r_video_decoder> decoder;
+    std::unique_ptr<r_av::r_video_encoder> encoder;
+    // Given to this encoder, and got from it: some hold their last pictures back.
+    size_t encoder_pictures = 0;
+    size_t encoder_packets = 0;
+    std::vector<uint8_t> encoder_header; // its extradata when it opened
+    // For libx264 alone, which would hold back about 40 pictures. (Tests take it away, for an encoder that does.)
+    std::string encoder_tune = "zerolatency";
+    bool codec_initialized = false;
+    std::string output_video_codec_params;
+
+    // Audio transcoding state
+    std::unique_ptr<r_av::r_audio_decoder> audio_decoder;
+    std::unique_ptr<r_av::r_audio_encoder> audio_encoder;
+    std::vector<std::vector<float>> audio_channel_buffers; // per-channel sample accumulation
+    bool audio_initialized = false;
+    int audio_channels = 0;
+    int audio_sample_rate = 0;
+    int64_t audio_pts = 0;
+    int64_t audio_first_ts = -1;  // abs ms timestamp of first audio input packet
+    int64_t audio_last_ts = -1;   // and of the newest
+    std::string output_audio_codec_params;
+
+    // Target output audio params (0 = use source values)
+    int target_audio_sample_rate = 0;
+    int target_audio_channels = 0;
+
+    // Guarded by _sessions_mutex (eviction reads it), not by mtx.
+    std::chrono::steady_clock::time_point last_used;
+
+    // Framerate resampling state (persists across chunked transcode calls)
+    int64_t next_pts = -1;        // current position in encoder timebase units
+    int64_t first_ts = -1;        // ms timestamp of first video frame (for relative PTS)
+    std::shared_ptr<std::vector<uint8_t>> last_decoded_frame; // last YUV frame for duplication
+
+    // Held for a whole /transcode of this session, so its decoder and encoder
+    // see one window at a time. Other sessions don't wait on it.
+    std::mutex mtx;
+
+    // Transcodes one window: in_bt is r_storage_file_reader::query()'s answer for it, which begins at the key frame at
+    // or before start_ms. Returns the same kind of blob tree. check is called before each frame, and may throw to stop.
+    // Every picture of the window is in it, with the sound, in the order of their times. The last sound, less than 0.1 s,
+    // can come with the next window.
+    R_API r_utils::r_blob_tree transcode(r_utils::r_blob_tree& in_bt, int64_t start_ms, const std::function<void()>& check);
+
+    std::unique_ptr<r_av::r_video_encoder> open_encoder() const;
+};
+
+// The first NAL unit of a type in an Annex-B H.264 bitstream, with its start code. Empty if there is none.
+R_API std::vector<uint8_t> extract_annexb_nalu(const uint8_t* data, size_t size, uint8_t target_type);
+
+}
+
+#endif
