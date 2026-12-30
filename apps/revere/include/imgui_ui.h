@@ -78,8 +78,8 @@ inline constexpr const char* remove_confirm_no = "Keep password";
 
 namespace remote_access_text
 {
-inline constexpr const char* name = "Remote access";
-inline constexpr const char* menu_item = "Remote access...";
+inline constexpr const char* name = "Local network access";
+inline constexpr const char* menu_item = "Local network access...";
 inline constexpr const char* description = "Let Vision and web browsers on other computers on your network connect to this Revere. The connection is encrypted, and signing in needs the local web password.";
 inline constexpr const char* toggle_label = "Allow connections from other computers";
 inline constexpr const char* toggle_description = "Revere listens for encrypted connections on port 8443.";
