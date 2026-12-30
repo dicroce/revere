@@ -12,6 +12,7 @@ public:
       TEST(test_control_bar_state::test_a_drag_keeps_the_playhead);
       TEST(test_control_bar_state::test_a_recording_that_caught_up_with_live);
       TEST(test_control_bar_state::test_the_time_beside_a_picture_that_is_still_there);
+      TEST(test_control_bar_state::test_the_time_beside_a_picture_from_elsewhere);
     RTF_FIXTURE_END();
 
     virtual ~test_control_bar_state() throw() {}
@@ -27,4 +28,5 @@ public:
     void test_a_drag_keeps_the_playhead();
     void test_a_recording_that_caught_up_with_live();
     void test_the_time_beside_a_picture_that_is_still_there();
+    void test_the_time_beside_a_picture_from_elsewhere();
 };
