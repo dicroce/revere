@@ -64,7 +64,7 @@ jobs:
               exit 1
             fi
           else
-            echo "ref=main" >> "$GITHUB_OUTPUT"
+            echo "ref=8e492d61665d81d22ffbbd89c2312925e71a189f" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout revere_cloud
