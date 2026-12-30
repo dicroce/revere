@@ -128,7 +128,20 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
     if(_mode == mode::copy)
     {
         if(_fills_pauses)
-            _fill_pause(muxer, ts_ms * _rate / 1000, size);
+        {
+            const auto at = ts_ms * _rate / 1000;
+            if(!_anchored)
+                _next_sample = at;
+            // Short breaks before this packet may have left the sound in the file behind the packets' times: it counts
+            // from there, and the silence makes up for them too.
+            else if(_in_pause || (at - _next_sample) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
+                _silence_to(muxer, at);
+            _anchored = true;
+            _in_pause = false;
+            const auto samples = (int64_t)(size / (size_t)_channels);
+            _next_sample += samples;
+            _packet_end = at + samples;
+        }
         muxer.write_audio_frame(const_cast<uint8_t*>(data), size, ts_ms, {1, 1000});
         return;
     }
@@ -141,19 +154,9 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
         _next_sample = at_sample;
         _anchored = true;
     }
-    else
-    {
-        auto pause = at_sample - (_next_sample + (int64_t)_pending[0].size());
-        if(pause * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
-            // A second at a time: a pause can be hours long.
-            for(int64_t n; pause > 0; pause -= n)
-            {
-                n = (min)(pause, (int64_t)_rate);
-                for(auto& p : _pending)
-                    p.insert(p.end(), (size_t)n, 0.0f);
-                _encode_pending(muxer, false);
-            }
-    }
+    else if(_in_pause || (at_sample - _sound_end()) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
+        _silence_to(muxer, at_sample);
+    _in_pause = false;
 
     _decoder->attach_buffer(data, size);
     auto state = _decoder->decode();
@@ -170,30 +173,44 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
     _encode_pending(muxer, false);
 }
 
-// Before a copied packet of size bytes (one a sample and channel) that starts at at_sample.
-void r_export_audio::_fill_pause(r_av::r_muxer& muxer, int64_t at_sample, size_t size)
+void r_export_audio::picture_at(r_av::r_muxer& muxer, int64_t ts_ms)
 {
-    if(!_anchored)
+    const auto at = ts_ms * _rate / 1000;
+    if(!_anchored || (at - _sound_end()) * 1000 / _rate <= 2 * EXPORT_AUDIO_GAP_MS)
+        return;
+    // Not up to the picture: a packet stored a little before it may still come, and the file's times only go up. The next
+    // packet fills what is left, however short.
+    _silence_to(muxer, at - EXPORT_AUDIO_GAP_MS * _rate / 1000);
+    _in_pause = true;
+}
+
+// Where the sound written so far ends, in samples from the export's start.
+int64_t r_export_audio::_sound_end() const
+{
+    return (_mode == mode::aac) ? _next_sample + (int64_t)_pending[0].size() : (max)(_next_sample, _packet_end);
+}
+
+// A second at a time: a pause can be hours long.
+void r_export_audio::_silence_to(r_av::r_muxer& muxer, int64_t at_sample)
+{
+    for(auto at = _sound_end(); at < at_sample;)
     {
-        _next_sample = at_sample;
-        _anchored = true;
-    }
-    else if((at_sample - _next_sample) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
-    {
-        // Short breaks before this one may have left the sound in the file behind the packets' times: the first piece of
-        // silence makes up for them too. Its time can't be before the end of the last packet, the file's times only go up.
-        auto at = (max)(_next_sample, _packet_end);
-        while(at < at_sample)
+        const auto end = (min)(at + _rate, at_sample);
+        if(_mode == mode::aac)
         {
-            auto end = (min)(at + _rate, at_sample);
+            for(auto& p : _pending)
+                p.insert(p.end(), (size_t)(end - at), 0.0f);
+            _encode_pending(muxer, false);
+        }
+        else
+        {
+            // From where the samples before it end. Its time can't be before the end of the last packet.
             vector<uint8_t> silence((size_t)((end - _next_sample) * _channels), (_codec_id == AV_CODEC_ID_PCM_MULAW) ? 0xFF : 0xD5);
             muxer.write_audio_frame(silence.data(), silence.size(), at, {1, _rate});
-            _next_sample = at = end;
+            _next_sample = end;
         }
+        at = end;
     }
-    auto samples = (int64_t)(size / (size_t)_channels);
-    _next_sample += samples;
-    _packet_end = at_sample + samples;
 }
 
 void r_export_audio::flush(r_av::r_muxer& muxer)

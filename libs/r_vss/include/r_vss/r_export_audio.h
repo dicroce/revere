@@ -41,13 +41,19 @@ public:
     // One stored audio packet, ts in milliseconds from the start of the export.
     R_API void write(r_av::r_muxer& muxer, const uint8_t* data, size_t size, int64_t ts_ms);
 
+    // The picture has got to ts_ms, in the same time: asked before each picture is written. When the sound has been away for
+    // a while, its silence is written up to shortly before that, so that the file has it beside the picture it belongs to.
+    // In one piece where the sound comes back, it would be further from its picture than a player reads ahead.
+    R_API void picture_at(r_av::r_muxer& muxer, int64_t ts_ms);
+
     // The AAC encoder's last samples. Before the muxer is finalized.
     R_API void flush(r_av::r_muxer& muxer);
 
 private:
     std::unique_ptr<r_av::r_audio_encoder> _new_encoder() const;
     void _encode_pending(r_av::r_muxer& muxer, bool pad);
-    void _fill_pause(r_av::r_muxer& muxer, int64_t at_sample, size_t size);
+    int64_t _sound_end() const;
+    void _silence_to(r_av::r_muxer& muxer, int64_t at_sample);
     void _write(r_av::r_muxer& muxer);
 
     mode _mode {mode::copy};
@@ -61,6 +67,7 @@ private:
     std::unique_ptr<r_av::r_audio_encoder> _encoder;
     std::vector<std::vector<float>> _pending;   // decoded samples not yet encoded, per channel
     bool _anchored {false};
+    bool _in_pause {false};                     // picture_at() has written silence since the last packet
     int64_t _next_sample {0};                   // the next pending sample's time, in samples from the export's start
     int64_t _packet_end {0};                    // where the last copied packet ends by its own time, in samples
 };

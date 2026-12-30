@@ -12,6 +12,7 @@ public:
       TEST(test_r_export_audio::test_a_pause_in_a_mov_is_silence);
       TEST(test_r_export_audio::test_a_mov_without_a_pause_is_copied_byte_for_byte);
       TEST(test_r_export_audio::test_many_short_breaks_in_a_mov);
+      TEST(test_r_export_audio::test_silence_goes_with_the_picture);
     RTF_FIXTURE_END();
 
     virtual ~test_r_export_audio() throw() {}
@@ -27,4 +28,5 @@ public:
     void test_a_pause_in_a_mov_is_silence();
     void test_a_mov_without_a_pause_is_copied_byte_for_byte();
     void test_many_short_breaks_in_a_mov();
+    void test_silence_goes_with_the_picture();
 };

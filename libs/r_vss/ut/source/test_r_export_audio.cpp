@@ -328,3 +328,102 @@ void test_r_export_audio::test_many_short_breaks_in_a_mov()
     RTF_ASSERT_EQUAL(r.out.size(), (size_t)(7000 * 8));
     RTF_ASSERT(equal(r.out.end() - 8000, r.out.end(), r.in.end() - 8000));
 }
+
+// The sound of pieces beside a picture of 10 a second up to picture_end_ms, as an export reads them:
+// in the order of their times.
+static void _write_beside_a_picture(r_export_audio& a, r_av::r_muxer& m, const vector<pair<int64_t, int64_t>>& pieces, int64_t picture_end_ms)
+{
+    size_t piece = 0;
+    auto next = pieces[0].first;
+    for(int64_t picture = 0; picture <= picture_end_ms; picture += 100)
+    {
+        for(; piece < pieces.size() && next < picture; next += 20)
+        {
+            _write_g711(a, m, next, next + 20);
+            if(next + 20 >= pieces[piece].second && ++piece < pieces.size())
+                next = pieces[piece].first - 20;
+        }
+        a.picture_at(m, picture);
+    }
+}
+
+void test_r_export_audio::test_silence_goes_with_the_picture()
+{
+    // Pauses of 6.3 s, 1.2 s and 0.4 s, and one that is still going on when the export ends.
+    const vector<pair<int64_t, int64_t>> pieces {{2500, 3500}, {9800, 10800}, {12000, 13000}, {13400, 14400}};
+    for(string name : {"beside.mov", "beside.mp4", "beside.mkv"})
+    {
+        auto written = [&](const string& file, int64_t picture_end_ms) {
+            r_export_audio a("PCMU", "sc_audio_rate=8000", file);
+            r_av::r_muxer m(_path(file));
+            a.add_stream(m);
+            m.open();
+            if(picture_end_ms > 0)
+                _write_beside_a_picture(a, m, pieces, picture_end_ms);
+            else for(const auto& piece : pieces)
+                _write_g711(a, m, piece.first, piece.second);
+            a.flush(m);
+            m.finalize();
+            vector<pair<int64_t, vector<uint8_t>>> packets;
+            r_av::r_demuxer d(_path(file), false);
+            auto ai = d.get_audio_stream_index();
+            while(d.read_frame())
+            {
+                auto fi = d.get_frame_info();
+                if(fi.index == ai)
+                    packets.push_back({av_rescale_q(fi.pts, d.get_stream_info(ai).time_base, {1, 1000}), vector<uint8_t>(fi.data, fi.data + fi.size)});
+            }
+            return packets;
+        };
+        auto bytes = [](const vector<pair<int64_t, vector<uint8_t>>>& packets) {
+            vector<uint8_t> all;
+            for(const auto& p : packets)
+                all.insert(all.end(), p.second.begin(), p.second.end());
+            return all;
+        };
+
+        // The same sound as when all of a pause is filled where the sound comes back.
+        RTF_ASSERT(bytes(written(name, 14500)) == bytes(written("at-once-" + name, 0)));
+
+        // While the sound is away, its silence is in the file already, never more than 1.1 s behind the picture and never past it.
+        for(int64_t picture : {5000, 7000, 9700, 16000, 22000})
+        {
+            auto packets = written(name, picture);
+            auto end = packets.back().first;    // where the last packet begins: with AAC it lasts 128 ms
+            if(name == "beside.mov")
+                end = packets.front().first + (int64_t)bytes(packets).size() / 8;
+            RTF_ASSERT(end >= picture - 1100);
+            RTF_ASSERT(end <= picture);
+        }
+
+        // Before there was any sound, nothing is filled in.
+        RTF_ASSERT(written(name, 3000).front().first >= 2500 - 128);
+
+        // The sound that comes back was stored a little before a picture that was read first: the short rest of the pause is
+        // filled as well, and the sound is where it was recorded.
+        auto a_little_before = [&](bool with_picture) {
+            const auto file = string(with_picture ? "before-" : "before-at-once-") + name;
+            {
+                r_export_audio a("PCMU", "sc_audio_rate=8000", file);
+                r_av::r_muxer m(_path(file));
+                a.add_stream(m);
+                m.open();
+                _write_g711(a, m, 0, 1000);
+                if(with_picture)
+                    a.picture_at(m, 5000);
+                _write_g711(a, m, 4800, 6000);
+                a.flush(m);
+                m.finalize();
+            }
+            vector<uint8_t> all;
+            r_av::r_demuxer d(_path(file), false);
+            while(d.read_frame())
+            {
+                auto fi = d.get_frame_info();
+                all.insert(all.end(), fi.data, fi.data + fi.size);
+            }
+            return all;
+        };
+        RTF_ASSERT(a_little_before(true) == a_little_before(false));
+    }
+}
