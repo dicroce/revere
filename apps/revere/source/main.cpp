@@ -1867,6 +1867,7 @@ void configure_camera_setup_wizard(
                 s_storage_op.delete_confirmed,
                 s_storage_op.progress.load(),
                 s_storage_op.running.load(),
+                s_storage_op.waiting.load(),
                 s_storage_op.done.load(),
                 s_storage_op.error.load(),
                 status_copy,
@@ -1941,6 +1942,7 @@ void configure_camera_setup_wizard(
                 s_storage_op.locate_path,
                 s_storage_op.progress.load(),
                 s_storage_op.running.load(),
+                s_storage_op.waiting.load(),
                 s_storage_op.done.load(),
                 s_storage_op.error.load(),
                 status_copy,
@@ -1985,6 +1987,9 @@ void configure_camera_setup_wizard(
                         s_storage_op.status.clear();
                     }
                     camera_setup_wizard.cancel();
+                },
+                [&](){
+                    s_storage_op.cancel_requested = true;
                 }
             );
         }
@@ -2014,6 +2019,7 @@ void configure_camera_setup_wizard(
                 s_storage_op.new_block_size,
                 s_storage_op.progress.load(),
                 s_storage_op.running.load(),
+                s_storage_op.waiting.load(),
                 s_storage_op.done.load(),
                 s_storage_op.error.load(),
                 status_copy,
@@ -2112,8 +2118,8 @@ void configure_camera_setup_wizard(
                             // Wait until the stream keeper has actually torn down the
                             // recording context: is_recording() is answered on its thread
                             // after it reconciles assignments, so false means the writers
-                            // are destroyed. Deleting files (notably the .mdnts.db) under a
-                            // live writer crashes its destructor.
+                            // are destroyed. Windows refuses to delete a file that one
+                            // still has open.
                             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
                             bool stopped = false;
                             while(std::chrono::steady_clock::now() < deadline)
@@ -4961,6 +4967,13 @@ int main(int argc, char** argv)
 
     if(tray)
         tray->exit();
+
+    // A storage operation waiting for a camera's recording to finish gives up here, while the stream keeper it asks is there.
+    // (The web UI's own is ended by r_ws.)
+    if(s_storage_op.waiting)
+        s_storage_op.cancel_requested = true;
+    for(int i = 0; i < 100 && s_storage_op.waiting; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     // Cleanup — order matters:
     // 1. Stop background workers first so they stop touching SDL textures

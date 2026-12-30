@@ -673,6 +673,11 @@ int64_t r_recording_context::video_age_ms() const
     return duration_cast<milliseconds>(system_clock::now() - _last_v_time).count();
 }
 
+int64_t r_recording_context::quiet_ms() const
+{
+    return duration_cast<milliseconds>(system_clock::now() - _last_v_time).count();
+}
+
 milliseconds r_recording_context::streamed_for() const
 {
     if(!_got_first_video_sample)

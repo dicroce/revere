@@ -5,6 +5,7 @@
 #include "r_utils/r_macro.h"
 #include "r_utils/r_nullable.h"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -31,13 +32,21 @@ struct r_storage_op
     std::atomic<bool> running {false};
     std::atomic<bool> done {false};
     std::atomic<bool> error {false};
-    std::atomic<bool> cancel_requested {false};   // honored by the copy in storage_move
+    std::atomic<bool> cancel_requested {false};   // honored while waiting, and by the copy in storage_move
+    std::atomic<bool> waiting {false};            // for the camera's recording to end; nothing is changed yet
     std::mutex mtx;                               // guards status
     std::string status;
 
     void set_status(const std::string& s) { std::lock_guard<std::mutex> g(mtx); status = s; }
     std::string get_status() { std::lock_guard<std::mutex> g(mtx); return status; }
 };
+
+// Stops a camera's recording for `op` and waits up to `wait` until its files are closed: true. It takes a moment; a disk that
+// can't keep up can need a minute, and one that has gone away never ends. `suspend` is r_stream_keeper::suspend for the camera.
+// The camera records nothing meanwhile, which op's status says. False when op was cancelled first: it has ended then, with
+// nothing changed. Throws what to tell the person when the files aren't closed by then.
+R_API bool wait_for_recording_to_end(r_storage_op& op, const std::function<bool(std::chrono::milliseconds wait, const std::function<bool()>& give_up)>& suspend,
+                                     std::chrono::milliseconds wait = std::chrono::minutes(5));
 
 // A camera's storage path: record_file_path and motion_detection_file_path
 // hold either a full path or, from older versions, a file name in
