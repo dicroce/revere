@@ -54,7 +54,7 @@ jobs:
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
           # TAKE OUT BEFORE THE MERGE, with the lines that use it: a push tries the update from 1.0.0 to each of these builds.
-          BUILDS: ${{ github.event_name == 'push' && '52771157874' || '' }}
+          BUILDS: ${{ github.event_name == 'push' && '52880704251' || '' }}
         run: |
           set -euo pipefail
           # Else a mistake inside $( ) goes unnoticed: a build that can't be planned would be left out.
