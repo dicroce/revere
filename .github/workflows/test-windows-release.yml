@@ -51,7 +51,7 @@ jobs:
         working-directory: tools/harness
         env:
           # TAKE OUT BEFORE THE MERGE, with the lines that use it: a push that names versions here only cuts a camera's connection in each.
-          CUTS: ${{ github.event_name == 'push' && 'v1.0.0 52880704251' || '' }}
+          CUTS: ${{ github.event_name == 'push' && '52771157874' || '' }}
           WHAT: ${{ inputs.what || 'probe' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
