@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import os
 import pathlib
+import statistics
 import sys
 import time
 from typing import Callable
 
 from revere_harness import recorded, view_steps
 from revere_harness.release import suite
-from revere_harness.release.suite import BEGIN, SEE_VIEW, Part, ReleaseTest, files_are_the_installers
+from revere_harness.release.cable import Cable
+from revere_harness.release.camera import CodeCamera, CodeSpec, Relay
+from revere_harness.release.suite import BEGIN, RECORDS, SEE_VIEW, Part, ReleaseTest, files_are_the_installers
 from revere_harness.view_steps import CHANGED, UNTOUCHED
 from revere_harness.windows import revere
 from revere_harness.windows.account import StandardAccount
@@ -20,14 +23,49 @@ from revere_harness.windows.computer import Windows
 from revere_harness.windows.disk import VirtualDisk
 from revere_harness.windows.session import SecondSession, is_server
 
+CUT, STEADY = UNTOUCHED, CHANGED        # which camera's connection is cut
+CUTS = 12
+# After a second stream of less than 60 s Revere waits on purpose (r_restart_backoff.h), and that isn't what is measured. It counts
+# from the first picture to the last, so the gap itself doesn't belong to them.
+APART_S = 70.0
+SEEN_S = 30.0                   # how much of the recording after a cut is looked at
+# Revere looks every 2 s whether a stream has ended. Then come the new start and the next full picture. Up to 1.0.0 it often waited 2 s more.
+MAX_CUT_GAP_S = 3.0
+MAX_STEADY_GAP_S = 1.0         # the camera that isn't cut
+# A real camera adds the time until its next full picture. Here that is a third of a second at most, so Revere's own share can be seen.
+CUT_KEYFRAME_S = 1 / 3
+
 
 class WindowsTest(ReleaseTest):
     def __init__(self, *args: object) -> None:
         super().__init__(*args)
         self.disks: list[VirtualDisk] = []
+        self.behind_a_cable = False     # one of the two cameras is, and it can be pulled
+        self.cable: Cable | None = None
 
     def closing(self) -> list[Callable[[], object]]:
-        return super().closing() + [d.detach for d in self.disks]
+        return super().closing() + [d.detach for d in self.disks] + ([self.cable.stop] if self.cable else [])
+
+    def start_cameras(self, sub_video: str = "h264") -> None:
+        if not self.behind_a_cable:
+            super().start_cameras(sub_video)
+            return
+        for spec in (CodeSpec(STEADY, 1, video="h265"), CodeSpec(CUT, 2, onvif=False, keyframe_s=CUT_KEYFRAME_S)):
+            with self.run.step(f"camera {spec.name} starts"):
+                folder = self.ctx.out_dir / "cameras"
+                if self.relay is None:
+                    self.relay = Relay(self.settings.mediamtx, folder, spec.username, spec.password)
+                    self.relay.start()
+                camera = CodeCamera(spec, self.relay, self.settings.ffmpeg, folder)
+                self.cameras[spec.name] = camera
+                camera.start()
+                if spec.name == CUT:
+                    self.cable = Cable(self.relay.port)
+                    camera.address = camera.address.replace(f":{self.relay.port}/", f":{self.cable.port}/")
+
+    def missing_after(self, name: str, cut: float) -> float:
+        """The longest stretch without a picture around a cut."""
+        return recorded.longest_gap(*self.span(self.ids[name], cut - 2.0, cut + SEEN_S)).seconds
 
 
 # --- the parts -------------------------------------------------------------------------------------------------------
@@ -261,8 +299,45 @@ def uninstall(test: WindowsTest) -> None:
         run.check(file.name != "" and file.is_file() and file.stat().st_size > 0, f"{file} is gone")
 
 
+def reconnect(test: WindowsTest) -> None:
+    """How much recording is missing when a camera's connection ends and the camera is there again at once."""
+    run, note = test.run, test.ctx.reporter.note
+    test.behind_a_cable = True
+    test.record_two_cameras("")
+    cuts: list[float] = []
+    missing: dict[str, list[float]] = {CUT: [], STEADY: []}
+    with run.step("the connection of cam2 is cut again and again"):
+        test.need_recording()
+        time.sleep(APART_S)
+        for number in range(CUTS):
+            test.cameras_are_well()
+            cuts.append(test.cable.pull())
+            time.sleep(SEEN_S + 3.0)
+            for name, found in missing.items():
+                found.append(test.missing_after(name, cuts[-1]))
+            # Revere looks every 2 s, so the cuts must not always come at the same moment of that.
+            time.sleep(max(0.0, cuts[-1] + APART_S + number * 0.37 % 2.0 - time.time()))
+    for name, found in missing.items():
+        note(f"{name}: seconds without a picture around each cut: {', '.join(f'{s:.2f}' for s in found)}")
+    if missing[CUT]:
+        note(f"{CUT}: typically {statistics.median(missing[CUT]):.2f} s, at most {max(missing[CUT]):.2f} s, more than {MAX_CUT_GAP_S:.0f} s after "
+             f"{sum(s > MAX_CUT_GAP_S for s in missing[CUT])} of {len(missing[CUT])} cuts")
+    with run.step("Revere connects again after every cut"):
+        run.check(len(cuts) == CUTS, f"there were only {len(cuts)} cuts")
+        without = [number for number, cut in enumerate(cuts, 1) if not any(cut < c < cut + SEEN_S for c in test.cable.connections)]
+        run.check(not without, f"no new connection after cut {without}")
+    with run.step("cam1, which wasn't cut, has no gap"):
+        # Otherwise the machine itself stood still, and the gaps say nothing about Revere.
+        run.check(len(missing[STEADY]) == CUTS and max(missing[STEADY]) <= MAX_STEADY_GAP_S, f"seconds without a picture: {missing[STEADY]}")
+    with run.step("at most 3 s are missing after every cut"):
+        run.check(len(missing[CUT]) == CUTS, f"only {len(missing[CUT])} cuts were measured")
+        run.check(max(missing[CUT]) <= MAX_CUT_GAP_S, f"up to {max(missing[CUT]):.2f} s are missing")
+
+
 PARTS = {
     **suite.PARTS,
+    "reconnect": Part([*RECORDS, "the connection of cam2 is cut again and again", "Revere connects again after every cut", "cam1, which wasn't cut, has no gap",
+                       "at most 3 s are missing after every cut"], reconnect),
     "settings": Part([*BEGIN, "video is recorded before the changes", SEE_VIEW, "motion detection is switched on",
                       "video from before still plays, motion detection on", "motion detection is switched off",
                       "video from before still plays, motion detection off", "motion marks from before are still there",

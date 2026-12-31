@@ -36,7 +36,7 @@ _HERE = ("view", "update")
 KINDS = {
     # windows-2025 is Windows Server on x64. windows-11-arm is Windows 11, where our x64 programs are translated: it shows the
     # installer, the windows and the files, not the speed. It has one session at a time, and one account is enough to see there.
-    "windows": Kind("windows", "-windows-app-setup.exe", "windows-2025", ("windows-11-arm",), (*_HERE, "settings", "account", "signin", "uninstall"), (*_HERE, "uninstall")),
+    "windows": Kind("windows", "-windows-app-setup.exe", "windows-2025", ("windows-11-arm",), (*_HERE, "settings", "account", "signin", "uninstall", "reconnect"), (*_HERE, "uninstall")),
     "deb": Kind("linux", "-linux-amd64.deb", "ubuntu-24.04", (), _HERE),
     # Built for the Raspberry Pi's Debian 12.
     "deb_arm": Kind("linux", "-linux-arm64.deb", "ubuntu-24.04-arm", (), _HERE),

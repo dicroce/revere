@@ -50,6 +50,8 @@ jobs:
         id: plan
         working-directory: tools/harness
         env:
+          # TAKE OUT BEFORE THE MERGE, with the lines that use it: a push that names versions here only cuts a camera's connection in each.
+          CUTS: ${{ github.event_name == 'push' && 'v1.0.0 52880704251' || '' }}
           WHAT: ${{ inputs.what || 'probe' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
@@ -60,7 +62,9 @@ jobs:
           # Else a mistake inside $( ) goes unnoticed: a build that can't be planned would be left out.
           shopt -s inherit_errexit
           list() { python3 -m revere_harness.release.versions jobs --system windows "$@"; }
-          if [ -n "$BUILDS" ]; then
+          if [ -n "$CUTS" ]; then
+            jobs="$(for build in $CUTS; do list --what all --new "$build" --first v1.0.0 | jq -ce 'map(select(.part == "reconnect"))'; done | jq -sce 'add')"
+          elif [ -n "$BUILDS" ]; then
             # And the short trial on Windows 11, which hasn't passed yet.
             jobs="$({ for build in $BUILDS; do list --what all --new "$build" --first v1.0.0 | jq -ce 'map(select(.part == "update" and .os == "windows-2025"))'
                       done; list --what probe --new v1.0.0 | jq -ce 'map(select(.os == "windows-11-arm"))'; } | jq -sce 'add')"
