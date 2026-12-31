@@ -123,6 +123,13 @@ void r_export_audio::add_stream(r_av::r_muxer& muxer)
     }
 }
 
+void r_export_audio::begins_later()
+{
+    // As after a pause that began with the export.
+    if(_mode == mode::aac || _fills_pauses)
+        _anchored = _in_pause = true;
+}
+
 void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t size, int64_t ts_ms)
 {
     if(_mode == mode::copy)

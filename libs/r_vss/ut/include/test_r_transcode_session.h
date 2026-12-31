@@ -21,6 +21,7 @@ public:
       TEST(test_r_transcode_session::test_a_streams_input_changes_on_the_way);
       TEST(test_r_transcode_session::test_what_a_copied_export_holds);
       TEST(test_r_transcode_session::test_a_converted_export_keeps_every_picture_at_its_time);
+      TEST(test_r_transcode_session::test_sound_that_begins_in_a_later_piece);
     RTF_FIXTURE_END();
 
     virtual ~test_r_transcode_session() throw() {}
@@ -45,4 +46,5 @@ public:
     void test_a_streams_input_changes_on_the_way();
     void test_what_a_copied_export_holds();
     void test_a_converted_export_keeps_every_picture_at_its_time();
+    void test_sound_that_begins_in_a_later_piece();
 };

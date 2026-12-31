@@ -64,7 +64,7 @@ r_storage_file_reader::~r_storage_file_reader() noexcept
 {
 }
 
-vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end, int64_t max_key_backup_bytes, int64_t extend_to_ts, const function<bool(int64_t)>& claim)
+vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end, int64_t max_key_backup_bytes, int64_t extend_to_ts, const function<bool(int64_t)>& claim, int64_t sound_until_ts)
 {
     vector<frame_data> video_frames;
     vector<frame_data> audio_frames;
@@ -187,6 +187,18 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
         });
     }
     
+    r_recorded_codec later_audio_codec;
+    if (media_type == R_STORAGE_MEDIA_TYPE_ALL && !video_frames.empty() && audio_frames.empty() && sound_until_ts > audio_end_ts) {
+        read_stream_or_warn("audio", audio_end_ts, sound_until_ts, [&]() {
+            nanots_iterator audio_iterator(nanots_file_name, "audio");
+            if (audio_iterator.find(audio_end_ts) && audio_iterator.valid() && audio_iterator->timestamp < sound_until_ts) {
+                r_recorded_codec video;
+                _extract_codec_info(audio_iterator.current_metadata(), video.name, video.parameters,
+                                    later_audio_codec.name, later_audio_codec.parameters);
+            }
+        });
+    }
+
     // Merge frames in timestamp order
     auto merged_frames = _merge_frames(video_frames, audio_frames);
     
@@ -212,6 +224,10 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
     bt["audio_codec_name"] = first_audio_codec.name;
     bt["audio_codec_parameters"] = first_audio_codec.parameters;
     bt["has_audio"] = (!audio_frames.empty()) ? string("true") : string("false");
+    if (!later_audio_codec.name.empty()) {
+        bt["later_audio_codec_name"] = later_audio_codec.name;
+        bt["later_audio_codec_parameters"] = later_audio_codec.parameters;
+    }
     
     return r_blob_tree::serialize(bt, 1);
 }
@@ -481,6 +497,18 @@ bool r_storage::r_next_codec(r_blob_tree& node, r_storage_media_type media_type,
         return false;
     now = next;
     return true;
+}
+
+r_clip_sound r_storage::r_sound_of_clip(r_blob_tree& answer)
+{
+    r_clip_sound sound;
+    if (answer.has_key("has_audio") && answer["has_audio"].get_string() == "true") {
+        r_next_codec(answer, R_STORAGE_MEDIA_TYPE_AUDIO, sound.codec);
+    } else if (answer.has_key("later_audio_codec_name") && answer.has_key("later_audio_codec_parameters")) {
+        sound.codec = {answer["later_audio_codec_name"].get_string(), answer["later_audio_codec_parameters"].get_string()};
+        sound.later = !sound.codec.name.empty();
+    }
+    return sound;
 }
 
 void r_storage_file_reader::_follow_codec(const string& metadata, r_storage_media_type media_type, string& last_metadata,

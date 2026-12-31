@@ -948,3 +948,74 @@ void test_r_transcode_session::test_a_converted_export_keeps_every_picture_at_it
     catch(const exception&) { threw = true; }
     RTF_ASSERT(threw && !filesystem::exists(DIR + "/none.mp4"));
 }
+
+void test_r_transcode_session::test_sound_that_begins_in_a_later_piece()
+{
+    // 2 s of pictures without sound, and from 3 s on pictures with sound and a tone at 4 s.
+    cleanup after;
+    for(bool g711 : {false, true})
+    {
+        recording quiet, loud;
+        add_h264(quiet, 30, 15);
+        add_h264(loud, 30, 15);
+        if(g711)
+            add_g711(loud, 2000, {1000});
+        else
+            add_audio(loud, 2000, {1000});
+        store({quiet, later(loud, 3000)});
+
+        // The export in pieces of 1.3 s up to `end`, told of the sound up to `until` (0: not asked).
+        struct made { size_t pictures {0}; bool track {false}; vector<int64_t> tones; int64_t first_sound {-1}; };
+        auto make = [&](int64_t end, int64_t until) {
+            {
+                r_converted_export e(DIR, "clip.mp4", W, H, 2000000, 20, 1, "h264");
+                r_storage_file_reader reader(REC);
+                for(int64_t from = 0; from < end; from += 1300)
+                {
+                    RTF_ASSERT_EQUAL(e.begun(), from > 0);
+                    auto answer = reader.query(R_STORAGE_MEDIA_TYPE_ALL, T0 + from, T0 + (min)(from + 1300, end), false, 0, 0, {},
+                                               (until > 0 && !e.begun()) ? T0 + until : 0);
+                    uint32_t version = 0;
+                    auto bt = r_blob_tree::deserialize(answer.data(), answer.size(), version);
+                    if(bt.has_key("frames"))
+                        e.add(bt, T0 + from, []() {});
+                }
+                e.finish();
+            }
+            made r;
+            r_demuxer d(DIR + "/clip.mp4");
+            const auto v = d.get_video_stream_index(), a = d.get_audio_stream_index();
+            r.track = a >= 0;
+            vector<frame> sound;
+            while(d.read_frame())
+            {
+                auto f = d.get_frame_info();
+                if(f.index == v)
+                    ++r.pictures;
+                else if(f.index == a)
+                    sound.push_back({T0 + av_rescale_q(f.pts, d.get_stream_info(a).time_base, {1, 1000}), true, bytes(f.data, f.data + f.size)});
+            }
+            if(!sound.empty())
+            {
+                r.first_sound = sound[0].ts - T0;
+                r.tones = tones_at(r_pipeline::build_audio_codec_params(d.get_extradata(a), OUT_RATE, 2), sound, OUT_RATE, 2);
+            }
+            return r;
+        };
+
+        auto r = make(6000, 6000);
+        RTF_ASSERT_EQUAL(r.pictures, (size_t)60);
+        RTF_ASSERT(r.track && r.first_sound >= 2900 && r.first_sound <= 3100);
+        RTF_ASSERT(r.tones.size() == 1 && llabs(r.tones[0] - 4000) <= 60);
+
+        // Sound that begins at the export's end isn't in it, and neither is a track.
+        r = make(3000, 3000);
+        RTF_ASSERT(!r.track && r.pictures == 30);
+        // Not asked: as before this.
+        r = make(6000, 0);
+        RTF_ASSERT(!r.track && r.pictures == 60);
+        // Told of, but never there: the pictures are all in the file.
+        r = make(2600, 6000);
+        RTF_ASSERT_EQUAL(r.pictures, (size_t)30);
+    }
+}

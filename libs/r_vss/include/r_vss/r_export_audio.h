@@ -38,6 +38,10 @@ public:
     // Adds the audio stream (nothing when dropped). Before muxer.open().
     R_API void add_stream(r_av::r_muxer& muxer);
 
+    // The recording's sound begins later than its first picture's piece: G.711 is silent from the export's start on.
+    // Before the first write() and picture_at().
+    R_API void begins_later();
+
     // One stored audio packet, ts in milliseconds from the start of the export.
     R_API void write(r_av::r_muxer& muxer, const uint8_t* data, size_t size, int64_t ts_ms);
 
