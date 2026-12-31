@@ -15,9 +15,9 @@ using namespace r_vss;
 using namespace r_utils;
 using namespace std;
 
-// A stored packet this much later than the samples before it ends them: the samples before are encoded (the last
-// frame padded with silence) and the new ones start at the packet's own time, so audio after an outage stays in step
-// with the video.
+// A stored packet this much later than the samples before it comes after a pause: the time in between is filled with
+// silence, so that the audio stays in step with the video. AAC could leave it out, its packets have times of their own, but
+// not every player waits for them: browsers play what comes next at once.
 static const int64_t EXPORT_AUDIO_GAP_MS = 500;
 
 int r_vss::export_container_holds(const string& file_name, AVCodecID codec_id)
@@ -75,6 +75,7 @@ r_export_audio::r_export_audio(const string& codec_name, const string& codec_par
     if(export_container_holds(file_name, _codec_id) != 0)
     {
         _mode = mode::copy;
+        _fills_pauses = g711;
         return;
     }
 
@@ -126,6 +127,21 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
 {
     if(_mode == mode::copy)
     {
+        if(_fills_pauses)
+        {
+            const auto at = ts_ms * _rate / 1000;
+            if(!_anchored)
+                _next_sample = at;
+            // Short breaks before this packet may have left the sound in the file behind the packets' times: it counts
+            // from there, and the silence makes up for them too.
+            else if(_in_pause || (at - _next_sample) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
+                _silence_to(muxer, at);
+            _anchored = true;
+            _in_pause = false;
+            const auto samples = (int64_t)(size / (size_t)_channels);
+            _next_sample += samples;
+            _packet_end = at + samples;
+        }
         muxer.write_audio_frame(const_cast<uint8_t*>(data), size, ts_ms, {1, 1000});
         return;
     }
@@ -141,22 +157,17 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
     }
     else
     {
-        auto pending_end = _next_sample + (int64_t)_pending[0].size();
-        if((at_sample - pending_end) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
-        {
-            // The encoder holds a frame back (its delay): drain it here, and start a new one after the gap, or that
-            // frame would be stamped with a time from the other side.
-            flush(muxer);
-            _encoder = _new_encoder();
-            _next_sample = at_sample;
-        }
+        const auto pause = at_sample - _sound_end();
+        if(pause > 0 && (_in_pause || pause * 1000 / _rate > EXPORT_AUDIO_GAP_MS))
+            _silence_to(muxer, at_sample);
         else
-            ahead = pending_end - at_sample;
+            ahead = -pause;
         // Where a camera's sound clock went back, more was recorded than the time it was recorded in. What is too much is
         // left out, or all that follows would play as much too late.
         if(ahead * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
             _too_much = true;
     }
+    _in_pause = false;
 
     _decoder->attach_buffer(data, size);
     auto state = _decoder->decode();
@@ -177,6 +188,46 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
         _pending[ch].insert(_pending[ch].end(), src + ch * n + skip, src + (ch + 1) * n);
 
     _encode_pending(muxer, false);
+}
+
+void r_export_audio::picture_at(r_av::r_muxer& muxer, int64_t ts_ms)
+{
+    const auto at = ts_ms * _rate / 1000;
+    if(!_anchored || (at - _sound_end()) * 1000 / _rate <= 2 * EXPORT_AUDIO_GAP_MS)
+        return;
+    // Not up to the picture: a packet stored a little before it may still come, and the file's times only go up. The next
+    // packet fills what is left, however short.
+    _silence_to(muxer, at - EXPORT_AUDIO_GAP_MS * _rate / 1000);
+    _in_pause = true;
+}
+
+// Where the sound written so far ends, in samples from the export's start.
+int64_t r_export_audio::_sound_end() const
+{
+    return (_mode == mode::aac) ? _next_sample + (int64_t)_pending[0].size() : (max)(_next_sample, _packet_end);
+}
+
+// A second at a time: a pause can be hours long.
+void r_export_audio::_silence_to(r_av::r_muxer& muxer, int64_t at_sample)
+{
+    for(auto at = _sound_end(); at < at_sample;)
+    {
+        const auto end = (min)(at + _rate, at_sample);
+        if(_mode == mode::aac)
+        {
+            for(auto& p : _pending)
+                p.insert(p.end(), (size_t)(end - at), 0.0f);
+            _encode_pending(muxer, false);
+        }
+        else
+        {
+            // From where the samples before it end. Its time can't be before the end of the last packet.
+            vector<uint8_t> silence((size_t)((end - _next_sample) * _channels), (_codec_id == AV_CODEC_ID_PCM_MULAW) ? 0xFF : 0xD5);
+            muxer.write_audio_frame(silence.data(), silence.size(), at, {1, _rate});
+            _next_sample = end;
+        }
+        at = end;
+    }
 }
 
 void r_export_audio::flush(r_av::r_muxer& muxer)
