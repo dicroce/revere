@@ -140,9 +140,11 @@ Every fake camera encodes its own video, so many cameras cost the host CPU as we
 
 The liveview suite (about 4 minutes) records four fake cameras for two minutes, then asks the recorder for what the web live view asks for: `/transcode_fmp4` with `passthrough=1`. Checks: a few seconds at the live edge answer 200 with fMP4 data; twelve requests at once, three rounds, are all answered 200 and the recorder's memory stays bounded; a window of ten minutes comes back no larger than a clamped (30 second) window. It stops itself if the host has under 4 GB of memory available.
 
+The ports suite (about 90 seconds) records one fake camera, then plays the recording three times: with port 8443 free, with another program on it, and with no certificate for it. The recorder's own web page doesn't use that port, so playing must work each time.
+
 ### Full check
 
-`tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording, liveview) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
+`tools/harness/run.sh full [--param parts=smoke,cameras,...]` runs every functional suite (smoke, cameras, discovery, recording, liveview, ports) and a load pass (many cameras, reconnect storm, API hammer, a short soak) one after the other, about 35 minutes with everything. Each part is an ordinary run in its own folder (`01-smoke`, `02-cameras`, ...), inside its own sandbox. The full check's folder has `results.json` with every part's steps and `release.json`: a label for the recorder build (its version and build number, or a fingerprint of its binary), and for each part its result, reconnect times and the recorder's peak CPU, memory and threads. A check with every part ticked is a release run, compared with the one before it.
 
 ## Findings
 
@@ -195,6 +197,7 @@ Each fake camera is its own process in its own network namespace. It joins a bri
 - `growth.py`: Growth check.
 - `suites/recording.py`: Recording suite definition.
 - `suites/liveview.py`: Live view suite definition.
+- `suites/ports.py`: Ports suite definition.
 - `suites/stress.py`: Stress suite definition.
 - `web.py` and `web_page.html`: The control page.
 - `redact.py`: Masks credentials in everything written to the terminal, the event log and the reports.

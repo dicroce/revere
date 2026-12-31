@@ -118,8 +118,9 @@ private:
     // Route table, registered on both the HTTP and HTTPS servers.
     template<class SOK_T>
     void _add_routes(r_http::r_web_server<SOK_T>& server);
-    // True once either server has begun shutting down (they stop together).
-    bool _stopping() const;
+    // True once stop() has begun ending the servers. Not asked of them: one that couldn't start (its port is taken)
+    // counts as stopping, while the other goes on serving.
+    bool _stopping() const { return _servers_stopping; }
 
     // Session endpoints: /session turns a bearer token into the browser's
     // session cookie (for a web UI restoring a stored token); /logout ends the
@@ -319,6 +320,7 @@ private:
     r_http::r_web_server<r_utils::r_ssl_server_socket> _https;
     std::shared_ptr<r_utils::r_ssl_server_config> _tls;
     bool _remote_access_active {false};
+    std::atomic<bool> _servers_stopping {false};
     // This recorder's id (r_utils/r_recorder_id.h), read or made once at start; empty if it couldn't be kept.
     std::string _recorder_id;
     // Sessions are shared so a /transcode keeps its own alive while finalize or
