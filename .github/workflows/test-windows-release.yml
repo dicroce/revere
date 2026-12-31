@@ -52,13 +52,13 @@ jobs:
         env:
           # TAKE OUT BEFORE THE MERGE, with the lines that use them: a push cuts a camera's connection in each of these versions, and
           # switches a camera's motion detection in each of those.
-          CUTS: ${{ github.event_name == 'push' && '' || '' }}
-          SWITCHED: ${{ github.event_name == 'push' && 'v1.0.0 52880704251' || '' }}
+          CUTS: ${{ github.event_name == 'push' && '52896088812' || '' }}
+          SWITCHED: ${{ github.event_name == 'push' && '52896088812' || '' }}
           WHAT: ${{ inputs.what || 'probe' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
           # TAKE OUT BEFORE THE MERGE, with the lines that use it: a push tries the update from 1.0.0 to each of these builds.
-          BUILDS: ${{ github.event_name == 'push' && '' || '' }}
+          BUILDS: ${{ github.event_name == 'push' && '52896088812' || '' }}
         run: |
           set -euo pipefail
           # Else a mistake inside $( ) goes unnoticed: a build that can't be planned would be left out.
