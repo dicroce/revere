@@ -28,6 +28,7 @@ class CodeSpec:
     onvif: bool = True          # False: Revere can't find it and gets its address
     fps: int = 15
     keyframe_s: float = 4.0
+    tone: int = 0               # what its main stream sounds like, in Hz; 0: it has no sound
     username: str = "admin"
     password: str = "harness-pw"
 
@@ -113,19 +114,23 @@ def encoder(codec: str, fps: int, keyframe_s: float, kbps: int) -> list[str]:
     raise ValueError(f"no encoder for {codec!r}")
 
 
-def ffmpeg_command(ffmpeg: str, stream: dict, keyframe_s: float, to: str) -> list[str]:
+def ffmpeg_command(ffmpeg: str, stream: dict, keyframe_s: float, to: str, tone: int = 0) -> list[str]:
+    # The tone comes at the speed it's heard at, beside the pictures.
+    tone_in = ["-re", "-f", "lavfi", "-i", f"sine=frequency={tone}:sample_rate=16000"] if tone else []
+    tone_out = ["-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "48k"] if tone else ["-an"]
     size = f"{stream['width']}x{stream['height']}"
     out = ["-f", "rtsp", "-rtsp_transport", "tcp", to] if to.startswith("rtsp://") else ["-y", to]
     return [ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostats",
             # Each picture gets the time it arrives: a pause in the pictures is then a pause in the video.
             "-use_wallclock_as_timestamps", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", size, "-framerate", str(stream["fps"]), "-i", "pipe:0",
-            "-an", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", *encoder(stream["encoding"].lower(), stream["fps"], keyframe_s, stream["bitrate_kbps"]), *out]
+            *tone_in, *tone_out, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", *encoder(stream["encoding"].lower(), stream["fps"], keyframe_s, stream["bitrate_kbps"]), *out]
 
 
 class _Stream:
     def __init__(self, spec: CodeSpec, stream: dict, ffmpeg: str, relay: Relay, log_path: pathlib.Path) -> None:
         self.source = pattern.Source(spec.index, stream["token"], stream["width"], stream["height"])
-        self.command = ffmpeg_command(ffmpeg, stream, spec.keyframe_s if stream["token"] == "main" else SUB_KEYFRAME_S, f"rtsp://127.0.0.1:{relay.port}{stream['path']}")
+        self.command = ffmpeg_command(ffmpeg, stream, spec.keyframe_s if stream["token"] == "main" else SUB_KEYFRAME_S, f"rtsp://127.0.0.1:{relay.port}{stream['path']}",
+                                      spec.tone if stream["token"] == "main" else 0)
         self.fps, self.log_path = stream["fps"], log_path
         self.proc: subprocess.Popen | None = None
         self.feeder = threading.Thread(target=self._feed, daemon=True)

@@ -20,6 +20,8 @@ class Computer(abc.ABC):
     asks = False
     # A new version is another file than the old one, so "Start at login" has to follow it.
     new_file = False
+    # The update test also does here what a person looks at: sound, an export, View once more, and the way back.
+    as_a_person = False
     not_tested: tuple[str, ...] = ()
     # Where Revere and Vision keep their things here.
     data: pathlib.Path
@@ -108,6 +110,10 @@ class Computer(abc.ABC):
 
     @abc.abstractmethod
     def view(self, desk: Desk, camera_id: str, log_path: pathlib.Path) -> ViewWindow: ...
+
+    def heard(self) -> pathlib.Path:
+        """What View has played so far, where as_a_person is set: raw, 48000 times a second, 16 bits, left and right."""
+        raise NotImplementedError
 
     def answer_questions(self, wait: float, seen: Callable[[], None]) -> list[str]:
         """Say yes to what the system asks, and return its words. `wait`: how long a question may take to appear. `seen` is

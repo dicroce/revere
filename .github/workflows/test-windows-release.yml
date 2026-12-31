@@ -6,8 +6,8 @@ name: Test a Windows release
 #
 # Everything a run shows and keeps can be read by everybody. The pictures are of the simulated cameras.
 on:
-  # TAKE OUT BEFORE THE MERGE: the short trial on every push to this one branch, because GitHub offers "Run workflow" only
-  # for a file that is on main.
+  # TAKE OUT BEFORE THE MERGE: the updates to the builds named below (BUILDS) on every push to this one branch, because GitHub
+  # offers "Run workflow" only for a file that is on main.
   push:
     branches: [feat/release-test-linux-mac]
   workflow_dispatch:
@@ -23,11 +23,6 @@ on:
         type: choice
         options: [probe, all, updates]
         default: probe
-
-# TAKE OUT BEFORE THE MERGE, with the push above: a newer push stops the runs of the one before.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -58,17 +53,25 @@ jobs:
           WHAT: ${{ inputs.what || 'probe' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
-          # TAKE OUT BEFORE THE MERGE, with the line that uses it: a push tries only this machine.
-          ONLY: ${{ github.event_name == 'push' && 'windows-11-arm' || '' }}
+          # TAKE OUT BEFORE THE MERGE, with the lines that use it: a push tries the update from 1.0.0 to each of these builds.
+          BUILDS: ${{ github.event_name == 'push' && '52771157874' || '' }}
         run: |
           set -euo pipefail
-          jobs="$(python3 -m revere_harness.release.versions jobs --system windows --what "$WHAT" --new "$NEW" --first "$FIRST")"
-          if [ -n "$ONLY" ]; then jobs="$(jq -ce --arg os "$ONLY" 'map(select(.os == $os)) | select(length > 0)' <<< "$jobs")"; fi
+          # Else a mistake inside $( ) goes unnoticed: a build that can't be planned would be left out.
+          shopt -s inherit_errexit
+          list() { python3 -m revere_harness.release.versions jobs --system windows "$@"; }
+          if [ -n "$BUILDS" ]; then
+            # And the short trial on Windows 11, which hasn't passed yet.
+            jobs="$({ for build in $BUILDS; do list --what all --new "$build" --first v1.0.0 | jq -ce 'map(select(.part == "update" and .os == "windows-2025"))'
+                      done; list --what probe --new v1.0.0 | jq -ce 'map(select(.os == "windows-11-arm"))'; } | jq -sce 'add')"
+          else
+            jobs="$(list --what "$WHAT" --new "$NEW" --first "$FIRST")"
+          fi
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   test:
     needs: plan
-    name: ${{ matrix.name }}, ${{ matrix.kind }} on ${{ matrix.os }}
+    name: ${{ matrix.name }}${{ matrix.new && format(' to {0}', matrix.new) }}, ${{ matrix.kind }} on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -167,7 +170,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.part }}-${{ matrix.first }}-${{ matrix.os }}
+          name: ${{ matrix.part }}-${{ matrix.first }}-${{ matrix.new }}-${{ matrix.os }}
           retention-days: 30
           # Not the recorder's own folder: it holds this throwaway recorder's keys.
           path: |

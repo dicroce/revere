@@ -1,6 +1,7 @@
 """Revere in Windows, from its installer."""
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import sys
@@ -38,7 +39,10 @@ class Windows(Computer):
     package = "-windows-app-setup.exe"
     vision_file = "vision.exe"
     looks_over_view = True
+    as_a_person = True
     not_tested = ("Windows' permission question and the Smart Screen warning",
+                  "a loudspeaker: these machines have none, so View plays into a file, and that is looked at",
+                  "the Export button: it's only in Vision's own window, so the test sends the request that the button sends",
                   "what the firewall of Windows 11 asks about Revere: the test allows Revere beforehand, as a person's \"Allow\" does",
                   "a restart, pulling the plug, and signing out and in on Windows 11 (on Windows Server the part \"signin\" does it)")
 
@@ -188,4 +192,9 @@ class Windows(Computer):
         return revere.program_files()
 
     def view(self, desk: Desk, camera_id: str, log_path: pathlib.Path) -> ViewWindow:
-        return ViewWindow(desk, revere.app_dir() / "vision.exe", self.data, camera_id, log_path)
+        # SDL's own way to play into a file.
+        env = {**os.environ, "SDL_AUDIODRIVER": "disk", "SDL_DISKAUDIOFILE": str(self.heard())}
+        return ViewWindow(desk, revere.app_dir() / "vision.exe", self.data, camera_id, log_path, env=env)
+
+    def heard(self) -> pathlib.Path:
+        return self.out_dir / "heard.raw"

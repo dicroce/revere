@@ -5,6 +5,7 @@ Every part has a fixed list of steps. One without a result at the end is a failu
 from __future__ import annotations
 
 import argparse
+import array
 import dataclasses
 import pathlib
 import platform
@@ -15,9 +16,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from revere_harness import recorded, view_checks, view_steps
+from revere_harness import recorded, sound, view_checks, view_steps
 from revere_harness.api import Api, iso
-from revere_harness.release import guard, recorder
+from revere_harness.release import export, guard, recorder
 from revere_harness.release.camera import CodeCamera, CodeSpec, Relay
 from revere_harness.release.computer import Computer
 from revere_harness.report import write_reports
@@ -30,7 +31,11 @@ from revere_harness.view_steps import CHANGED, UNTOUCHED, ViewTest
 from revere_harness.view_window import ViewWindow
 
 BACK_AFTER_UPDATE_S = 90.0      # from Revere's start until every camera has new video
-QUIT_S = 30.0
+QUIT_S = 15.0
+AGAIN_S = 5.0                   # until View shows a picture when it is opened once more
+CLOSED_S = 10.0                 # how long it stays closed before that
+EXPORT_S = 30.0
+HEARD_RATE = 48000              # what View plays at
 RATE_S = 60.0                   # until Revere has measured how fast a new camera records
 FIRST_LOOK_S = 10.0             # until View's window is there
 QUESTION_S = 30.0               # how long the system may take to ask
@@ -76,13 +81,17 @@ WRITTEN = re.compile(r"(?P<time>\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\S*) (?:\S+ (?:
 # And not even then with one of these in it.
 PRIVATE = re.compile(r"cloud|\bcodes?\b|\bpair(ing|ed)?\b|claim|token|password|passwd|log(ged )?in\b|login|secret|credential", re.IGNORECASE)
 LIKE_A_CODE = re.compile(r"(?<![-\w])[A-Z0-9]{3,5}-[A-Z0-9]{3,5}(?![-\w])")
+COMMIT = re.compile(r"(?:\d+\.\d+\.\d+-\d+-g)?([0-9a-f]{7,40})")    # in the name of a test build
 LONGEST = 400
 HOURS = 37                      # a value nobody has by default
 
 # Steps that only some systems have, and what in Computer says so.
 ASKED_FIRST, ASKED_UPDATED = "the questions after the first start are answered", "the questions after the update are answered"
 LOGIN_ON, LOGIN_NEW = "start at login is switched on", "start at login starts the new version"
-ONLY = {ASKED_FIRST: "asks", ASKED_UPDATED: "asks", LOGIN_ON: "new_file", LOGIN_NEW: "new_file"}
+SOUND, AGAIN = "live sound is heard in View", "View opens again quickly"
+EXPORT_OLD, EXPORT_NEW = "the oldest recording is exported, with its sound", "a new recording is exported, with its sound"
+BACK = "going back to the old version keeps the recordings and settings"
+ONLY = {**dict.fromkeys((SOUND, AGAIN, EXPORT_OLD, EXPORT_NEW, BACK), "as_a_person"), ASKED_FIRST: "asks", ASKED_UPDATED: "asks", LOGIN_ON: "new_file", LOGIN_NEW: "new_file"}
 
 RECORDS = ["the desktop can be seen", "{first} installs", "Revere starts and says it is {first}", "camera cam1 starts", "camera cam2 starts",
            ASKED_FIRST, "Revere records cam1", "Revere records cam2"]
@@ -252,6 +261,11 @@ class ReleaseTest(ViewTest):
 
     def is_version(self, found: dict, wanted: str) -> None:
         self.ctx.reporter.note(f"Revere {found.get('version')}, commit {found.get('git_revision')}")
+        # A test build is named after its commit, and says a version like 1.0.0-90-ga8e51eb3.
+        if commit := COMMIT.fullmatch(wanted):
+            said = str(found.get("git_revision") or "")
+            self.run.check(len(said) >= 7 and (said.startswith(commit[1]) or commit[1].startswith(said)), f"it was built from {said!r} instead of {commit[1]!r}")
+            return
         self.run.check(found.get("version") == wanted, f"it says {found.get('version')!r} instead of {wanted!r}")
 
     def begin(self) -> None:
@@ -277,6 +291,9 @@ class ReleaseTest(ViewTest):
         # In one search Revere takes one camera from each address, and here every camera has this computer's. So it finds
         # the first by itself and is given the address of the second.
         for spec in (CodeSpec(CHANGED, 1, video="h265", sub_video=sub_video), CodeSpec(UNTOUCHED, 2, onvif=False)):
+            # Only in the update, which is where somebody listens.
+            if self.computer.as_a_person and not sub_video and spec.name == CHANGED:
+                spec = dataclasses.replace(spec, tone=sound.TONE_HZ)
             with self.run.step(f"camera {spec.name} starts"):
                 if self.relay is None:
                     self.relay = Relay(self.settings.mediamtx, self.ctx.out_dir / "cameras", spec.username, spec.password)
@@ -408,6 +425,93 @@ class ReleaseTest(ViewTest):
             self.asking.join(ASKED_S + 6.0)
             pressed = datetime.fromtimestamp(self.played.pressed_at, timezone.utc).isoformat(timespec="milliseconds")
             self.ctx.reporter.note(f"Play was pressed at {pressed}; seconds Revere needed to get the same video ready, by the time after Play: {', '.join(self.answers)}")
+
+    def hears(self, seconds: int = 4) -> array.array:
+        """What View plays in the next seconds, left side."""
+        file = self.computer.heard()
+        before = file.stat().st_size if file.exists() else 0
+        time.sleep(seconds + 1.0)
+        with open(file, "rb") as f:
+            f.seek(before + -before % 4)
+            values = sound.samples(f.read())[::2]
+        self.run.check(len(values) >= seconds * HEARD_RATE * 0.7, f"View played only {len(values) / HEARD_RATE:.1f} s of sound in {seconds + 1} s")
+        return values[-(len(values) // HEARD_RATE) * HEARD_RATE:]
+
+    def live_sound(self) -> None:
+        """View starts without sound. So first there has to be none, and after M the camera's tone."""
+        view = self.need_view()
+        silent = sound.loudest(self.hears())
+        self.run.check(silent <= sound.QUIET, f"View should begin without sound, but the loudest value is {silent}")
+        view.press("M")
+        self.desk.move(*view.layout.outside)
+        time.sleep(1.0)
+        values = self.hears()
+        tone = sound.seconds_with_tone(values, HEARD_RATE)
+        self.ctx.reporter.note(f"before M the loudest value is {silent}, after it {sound.loudest(values)} of 32767; the camera's tone in {sum(tone)} of {len(tone)} s")
+        self.run.check(bool(tone) and all(tone), "the camera's tone can't be heard")
+
+    def open_view_again(self) -> None:
+        self.run.check(self.view is None or not self.view.running, "View is still open")
+        time.sleep(CLOSED_S)
+        started = time.time()
+        self.open_view()
+        took = time.time() - started
+        self.expect_live("main")
+        self.run.check(took <= AGAIN_S, f"it took {took:.1f} s; {AGAIN_S:.0f} s are allowed")
+        self.close_view()
+
+    def export_is_right(self, start: float, name: str) -> None:
+        """Ask for a stretch of the camera with the tone, and play the file with another program."""
+        file = self.ctx.out_dir / f"{name}.mov"
+        took = export.ask(self.need_recording(), self.ids[CHANGED], view_steps.utc(start), view_steps.utc(start + EXPORT_S), file)
+        note = self.ctx.reporter.note
+        # So that a picture that doesn't go on evenly can be told from a camera that stalled.
+        gap = recorded.longest_gap(*self.span(self.ids[CHANGED], start, start + EXPORT_S))
+        note(f"{EXPORT_S:.0f} s exported in {took:.0f} s, {file.stat().st_size / 1e6:.1f} MB; the recording itself has at most {gap.seconds:.1f} s without a picture there")
+        found = export.content(file, start)
+        note(f"in the file: {found}")
+        wrong = export.problems(found, self.cameras[CHANGED].spec.index, start, start + EXPORT_S)
+        self.run.check(not wrong, "; ".join(wrong))
+
+    def oldest(self) -> float:
+        """When the oldest recording of the camera with the tone begins."""
+        self.run.check(bool(self.periods), "nothing was recorded before the update")
+        stretches = self.need_recording().contents(self.ids[CHANGED], view_steps.utc(self.periods[0].start - 3600.0), view_steps.utc(self.periods[0].end))
+        self.run.check(bool(stretches), "Revere has no recording from before the update")
+        return min(start for start, _ in stretches).timestamp()
+
+    def go_back(self, files: dict[str, str], kept: dict[str, object], password: str) -> None:
+        """Install the old version over the new one while that runs, as somebody does who doesn't like the new one. `files`:
+        the old version's program files, from before the update."""
+        run, settings = self.run, self.settings
+        run.check(bool(files) and bool(kept) and bool(self.periods), "nothing is known from before the update")
+        run.check(len(recorder.running()) == 1, f"{len(recorder.running())} Reveres are running")
+        until = time.time()
+        spans = [(self.periods[0].start, self.periods[0].end), (until - 20.0, until - 5.0)]
+        before = [len(self.span(self.ids[name], *span)[0]) for name in self.cameras for span in spans]
+        run.check(all(before), "there is no recording to keep")
+        self.install(settings.first)
+        started = time.time()
+        self.is_version(self.computer.start(), settings.first_version)
+        self.api = self.computer.api()
+        found = recorder.differences(files, self.computer.program_files())
+        # The old installer can't know files that only the new version has, so those may stay.
+        left = [line for line in found if line.startswith("left over")]
+        wrong = [line for line in found if line not in left]
+        for line in left:
+            self.ctx.reporter.note(line)
+        run.check(not wrong, "; ".join(wrong))
+        self.record_again(started)
+        after = [len(self.span(self.ids[name], *span)[0]) for name in self.cameras for span in spans]
+        run.check(after == before, f"recorded pictures from the old and the new version: {before} before, {after} now")
+        self.settings_are(kept, password)
+
+    def settings_are(self, kept: dict[str, object], password: str) -> None:
+        now = self.settings_now()
+        wrong = [f"{name}: {value!r} before, {now.get(name)!r} now" for name, value in kept.items() if now.get(name) != value]
+        self.run.check(not wrong, "; ".join(wrong))
+        answer = self.need_recording().post_json("/login", {"password": password})
+        self.run.check(isinstance(answer, dict) and bool(answer.get("token")), "the web password from before isn't taken")
 
     def does_it_start_late(self) -> None:
         """The picture was wrong right after Play. For the report: does it move later, by itself? Never a pass."""
@@ -556,11 +660,7 @@ def update(test: ReleaseTest) -> None:
         test.ctx.reporter.note(f"the update left {gap.seconds:.0f} s without video")
     with run.step("the settings are as before"):
         run.check(bool(kept), "they weren't read before the update")
-        now = test.settings_now()
-        wrong = [f"{name}: {value!r} before, {now.get(name)!r} now" for name, value in kept.items() if now.get(name) != value]
-        run.check(not wrong, "; ".join(wrong))
-        answer = test.need_recording().post_json("/login", {"password": password})
-        run.check(isinstance(answer, dict) and bool(answer.get("token")), "the web password from before isn't taken")
+        test.settings_are(kept, password)
     with run.step("video from before the update plays"):
         if test.view is not None and test.view.running:
             test.view.close()
@@ -569,8 +669,18 @@ def update(test: ReleaseTest) -> None:
         test.old_video_plays()
     with run.step("new video plays"):
         test.expect_live("main")
+    if computer.as_a_person:
+        with run.step(SOUND):
+            test.live_sound()
     with run.step("View closes"):
         test.close_view()
+    if computer.as_a_person:
+        with run.step(AGAIN):
+            test.open_view_again()
+        with run.step(EXPORT_OLD):
+            test.export_is_right(test.oldest(), "export-old")
+        with run.step(EXPORT_NEW):
+            test.export_is_right(time.time() - EXPORT_S - 5.0, "export-new")
     after: dict[str, str] = {}
     with run.step("Vision was updated too"):
         after = computer.program_files()
@@ -590,6 +700,9 @@ def update(test: ReleaseTest) -> None:
         run.check(names >= set(test.cameras), f"it knows only {sorted(n for n in names if n)}")
         test.record_again(started)
         test.ask_again()
+    if computer.as_a_person:
+        with run.step(BACK):
+            test.go_back(before, kept, password)
     files_are_the_installers(test, after)
     with run.step("an update that changed nothing would be noticed"):
         # The check above, on the files from before the update: it has to complain.
@@ -608,8 +721,8 @@ PARTS = {
     "view": Part([*BEGIN], view),
     "update": Part([*RECORDS, "settings are changed", "video is recorded before the update", SEE_VIEW, LOGIN_ON, "the new version is installed as the help page says",
                     "Revere had quit by itself", "Revere starts and says it is {new}", ASKED_UPDATED, "every camera records again",
-                    "the settings are as before", "video from before the update plays", "new video plays", "View closes", "Vision was updated too", LOGIN_NEW,
-                    "quitting and starting again keeps everything", "every program file is the installer's",
+                    "the settings are as before", "video from before the update plays", "new video plays", SOUND, "View closes", AGAIN, EXPORT_OLD, EXPORT_NEW, "Vision was updated too", LOGIN_NEW,
+                    "quitting and starting again keeps everything", BACK, "every program file is the installer's",
                     "an update that changed nothing would be noticed"], update, updates=True),
 }
 

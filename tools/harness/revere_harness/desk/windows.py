@@ -60,6 +60,7 @@ class WindowsDesk(Desk):
                 (self._user32, "GetAncestor", wintypes.HWND, [wintypes.HWND, wintypes.UINT]),
                 (self._user32, "GetWindowTextW", ctypes.c_int, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]),
                 (self._user32, "PostMessageW", wintypes.BOOL, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
+                (self._user32, "MapVirtualKeyW", wintypes.UINT, [wintypes.UINT, wintypes.UINT]),
                 (self._user32, "SendInput", wintypes.UINT, [wintypes.UINT, ctypes.POINTER(_Input), ctypes.c_int]),
                 (self._gdi32, "CreateCompatibleDC", wintypes.HDC, [wintypes.HDC]),
                 (self._gdi32, "CreateDIBSection", wintypes.HBITMAP, [wintypes.HDC, ctypes.POINTER(_BitmapHeader), wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]),
@@ -147,8 +148,12 @@ class WindowsDesk(Desk):
         code = KEYS.get(name) or (ord(name.upper()) if len(name) == 1 and name.isalnum() and name.isascii() else None)
         if code is None:
             raise DeskError(f"no key named {name!r}")
+        # A real key also says where it is on the keyboard. View goes by that: SDL drops a key press without it.
+        scan = self._user32.MapVirtualKeyW(code, 0)
+        if not scan:
+            raise DeskError(f"this keyboard has no key {name!r}")
         for flags in (0, KEY_UP):
             item = _Input(kind=INPUT_KEYBOARD)
-            item.of.key = _KeyInput(key=code, flags=flags)
+            item.of.key = _KeyInput(key=code, scan=scan, flags=flags)
             self._send(item)
             time.sleep(0.1)

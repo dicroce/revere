@@ -232,7 +232,8 @@ class ViewTest:
     def close_view(self) -> None:
         view = self.need_view()
         code = view.close()
-        self.run.check(code == 0, "View had to be ended" if code is None else f"View ended with {code}")
+        asked = {None: "", True: "; it did close when it was asked as its X asks", False: "; it didn't close either when it was asked as its X asks"}[view.closed_by_x]
+        self.run.check(code == 0, f"View didn't close with Escape and had to be ended{asked}" if code is None else f"View ended with {code}")
 
     # --- recording
 

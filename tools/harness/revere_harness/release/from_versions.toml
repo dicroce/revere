@@ -8,9 +8,21 @@
 # A version leaves when no recorder runs it any more. The two newest and the oldest one always stay.
 
 [[from]]
+version = "1.0.0"
+released = 2026-12-26
+test = "full"
+why = "The first one that isn't a trial version."
+windows = "aa42a15596c2d21099b1ba83201bd6bcfd1827a5d06d297f09f9e4d424876543"
+mac = "75c48a049476d826f8eb7893a4177adb75b7687f57d472438b2be6fae91fc1fa"
+mac_intel = "af1bd5b110240834f83406be5439155880b3089bf4b520883cc61d30bd761d08"
+deb = "7c2efa13a8fd8984173c8fb488592c02fe30867339f42390ae9cd5f4bb5e0893"
+deb_arm = "410b2669a4cab0aa5a2082e45c3f5a3a4a58c50e13e8a705a5a5c3620c99784c"
+appimage = "31ac441ca1eba4cdfd2ee9357faa0b6ad3f99c072893e0797d76de44511d7455"
+
+[[from]]
 version = "0.0.58"
 released = 2026-12-07
-test = "full"
+test = "short"
 why = "The release before 1.0.0."
 windows = "a775f67ebe131a19771db769c6a1cccfbd66480b236feebcdb5f21a24812b71f"
 mac = "07e6be54b60e3cd039122fa409b5eeeaa28a8e77ce40ef29446386f6ccf772ac"

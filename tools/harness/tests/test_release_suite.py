@@ -1,11 +1,13 @@
 """The release test's steps, checked without installing anything: the fixed lists, and that an update gone wrong is noticed."""
 from __future__ import annotations
 
+import array
 import contextlib
 import dataclasses
 import inspect
 import io
 import json
+import math
 import os
 import pathlib
 import re
@@ -20,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from revere_harness import view_steps
+from revere_harness import recorded, sound, view_steps
 from revere_harness.fakecam.onvif import OnvifConfig
 from revere_harness.release import NotHere, camera, linux, mac, onvif_process, recorder, suite
 from revere_harness.release.computer import Computer
@@ -186,6 +188,124 @@ def _update(monkeypatch, computer: MadeUp) -> list[str]:
 
 def test_a_good_update_passes(monkeypatch):
     assert _update(monkeypatch, MadeUp()) == []
+
+
+class LikeAPerson(MadeUp):
+    """A computer where the test also listens, exports and goes back."""
+    as_a_person = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.old_again = {"says": "0.0.58", "files": dict(self.files)}
+        self.pictures = 100
+
+    def install(self, package): self.__dict__.update(self.old_again)
+
+
+class LikeAPersonTest(MadeUpTest):
+    def live_sound(self): ...
+    def open_view_again(self): ...
+    def export_is_right(self, start, name): ...
+    def oldest(self): return 1.0
+    def span(self, camera_id, start, end): return [None] * self.computer.pictures, None, None
+
+
+def _with_the_way_back(monkeypatch, computer: MadeUp) -> list[str]:
+    monkeypatch.setitem(globals(), "MadeUpTest", LikeAPersonTest)
+    monkeypatch.setattr(recorded, "longest_gap", lambda *a: recorded.Gap(datetime.now(timezone.utc), 1.0))
+    return _update(monkeypatch, computer)
+
+
+def test_a_good_update_passes_with_the_way_back(monkeypatch):
+    assert _with_the_way_back(monkeypatch, LikeAPerson()) == []
+    # What only the new version has may stay: the old installer can't know it.
+    computer = LikeAPerson()
+    computer.old_again["files"]["only-new.dll"] = "2"
+    assert _with_the_way_back(monkeypatch, computer) == []
+
+
+@pytest.mark.parametrize("fault", [
+    {"says": "1.0.0"}, {"says": "0.0.58", "pictures": 0}, {"says": "0.0.58", "pictures": 99}, {"says": "0.0.58", "hours": 24}, {"says": "0.0.58", "days": 30.0},
+    {"says": "0.0.58", "password": ""}, {"files": {"revere": "1", "vision": "2"}}, {"files": {"revere": "1"}},
+], ids=["still the new version", "no recording left", "a picture is gone", "a setting is the default again", "other days kept", "the web password is gone", "the new Vision stayed", "Vision is gone"])
+def test_a_way_back_gone_wrong_is_noticed(monkeypatch, fault):
+    computer = LikeAPerson()
+    computer.old_again.update(fault)
+    assert _with_the_way_back(monkeypatch, computer) == [suite.BACK]
+
+
+@pytest.mark.parametrize("says,wanted,right", [
+    ({"version": "1.0.0", "git_revision": "6e132997"}, "1.0.0", True), ({"version": "1.0.0-90-ga8e51eb3", "git_revision": "a8e51eb3"}, "1.0.0", False),
+    ({"version": "1.0.0-90-ga8e51eb3", "git_revision": "a8e51eb3"}, "a8e51eb3", True), ({"version": "a8e51eb3", "git_revision": "a8e51eb"}, "a8e51eb3", True),
+    ({"version": "1.0.0-90-ga8e51eb3", "git_revision": "a8e51eb3"}, "1.0.0-90-ga8e51eb3", True), ({"version": "1.0.0", "git_revision": "6e132997"}, "a8e51eb3", False),
+    ({"version": "a8e51eb3", "git_revision": ""}, "a8e51eb3", False), ({"version": "a8e51eb3"}, "a8e51eb3", False), ({}, "1.0.0", False),
+])
+def test_a_test_build_is_known_by_its_commit(says, wanted, right):
+    run = Run("update", Quiet())
+    with run.step("version"):
+        suite.ReleaseTest(run, suite.Context(pathlib.Path("/nowhere"), Quiet(), Quiet()), SETTINGS, MadeUp()).is_version(says, wanted)
+    assert (run.results[0].status == "passed") is right
+
+
+def _heard(monkeypatch, tmp_path, *pieces: array.array) -> str:
+    """live_sound() with a View that writes a piece at every look. Returns "" or what is wrong."""
+    file, left = tmp_path / "heard.raw", list(pieces)
+    file.write_bytes(b"\1\2\3\4" * 7)
+    run, pressed = Run("update", Quiet()), []
+
+    def later(seconds):
+        if seconds > 2:
+            with open(file, "ab") as f:
+                f.write(array.array("h", [v for v in left.pop(0) for _ in range(2)]).tobytes())
+    monkeypatch.setattr(suite.time, "sleep", later)
+    test = suite.ReleaseTest(run, suite.Context(tmp_path, Quiet(), Quiet()), SETTINGS, types.SimpleNamespace(heard=lambda: file, as_a_person=True))
+    test.desk = Quiet()
+    test.need_view = lambda: types.SimpleNamespace(press=pressed.append, layout=types.SimpleNamespace(outside=(1, 1)))
+    with run.step("sound"):
+        test.live_sound()
+    assert pressed in ([], ["M"])
+    return run.results[0].detail if run.results[0].status != "passed" else ""
+
+
+def _tone(seconds: float, hz: float = sound.TONE_HZ, rate: int = suite.HEARD_RATE, loud: int = 4000) -> array.array:
+    return array.array("h", (round(loud * math.sin(2 * math.pi * hz * i / rate)) for i in range(int(seconds * rate))))
+
+
+def test_live_sound_is_the_cameras_and_comes_with_m(monkeypatch, tmp_path):
+    none = array.array("h", bytes(2 * 5 * suite.HEARD_RATE))
+    assert _heard(monkeypatch, tmp_path, none, _tone(5)) == ""
+    assert "begin without sound" in _heard(monkeypatch, tmp_path, _tone(5), _tone(5))
+    assert "can't be heard" in _heard(monkeypatch, tmp_path, none, none)
+    assert "can't be heard" in _heard(monkeypatch, tmp_path, none, _tone(5, 1000))
+    assert "only 1.0 s of sound" in _heard(monkeypatch, tmp_path, none, _tone(1))
+
+
+@pytest.mark.parametrize("person,sub_video,tone", [(True, "", sound.TONE_HZ), (True, "h264", None), (False, "", None)])
+def test_a_camera_has_sound_only_where_the_test_listens(monkeypatch, person, sub_video, tone):
+    monkeypatch.setattr(suite, "CodeCamera", lambda spec, *a, **k: types.SimpleNamespace(spec=spec, start=lambda: None))
+    test = suite.ReleaseTest(Run("x", Quiet()), suite.Context(pathlib.Path("/nowhere"), Quiet(), Quiet()), SETTINGS, types.SimpleNamespace(as_a_person=person, asks=False))
+    test.relay, silent = Quiet(), camera.CodeSpec("x", 1).tone
+    test.start_cameras(sub_video)
+    assert [camera.spec.tone for camera in test.cameras.values()] == [tone or silent, silent]
+
+
+@pytest.mark.parametrize("wrong", [[], ["there is no sound of the camera in it"]])
+def test_an_export_says_how_long_the_recording_itself_has_no_picture(monkeypatch, tmp_path, wrong):
+    def ask(api, camera_id, start, end, to):
+        to.write_bytes(b"x")
+        return 1.0
+    monkeypatch.setattr(suite.export, "ask", ask)
+    monkeypatch.setattr(suite.export, "content", lambda file, near: "what is in it")
+    monkeypatch.setattr(suite.export, "problems", lambda *a: wrong)
+    run, notes = Run("x", Quiet()), []
+    test = suite.ReleaseTest(run, suite.Context(tmp_path, types.SimpleNamespace(note=notes.append), Quiet()), SETTINGS, MadeUp())
+    test.ids, test.cameras = {suite.CHANGED: "1"}, {suite.CHANGED: types.SimpleNamespace(spec=camera.CodeSpec("cam1", 1))}
+    test.need_recording = lambda: None
+    test.span = lambda camera_id, start, end: ([view_steps.utc(start), view_steps.utc(start + 2.5), view_steps.utc(end)], view_steps.utc(start), view_steps.utc(end))
+    with run.step("export"):
+        test.export_is_right(1.8e9, "export")
+    assert f"at most {suite.EXPORT_S - 2.5:.1f} s without a picture" in notes[0] and notes[1] == "in the file: what is in it"
+    assert run.results[0].status == ("failed" if wrong else "passed")
 
 
 START = "Revere starts and says it is 1.0.0"

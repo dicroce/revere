@@ -112,6 +112,7 @@ class ViewWindow:
         self._chosen: int | None = None  # where on it the last click was
         # Makes sure that nothing else is over the picture; True when something had to be closed.
         self.uncover: Callable[[], bool] | None = None
+        self.closed_by_x: bool | None = None    # after an Escape it didn't close with: whether it does when it's asked as its X asks
 
     def open(self) -> None:
         # View comes back where it was last time, so that says where it will be.
@@ -214,23 +215,41 @@ class ViewWindow:
             parts.append(self.log_path.read_text(encoding="utf-8", errors="replace"))
         return "\n".join(parts)
 
+    def press(self, key: str) -> None:
+        """A key for View: a click into its picture first, so that the key goes there."""
+        self._click(self.layout.window.x + self.layout.window.w // 2, self.layout.window.y + self.layout.window.h // 2)
+        self.desk.key(key)
+
+    def _ask_to_close(self, timeout: float) -> bool | None:
+        """For the report only. None where the desktop can't ask a window."""
+        ask = getattr(self.desk, "close_at", None)
+        if ask is None:
+            return None
+        ask(self.layout.video.x + self.layout.video.w // 2, self.layout.video.y + self.layout.video.h // 2)
+        try:
+            self.proc.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
     def close(self, timeout: float = 10.0) -> int | None:
         """Close it with the close button's key, as a person can. Returns its exit code, or None if it had to be ended."""
+        self.closed_by_x = None
         if self.proc is None:
             return None
         if self.running:
             try:
                 if self.uncover is not None:
                     self.uncover()
-                self._click(self.layout.window.x + self.layout.window.w // 2, self.layout.window.y + self.layout.window.h // 2)
+                self.press("Escape")
             except Exception:
                 self.proc.kill()        # it couldn't be asked to close, and it must not stay
                 self.proc.wait()
                 raise
-            self.desk.key("Escape")
             try:
                 return self.proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
+                self.closed_by_x = self._ask_to_close(timeout)
                 self.proc.kill()
                 self.proc.wait()
                 return None
