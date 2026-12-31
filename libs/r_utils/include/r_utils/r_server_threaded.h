@@ -39,7 +39,8 @@ public:
     {
         DEFAULT_WORKERS = 16,
         DEFAULT_MAX_PENDING = 64,
-        LISTEN_BACKLOG = 128
+        LISTEN_BACKLOG = 128,
+        ACCEPT_WAIT_MS = 250
     };
 
     R_API r_server_threaded(
@@ -140,7 +141,7 @@ public:
         _stopRequested = true;
         _running = false;
 
-        // Wake an accept() that's waiting. Only once the socket is listening:
+        // Wake the accept loop now, rather than when its wait ends. Only once the socket is listening:
         // before that, start() sees _stopRequested itself and doesn't wait.
         if( _listening )
         {
@@ -153,11 +154,22 @@ public:
         }
     }
 
+    // Takes the port now, on the caller's thread, and throws if it can't be
+    // had (another process holds it, say). Optional: start() takes the port
+    // itself when this wasn't called, but can then only log a failure. Call it
+    // once, before start().
+    R_API void bind()
+    {
+        _configure_server_socket();
+        _bound = true;
+    }
+
     R_API void start()
     {
         try
         {
-            _configure_server_socket();
+            if( !_bound )
+                _configure_server_socket();
         }
         catch( std::exception& ex )
         {
@@ -190,6 +202,16 @@ public:
         {
             try
             {
+                // Wait in short turns, so that stop() doesn't depend on its own connection getting here: on macOS
+                // another program can have this port on 127.0.0.1 and take it instead.
+                uint64_t wait = ACCEPT_WAIT_MS;
+                if( _serverSocket.valid() && !_serverSocket.wait_till_recv_wont_block( wait ) )
+                {
+                    if( wait > ACCEPT_WAIT_MS / 2 )     // it failed rather than waited: don't spin
+                        std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+                    continue;
+                }
+
                 auto conn = _serverSocket.accept();
 
                 if( _stopRequested )
@@ -395,6 +417,7 @@ private:
     std::atomic<bool> _running;
     std::atomic<bool> _stopRequested {false};
     std::atomic<bool> _listening {false};
+    std::atomic<bool> _bound {false};
 };
 
 }

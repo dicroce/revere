@@ -216,7 +216,7 @@ ssh -L 8088:localhost:8088 you@your-server
 
 and, while it's open, browse to http://localhost:8088/ on that computer. Set the system password this way on first run.
 
-To let browsers and Vision on other computers connect without a tunnel, turn on local network access (called "Remote access" up to Revere 1.0.0). Revere then listens for encrypted connections on port 8443 on every network interface, and signing in needs the system password. If the computer Revere runs on has a public IPv4 address of its own, this opens the port to the internet too, unless a firewall blocks it. The desktop app does this from **Settings > Local network access…**; on a headless install, write the setting into the data directory and restart (if `web_settings.json` is already there, set `"remote_access": true` in it instead):
+To let browsers and Vision on other computers connect without a tunnel, turn on local network access (called "Remote access" up to Revere 1.0.0). Revere then listens for encrypted connections on port 8443 on every network interface, and signing in needs the system password. If the computer Revere runs on has a public IPv4 address of its own, this opens the port to the internet too, unless a firewall blocks it. The desktop app does this at once from **Settings > Local network access…**; on a headless install, write the setting into the data directory and restart (if `web_settings.json` is already there, set `"remote_access": true` in it instead):
 
 ```bash
 echo '{"remote_access": true}' | sudo -u revere tee /var/lib/revere/web_settings.json

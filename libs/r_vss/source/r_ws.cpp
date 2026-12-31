@@ -306,10 +306,8 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     // vision and browsers elsewhere on the network can connect (every endpoint
     // requires a token; see r_ws_auth.h).
     _http(WEB_SERVER_PORT, "127.0.0.1"),
-    _https(WEB_SERVER_TLS_PORT, _read_remote_access(top_dir) ? string() : string("127.0.0.1")),
     _password(top_dir, _auth)
 {
-    _remote_access_active = _read_remote_access(top_dir);
     if(_password.appliance())
         R_LOG_INFO("r_ws: appliance mode: the local web password is managed by the Revere app");
     _recorder_id = r_recorder_id::get_or_create(top_dir);
@@ -349,7 +347,6 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     if(_recorder_id.empty())
         R_LOG_WARNING("r_ws: couldn't keep a recorder id in %s; /version reports none", top_dir.c_str());
     _add_routes(_http);
-    _add_routes(_https);
 
     // Before any route: the request is addressed to this machine, and a changing one from a browser comes from
     // the recorder's own pages (r_request_origin.h).
@@ -360,7 +357,6 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
         _allowed_origins = r_request_origin::allowed_origins(origins ? string(origins) : string());
     }
     _http.set_request_check([this](r_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
-    _https.set_request_check([this](r_ssl_server_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
 
     // Cache the OS-protected master key once (used to encrypt/decrypt the system
     // password). Best-effort: if secure storage is unavailable the auth helpers
@@ -376,13 +372,11 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     // it. If this fails only the plain-HTTP listener comes up.
     try
     {
-        _load_or_create_tls();
-        _https.get_socket().set_config(_tls);
+        _tls_config();
     }
     catch(const exception& ex)
     {
         R_LOG_ERROR("r_ws: TLS setup failed, HTTPS listener disabled: %s", ex.what());
-        _tls.reset();
     }
 
     // Before the servers start (and before system plugins, which the stream
@@ -407,7 +401,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
             uint32_t version = 0;
             auto bundle = r_blob_tree::deserialize(buf.data(), buf.size(), version);
             _http.serve_bundle("/", bundle);
-            _https.serve_bundle("/", std::move(bundle));
+            _ui_bundle.set_value(std::move(bundle));
             R_LOG_INFO("Web UI available at http://localhost:%d/ and https://localhost:%d/", WEB_SERVER_PORT, WEB_SERVER_TLS_PORT);
         }
         catch(const exception& ex)
@@ -417,13 +411,18 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     }
 
     _http.start();
-    if(_tls)
-    {
-        _https.start();
-        R_LOG_INFO("r_ws: TLS certificate fingerprint (SHA-256) %s", _tls->fingerprint_sha256().c_str());
-        if(_remote_access_active)
-            R_LOG_INFO("r_ws: local network access ON: HTTPS listening on all interfaces, port %d", WEB_SERVER_TLS_PORT);
-    }
+    _network_access = make_unique<r_network_access>(
+        WEB_SERVER_TLS_PORT,
+        [this]() { return _tls_config(); },
+        [this](r_network_access::server_type& server) {
+            _add_routes(server);
+            server.set_request_check([this](r_ssl_server_socket& conn, const r_server_request& request) { _check_request_origin(conn, request); });
+            if(!_ui_bundle.is_null())
+                server.serve_bundle("/", _ui_bundle.value());
+        });
+    _network_access->start(_read_remote_access(top_dir));
+    if(auto fingerprint = get_tls_fingerprint(); !fingerprint.empty())
+        R_LOG_INFO("r_ws: TLS certificate fingerprint (SHA-256) %s", fingerprint.c_str());
 
     _export_running = true;
     _export_th = thread(&r_ws::_export_entry_point, this);
@@ -470,7 +469,8 @@ void r_ws::stop()
         _storage_th.join();
     _servers_stopping = true;
     _http.stop();
-    _https.stop();
+    if(_network_access)
+        _network_access->stop();
 
     // Withdraw the local token, but only if the file is still ours.
     auto ours = _auth.local_token();
@@ -545,14 +545,30 @@ void r_ws::_load_or_create_tls()
     R_LOG_INFO("r_ws: generated new TLS certificate, fingerprint %s", _tls->fingerprint_sha256().c_str());
 }
 
+shared_ptr<r_ssl_server_config> r_ws::_tls_config()
+{
+    lock_guard<mutex> g(_tls_lock);
+    if(!_tls)
+        _load_or_create_tls();
+    return _tls;
+}
+
+shared_ptr<r_ssl_server_config> r_ws::_current_tls() const
+{
+    lock_guard<mutex> g(_tls_lock);
+    return _tls;
+}
+
 string r_ws::get_tls_fingerprint() const
 {
-    return _tls ? _tls->fingerprint_sha256() : string();
+    auto tls = _current_tls();
+    return tls ? tls->fingerprint_sha256() : string();
 }
 
 string r_ws::get_tls_cert_pem() const
 {
-    return _tls ? _tls->cert_pem() : string();
+    auto tls = _current_tls();
+    return tls ? tls->cert_pem() : string();
 }
 
 bool r_ws::_read_remote_access(const string& top_dir)
@@ -583,9 +599,9 @@ bool r_ws::appliance() const
     return _password.appliance();
 }
 
-bool r_ws::remote_access_active() const
+network_access_status r_ws::remote_access_status() const
 {
-    return _remote_access_active;
+    return _network_access->status();
 }
 
 void r_ws::set_remote_access(bool enabled)
@@ -606,7 +622,8 @@ void r_ws::set_remote_access(bool enabled)
     j["remote_access"] = enabled;
     auto text = j.dump(2);
     r_fs::atomic_write_file((const uint8_t*)text.data(), text.size(), path);
-    R_LOG_INFO("r_ws: local network access set %s (applies when Revere restarts)", enabled ? "on" : "off");
+    R_LOG_INFO("r_ws: local network access set %s", enabled ? "on" : "off");
+    _network_access->set(enabled);
 }
 
 // Clamp a caller-supplied snapshot dimension into something the decode/encode

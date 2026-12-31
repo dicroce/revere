@@ -521,7 +521,7 @@ public:
 
     // Remote access to the web API over HTTPS (see r_ws.h).
     R_API bool remote_access_configured() const;
-    R_API bool remote_access_active() const;
+    R_API network_access_status remote_access_status() const;
     R_API void set_remote_access(bool enabled);
     // SHA-256 of the HTTPS certificate, "AB:CD:..." ("" if TLS is unavailable).
     R_API std::string tls_fingerprint() const;

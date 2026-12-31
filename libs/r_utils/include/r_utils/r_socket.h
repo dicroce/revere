@@ -93,6 +93,7 @@ public:
     /// at most timeout_ms instead. Throws r_socket_connect_exception.
     R_API void connect( const std::string& host, int port, uint64_t timeout_ms );
     R_API void listen( int backlog = MAX_BACKLOG );
+    /// Throws r_socket_in_use_exception when the port is taken.
     R_API void bind( int port, const std::string& ip = "" );
     R_API r_raw_socket accept();
 
@@ -213,6 +214,22 @@ class r_socket_exception : public r_exception
 public:
     R_API r_socket_exception(const char* msg, ...);
     R_API virtual ~r_socket_exception() noexcept {}
+};
+
+// bind() or listen() on a port that can't be had: taken, or on Windows also not allowed (WSAEACCES). That second one means
+// another program holds it for itself alone, or Windows keeps the port back (for Hyper-V, WSL or Docker): code() tells which
+// of the two errors it was, so nobody blames another program without knowing.
+class r_socket_in_use_exception : public r_socket_exception
+{
+public:
+    R_API r_socket_in_use_exception(const std::string& msg, int code) : r_socket_exception("%s", msg.c_str()), _code(code) {}
+    R_API virtual ~r_socket_in_use_exception() noexcept {}
+    // The system's own error: errno, or WSAGetLastError() on Windows.
+    int code() const noexcept { return _code; }
+    // Certain that somebody has the port, rather than perhaps only not allowed.
+    R_API bool taken() const noexcept;
+private:
+    int _code;
 };
 
 namespace r_networking

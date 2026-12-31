@@ -3122,6 +3122,68 @@ void test_r_utils::test_socket_peer_closed()
     RTF_ASSERT( conn.peer_closed() );
 }
 
+namespace
+{
+// A server's socket whose own connections never get to it, as when another program has the port on 127.0.0.1.
+template<class SOK_T>
+struct unreachable_socket : public SOK_T
+{
+    unreachable_socket() = default;
+    unreachable_socket(SOK_T&& sok) : SOK_T(std::move(sok)) {}
+    unreachable_socket accept() { return unreachable_socket(SOK_T::accept()); }
+    void connect(const std::string&, int) override { R_THROW(("not here")); }
+};
+
+// Whether the server serves a connection after waiting a few turns for it, and whether stop() then ends its accept loop.
+template<class SOK_T>
+std::pair<bool, bool> serves_and_stops_alone(r_server_threaded<unreachable_socket<SOK_T>>& server, int port, std::atomic<int>& served)
+{
+    std::atomic<bool> ended {false};
+    thread th( [&](){ server.start(); ended = true; } );
+    _wait_until([&](){ return server.started(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    std::pair<bool, bool> out;
+    {
+        r_socket client;
+        client.connect( "127.0.0.1", port );
+        out.first = _wait_until([&](){ return served == 1; });
+    }
+    server.stop();
+    out.second = _wait_until([&](){ return ended.load(); });
+    if( !out.second )
+    {
+        r_socket wake;
+        wake.connect( "127.0.0.1", port );
+    }
+    th.join();
+    return out;
+}
+}
+
+// stop() ends the accept loop also when the connection it makes to wake it goes elsewhere, for a plain server and an
+// encrypted one (whose listener has to wait for a connection, not for a handshake).
+void test_r_utils::test_server_threaded_stops_without_its_own_connection()
+{
+    {
+        int port = RTF_NEXT_PORT();
+        std::atomic<int> served {0};
+        r_server_threaded<unreachable_socket<r_socket>> server( port, [&](unreachable_socket<r_socket>&){ ++served; }, "127.0.0.1", 1, 1 );
+        auto did = serves_and_stops_alone<r_socket>( server, port, served );
+        RTF_ASSERT( did.first );
+        RTF_ASSERT( did.second );
+    }
+    {
+        auto pems = r_ssl_server_config::generate_self_signed();
+        int port = RTF_NEXT_PORT();
+        std::atomic<int> served {0};
+        r_server_threaded<unreachable_socket<r_ssl_server_socket>> server( port, [&](unreachable_socket<r_ssl_server_socket>&){ ++served; }, "127.0.0.1", 1, 1 );
+        server.get_socket().set_config( make_shared<r_ssl_server_config>(pems.first, pems.second) );
+        auto did = serves_and_stops_alone<r_ssl_server_socket>( server, port, served );
+        RTF_ASSERT( did.first );
+        RTF_ASSERT( did.second );
+    }
+}
+
 // At most `workers` handlers run at once, up to `maxPending` connections wait
 // for a worker, and the rest go to the overload callback and are closed. The
 // queued ones are served once workers free up.

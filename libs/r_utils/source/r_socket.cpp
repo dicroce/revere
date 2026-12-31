@@ -259,10 +259,30 @@ void r_raw_socket::connect( const string& host, int port, uint64_t timeout_ms )
     _set_blocking( sok, true );
 }
 
+bool r_socket_in_use_exception::taken() const noexcept
+{
+#ifdef IS_WINDOWS
+    return _code == WSAEADDRINUSE;
+#else
+    return _code == EADDRINUSE;
+#endif
+}
+
 void r_raw_socket::listen( int backlog )
 {
     if( ::listen( _sok, backlog ) < 0 )
+    {
+#ifdef IS_WINDOWS
+        const int e = ::WSAGetLastError();
+        const bool in_use = e == WSAEADDRINUSE;
+#else
+        const int e = errno;
+        const bool in_use = e == EADDRINUSE;
+#endif
+        if( in_use )
+            throw r_socket_in_use_exception( "Unable to listen on bound port: it's taken.", e );
         R_STHROW( r_socket_exception, ( "Unable to listen on bound port") );
+    }
 }
 
 void r_raw_socket::bind( int port, const string& ip )
@@ -277,12 +297,18 @@ void r_raw_socket::bind( int port, const string& ip )
         // Which port, and why: one already taken is the usual case, and says what to look for.
 #ifdef IS_WINDOWS
         const int e = ::WSAGetLastError();
-        const std::string why = (e == WSAEADDRINUSE || e == WSAEACCES)
+        const bool in_use = e == WSAEADDRINUSE || e == WSAEACCES;
+        const std::string why = in_use
             ? r_string_utils::format("taken or not allowed, WSA error %d", e) : r_string_utils::format("WSA error %d", e);
 #else
-        const std::string why = strerror(errno);
+        const int e = errno;
+        const bool in_use = e == EADDRINUSE;
+        const std::string why = strerror(e);
 #endif
-        R_STHROW( r_socket_exception, ( "Unable to bind %s port %d (%s).", ip.empty() ? "any address" : ip.c_str(), port, why.c_str()) );
+        const std::string msg = r_string_utils::format("Unable to bind %s port %d (%s).", ip.empty() ? "any address" : ip.c_str(), port, why.c_str());
+        if( in_use )
+            throw r_socket_in_use_exception( msg, e );
+        R_STHROW( r_socket_exception, ( "%s", msg.c_str() ) );
     }
 }
 

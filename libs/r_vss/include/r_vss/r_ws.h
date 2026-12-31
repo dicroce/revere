@@ -8,6 +8,7 @@
 #include "r_http/r_http_exception.h"
 #include "r_utils/r_socket.h"
 #include "r_utils/r_ssl_server_socket.h"
+#include "r_vss/r_network_access.h"
 #include "r_vss/r_ws_auth.h"
 #include "r_vss/r_web_password.h"
 #include "r_utils/r_macro.h"
@@ -101,11 +102,12 @@ public:
     R_API std::string get_tls_cert_pem() const;
 
     // Remote access: whether the HTTPS listener accepts connections from other
-    // machines; off, it binds loopback only. Stored in <top_dir>/web_settings.json
-    // and applied when Revere starts (configured = the stored choice, active =
-    // what this run's listener is doing).
+    // machines; off, it binds loopback only. Stored in <top_dir>/web_settings.json.
+    // set_remote_access() saves the choice and switches at once, in the
+    // background (r_network_access.h); it throws, and changes nothing, when the
+    // choice can't be saved. Also the way to try again after a failure.
     R_API bool remote_access_configured() const;
-    R_API bool remote_access_active() const;
+    R_API network_access_status remote_access_status() const;
     R_API void set_remote_access(bool enabled);
 
     // Appliance mode (r_vss/r_appliance.h: <top_dir>/appliance.json, or the
@@ -118,8 +120,8 @@ private:
     // Route table, registered on both the HTTP and HTTPS servers.
     template<class SOK_T>
     void _add_routes(r_http::r_web_server<SOK_T>& server);
-    // True once stop() has begun ending the servers. Not asked of them: one that couldn't start (its port is taken)
-    // counts as stopping, while the other goes on serving.
+    // True once stop() has begun ending the servers. Not when only the HTTPS
+    // one is replaced or couldn't start: the other goes on serving.
     bool _stopping() const { return _servers_stopping; }
 
     // Session endpoints: /session turns a bearer token into the browser's
@@ -141,8 +143,11 @@ private:
     // Mints the local API token and publishes it to <top_dir>/local_api_token.
     void _publish_local_token();
     // Loads <top_dir>/tls/server.{crt,key}, generating and persisting a
-    // self-signed pair on first run.
+    // self-signed pair on first run. Under _tls_lock.
     void _load_or_create_tls();
+    // The TLS identity, made ready if it isn't yet. Throws when it can't be.
+    std::shared_ptr<r_utils::r_ssl_server_config> _tls_config();
+    std::shared_ptr<r_utils::r_ssl_server_config> _current_tls() const;
     // The remote_access setting from <top_dir>/web_settings.json (false if absent).
     static bool _read_remote_access(const std::string& top_dir);
     r_http::r_server_response _get_jpg(r_utils::r_socket_base& conn, const r_http::r_server_request& request);
@@ -317,9 +322,12 @@ private:
     // vision and local MCP clients. HTTPS carries the same routes for remote
     // clients (currently also loopback; opening it up is a later step).
     r_http::r_web_server<r_utils::r_socket> _http;
-    r_http::r_web_server<r_utils::r_ssl_server_socket> _https;
+    // The HTTPS server, replaced when remote access is switched.
+    std::unique_ptr<r_network_access> _network_access;
+    mutable std::mutex _tls_lock;
     std::shared_ptr<r_utils::r_ssl_server_config> _tls;
-    bool _remote_access_active {false};
+    // The web UI, for each server that starts; empty without one.
+    r_utils::r_nullable<r_utils::r_blob_tree> _ui_bundle;
     std::atomic<bool> _servers_stopping {false};
     // This recorder's id (r_utils/r_recorder_id.h), read or made once at start; empty if it couldn't be kept.
     std::string _recorder_id;

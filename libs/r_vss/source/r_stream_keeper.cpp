@@ -2093,9 +2093,9 @@ bool r_stream_keeper::remote_access_configured() const
     return _ws.remote_access_configured();
 }
 
-bool r_stream_keeper::remote_access_active() const
+network_access_status r_stream_keeper::remote_access_status() const
 {
-    return _ws.remote_access_active();
+    return _ws.remote_access_status();
 }
 
 void r_stream_keeper::set_remote_access(bool enabled)

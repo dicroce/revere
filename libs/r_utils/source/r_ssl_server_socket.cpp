@@ -712,6 +712,9 @@ bool r_ssl_server_socket::peer_closed() const
 {
     if(!_st)
         return true;
+    // Closed from this side, by a server that stops: nothing more will come.
+    if(!_st->sok.valid())
+        return true;
     if(!_st->tls || !_st->ssl_setup || !_st->handshaken)
         return _st->sok.peer_closed();
     if(mbedtls_ssl_get_bytes_avail(&_st->ssl) > 0)

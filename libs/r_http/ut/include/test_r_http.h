@@ -48,6 +48,7 @@ public:
       TEST(test_r_http::test_client_response_body_limit);
       TEST(test_r_http::test_client_response_total_time_limit);
       TEST(test_r_http::test_client_response_continue_limit);
+      TEST(test_r_http::test_web_server_bind_says_the_port_is_taken);
     RTF_FIXTURE_END();
 
     virtual ~test_r_http() throw() {}
@@ -98,4 +99,5 @@ public:
     void test_client_response_body_limit();
     void test_client_response_total_time_limit();
     void test_client_response_continue_limit();
+    void test_web_server_bind_says_the_port_is_taken();
 };
