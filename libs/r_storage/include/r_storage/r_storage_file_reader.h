@@ -50,6 +50,10 @@ public:
 
     // query() returns an r_blob_tree populated with the query results (same format as original)
     //
+    // The answer starts at the key frame before start_ts. A recording can begin without one (a stream joined midway, a
+    // reused block): then at the first key frame before end_ts. With none there it is empty, as for a window with
+    // nothing recorded: no audio alone, ahead of the first picture.
+    //
     // newest_gop_past_end: a live view's first read. When start_ts is later than the newest stored video frame (the
     // recording's times trail the clock, so a window that starts a little before now holds nothing yet), the answer is
     // the newest GOP, from its key frame to the end of the video, instead of no frames. Only when that frame is at
@@ -84,7 +88,9 @@ public:
 
     // The key frame of the GOP showing at ts: the key frame at or before ts.
     // Past the newest frame (by up to 5 minutes), the newest key frame; before
-    // the first frame, the first key frame. In a recording gap, the key frame
+    // the first frame, the first frame if it is a key frame. When the recording
+    // begins between two key frames, a ts in it before the first key frame gets
+    // that one, if it comes within 5 minutes of ts. In a recording gap, the key frame
     // before it if the gap began at most 5 minutes before ts, else the first
     // key frame after it.
     R_API std::vector<uint8_t> query_key(r_storage_media_type media_type, int64_t ts);

@@ -111,6 +111,27 @@ tuple<string, system_clock::time_point, system_clock::time_point> _get_playback_
     return make_tuple(friendly_name, r_time_utils::iso_8601_to_tp(start_time_s), r_time_utils::iso_8601_to_tp(end_time_s));
 }
 
+// What the recording holds from start on, with its codecs: a query's answer for its first 5 s that have a picture. A
+// recording can begin between two key frames, and the first of them can come later than that.
+r_blob_tree _first_pictures(const string& top_dir, r_devices& devices, const string& camera_id, system_clock::time_point start)
+{
+    uint32_t version = 0;
+    auto read = [&](system_clock::time_point from) {
+        auto buffer = query_get_video(top_dir, devices, camera_id, from, from + seconds(5));
+        return r_blob_tree::deserialize(buffer.data(), buffer.size(), version);
+    };
+
+    auto bt = read(start);
+    if(bt.has_key("video_codec_name") && !bt["video_codec_name"].get_string().empty())
+        return bt;
+
+    auto key_buffer = query_get_key_frame(top_dir, devices, camera_id, start);
+    auto key = r_blob_tree::deserialize(key_buffer.data(), key_buffer.size(), version);
+    if(key["frames"].size() == 0)
+        return bt;
+    return read(system_clock::time_point(milliseconds(key["frames"][0]["ts"].get_value<int64_t>())));
+}
+
 tuple<bool, string, string, string, string, r_encoding, r_nullable<r_encoding>>
 _fetch_stream_info(playback_restreaming_state* prs, const string& camera_id)
 {
@@ -119,10 +140,7 @@ _fetch_stream_info(playback_restreaming_state* prs, const string& camera_id)
 
     auto first_segment = prs->con.segments.front();
 
-    auto video_buffer = query_get_video(prs->top_dir, prs->devices, camera_id, first_segment.start, first_segment.start + seconds(5));
-
-    uint32_t version = 0;
-    auto bt = r_blob_tree::deserialize(video_buffer.data(), video_buffer.size(), version);
+    auto bt = _first_pictures(prs->top_dir, prs->devices, camera_id, first_segment.start);
 
     if(!bt.has_key("has_audio"))
         R_THROW(("Blob tree missing audio indicator."));
@@ -617,10 +635,7 @@ bool r_vss::add_playback_mount(GstRTSPMountPoints* mounts, const string& url, co
 
     auto first_segment = contents.segments.front();
 
-    auto video_buffer = query_get_video(top_dir, devices, camera_id, first_segment.start, first_segment.start + seconds(5));
-
-    uint32_t version = 0;
-    auto bt = r_blob_tree::deserialize(video_buffer.data(), video_buffer.size(), version);
+    auto bt = _first_pictures(top_dir, devices, camera_id, first_segment.start);
 
     if(!bt.has_key("has_audio"))
         R_THROW(("Blob tree missing audio indicator."));
@@ -631,6 +646,11 @@ bool r_vss::add_playback_mount(GstRTSPMountPoints* mounts, const string& url, co
         R_THROW(("Blob tree missing video codec name."));
 
     auto video_codec_name = bt["video_codec_name"].get_string();
+    if(video_codec_name.empty())
+    {
+        R_LOG_ERROR("no picture to play for playback restream mount: camera=%s, start_ts=%s", camera_id.c_str(), r_string_utils::uint64_to_s(start_ts).c_str());
+        return false;
+    }
 
     string audio_codec_name;
     if(has_audio)

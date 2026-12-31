@@ -62,6 +62,14 @@ r_storage_file_reader::~r_storage_file_reader() noexcept
 {
 }
 
+// Moves on to the first key frame at or after the iterator's frame. False: there is none before end_ts.
+static bool _on_to_key_frame(nanots_iterator& it, int64_t end_ts)
+{
+    while (it.valid() && it->timestamp < end_ts && it->flags == 0)
+        ++it;
+    return it.valid() && it->timestamp < end_ts;
+}
+
 vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end, int64_t max_key_backup_bytes, int64_t extend_to_ts, const function<bool(int64_t)>& claim)
 {
     vector<frame_data> video_frames;
@@ -78,6 +86,7 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
     int64_t video_actual_start_ts = start_ts;
     int64_t audio_end_ts = end_ts;
     bool too_large = false;
+    bool no_picture = false;    // the window has video, but none of it can be decoded
 
     // Each stream is read in its own try: a nanots error in one costs that stream only, and is logged. With a shared
     // try, an error while reading the video skipped the audio, and the reply said has_audio false with no trace.
@@ -93,16 +102,24 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
 
             // Back up to find previous key frame
             int64_t backed_up = 0;
+            const bool has_video = video_iterator.valid() && video_iterator->timestamp < end_ts;
             while (video_iterator.valid() && video_iterator->flags == 0) {
                 --video_iterator;
-                if (!video_iterator.valid()) break;
+                if (!video_iterator.valid()) {
+                    // The recording itself starts between two key frames: its first frames came from a stream joined
+                    // midway, or the block that held their key frame has been reused. They can't be decoded, so start at
+                    // the first key frame inside the window. Without one the window has nothing to show.
+                    if (has_video && !(video_iterator.find(start_ts) && _on_to_key_frame(video_iterator, end_ts))) {
+                        no_picture = true;
+                        return;
+                    }
+                    break;
+                }
                 backed_up += (int64_t)video_iterator->size;
                 if (max_key_backup_bytes > 0 && backed_up > max_key_backup_bytes) {
                     // Too far back to load: start at the first key frame inside the window instead.
                     video_iterator.find(start_ts);
-                    while (video_iterator.valid() && video_iterator->timestamp < end_ts && video_iterator->flags == 0)
-                        ++video_iterator;
-                    if (!video_iterator.valid() || video_iterator->timestamp >= end_ts) {
+                    if (!_on_to_key_frame(video_iterator, end_ts)) {
                         too_large = true;
                         return;
                     }
@@ -168,7 +185,8 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
     // Start audio at the same timestamp as the video keyframe so both streams
     // are aligned — without this, audio starts at start_ts while video starts
     // potentially seconds earlier, producing a black-video / audio-only gap.
-    if (media_type == R_STORAGE_MEDIA_TYPE_AUDIO || media_type == R_STORAGE_MEDIA_TYPE_ALL) {
+    // No sound either while the video has no picture: it would start alone, ahead of the first one.
+    if ((media_type == R_STORAGE_MEDIA_TYPE_AUDIO || media_type == R_STORAGE_MEDIA_TYPE_ALL) && !no_picture) {
         read_stream_or_warn("audio", start_ts, end_ts, [&]() {
             nanots_iterator audio_iterator(nanots_file_name, "audio");
             audio_iterator.find(video_actual_start_ts);
@@ -269,11 +287,24 @@ vector<uint8_t> r_storage_file_reader::query_key(r_storage_media_type media_type
                 found = iterator.find(ts);
         }
 
-        // Back up to find the closest previous key frame
-        while (found && iterator.valid() && iterator->flags == 0) {
-            --iterator;
-            if (!iterator.valid()) break;
+        // Whether the recording begins at or before ts. A moment before it has no picture, however near it is.
+        bool reached = false;
+        if (found && iterator.valid()) {
+            reached = iterator->timestamp <= ts;
+            if (!reached) {
+                --iterator;
+                reached = iterator.valid();
+                found = iterator.find(ts);
+            }
         }
+
+        // Back up to find the closest previous key frame
+        while (found && iterator.valid() && iterator->flags == 0)
+            --iterator;
+
+        // None before it: the recording starts between two key frames, and its first picture is at the next one.
+        if (found && !iterator.valid())
+            found = reached && iterator.find(ts) && _on_to_key_frame(iterator, ts + five_minutes_ms);
 
         if (found && iterator.valid() && iterator->flags > 0) {
             // Get frame data
