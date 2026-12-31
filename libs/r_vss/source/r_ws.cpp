@@ -5531,7 +5531,7 @@ r_http::r_server_response r_ws::_get_discovery_status(r_utils::r_socket_base&, c
 }
 
 // Turns revere's pressure on or off (r_pressure.h): {"enabled": true|false}, answered with {"enabled": ...}. Kept in
-// config/pressure.json. The desktop's Settings menu sets the same. A toggle in the app later would reach it through
+// config/pressure.json. The desktop's Settings page sets the same. A toggle in the app later would reach it through
 // the cloud plugin calling this route, as the audio policy is set.
 r_http::r_server_response r_ws::_post_system_load_enabled(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {

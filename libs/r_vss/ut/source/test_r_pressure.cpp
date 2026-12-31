@@ -107,7 +107,7 @@ void test_r_pressure::test_motion_signal()
     RTF_ASSERT(state_of(r, "motion_drop") == HI && r.level == pressure_level::high);
     for(const auto& s : r.signals)
         if(s.id == "motion_drop")
-            RTF_ASSERT(s.text == "motion detection is dropping frames");
+            RTF_ASSERT(s.text == "motion detection is skipping pictures");
     in.motion_drop_age_ms = 30001;
     RTF_ASSERT(state_of(evaluate_pressure(in), "motion_drop") == OK);
 }
@@ -467,7 +467,7 @@ void test_r_pressure::test_monitor_json()
     c.run(m, 10000);
     auto j = json::parse(m.json(c.at));
     RTF_ASSERT(j["level"] == "high");                        // the encoder is at its limit
-    RTF_ASSERT(j["reasons"].size() == 1 && j["reasons"][0]["signal"] == "hw_encoder" && j["reasons"][0]["text"] == "the hardware encoder is all in use");
+    RTF_ASSERT(j["reasons"].size() == 1 && j["reasons"][0]["signal"] == "hw_encoder" && j["reasons"][0]["text"] == "the graphics chip is converting as many videos as it can");
     RTF_ASSERT(j["signals"].size() == 6);
     RTF_ASSERT(j["cpu"].is_number() && j["cpu"].get<double>() > 0.49 && j["cpu"].get<double>() < 0.51);
     RTF_ASSERT(j["cpu_p95_24h"].is_null());                  // under a minute of history

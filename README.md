@@ -63,7 +63,7 @@ Revere is an open source video surveillance system with ONVIF camera support, mo
 
 ### Web UI
 
-Revere serves a web UI on http://localhost:8088/ (protected by a system password) — manage cameras, watch live views and play back recordings from a browser. It's the primary interface when running headless.
+Revere serves a web UI on http://localhost:8088/ (protected by a local web password) — manage cameras, watch live views and play back recordings from a browser. It's the primary interface when running headless.
 
 ![Web UI config tab](/assets/screenshots/webui_cameras.jpg "Web UI Config")
 
@@ -154,7 +154,7 @@ systemctl status revere
 journalctl -u revere -f
 ```
 
-Then open http://localhost:8088/ in a browser on that machine, or from another computer as below. On first run you'll be asked to set a system password, after which you can add and manage cameras from the web UI.
+Then open http://localhost:8088/ in a browser on that machine, or from another computer as below. On first run you'll be asked to set a local web password, after which you can add and manage cameras from the web UI.
 
 By default recordings, the database and the encryption key live under `/var/lib/revere`. To put them somewhere else (e.g. a dedicated storage volume), pass the path through at install time:
 
@@ -214,9 +214,9 @@ The web UI (http://localhost:8088/) listens on the machine Revere runs on and no
 ssh -L 8088:localhost:8088 you@your-server
 ```
 
-and, while it's open, browse to http://localhost:8088/ on that computer. Set the system password this way on first run.
+and, while it's open, browse to http://localhost:8088/ on that computer. Set the local web password this way on first run.
 
-To let browsers and Vision on other computers connect without a tunnel, turn on local network access (called "Remote access" up to Revere 1.0.0). Revere then listens for encrypted connections on port 8443 on every network interface, and signing in needs the system password. If the computer Revere runs on has a public IPv4 address of its own, this opens the port to the internet too, unless a firewall blocks it. The desktop app does this at once from **Settings > Local network access…**; on a headless install, write the setting into the data directory and restart (if `web_settings.json` is already there, set `"remote_access": true` in it instead):
+To let browsers and Vision on other computers connect without a tunnel, turn on local network access (called "Remote access" up to Revere 1.0.0). Revere then listens for encrypted connections on port 8443 on every network interface, and signing in needs the local web password. The video Vision plays from another computer comes over port 8554 and isn't encrypted. If the computer Revere runs on has a public IPv4 address of its own, this opens the port to the internet too, unless a firewall blocks it. The desktop app does this at once under **File > Settings > Local network access**; on a headless install, write the setting into the data directory and restart (if `web_settings.json` is already there, set `"remote_access": true` in it instead):
 
 ```bash
 echo '{"remote_access": true}' | sudo -u revere tee /var/lib/revere/web_settings.json
@@ -243,7 +243,7 @@ Run `revere --help` to see all command line options.
 
 A reverse proxy (nginx, Caddy and the like) can serve the web UI under a name of its own, such as `https://cameras.example.com/`.
 
-- **Set the system password before you put the proxy in place.** Revere takes the first password only from someone at its own machine, and a proxy on that machine passes everyone's requests on from there.
+- **Set the local web password before you put the proxy in place.** Revere takes the first password only from someone at its own machine, and a proxy on that machine passes everyone's requests on from there.
 - **Have the proxy say it's one.** Revere tells a request a proxy passed on by a header the proxy adds, such as `X-Forwarded-For`. Most proxies add one; nginx adds none unless told to, so put `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` in its `location`. Through a proxy that adds none, the first password still needs the setup code from Revere's machine.
 - **On the same machine as Revere** (the simpler setup): point the proxy at `http://localhost:8088/`.
 - **On another machine:** turn on local network access (above) and point the proxy at `https://your-server:8443/`. The proxy has to trust Revere's own certificate.
@@ -271,11 +271,11 @@ Revere sees every user of a proxy as the proxy's one address.
 
 ONVIF-discoverable cameras on your LAN appear in the Discovered list. Click Record next to a camera and follow the instructions: Revere streams briefly from the camera to measure its bitrate, then lets you pick a storage file size (with retention estimates) for that stream. During setup you'll be asked whether to enable motion detection for the camera — say yes if you want motion events in the timeline bar (in Vision and the web UI). YOLOX object detection only runs on frames containing motion, so it requires motion detection too.
 
-Cameras that don't support ONVIF discovery can still be added manually by entering their RTSP URL (Cameras menu in the desktop app, or "Add RTSP Camera" in the web UI Config tab).
+Cameras that don't support ONVIF discovery can still be added manually by entering their RTSP URL (File menu in the desktop app, or "Add RTSP Camera" in the web UI Config tab).
 
 ### Keeping the Computer Awake
 
-A computer that goes to sleep stops recording. While it's plugged in, Revere keeps the computer from going to sleep on its own; a laptop on battery sleeps as usual. The display still turns off. Change this with **Keep this computer awake** and **Also on battery** in the desktop app's Settings menu or the web UI's Config tab (or in `config/keep_awake.json` in the data directory: `{"enabled": true, "on_battery": false}`).
+A computer that goes to sleep stops recording. While it's plugged in, Revere keeps the computer from going to sleep on its own; a laptop on battery sleeps as usual. The display still turns off. Change this with **Keep this computer awake** and **Also on battery** in the desktop app's settings (**File > Settings**) or the web UI's Config tab (or in `config/keep_awake.json` in the data directory: `{"enabled": true, "on_battery": false}`).
 
 Revere holds the request under the name "Revere is recording cameras". You can see it with `pmset -g assertions` on macOS, `powercfg /requests` (as administrator) on Windows, and on Linux your desktop's own tools or, for the headless service, `systemd-inhibit --list`. On a Linux desktop (the Snap included) Revere asks the desktop itself (GNOME, or KDE and Xfce through freedesktop PowerManagement), which stops automatic suspend but still lets you choose Suspend; the Snap does this through the `screen-inhibit-control` interface. The headless service has no desktop, so it takes a logind sleep inhibitor instead, allowed by a polkit rule that `--install-service` writes; while it's held, a suspend asked for through logind needs an administrator. A desktop with no suspend inhibitor to ask (sway or i3, for example) shows Keep this computer awake as not available; its own power settings decide when it sleeps.
 

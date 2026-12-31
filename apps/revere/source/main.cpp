@@ -96,6 +96,7 @@ std::unordered_map<std::string, r_ui_utils::font_catalog> r_ui_utils::fonts;
 #include "dialogs.h"
 #include "r_vss/r_substream_recorder.h"
 #include "camera_properties_pane.h"
+#include "settings_page.h"
 #include "r_vss/r_camera_source_info.h"
 #include "r_vss/r_camera_stats.h"
 #include "r_vss/r_motion_engine.h"
@@ -1049,71 +1050,6 @@ void configure_camera_setup_wizard(
                 "Error",
                 as.error_message.value(),
                 [&](){camera_setup_wizard.cancel();}
-            );
-        }
-    );
-    // Sets or clears the local web password directly (r_stream_keeper), not
-    // through /set_password, so the appliance rule (only the local token may set
-    // an appliance's password, r_vss/r_appliance.h) doesn't apply here. This
-    // window never opens on a headless appliance, so it can't be reached there.
-    camera_setup_wizard.add_step(
-        "set_system_password",
-        [&as, &camera_setup_wizard, &stream_keeper](){
-            ImGui::OpenPopup(revere::web_password_text::name);
-            revere::web_password_modal(
-                revere::web_password_text::name,
-                stream_keeper.system_password_set(),
-                [&](const std::string& pw){
-                    try
-                    {
-                        stream_keeper.set_system_password(pw);
-                        camera_setup_wizard.cancel();
-                    }
-                    catch(const std::exception& e)
-                    {
-                        as.error_message = e.what();
-                        camera_setup_wizard.next("error_modal");
-                    }
-                },
-                [&](){ camera_setup_wizard.cancel(); },
-                [&](){
-                    try
-                    {
-                        stream_keeper.clear_system_password();
-                        camera_setup_wizard.cancel();
-                    }
-                    catch(const std::exception& e)
-                    {
-                        as.error_message = e.what();
-                        camera_setup_wizard.next("error_modal");
-                    }
-                }
-            );
-        }
-    );
-    camera_setup_wizard.add_step(
-        "remote_access",
-        [&as, &camera_setup_wizard, &stream_keeper](){
-            ImGui::OpenPopup(revere::remote_access_text::name);
-            revere::remote_access_modal(
-                revere::remote_access_text::name,
-                stream_keeper.remote_access_configured(),
-                stream_keeper.remote_access_status(),
-                stream_keeper.tls_fingerprint(),
-                stream_keeper.system_password_set(),
-                [&](bool enabled){
-                    try
-                    {
-                        stream_keeper.set_remote_access(enabled);
-                        camera_setup_wizard.cancel();
-                    }
-                    catch(const std::exception& e)
-                    {
-                        as.error_message = e.what();
-                        camera_setup_wizard.next("error_modal");
-                    }
-                },
-                [&](){ camera_setup_wizard.cancel(); }
             );
         }
     );
@@ -3640,6 +3576,56 @@ int main(int argc, char** argv)
     main_window_actions.select_plugin = [&](){
         ui_state.reset_selection();
     };
+    // The Settings page (settings_page.h). The password is set and removed directly (r_stream_keeper), not through
+    // /set_password, so the appliance rule (only the local token may set an appliance's password, r_vss/r_appliance.h)
+    // doesn't apply here: this window never opens on a headless appliance.
+    revere::settings_page_state settings_state;
+    bool settings_was_open = false;
+    // Read again now and then rather than each frame: the system is asked for both.
+    bool settings_at_login = false;
+    std::string settings_address;
+    std::chrono::steady_clock::time_point settings_read_at;
+    revere::settings_actions settings_actions;
+    auto why_failed = [](auto&& change) {
+        try { change(); return std::string(); }
+        catch(const std::exception& e)
+        {
+            R_LOG_ERROR("Settings: %s", e.what());
+            // The first line: the rest is where it was thrown.
+            const std::string why = e.what();
+            return why.substr(0, why.find('\n'));
+        }
+    };
+    settings_actions.set_starts_at_login = [&](bool on) {
+        const bool ok = r_startup::set_autostart(on, "Revere", r_fs::current_exe_path(), "--start_minimized");
+        settings_at_login = r_startup::is_autostart_enabled("Revere");
+        return ok && settings_at_login == on;
+    };
+    settings_actions.set_keep_awake = [&](const r_vss::r_keep_awake_settings& s) { streamKeeper.keep_awake().set_settings(s); };
+    settings_actions.set_load_measured = [&](bool on) { streamKeeper.set_pressure_enabled(on); };
+    settings_actions.set_network = [&, why_failed](bool on) { return why_failed([&]() { streamKeeper.set_remote_access(on); }); };
+    settings_actions.set_password = [&, why_failed](const std::string& pw) { return why_failed([&]() { streamKeeper.set_system_password(pw); }); };
+    settings_actions.clear_password = [&, why_failed]() { return why_failed([&]() { streamKeeper.clear_system_password(); }); };
+    settings_actions.leave = [&]() { main_window_state.settings_open = false; };
+    main_window_actions.draw_settings = [&](const std::string& back_to) {
+        const auto now = std::chrono::steady_clock::now();
+        if(settings_read_at == std::chrono::steady_clock::time_point() || now - settings_read_at >= std::chrono::seconds(3))
+        {
+            settings_read_at = now;
+            settings_at_login = r_startup::is_autostart_enabled("Revere");
+            settings_address = r_vss::network_access_address();
+        }
+        revere::settings_view view;
+        view.starts_at_login = settings_at_login;
+        view.keep_awake = streamKeeper.keep_awake().get_status();
+        view.load_measured = streamKeeper.pressure_enabled();
+        view.load = streamKeeper.pressure_json();
+        view.network = streamKeeper.remote_access_status();
+        view.address = settings_address;
+        view.fingerprint = streamKeeper.tls_fingerprint();
+        view.password_set = streamKeeper.system_password_set();
+        revere::settings_page(settings_state, view, settings_actions, back_to, main_window_fonts);
+    };
     // A plugin's settings changed in its pane: from this recorder, so its recorder-only settings may be changed.
     main_window_actions.change_plugin_setup = [&](const std::string& name, const std::string& change){
         return streamKeeper.change_system_plugin_setup(name, change);
@@ -4481,7 +4467,7 @@ int main(int argc, char** argv)
                         if(tray_notice_pending)
                         {
                             tray_notice_pending = false;
-                            main_window_state.show_toast("Revere kept recording while its window was closed. It runs in the system tray; to quit, use the tray icon's menu or Cameras > Exit.", "minimized_to_tray", 12.0);
+                            main_window_state.show_toast("Revere kept recording while its window was closed. It runs in the system tray; to quit, use the tray icon's menu or File > Exit.", "minimized_to_tray", 12.0);
                         }
                         if (maximize_when_shown)
                         {
@@ -4696,6 +4682,10 @@ int main(int argc, char** argv)
                 ui_state.minimize_requested = true;
             },
             [&](){
+                if(!main_window_state.settings_open)
+                    main_window_actions.leave_properties([&](){ main_window_state.settings_open = true; });
+            },
+            [&](){
                 camera_setup_wizard.next("configure_rtsp_source_camera");
             },
             [&](){
@@ -4713,33 +4703,8 @@ int main(int argc, char** argv)
             [&](){
                 camera_setup_wizard.next("about_revere_cloud");
             },
-            [&]() -> bool {
-                // Get current startup state
-                return r_startup::is_autostart_enabled("Revere");
-            },
-            [&](bool enabled){
-                // Set startup state
-                auto exe_path = r_fs::current_exe_path();
-                bool success = r_startup::set_autostart(enabled, "Revere", exe_path, "--start_minimized");
-
-                // Say what that means, only when enabling worked.
-                if (enabled && success)
-                    main_window_state.show_toast("Revere will start when you log in, minimized to the system tray.");
-            },
-            [&]() -> r_vss::r_keep_awake_settings {
-                return streamKeeper.keep_awake().get_settings();
-            },
-            [&](const r_vss::r_keep_awake_settings& settings){
-                streamKeeper.keep_awake().set_settings(settings);
-            },
             [&](){
                 revere::open_url_in_browser("http://localhost:8088");
-            },
-            [&](){
-                camera_setup_wizard.next("set_system_password");
-            },
-            [&](){
-                camera_setup_wizard.next("remote_access");
             },
             [&](){
                 camera_setup_wizard.next("about_revere");
@@ -4752,10 +4717,9 @@ int main(int argc, char** argv)
             streamKeeper.plugin_store().not_running().size()
         );
         revere::main_window_view_menu(main_window_state);
-        revere::settings_pressure_menu([&]() { return streamKeeper.pressure_enabled(); },
-                                       [&](bool on) { streamKeeper.set_pressure_enabled(on); });
 
         r_utils::r_nullable<std::string> main_status;
+        const bool network_access_failed = streamKeeper.remote_access_status().state == r_vss::network_access_state::failed;
 
         // Check for queue overflow warnings and display in status bar
         auto overflow_flags = streamKeeper.get_current_overflow_flags();
@@ -4775,12 +4739,15 @@ int main(int argc, char** argv)
             auto keep_awake_problem = streamKeeper.keep_awake().get_status().problem;
             if(!keep_awake_problem.empty())
                 main_status.set_value(string(revere::keep_awake_text::refused) + keep_awake_problem);
+            else if(network_access_failed)
+                main_status.set_value(string(revere::settings_text::network_status_bar));
             else
                 main_status.set_value(string("Revere running"));
         }
 
         if(!ui_state.open_plugin_settings.empty())
         {
+            main_window_state.settings_open = false;
             main_window_actions.select_plugin();
             revere::open_plugin_settings(main_window_state, ui_state.open_plugin_settings);
             ui_state.open_plugin_settings.clear();
@@ -4869,6 +4836,10 @@ int main(int argc, char** argv)
         }
 
         main_window_state.cameras_loaded = cameras_loaded;
+        // Left for something else: what was typed on it is forgotten.
+        if(!main_window_state.settings_open && settings_was_open)
+            settings_state.reset();
+        settings_was_open = main_window_state.settings_open;
         main_window_state.discovery_warning = agent.discovery_warning();
         revere::main_window(
             client_top,
@@ -4881,7 +4852,7 @@ int main(int argc, char** argv)
             ui_state.discovered_items,
             plugin_views,
             main_status.is_null() ? string() : main_status.value(),
-            overflow_flags != r_vss::r_overflow_type::none,
+            overflow_flags != r_vss::r_overflow_type::none || network_access_failed,
             string("Revere ") + r_vss::revere_release_version(),
             s_log_tail,
             main_window_actions,

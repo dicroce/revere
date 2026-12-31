@@ -34,26 +34,12 @@
 namespace revere
 {
 
-// "Keep this computer awake" (the Settings menu, the camera wizard's
-// retention step and the status bar). The web UI says the same.
+// "Keep this computer awake" (the camera wizard's retention step and the
+// status bar; the Settings page has its own, settings_page.h).
 namespace keep_awake_text
 {
-inline constexpr const char* menu_item = "Keep this computer awake";
-inline constexpr const char* menu_tooltip = "While it's plugged in, the computer won't go to sleep on its own, so recording doesn't stop. The display still turns off, and closing a laptop's lid still puts it to sleep.";
-inline constexpr const char* battery_item = "Also on battery";
-inline constexpr const char* battery_tooltip = "Keep a laptop awake on battery too. It will record until the battery runs out.";
 inline constexpr const char* wizard_line = "Revere keeps this computer awake while it's plugged in, so recording doesn't stop when it would sleep. You can change this in Settings.";
 inline constexpr const char* refused = "The computer may still go to sleep: ";
-
-// A tooltip that wraps: SetTooltip's one line would be wider than the window.
-inline void wrapped_tooltip(const char* text)
-{
-    ImGui::BeginTooltip();
-    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 22.0f);
-    ImGui::TextUnformatted(text);
-    ImGui::PopTextWrapPos();
-    ImGui::EndTooltip();
-}
 }
 
 // What the desktop app calls the password for revere's local web interface
@@ -61,9 +47,6 @@ inline void wrapped_tooltip(const char* text)
 // so the wording can change without hunting for strings.
 namespace web_password_text
 {
-inline constexpr const char* name = "Local web password";
-inline constexpr const char* menu_item = "Local web password...";
-inline constexpr const char* description = "Protects Revere's web interface on your local network. Anyone opening it will need this password.";
 inline constexpr const char* password_label = "Password";
 inline constexpr const char* confirm_label = "Confirm password";
 inline constexpr const char* error_empty = "Enter a password.";
@@ -71,32 +54,9 @@ inline constexpr const char* error_mismatch = "The passwords don't match.";
 inline constexpr const char* save = "Save";
 inline constexpr const char* cancel = "Cancel";
 inline constexpr const char* remove = "Remove password";
-inline constexpr const char* remove_confirm = "Remove the local web password? The web interface will ask for a new one the next time it's opened.";
+inline constexpr const char* remove_confirm = "Remove the local web password? Revere's web page asks for a new one the next time you open it on this computer.";
 inline constexpr const char* remove_confirm_yes = "Remove";
 inline constexpr const char* remove_confirm_no = "Keep password";
-}
-
-namespace remote_access_text
-{
-inline constexpr const char* name = "Local network access";
-inline constexpr const char* menu_item = "Local network access...";
-inline constexpr const char* description = "Let Vision and web browsers on other computers on your network connect to this Revere. The connection is encrypted, and signing in needs the local web password.";
-inline constexpr const char* toggle_label = "Allow connections from other computers";
-inline constexpr const char* toggle_description = "Revere listens for encrypted connections on port 8443.";
-inline constexpr const char* changing = "Switching...";
-inline constexpr const char* failed_port = "Other computers can't connect: another program on this computer already uses port 8443. Close it, then save again.";
-inline constexpr const char* failed_not_allowed = "Other computers can't connect: Windows doesn't let Revere use port 8443. Another program may have it, or Windows keeps it for itself. Save again to retry.";
-inline constexpr const char* failed_encryption = "Other computers can't connect: encryption couldn't be set up. Save again to retry; Revere's log says why.";
-inline constexpr const char* failed_other = "Other computers can't connect: Revere couldn't listen on port 8443. Save again to retry; its log says why.";
-inline constexpr const char* no_password = "Set a local web password too (Settings > Local web password): other computers sign in with it.";
-inline constexpr const char* fingerprint_label = "Certificate fingerprint (SHA-256)";
-inline constexpr const char* fingerprint_help = "The first time Vision or a browser on another computer connects, check that it shows this same fingerprint before trusting it.";
-inline constexpr const char* no_tls = "Encrypted connections are unavailable (see Revere's log).";
-inline constexpr const char* video_note = "Video for Vision (RTSP, port 8554) needs a password too, but travels unencrypted: someone watching your network traffic could see it.";
-inline constexpr const char* copy = "Copy fingerprint";
-inline constexpr const char* copied = "Fingerprint copied.";
-inline constexpr const char* save = "Save";
-inline constexpr const char* cancel = "Cancel";
 }
 
 // BeginPopupModal with a taller title bar. ImGui sizes the title bar from
@@ -127,8 +87,8 @@ inline void pop_menu_bar_style()
     ImGui::PopStyleVar(4);
 }
 
-template<typename EXIT_CB, typename MINIMIZE_CB, typename ADD_RTSP_SOURCE_CAMERA_CB, typename LAUNCH_VISION_CB, typename DOWNLOAD_REVERE_CLOUD_CB, typename GET_STARTUP_STATE_CB, typename SET_STARTUP_STATE_CB, typename GET_KEEP_AWAKE_CB, typename SET_KEEP_AWAKE_CB, typename OPEN_WEB_UI_CB, typename SET_SYSTEM_PASSWORD_CB, typename REMOTE_ACCESS_CB, typename ABOUT_CB, typename OPEN_PLUGINS_CB>
-uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAMERA_CB add_rtsp_source_camera_cb, LAUNCH_VISION_CB launch_vision_cb, DOWNLOAD_REVERE_CLOUD_CB download_revere_cloud_cb, GET_STARTUP_STATE_CB get_startup_state_cb, SET_STARTUP_STATE_CB set_startup_state_cb, GET_KEEP_AWAKE_CB get_keep_awake_cb, SET_KEEP_AWAKE_CB set_keep_awake_cb, OPEN_WEB_UI_CB open_web_ui_cb, SET_SYSTEM_PASSWORD_CB set_system_password_cb, REMOTE_ACCESS_CB remote_access_cb, ABOUT_CB about_cb, OPEN_PLUGINS_CB open_plugins_cb, size_t plugins_not_running)
+template<typename EXIT_CB, typename MINIMIZE_CB, typename OPEN_SETTINGS_CB, typename ADD_RTSP_SOURCE_CAMERA_CB, typename LAUNCH_VISION_CB, typename DOWNLOAD_REVERE_CLOUD_CB, typename OPEN_WEB_UI_CB, typename ABOUT_CB, typename OPEN_PLUGINS_CB>
+uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, OPEN_SETTINGS_CB open_settings_cb, ADD_RTSP_SOURCE_CAMERA_CB add_rtsp_source_camera_cb, LAUNCH_VISION_CB launch_vision_cb, DOWNLOAD_REVERE_CLOUD_CB download_revere_cloud_cb, OPEN_WEB_UI_CB open_web_ui_cb, ABOUT_CB about_cb, OPEN_PLUGINS_CB open_plugins_cb, size_t plugins_not_running)
 {
     push_menu_bar_style();
     ImGui::BeginMainMenuBar();
@@ -138,13 +98,19 @@ uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAM
         auto sz = ImGui::GetWindowSize();
         dl->AddLine(ImVec2(p.x, p.y + sz.y - 1.0f), ImVec2(p.x + sz.x, p.y + sz.y - 1.0f), ImGui::GetColorU32(r_ui_utils::theme::border_subtle));
     }
-    if (ImGui::BeginMenu("Cameras"))
+    if (ImGui::BeginMenu("File"))
     {
+        // Stronger than elsewhere: the menu's own background is nearly the usual line's color.
+        ImGui::PushStyleColor(ImGuiCol_Separator, r_ui_utils::theme::border_strong);
+        if (ImGui::MenuItem("Settings"))
+            open_settings_cb();
+        ImGui::Separator();
         if (ImGui::MenuItem("Add RTSP camera..."))
             add_rtsp_source_camera_cb();
         ImGui::Separator();
         if (ImGui::MenuItem("Exit"))
             exit_cb();
+        ImGui::PopStyleColor();
 
         ImGui::EndMenu();
     }
@@ -156,35 +122,12 @@ uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAM
             open_web_ui_cb();
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Opens this recorder's web interface in your browser (localhost:8088).");
+#ifdef IS_MACOS
+        if (ImGui::MenuItem("Minimize to menu bar"))
+#else
         if (ImGui::MenuItem("Minimize to system tray"))
+#endif
             minimize_cb();
-
-        ImGui::EndMenu();
-    }
-    if (ImGui::BeginMenu("Settings"))
-    {
-        bool startup_enabled = get_startup_state_cb();
-        if (ImGui::MenuItem("Start Revere at login", nullptr, &startup_enabled))
-            set_startup_state_cb(startup_enabled);
-
-        r_vss::r_keep_awake_settings keep_awake = get_keep_awake_cb();
-        if (ImGui::MenuItem(keep_awake_text::menu_item, nullptr, &keep_awake.enabled))
-            set_keep_awake_cb(keep_awake);
-        if (ImGui::IsItemHovered())
-            keep_awake_text::wrapped_tooltip(keep_awake_text::menu_tooltip);
-        // A sub-option: indented, and only while the main one is on.
-        ImGui::Indent();
-        if (ImGui::MenuItem(keep_awake_text::battery_item, nullptr, &keep_awake.on_battery, keep_awake.enabled))
-            set_keep_awake_cb(keep_awake);
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            keep_awake_text::wrapped_tooltip(keep_awake_text::battery_tooltip);
-        ImGui::Unindent();
-
-        if (ImGui::MenuItem(web_password_text::menu_item))
-            set_system_password_cb();
-
-        if (ImGui::MenuItem(remote_access_text::menu_item))
-            remote_access_cb();
 
         ImGui::EndMenu();
     }
@@ -213,35 +156,6 @@ uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAM
     ImGui::EndMainMenuBar();
     pop_menu_bar_style();
     return h;
-}
-
-// "Measure Revere's load" (Settings): revere's own pressure (r_vss/r_pressure.h), which plugins that can wait read so
-// they give way to recording and detection. On by default; while off nothing samples the CPU. Appended to the
-// Settings menu main_menu() draws: ImGui adds to a menu submitted again in the same frame.
-namespace pressure_text
-{
-inline constexpr const char* menu_item = "Measure Revere's load";
-inline constexpr const char* menu_tooltip = "Revere checks how busy this computer is every few seconds, so that plugins can hold off while recording and detection need the room.";
-}
-
-template<typename GET_CB, typename SET_CB>
-inline void settings_pressure_menu(GET_CB get_cb, SET_CB set_cb)
-{
-    push_menu_bar_style();
-    if (ImGui::BeginMainMenuBar())
-    {
-        if (ImGui::BeginMenu("Settings"))
-        {
-            bool on = get_cb();
-            if (ImGui::MenuItem(pressure_text::menu_item, nullptr, &on))
-                set_cb(on);
-            if (ImGui::IsItemHovered())
-                keep_awake_text::wrapped_tooltip(pressure_text::menu_tooltip);
-            ImGui::EndMenu();
-        }
-        ImGui::EndMainMenuBar();
-    }
-    pop_menu_bar_style();
 }
 
 template<typename MAIN_CB>

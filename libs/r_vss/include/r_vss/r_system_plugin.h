@@ -328,7 +328,7 @@ typedef struct r_system_plugin_host_api
     // turned off (a plugin then carries on as if the level were ok). buf may be null with capacity 0, to ask the length. Cheap to call; the level changes at most
     // every 2 s, so a plugin reads it about that often.
     //   {"level": "ok|elevated|high",
-    //    "reasons": [{"signal": "motion_drop", "text": "motion detection is dropping frames"}],
+    //    "reasons": [{"signal": "motion_drop", "text": "motion detection is skipping pictures"}],
     //    "signals": [{"id": "motion_drop", "state": "unknown|ok|elevated|high"}, ...],
     //    "cpu": 0.62, "cpu_p95_24h": 0.71, "cores": 8, "hw_sessions": {"used": 1, "limit": 3}}
     // cpu and cpu_p95_24h are null until known; hw_sessions is null when revere has no count of them (a signal that is

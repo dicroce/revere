@@ -144,11 +144,10 @@ camera_properties_result camera_properties_pane(
 
     // The sections' column, measured inside their scrolling child so a scroll bar doesn't cover the cards' right edge.
     float content_w = 0.0f;
-    const float footer_h = 62.0f;
     const ImVec2 avail = ImGui::GetContentRegionAvail();
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 4.0f));
-    ImGui::BeginChild("##properties_sections", ImVec2(0.0f, std::max(80.0f, avail.y - footer_h)), false, ImGuiWindowFlags_AlwaysUseWindowPadding);
+    ImGui::BeginChild("##properties_sections", ImVec2(0.0f, std::max(80.0f, avail.y - session.footer_h)), false, ImGuiWindowFlags_AlwaysUseWindowPadding);
     ImGui::PopStyleVar();
     // The detail pane's text (key_22, as a plugin's pane) with explanations in its smaller text (key_18, as the camera
     // pane's notes), not the app's default (key_24, the dialogs' size), which is a size larger than the pane around it.
@@ -558,6 +557,7 @@ camera_properties_result camera_properties_pane(
     // Fixed at the bottom while the sections scroll, at the right of the sections' column. Save waits for a change,
     // and for the camera to finish being asked about its streams (that answer is what Save would write).
     camera_properties_result result = camera_properties_result::none;
+    const float footer_top = ImGui::GetCursorScreenPos().y;
     ImGui::Separator();
     {
         dialog_frame d(dialog_frame::embedded, content_w);
@@ -576,6 +576,7 @@ camera_properties_result camera_properties_pane(
             }
         }
     }
+    session.footer_h = ImGui::GetCursorScreenPos().y - footer_top;
     return result;
 }
 
