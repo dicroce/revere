@@ -970,7 +970,9 @@ void test_r_ts_discipline::test_storage_goes_along_with_sound_that_is_moved()
             s.store = [&](int64_t ts) { return sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_AUDIO, packet.data(), packet.size(), true, ts, 0); };
             f(s);
         }
-        std::remove(name);
+        // The index too: Revere doesn't make a recording where another's index still is.
+        for(const char* f : {name, "sound_place.db", "sound_place.db-shm", "sound_place.db-wal"})
+            std::remove(f);
     };
 
     for(int64_t late : {0, 30, 600, 3000})
