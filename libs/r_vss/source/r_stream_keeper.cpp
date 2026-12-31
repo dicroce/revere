@@ -57,6 +57,12 @@ static const int64_t SETTINGS_QUIET_MS = 10000;
 // How long the keeper itself waits for a camera's files to be closed before it starts it again with new settings. Short:
 // one that takes longer mustn't hold up the others, and is started in a later pass.
 static const int64_t RESTART_WAIT_MS = 250;
+// How long the keeper waits between two passes. While a camera is only waiting for its old recording to close, the next one
+// comes sooner, so a reconnect doesn't miss 2 s of picture. Only for so long after that recording ended: one that is stuck
+// mustn't keep the keeper busy.
+static const int64_t PASS_EVERY_MS = 2000;
+static const int64_t PASS_SOON_MS = 100;
+static const int64_t PASS_SOON_FOR_MS = 5000;
 
 static string _display_name(const r_camera& c)
 {
@@ -2489,9 +2495,9 @@ void r_stream_keeper::_entry_point()
                 {
                     std::lock_guard<std::mutex> lock(_streams_mutex);
                     if(_streams.empty())
-                        _add_recording_contexts(_devices.get_assigned_cameras());
+                        _restart_soon = _add_recording_contexts(_devices.get_assigned_cameras());
                     else
-                        _add_recording_contexts(_devices.get_assigned_cameras_added(_get_current_cameras()));
+                        _restart_soon = _add_recording_contexts(_devices.get_assigned_cameras_added(_get_current_cameras()));
                 }
                 // The new contexts attach to their cameras' events, outside the lock.
                 _settle_camera_events();
@@ -2527,7 +2533,7 @@ void r_stream_keeper::_entry_point()
 
             _tier_tick();
 
-            auto c = _cmd_q.poll(std::chrono::seconds(2));
+            auto c = _cmd_q.poll(std::chrono::milliseconds(_restart_soon ? PASS_SOON_MS : PASS_EVERY_MS));
 
             if(!c.is_null())
             {
@@ -2771,10 +2777,11 @@ vector<r_camera> r_stream_keeper::_get_current_cameras()
     return cameras;
 }
 
-void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
+bool r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
 {
     if(_stopping)
-        return;
+        return false;
+    bool soon = false;
     auto now = std::chrono::steady_clock::now();
     const auto all_assigned = _devices.get_assigned_cameras();
     for(const auto& camera : cameras)
@@ -2782,9 +2789,14 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         if(_streams.count(camera.id) > 0 || _suspended_cameras.count(camera.id) > 0)
             continue;
 
-        // Its old context still holds the camera's files and stream tags.
+        // Its old context still holds the camera's files and stream tags. That's usually over in milliseconds.
         if(_teardowns.pending(camera.id))
+        {
+            // Asked this way round, one that closes between the two questions counts as closing, and is started soon.
+            if(!camera.stopped && !_teardowns.pending_for_at_least(camera.id, std::chrono::milliseconds(PASS_SOON_FOR_MS)))
+                soon = true;
             continue;
+        }
 
         // Stopped by a person: not started, and not a failure either (its card says stopped, from /cameras).
         if(camera.stopped)
@@ -2907,6 +2919,7 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
                 name.c_str(), camera.id.c_str(), e.what(), delay_seconds, fc.attempt_count);
         }
     }
+    return soon;
 }
 
 // Starts, keeps or stops each recording camera's substream recorder (r_substream_recorder.h). A recorder is only

@@ -289,6 +289,27 @@ void test_r_teardown_queue::test_giving_up_while_another_holds_it()
     RTF_ASSERT(!destroyed(rec, "cam"));
 }
 
+void test_r_teardown_queue::test_pending_for_at_least()
+{
+    auto rec = make_shared<recorder>();
+    auto g = make_shared<gate>();
+    r_teardown_queue q;
+    RTF_ASSERT(!q.pending_for_at_least("cam", milliseconds(0)));   // none pending
+
+    q.push("cam", "Cam", make("old", rec, g));
+    RTF_ASSERT(q.pending_for_at_least("cam", milliseconds(0)));
+    RTF_ASSERT(!q.pending_for_at_least("cam", seconds(60)));
+    this_thread::sleep_for(milliseconds(100));
+    // The oldest of a camera's counts: it can't start before that one is gone.
+    q.push("cam", "Cam", make("new", rec, g));
+    RTF_ASSERT(q.pending_for_at_least("cam", milliseconds(100)));
+    RTF_ASSERT(!q.pending_for_at_least("yard", milliseconds(0)));
+
+    g->release();
+    RTF_ASSERT(wait_until([&]() { return !q.pending("cam"); }));
+    RTF_ASSERT(!q.pending_for_at_least("cam", milliseconds(0)));
+}
+
 void test_r_teardown_queue::test_wait_gone()
 {
     auto rec = make_shared<recorder>();
