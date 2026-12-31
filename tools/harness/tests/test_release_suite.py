@@ -247,24 +247,41 @@ def test_a_test_build_is_known_by_its_commit(says, wanted, right):
     assert (run.results[0].status == "passed") is right
 
 
-def _heard(monkeypatch, tmp_path, *pieces: array.array) -> str:
-    """live_sound() with a View that writes a piece at every look. Returns "" or what is wrong."""
+def _heard(monkeypatch, tmp_path, *pieces: array.array, plays: bool = True) -> str:
+    """live_sound() with a View that writes a piece at every look, and lets nobody read before it's closed. Returns "" or what is wrong."""
     file, left = tmp_path / "heard.raw", list(pieces)
-    file.write_bytes(b"\1\2\3\4" * 7)
-    run, pressed = Run("update", Quiet()), []
+    file.write_bytes(_both(_tone(20)))       # from the View before
+    run, done = Run("update", Quiet()), []
 
     def later(seconds):
-        if seconds > 2:
+        if seconds > 2 and plays:
             with open(file, "ab") as f:
-                f.write(array.array("h", [v for v in left.pop(0) for _ in range(2)]).tobytes())
+                f.write(_both(left.pop(0)))
+    read = pathlib.Path.read_bytes
+
+    def only_closed(path):
+        if done[-1] != "closed":
+            raise PermissionError(13, "Permission denied", str(path))
+        return read(path)
     monkeypatch.setattr(suite.time, "sleep", later)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", only_closed)
     test = suite.ReleaseTest(run, suite.Context(tmp_path, Quiet(), Quiet()), SETTINGS, types.SimpleNamespace(heard=lambda: file, as_a_person=True))
     test.desk = Quiet()
-    test.need_view = lambda: types.SimpleNamespace(press=pressed.append, layout=types.SimpleNamespace(outside=(1, 1)))
+    test.need_view = lambda: types.SimpleNamespace(press=done.append, layout=types.SimpleNamespace(outside=(1, 1)))
+
+    def opened():
+        done.append("opened")
+        if plays:
+            file.write_bytes(b"\1\0\3\0" * 7)
+    test.open_view, test.close_view, test.expect_live = opened, lambda: done.append("closed"), lambda stream: done.append(stream)
     with run.step("sound"):
         test.live_sound()
-    assert pressed in ([], ["M"])
+    assert done == ["opened", "main", "M", "closed"]
     return run.results[0].detail if run.results[0].status != "passed" else ""
+
+
+def _both(left_side: array.array) -> bytes:
+    return array.array("h", [v for v in left_side for _ in range(2)]).tobytes()
 
 
 def _tone(seconds: float, hz: float = sound.TONE_HZ, rate: int = suite.HEARD_RATE, loud: int = 4000) -> array.array:
@@ -278,6 +295,8 @@ def test_live_sound_is_the_cameras_and_comes_with_m(monkeypatch, tmp_path):
     assert "can't be heard" in _heard(monkeypatch, tmp_path, none, none)
     assert "can't be heard" in _heard(monkeypatch, tmp_path, none, _tone(5, 1000))
     assert "only 1.0 s of sound" in _heard(monkeypatch, tmp_path, none, _tone(1))
+    assert "only 1.0 s of sound" in _heard(monkeypatch, tmp_path, none[:suite.HEARD_RATE], _tone(5))
+    assert "nothing at all" in _heard(monkeypatch, tmp_path, plays=False)
 
 
 @pytest.mark.parametrize("person,sub_video,tone", [(True, "", sound.TONE_HZ), (True, "h264", None), (False, "", None)])

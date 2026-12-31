@@ -5,7 +5,6 @@ Every part has a fixed list of steps. One without a result at the end is a failu
 from __future__ import annotations
 
 import argparse
-import array
 import dataclasses
 import pathlib
 import platform
@@ -36,6 +35,7 @@ AGAIN_S = 5.0                   # until View shows a picture when it is opened o
 CLOSED_S = 10.0                 # how long it stays closed before that
 EXPORT_S = 30.0
 HEARD_RATE = 48000              # what View plays at
+LISTEN_S = 2.8                  # how much sound there has to be from 5 seconds: playing into a file is slower than a loudspeaker
 RATE_S = 60.0                   # until Revere has measured how fast a new camera records
 FIRST_LOOK_S = 10.0             # until View's window is there
 QUESTION_S = 30.0               # how long the system may take to ask
@@ -426,28 +426,40 @@ class ReleaseTest(ViewTest):
             pressed = datetime.fromtimestamp(self.played.pressed_at, timezone.utc).isoformat(timespec="milliseconds")
             self.ctx.reporter.note(f"Play was pressed at {pressed}; seconds Revere needed to get the same video ready, by the time after Play: {', '.join(self.answers)}")
 
-    def hears(self, seconds: int = 4) -> array.array:
-        """What View plays in the next seconds, left side."""
+    def listens(self, seconds: int = 5) -> tuple[int, int]:
+        """Where in the file with View's sound the next seconds begin and end. Windows lets nobody read it while View runs, but its size can be seen."""
         file = self.computer.heard()
         before = file.stat().st_size if file.exists() else 0
-        time.sleep(seconds + 1.0)
-        with open(file, "rb") as f:
-            f.seek(before + -before % 4)
-            values = sound.samples(f.read())[::2]
-        self.run.check(len(values) >= seconds * HEARD_RATE * 0.7, f"View played only {len(values) / HEARD_RATE:.1f} s of sound in {seconds + 1} s")
-        return values[-(len(values) // HEARD_RATE) * HEARD_RATE:]
+        time.sleep(seconds)
+        return before, file.stat().st_size if file.exists() else 0
 
     def live_sound(self) -> None:
         """View starts without sound. So first there has to be none, and after M the camera's tone."""
+        if self.view is not None and self.view.running:
+            self.view.close()
+        file = self.computer.heard()
+        file.unlink(missing_ok=True)        # what View played the last time must not be counted
+        self.open_view()
+        self.expect_live("main")
         view = self.need_view()
-        silent = sound.loudest(self.hears())
-        self.run.check(silent <= sound.QUIET, f"View should begin without sound, but the loudest value is {silent}")
+        parts = [self.listens()]
         view.press("M")
         self.desk.move(*view.layout.outside)
         time.sleep(1.0)
-        values = self.hears()
-        tone = sound.seconds_with_tone(values, HEARD_RATE)
-        self.ctx.reporter.note(f"before M the loudest value is {silent}, after it {sound.loudest(values)} of 32767; the camera's tone in {sum(tone)} of {len(tone)} s")
+        parts.append(self.listens())
+        self.close_view()
+        self.run.check(file.exists(), "View played nothing at all")
+        whole = file.read_bytes()
+        self.ctx.reporter.note(f"View played {len(whole) / 4 / HEARD_RATE:.1f} s, looked at: {', '.join(f'{a / 4 / HEARD_RATE:.1f} to {b / 4 / HEARD_RATE:.1f} s' for a, b in parts)}")
+        heard = []
+        for begin, end in parts:
+            values = sound.samples(whole[begin + -begin % 4:end])[::2]      # the left side
+            self.run.check(len(values) >= LISTEN_S * HEARD_RATE, f"View played only {len(values) / HEARD_RATE:.1f} s of sound in 5 s")
+            heard.append(values[-(len(values) // HEARD_RATE) * HEARD_RATE:])
+        silent, loud = map(sound.loudest, heard)
+        tone = sound.seconds_with_tone(heard[1], HEARD_RATE)
+        self.ctx.reporter.note(f"before M the loudest value is {silent}, after it {loud} of 32767; the camera's tone in {sum(tone)} of {len(tone)} s")
+        self.run.check(silent <= sound.QUIET, f"View should begin without sound, but the loudest value is {silent}")
         self.run.check(bool(tone) and all(tone), "the camera's tone can't be heard")
 
     def open_view_again(self) -> None:
@@ -669,14 +681,13 @@ def update(test: ReleaseTest) -> None:
         test.old_video_plays()
     with run.step("new video plays"):
         test.expect_live("main")
-    if computer.as_a_person:
-        with run.step(SOUND):
-            test.live_sound()
     with run.step("View closes"):
         test.close_view()
     if computer.as_a_person:
         with run.step(AGAIN):
             test.open_view_again()
+        with run.step(SOUND):
+            test.live_sound()
         with run.step(EXPORT_OLD):
             test.export_is_right(test.oldest(), "export-old")
         with run.step(EXPORT_NEW):
@@ -721,7 +732,7 @@ PARTS = {
     "view": Part([*BEGIN], view),
     "update": Part([*RECORDS, "settings are changed", "video is recorded before the update", SEE_VIEW, LOGIN_ON, "the new version is installed as the help page says",
                     "Revere had quit by itself", "Revere starts and says it is {new}", ASKED_UPDATED, "every camera records again",
-                    "the settings are as before", "video from before the update plays", "new video plays", SOUND, "View closes", AGAIN, EXPORT_OLD, EXPORT_NEW, "Vision was updated too", LOGIN_NEW,
+                    "the settings are as before", "video from before the update plays", "new video plays", "View closes", AGAIN, SOUND, EXPORT_OLD, EXPORT_NEW, "Vision was updated too", LOGIN_NEW,
                     "quitting and starting again keeps everything", BACK, "every program file is the installer's",
                     "an update that changed nothing would be noticed"], update, updates=True),
 }
