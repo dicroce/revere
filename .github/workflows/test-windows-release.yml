@@ -50,24 +50,25 @@ jobs:
         id: plan
         working-directory: tools/harness
         env:
-          # TAKE OUT BEFORE THE MERGE, with the lines that use it: a push that names versions here only cuts a camera's connection in each.
-          CUTS: ${{ github.event_name == 'push' && '52771157874' || '' }}
+          # TAKE OUT BEFORE THE MERGE, with the lines that use them: a push cuts a camera's connection in each of these versions, and
+          # switches a camera's motion detection in each of those.
+          CUTS: ${{ github.event_name == 'push' && '' || '' }}
+          SWITCHED: ${{ github.event_name == 'push' && 'v1.0.0 52880704251' || '' }}
           WHAT: ${{ inputs.what || 'probe' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
           # TAKE OUT BEFORE THE MERGE, with the lines that use it: a push tries the update from 1.0.0 to each of these builds.
-          BUILDS: ${{ github.event_name == 'push' && '52880704251' || '' }}
+          BUILDS: ${{ github.event_name == 'push' && '' || '' }}
         run: |
           set -euo pipefail
           # Else a mistake inside $( ) goes unnoticed: a build that can't be planned would be left out.
           shopt -s inherit_errexit
           list() { python3 -m revere_harness.release.versions jobs --system windows "$@"; }
-          if [ -n "$CUTS" ]; then
-            jobs="$(for build in $CUTS; do list --what all --new "$build" --first v1.0.0 | jq -ce 'map(select(.part == "reconnect"))'; done | jq -sce 'add')"
-          elif [ -n "$BUILDS" ]; then
-            # And the short trial on Windows 11, which hasn't passed yet.
-            jobs="$({ for build in $BUILDS; do list --what all --new "$build" --first v1.0.0 | jq -ce 'map(select(.part == "update" and .os == "windows-2025"))'
-                      done; list --what probe --new v1.0.0 | jq -ce 'map(select(.os == "windows-11-arm"))'; } | jq -sce 'add')"
+          only() { list --what all --new "$2" --first v1.0.0 | jq -ce --arg part "$1" 'map(select(.part == $part and .os == "windows-2025"))'; }
+          if [ -n "$BUILDS$CUTS$SWITCHED" ]; then
+            jobs="$({ for build in $BUILDS; do only update "$build"; done
+                      for build in $CUTS; do only reconnect "$build"; done
+                      for build in $SWITCHED; do only switch "$build"; done; } | jq -sce 'add')"
           else
             jobs="$(list --what "$WHAT" --new "$NEW" --first "$FIRST")"
           fi

@@ -34,6 +34,10 @@ MAX_CUT_GAP_S = 3.0
 MAX_STEADY_GAP_S = 1.0         # the camera that isn't cut
 # A real camera adds the time until its next full picture. Here that is a third of a second at most, so Revere's own share can be seen.
 CUT_KEYFRAME_S = 1 / 3
+# A changed setting: Revere ends the recording itself, so it needn't notice anything first. Up to 1.0.0 it took more than 20 s to
+# record on, and that counted as a stream that ended: so more time between them, and more of the recording to look at.
+SWITCHED_APART_S, SWITCHED_SEEN_S = 100.0, 60.0
+MAX_SWITCH_GAP_S = 1.0
 
 
 class WindowsTest(ReleaseTest):
@@ -63,9 +67,40 @@ class WindowsTest(ReleaseTest):
                     self.cable = Cable(self.relay.port)
                     camera.address = camera.address.replace(f":{self.relay.port}/", f":{self.cable.port}/")
 
-    def missing_after(self, name: str, cut: float) -> float:
+    def missing_after(self, name: str, cut: float, seen: float) -> float:
         """The longest stretch without a picture around a cut."""
-        return recorded.longest_gap(*self.span(self.ids[name], cut - 2.0, cut + SEEN_S)).seconds
+        return recorded.longest_gap(*self.span(self.ids[name], cut - 2.0, cut + seen)).seconds
+
+    def again_and_again(self, end: Callable[[int], float], apart: float, seen: float, cuts: list[float], missing: dict[str, list[float]]) -> None:
+        """End the recording of one camera CUTS times, and measure what is missing in both. `end` does it and returns when."""
+        self.need_recording()
+        time.sleep(apart)
+        for number in range(CUTS):
+            self.cameras_are_well()
+            cuts.append(end(number))
+            time.sleep(seen + 3.0)
+            for name, found in missing.items():
+                found.append(self.missing_after(name, cuts[-1], seen))
+            # Revere looks every 2 s, so the cuts must not always come at the same moment of that.
+            time.sleep(max(0.0, cuts[-1] + apart + number * 0.37 % 2.0 - time.time()))
+
+    def say_what_is_missing(self, missing: dict[str, list[float]], limit: float) -> None:
+        for name, found in missing.items():
+            self.ctx.reporter.note(f"{name}: seconds without a picture around each cut: {', '.join(f'{s:.2f}' for s in found)}")
+        if found := missing[CUT]:
+            self.ctx.reporter.note(f"{CUT}: typically {statistics.median(found):.2f} s, at most {max(found):.2f} s, more than {limit:.0f} s after "
+                                   f"{sum(s > limit for s in found)} of {len(found)} cuts")
+
+    def without_connection(self, cuts: list[float], seen: float) -> list[int]:
+        """The cuts after which Revere didn't connect again."""
+        self.run.check(len(cuts) == CUTS, f"there were only {len(cuts)} cuts")
+        return [number for number, cut in enumerate(cuts, 1) if not any(cut < c < cut + seen for c in self.cable.connections)]
+
+    def switch_motion(self, number: int) -> float:
+        when = time.time()
+        answer = self.need_recording().post_json("/update_camera_properties", {"camera_id": self.ids[CUT], "do_motion_detection": number % 2 == 0})
+        self.run.check(isinstance(answer, dict) and not answer.get("error"), f"Revere answered {answer}")
+        return when
 
 
 # --- the parts -------------------------------------------------------------------------------------------------------
@@ -301,30 +336,16 @@ def uninstall(test: WindowsTest) -> None:
 
 def reconnect(test: WindowsTest) -> None:
     """How much recording is missing when a camera's connection ends and the camera is there again at once."""
-    run, note = test.run, test.ctx.reporter.note
+    run = test.run
     test.behind_a_cable = True
     test.record_two_cameras("")
     cuts: list[float] = []
     missing: dict[str, list[float]] = {CUT: [], STEADY: []}
     with run.step("the connection of cam2 is cut again and again"):
-        test.need_recording()
-        time.sleep(APART_S)
-        for number in range(CUTS):
-            test.cameras_are_well()
-            cuts.append(test.cable.pull())
-            time.sleep(SEEN_S + 3.0)
-            for name, found in missing.items():
-                found.append(test.missing_after(name, cuts[-1]))
-            # Revere looks every 2 s, so the cuts must not always come at the same moment of that.
-            time.sleep(max(0.0, cuts[-1] + APART_S + number * 0.37 % 2.0 - time.time()))
-    for name, found in missing.items():
-        note(f"{name}: seconds without a picture around each cut: {', '.join(f'{s:.2f}' for s in found)}")
-    if missing[CUT]:
-        note(f"{CUT}: typically {statistics.median(missing[CUT]):.2f} s, at most {max(missing[CUT]):.2f} s, more than {MAX_CUT_GAP_S:.0f} s after "
-             f"{sum(s > MAX_CUT_GAP_S for s in missing[CUT])} of {len(missing[CUT])} cuts")
+        test.again_and_again(lambda number: test.cable.pull(), APART_S, SEEN_S, cuts, missing)
+    test.say_what_is_missing(missing, MAX_CUT_GAP_S)
     with run.step("Revere connects again after every cut"):
-        run.check(len(cuts) == CUTS, f"there were only {len(cuts)} cuts")
-        without = [number for number, cut in enumerate(cuts, 1) if not any(cut < c < cut + SEEN_S for c in test.cable.connections)]
+        without = test.without_connection(cuts, SEEN_S)
         run.check(not without, f"no new connection after cut {without}")
     with run.step("cam1, which wasn't cut, has no gap"):
         # Otherwise the machine itself stood still, and the gaps say nothing about Revere.
@@ -334,10 +355,32 @@ def reconnect(test: WindowsTest) -> None:
         run.check(max(missing[CUT]) <= MAX_CUT_GAP_S, f"up to {max(missing[CUT]):.2f} s are missing")
 
 
+def switch(test: WindowsTest) -> None:
+    """How much recording is missing when a camera's motion detection is switched on or off."""
+    run = test.run
+    test.behind_a_cable = True      # its connections show that Revere did start the recording again
+    test.record_two_cameras("")
+    cuts: list[float] = []
+    missing: dict[str, list[float]] = {CUT: [], STEADY: []}
+    with run.step("motion detection of cam2 is switched again and again"):
+        test.again_and_again(test.switch_motion, SWITCHED_APART_S, SWITCHED_SEEN_S, cuts, missing)
+    test.say_what_is_missing(missing, MAX_SWITCH_GAP_S)
+    with run.step("Revere connects again after every change"):
+        without = test.without_connection(cuts, SWITCHED_SEEN_S)
+        run.check(not without, f"no new connection after change {without}")
+    with run.step("cam1, which wasn't changed, has no gap"):
+        run.check(len(missing[STEADY]) == CUTS and max(missing[STEADY]) <= MAX_STEADY_GAP_S, f"seconds without a picture: {missing[STEADY]}")
+    with run.step("at most 1 s is missing after every change"):
+        run.check(len(missing[CUT]) == CUTS, f"only {len(missing[CUT])} changes were measured")
+        run.check(max(missing[CUT]) <= MAX_SWITCH_GAP_S, f"up to {max(missing[CUT]):.2f} s are missing")
+
+
 PARTS = {
     **suite.PARTS,
     "reconnect": Part([*RECORDS, "the connection of cam2 is cut again and again", "Revere connects again after every cut", "cam1, which wasn't cut, has no gap",
                        "at most 3 s are missing after every cut"], reconnect),
+    "switch": Part([*RECORDS, "motion detection of cam2 is switched again and again", "Revere connects again after every change", "cam1, which wasn't changed, has no gap",
+                    "at most 1 s is missing after every change"], switch),
     "settings": Part([*BEGIN, "video is recorded before the changes", SEE_VIEW, "motion detection is switched on",
                       "video from before still plays, motion detection on", "motion detection is switched off",
                       "video from before still plays, motion detection off", "motion marks from before are still there",

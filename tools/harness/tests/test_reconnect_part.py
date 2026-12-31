@@ -111,7 +111,7 @@ class Notes:
         return lambda *a, **k: None
 
 
-def _part(monkeypatch, cut_gaps, steady=0.07, back_after=0.4, stops_at=None):
+def _part(monkeypatch, cut_gaps, steady=0.07, back_after=0.4, stops_at=None, part=suite.reconnect, refused=None):
     """The part with a made-up Revere. Returns its results, the notes and when it cut."""
     clock, notes, gaps = Clock(), Notes(), list(cut_gaps)
     monkeypatch.setattr(suite, "time", clock)
@@ -133,10 +133,22 @@ def _part(monkeypatch, cut_gaps, steady=0.07, back_after=0.4, stops_at=None):
 
     def cameras(sub_video):
         assert sub_video == "" and test.behind_a_cable
-    test = SimpleNamespace(run=run, ctx=SimpleNamespace(reporter=notes), cable=cable, behind_a_cable=False, record_two_cameras=cameras,
-                           need_recording=lambda: None, cameras_are_well=lambda: None,
-                           missing_after=lambda name, cut: gaps[len(cable.cuts) - 1] if name == suite.CUT else steady)
-    suite.reconnect(test)
+
+    def switched(path, body):
+        assert path == "/update_camera_properties" and body == {"camera_id": "2", "do_motion_detection": len(cable.cuts) % 2 == 0}
+        cable.pull()
+        return {"ok": True} if refused is None or len(cable.cuts) != refused else {"error": "no"}
+    test = suite.WindowsTest(run, suite.suite.Context(pathlib.Path("/nowhere"), notes, notes), SimpleNamespace(), SimpleNamespace())
+    test.cable, test.ids = cable, {"cam1": "1", "cam2": "2"}
+    test.record_two_cameras, test.cameras_are_well = cameras, lambda: None
+    test.need_recording = lambda: SimpleNamespace(post_json=switched)
+    seen = {suite.reconnect: suite.SEEN_S, suite.switch: suite.SWITCHED_SEEN_S}[part]
+
+    def missing_after(name, cut, looked_at):
+        assert looked_at == seen and clock.now >= cut + seen and cut == cable.cuts[-1]
+        return gaps[len(cable.cuts) - 1] if name == suite.CUT else steady
+    test.missing_after = missing_after
+    part(test)
     return {r.name: r.status for r in run.results}, notes.said, cable.cuts
 
 
@@ -170,6 +182,19 @@ def test_what_says_nothing_about_revere_doesnt_pass(monkeypatch):
     assert set(results.values()) == {"failed"}, "five good cuts aren't twelve"
     results, _, _ = _part(monkeypatch, GOOD, stops_at=0)
     assert set(results.values()) == {"failed"}
+
+
+def test_switching_motion_detection_may_cost_a_second_at_most(monkeypatch):
+    def failed(*a, **k):
+        return [n for n, s in _part(monkeypatch, *a, part=suite.switch, **k)[0].items() if s != "passed"]
+    results, said, cuts = _part(monkeypatch, GOOD, part=suite.switch)
+    assert set(results.values()) == {"passed"} and list(results) == suite.PARTS["switch"].steps[len(suite.RECORDS):]
+    # After 1.0.0's 24 s without video there still have to be 60 s of it.
+    assert len(cuts) == 12 and min(b - a for a, b in zip(cuts, cuts[1:])) >= 100.0 and suite.MAX_SWITCH_GAP_S == 1.0
+    assert failed(GOOD[:-1] + [2.2]) == ["at most 1 s is missing after every change"], "a version that waits its 2 s"
+    assert failed(GOOD, steady=1.4) == ["cam1, which wasn't changed, has no gap"]
+    assert failed(GOOD, back_after=None) == ["Revere connects again after every change"], "a change that changed nothing"
+    assert len(failed(GOOD, refused=4)) == 4
 
 
 def test_only_the_camera_that_is_cut_is_behind_the_cable(monkeypatch, tmp_path):
