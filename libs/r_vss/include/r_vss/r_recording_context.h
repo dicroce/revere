@@ -116,6 +116,10 @@ R_API bool route_audio_sample(bool records_audio, const r_audio_sample& sample, 
 // the restream has video only, even though the camera still sends audio.
 R_API r_utils::r_nullable<r_pipeline::r_encoding> recording_audio_encoding(const r_utils::r_nullable<r_pipeline::r_encoding>& encoding, bool records_audio);
 
+// The audio encoding the camera's SDP announces (none when it announces no audio, or one we don't know). The source knows
+// it only once a packet has come (sample_context::audio_encoding), which for a sound that is quiet may be never.
+R_API r_utils::r_nullable<r_pipeline::r_encoding> announced_audio_encoding(const std::map<std::string, r_pipeline::r_sdp_media>& medias);
+
 // The codec parameters a stream's video is stored with: the SDP's (sdp_codec_parameters), plus the source's caps
 // (encoded_video_sample_caps), its frame rate, and the H.264 or H.265 parameter sets it saw.
 R_API std::string stored_video_codec_parameters(const std::string& video_codec_name, const std::string& sdp_codec_parameters,
@@ -196,6 +200,7 @@ struct live_restreaming_state
     r_restream_track_gate video_gate;
     r_restream_track_gate audio_gate;
     bool audio_unread {false}; // source thread only: audio is being left out
+    bool has_sound {false};    // was offered a sound track (r_restream_offer); set before the state is shared
     std::chrono::steady_clock::time_point created_at {std::chrono::steady_clock::now()};
     // The viewer has its first picture, and the times it is counted from (first_restream_v_*) are set. The sound's thread
     // reads them once this is true, hence atomic and set after them.
@@ -375,6 +380,10 @@ public:
 
 private:
     static void _live_restream_cleanup_cbs(live_restreaming_state* lrs);
+    // For each picture, and each sound packet, of a camera that announces sound: makes its live address (again) when
+    // that has to change (r_restream_offer).
+    void _offer_restream_for_picture(const r_pipeline::sample_context& sc, int64_t steady_ms);
+    void _offer_restream_for_sound(const r_pipeline::sample_context& sc);
 
     r_stream_keeper* _sk;
     r_disco::r_camera _camera;
@@ -397,6 +406,9 @@ private:
     r_utils::r_nullable<r_pipeline::r_gst_caps> _audio_caps;
     mutable std::mutex _restream_mount_lock;
     std::string _restream_mount_path;
+    r_restream_offer _restream_offer;       // with the path, under its lock
+    bool _restream_closed {false};          // the destructor took the address away: it isn't made again
+    bool _restream_quiet_said {false};
     bool _got_first_audio_sample;
     std::atomic<bool> _got_first_video_sample;
     std::chrono::system_clock::time_point _first_v_time {};   // set before _got_first_video_sample

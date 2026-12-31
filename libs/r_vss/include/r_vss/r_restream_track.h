@@ -48,6 +48,35 @@ private:
 // How far a buffer may start from where the last one ended and still follow on from it.
 constexpr int64_t RESTREAM_DISCONT_NS = 100000000; // 100 ms
 
+// Which tracks the live address of a camera that announces sound offers: both, or the picture alone while the sound is
+// quiet. A new viewer gets no answer until every track it is offered has data, so with a quiet sound among them the
+// picture doesn't open either. Whoever is connected already keeps what they were given.
+//
+// The quiet is counted by the pictures, HOP_MS at most for each: when nothing comes at all (a network that stalls) that
+// isn't one, and the sound may simply be a moment behind the picture afterwards.
+//
+// One per connection to the camera. No clock: the caller passes the steady one. Pictures and sound come on two threads:
+// the caller holds one lock around the question, making the address, and made(), so the last one made is the right one.
+class r_restream_offer final
+{
+public:
+    enum { QUIET_MS = 5000, HOP_MS = 1000 };
+    enum tracks { NOTHING, PICTURE, BOTH };
+
+    // One picture: whether the address has to be made (again) with the picture alone.
+    R_API bool picture(int64_t steady_ms);
+    // One sound packet: whether it has to be made (again) with both. Never before the first picture.
+    R_API bool sound();
+    // It was made so.
+    R_API void made(tracks what) { _made = what; }
+
+private:
+    tracks _made {NOTHING};
+    bool _has_picture {false};
+    int64_t _picture_ms {0};
+    int64_t _quiet_ms {0};      // of pictures since the last sound, or since the first picture
+};
+
 // One session's frames dropped since the last report.
 struct restream_overflow
 {

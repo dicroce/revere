@@ -131,6 +131,32 @@ void test_r_audio_policy::test_sdp_without_audio()
     RTF_ASSERT(recording_audio_encoding(r_nullable<r_pipeline::r_encoding>(), true).is_null());
 }
 
+// What the SDP says of the sound, for a camera whose sound is quiet: the source knows no encoding before a packet.
+void test_r_audio_policy::test_announced_audio_encoding()
+{
+    map<string, r_pipeline::r_sdp_media> medias;
+    RTF_ASSERT(announced_audio_encoding(medias).is_null());
+
+    auto& audio = medias["audio"];
+    audio.type = r_pipeline::AUDIO_MEDIA;
+    RTF_ASSERT(announced_audio_encoding(medias).is_null());          // no format at all
+
+    audio.formats = {97};
+    RTF_ASSERT(announced_audio_encoding(medias).is_null());          // one we couldn't read
+    audio.rtpmaps[97] = r_pipeline::r_rtp_map {r_pipeline::AAC_GENERIC_ENCODING, 16000};
+    RTF_ASSERT(announced_audio_encoding(medias).value() == r_pipeline::AAC_GENERIC_ENCODING);
+
+    // The static ones, without an rtpmap: 0 is mu-law, 8 is A-law. The first format counts, as for the mount.
+    audio.rtpmaps.clear();
+    audio.formats = {0, 97};
+    RTF_ASSERT(announced_audio_encoding(medias).value() == r_pipeline::PCMU_ENCODING);
+    audio.formats = {8};
+    RTF_ASSERT(announced_audio_encoding(medias).value() == r_pipeline::PCMA_ENCODING);
+
+    // Audio off: it isn't in the session's SDP.
+    RTF_ASSERT(announced_audio_encoding(recording_sdp_medias(medias, false)).is_null());
+}
+
 // With no cloud, a person signed in sets the policy, as before; once the cloud plugin has, only it may.
 void test_r_audio_policy::test_who_may_set_it()
 {

@@ -35,6 +35,68 @@ void test_r_restream_track::test_gate()
     RTF_ASSERT(!gate.wanted(t0 + seconds(3), seconds(2)));
 }
 
+// Pictures from t to end_ms, one every 40 ms; returns when the offer wanted the picture alone first (-1: never).
+static int64_t _pictures(r_restream_offer& offer, int64_t& t, int64_t end_ms)
+{
+    int64_t wanted = -1;
+    for(; t < end_ms; t += 40)
+        if(offer.picture(t) && wanted < 0)
+            wanted = t;
+    return wanted;
+}
+
+void test_r_restream_track::test_offer()
+{
+    // Never any sound: the picture alone after 5 s of it, and once it's made that way, nothing more to do.
+    r_restream_offer never;
+    int64_t t = 1000000;
+    RTF_ASSERT(_pictures(never, t, 1005000) == -1);
+    RTF_ASSERT(_pictures(never, t, 1006000) == 1005000);
+    RTF_ASSERT(never.picture(t));                     // until it's made
+    never.made(r_restream_offer::PICTURE);
+    RTF_ASSERT(_pictures(never, t, 1100000) == -1);
+    // Its first sound: both. And quiet again: the picture alone, 5 s after the last sound.
+    RTF_ASSERT(never.sound());
+    never.made(r_restream_offer::BOTH);
+    RTF_ASSERT(!never.sound());
+    const auto last = t - 40;
+    RTF_ASSERT(_pictures(never, t, t + 20000) == last + 5000);
+
+    // Sound all the time, a packet every 40 ms: both with the first one after a picture, and it stays so.
+    r_restream_offer steady;
+    RTF_ASSERT(!steady.sound());                      // nothing to offer before the first picture
+    RTF_ASSERT(!steady.picture(0));
+    RTF_ASSERT(steady.sound());
+    steady.made(r_restream_offer::BOTH);
+    for(int64_t at = 40; at < 600000; at += 40)
+        RTF_ASSERT(!steady.picture(at) && !steady.sound());
+
+    // A pause of less than 5 s changes nothing.
+    int64_t p = 600000;
+    RTF_ASSERT(_pictures(steady, p, 604900) == -1);
+    RTF_ASSERT(!steady.sound());
+    RTF_ASSERT(_pictures(steady, p, 609700) == -1);
+}
+
+// Nothing came for a minute, neither picture nor sound: that is the network, not a quiet camera.
+void test_r_restream_track::test_offer_isnt_a_stall()
+{
+    r_restream_offer offer;
+    RTF_ASSERT(!offer.picture(0));
+    RTF_ASSERT(offer.sound());
+    offer.made(r_restream_offer::BOTH);
+    RTF_ASSERT(!offer.picture(60000));
+    RTF_ASSERT(!offer.picture(60040));
+    RTF_ASSERT(!offer.sound());
+
+    // A picture every 10 s counts one second each: slower than 5 s, but it gets there.
+    int64_t t = 60040;
+    int pictures = 0;
+    while(!offer.picture(t += 10000))
+        ++pictures;
+    RTF_ASSERT(pictures == 4);
+}
+
 void test_r_restream_track::test_format_overflow()
 {
     RTF_ASSERT(format_restream_overflow({}, 30).empty());

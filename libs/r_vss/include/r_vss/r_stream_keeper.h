@@ -411,7 +411,9 @@ public:
     // pictures too (r_event_pictures.h take): for a camera nothing here decodes a frame of.
     R_API void notify_motion(const std::string& camera_id, bool started, int64_t ts_ms, bool take_picture = false);
 
-    R_API std::string add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_utils::r_nullable<r_pipeline::r_encoding> video_encoding, r_utils::r_nullable<r_pipeline::r_encoding> audio_encoding);
+    // Again for a camera that is mounted: new viewers get the new one, those connected stay. sound_quiet: the camera's
+    // sound is announced but quiet (r_restream_offer), so the picture alone, at the same paths, its <path>/opus included.
+    R_API std::string add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_utils::r_nullable<r_pipeline::r_encoding> video_encoding, r_utils::r_nullable<r_pipeline::r_encoding> audio_encoding, bool sound_quiet = false);
     R_API void remove_restream_mount(const std::string& path) override;   // and its <path>/opus
     // The camera's substream mount ("<main mount>/sub", video only) for its substream recorder; the recorder removes
     // it with remove_restream_mount. Throws when the SDP has no video.
