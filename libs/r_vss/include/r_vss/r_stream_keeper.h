@@ -584,7 +584,8 @@ private:
     void _entry_point();
     void _rtsp_server_entry_point();
     std::vector<r_disco::r_camera> _get_current_cameras();
-    void _add_recording_contexts(const std::vector<r_disco::r_camera>& cameras);
+    // True when one was left out only because its old recording is still closing, and hasn't been for long.
+    bool _add_recording_contexts(const std::vector<r_disco::r_camera>& cameras);
     // Takes the cameras' contexts out of _streams and returns them, for the
     // caller to destroy after releasing _streams_mutex.
     std::vector<std::shared_ptr<r_recording_context>> _remove_recording_contexts(const std::vector<r_disco::r_camera>& cameras);
@@ -610,6 +611,7 @@ private:
     void _create_playback_mount(const std::string& friendly_name, const std::string& url, uint64_t start_ts, uint64_t end_ts);
 
     friend struct r_stream_keeper_closing;   // the tests': a camera's files that take long to close
+    friend struct r_stream_keeper_streams;   // the tests': a running keeper's recordings
 
     r_disco::r_devices& _devices;
     r_disco::r_agent& _agent;
@@ -663,6 +665,8 @@ private:
     // is still pending. _stuck_warned: per camera, the 30 s steps of a stuck
     // teardown already logged (keeper thread only).
     r_teardown_queue _teardowns;
+    // What the last pass's _add_recording_contexts said: the next pass comes soon.
+    std::atomic<bool> _restart_soon {false};
     r_network_watch _network_watch;
     // PTZ view pictures (ptz_view_frame).
     r_frame_taps _frame_taps;

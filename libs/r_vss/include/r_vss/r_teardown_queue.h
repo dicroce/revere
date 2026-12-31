@@ -53,6 +53,9 @@ public:
     // Queued or being torn down.
     R_API bool pending(const std::string& key) const;
 
+    // One was pushed for this key less than limit ago and is still pending.
+    R_API bool pending_for_less_than(const std::string& key, std::chrono::milliseconds limit) const;
+
     // Waits until none is pending for this key: true. False when one still is
     // after timeout, once finish() has given up on it, or soon after give_up
     // (asked now and then, on the caller's thread) says so.

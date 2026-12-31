@@ -137,6 +137,16 @@ bool r_teardown_queue::pending(const string& key) const
     return false;
 }
 
+bool r_teardown_queue::pending_for_less_than(const string& key, milliseconds limit) const
+{
+    const auto now = steady_clock::now();
+    lock_guard<mutex> g(_state->lock);
+    for(auto& it : _state->items)
+        if(it.key == key && now - it.since < limit)
+            return true;
+    return false;
+}
+
 bool r_teardown_queue::wait_gone(const string& key, milliseconds timeout, const function<bool()>& give_up) const
 {
     // How soon a wait ends once give_up says so.
