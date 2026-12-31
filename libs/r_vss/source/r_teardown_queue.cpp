@@ -137,12 +137,12 @@ bool r_teardown_queue::pending(const string& key) const
     return false;
 }
 
-bool r_teardown_queue::pending_for_less_than(const string& key, milliseconds limit) const
+bool r_teardown_queue::pending_for_at_least(const string& key, milliseconds age) const
 {
     const auto now = steady_clock::now();
     lock_guard<mutex> g(_state->lock);
     for(auto& it : _state->items)
-        if(it.key == key && now - it.since < limit)
+        if(it.key == key && now - it.since >= age)
             return true;
     return false;
 }

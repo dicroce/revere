@@ -2779,7 +2779,8 @@ bool r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         // Its old context still holds the camera's files and stream tags. That's usually over in milliseconds.
         if(_teardowns.pending(camera.id))
         {
-            if(!camera.stopped && _teardowns.pending_for_less_than(camera.id, std::chrono::milliseconds(PASS_SOON_FOR_MS)))
+            // Asked this way round, one that closes between the two questions counts as closing, and is started soon.
+            if(!camera.stopped && !_teardowns.pending_for_at_least(camera.id, std::chrono::milliseconds(PASS_SOON_FOR_MS)))
                 soon = true;
             continue;
         }
