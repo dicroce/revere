@@ -68,14 +68,19 @@ struct recording
     int64_t base {0};
     unique_ptr<r_disco::r_devices> devices;
 
+    int skipped {0};        // how many of the first frames, the first key frame among them, are missing
+    int key_every {FPS};    // frames
+    vector<int> keys;       // which of the last write()'s frames were key frames and are recorded
+
     // Recorded long ago, or (at_present) up to about now, as a camera still recording is.
-    explicit recording(bool at_present = false)
+    explicit recording(bool at_present = false, int skip = 0, int frames = FRAMES, int gop = FPS)
+        : skipped(skip), key_every(gop)
     {
         // No session of an earlier test is still reading the recording this one replaces.
         RTF_ASSERT_EQUAL(playback_sessions_alive(), (size_t)0);
         base = r_time_utils::tp_to_epoch_millis(std::chrono::system_clock::now()) - (at_present ? FRAMES * 1000 / FPS : 400000);
         r_storage::r_storage_file::allocate(PB_NTS, 2 * 1024 * 1024, 4);
-        write(FRAMES, base);
+        write(frames, base);
 
         r_fs::mkdir(PB_TOP);
         devices = make_unique<r_disco::r_devices>(PB_TOP);
@@ -100,9 +105,10 @@ struct recording
         auto wc = sf.create_write_context("h264", vp, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO);
 
         const uint16_t W = 160, H = 90;
-        r_av::r_video_encoder enc(AV_CODEC_ID_H264, 500000, W, H, {FPS, 1}, AV_PIX_FMT_YUV420P, 0, (uint16_t)FPS, AV_PROFILE_H264_MAIN, 30, "veryfast");
+        r_av::r_video_encoder enc(AV_CODEC_ID_H264, 500000, W, H, {FPS, 1}, AV_PIX_FMT_YUV420P, 0, (uint16_t)key_every, AV_PROFILE_H264_MAIN, 30, "veryfast");
         const auto sps_pps = enc.get_extradata();
         int written = 0;
+        keys.clear();
         auto drain = [&](r_av::r_codec_state st, const std::function<r_av::r_codec_state()>& again) {
             while(st == r_av::R_CODEC_STATE_HAS_OUTPUT)
             {
@@ -112,7 +118,10 @@ struct recording
                     au = sps_pps;
                 au.insert(au.end(), pi.data, pi.data + pi.size);
                 const int64_t ts = first_ts + (int64_t)written * 1000 / FPS;
-                sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, au.data(), au.size(), pi.key, ts, ts - base);
+                if(pi.key && written >= skipped)
+                    keys.push_back(written);
+                if(written >= skipped)
+                    sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, au.data(), au.size(), pi.key, ts, ts - base);
                 ++written;
                 st = again();
             }
@@ -120,7 +129,7 @@ struct recording
         vector<uint8_t> yuv((size_t)W * H * 3 / 2);
         for(int i = 0; i < n; ++i)
         {
-            memset(yuv.data(), 16 + i * 4, (size_t)W * H);
+            memset(yuv.data(), 16 + (std::min)(i, FRAMES) * 4, (size_t)W * H);
             memset(yuv.data() + (size_t)W * H, 128, (size_t)W * H / 2);
             enc.attach_buffer(yuv.data(), yuv.size(), i);
             drain(enc.encode(), [&]() { return enc.encode(); });
@@ -265,6 +274,48 @@ int describe_status(int port, const string& url)
     return parts.size() >= 2 ? r_string_utils::s_to_int(parts[1]) : -1;
 }
 
+}
+
+// A camera's first recording can begin between two key frames: its stream was joined midway. Playing its first moments
+// gave no picture at all ("Unknown encoding"), and neither did any other moment in the recording's first block.
+void test_r_playback_restream::test_plays_a_recording_that_starts_between_key_frames()
+{
+    recording rec(false, 3);
+    rtsp_server rs;
+
+    // From the recording's first frame, and from a moment in the middle of it.
+    auto first = rec.path(300, 4000);
+    RTF_ASSERT(add_playback_mount(rs.mounts, first, PB_TOP, *rec.devices, "cam-pb", rec.base + 300, rec.base + 4000));
+    RTF_ASSERT_EQUAL(frames_played(rs.url(first)), FRAMES - FPS);
+
+    auto middle = rec.path(2000, 4000);
+    RTF_ASSERT(add_playback_mount(rs.mounts, middle, PB_TOP, *rec.devices, "cam-pb", rec.base + 2000, rec.base + 4000));
+    RTF_ASSERT(frames_played(rs.url(middle)) >= FRAMES / 2);
+}
+
+// The same with key frames 8 s apart: the first of them comes later than the 5 s the mount looks at first.
+void test_r_playback_restream::test_plays_when_the_first_key_frame_comes_late()
+{
+    recording rec(false, 3, 120, 80);
+    RTF_ASSERT(rec.keys == vector<int>{80});
+    rtsp_server rs;
+
+    auto path = rec.path(300, 12000);
+    RTF_ASSERT(add_playback_mount(rs.mounts, path, PB_TOP, *rec.devices, "cam-pb", rec.base + 300, rec.base + 12000));
+    RTF_ASSERT_EQUAL(frames_played(rs.url(path)), 40);
+}
+
+// No key frame anywhere: nothing can be played, and nothing is mounted.
+void test_r_playback_restream::test_no_mount_without_a_key_frame()
+{
+    recording rec(false, 3, FRAMES, 80);
+    RTF_ASSERT(rec.keys.empty());
+    rtsp_server rs;
+
+    auto path = rec.path(300, 4000);
+    bool mounted = true;
+    RTF_ASSERT_NO_THROW(mounted = add_playback_mount(rs.mounts, path, PB_TOP, *rec.devices, "cam-pb", rec.base + 300, rec.base + 4000));
+    RTF_ASSERT(!mounted);
 }
 
 void test_r_playback_restream::test_plays_with_no_camera_connected()

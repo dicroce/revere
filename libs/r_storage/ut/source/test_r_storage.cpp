@@ -56,7 +56,10 @@ static void _whack_files()
                    "bad_magic_test.nts", "bad_magic_test.db",
                    "gop_past_end_test.nts", "gop_past_end_test.db", "gop_past_end_test.db-wal", "gop_past_end_test.db-shm",
                    "gop_blocks_test.nts", "gop_blocks_test.db", "gop_blocks_test.db-wal", "gop_blocks_test.db-shm",
-                   "gop_empty_test.nts", "gop_empty_test.db", "gop_empty_test.db-wal", "gop_empty_test.db-shm"})
+                   "gop_empty_test.nts", "gop_empty_test.db", "gop_empty_test.db-wal", "gop_empty_test.db-shm",
+                   "no_first_key_test.nts", "no_first_key_test.db", "no_first_key_test.db-wal", "no_first_key_test.db-shm",
+                   "reused_block_test.nts", "reused_block_test.db", "reused_block_test.db-wal", "reused_block_test.db-shm",
+                   "late_first_key_test.nts", "late_first_key_test.db", "late_first_key_test.db-wal", "late_first_key_test.db-shm"})
         if(r_fs::file_exists(f))
             r_fs::remove_file(f);
 
@@ -2530,4 +2533,170 @@ void test_r_storage::test_r_storage_file_query_key_backup_limit()
     try { afr.query(R_STORAGE_MEDIA_TYPE_ALL, base + 61000, base + 71000, false, 0, 0, [&](int64_t n) { taken += n; return taken <= video_only; }); }
     catch(const r_storage_busy_exception&) { audio_busy = true; }
     RTF_ASSERT(audio_busy);
+}
+
+// What a query of both streams answered.
+struct _av_answer
+{
+    vector<int64_t> video, audio;   // the frames' times
+    bool first_is_key {false};      // the first video frame
+    bool has_audio {false};
+    string video_codec, audio_codec;
+};
+
+static _av_answer _read_answer(const vector<uint8_t>& buf)
+{
+    uint32_t version = 0;
+    auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+    _av_answer a;
+    a.has_audio = bt["has_audio"].get_string() == "true";
+    a.video_codec = bt["video_codec_name"].get_string();
+    a.audio_codec = bt["audio_codec_name"].get_string();
+    const size_t n = bt.has_key("frames") ? bt["frames"].size() : 0;
+    for(size_t i = 0; i < n; ++i)
+    {
+        auto& f = bt["frames"][i];
+        const bool video = f["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO;
+        if(video && a.video.empty())
+            a.first_is_key = f["key"].get_string() == "true";
+        (video ? a.video : a.audio).push_back(f["ts"].get_value<int64_t>());
+    }
+    return a;
+}
+
+// A recording whose first frames have no key frame before them: a camera's stream joined midway.
+void test_r_storage::test_r_storage_file_query_starts_between_key_frames()
+{
+    r_storage_file::allocate("no_first_key_test.nts", 65536, 20);
+    r_storage_file sf("no_first_key_test.nts");
+
+    r_nullable<string> p;
+    p.set_value(string("params"));
+    auto vc = sf.create_write_context("h265", p, R_STORAGE_MEDIA_TYPE_VIDEO);
+    auto ac = sf.create_write_context("pcmu", p, R_STORAGE_MEDIA_TYPE_AUDIO);
+
+    // A frame a second for 40 s, its key frames at 8, 18, 28 and 38 s, and sound half a second after each.
+    const int64_t base = _wall_now_ms() - 300000;
+    for(int i = 0; i < 40; ++i)
+    {
+        vector<uint8_t> frame(64, (uint8_t)i);
+        sf.write_frame(vc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % 10 == 8, base + i * 1000, i * 1000);
+        sf.write_frame(ac, R_STORAGE_MEDIA_TYPE_AUDIO, frame.data(), frame.size(), true, base + i * 1000 + 500, i * 1000 + 500);
+    }
+
+    r_storage_file_reader sfr("no_first_key_test.nts");
+    auto read = [&](int from_s, int to_s, int64_t max_bytes = 0) {
+        return _read_answer(sfr.query(R_STORAGE_MEDIA_TYPE_ALL, base + from_s * 1000, base + to_s * 1000, false, max_bytes));
+    };
+
+    // From the first key frame on, and no sound from before it.
+    for(int from_s : {0, 3})
+    {
+        auto a = read(from_s, 15);
+        RTF_ASSERT(a.first_is_key);
+        RTF_ASSERT_EQUAL(a.video.size(), (size_t)7);
+        RTF_ASSERT_EQUAL(a.video.front(), base + 8000);
+        RTF_ASSERT_EQUAL(a.video.back(), base + 14000);
+        RTF_ASSERT_EQUAL(a.audio.front(), base + 8500);
+        RTF_ASSERT_EQUAL(a.audio.back(), base + 14500);
+        RTF_ASSERT(a.has_audio && a.video_codec == "h265" && a.audio_codec == "pcmu");
+    }
+
+    // The first key frame comes after the window: as empty as a window with nothing recorded, and no sound alone.
+    auto none = read(0, 5);
+    RTF_ASSERT(none.video.empty() && none.audio.empty());
+    RTF_ASSERT(!none.has_audio && none.video_codec.empty() && none.audio_codec.empty());
+    // A key frame exactly at the window's end isn't in it.
+    RTF_ASSERT(read(0, 8).video.empty());
+    // With no limit reached on the walk back, a limit changes nothing.
+    RTF_ASSERT(read(0, 15, 64 * 100).video == read(0, 15).video);
+
+    // As before: a start after a key frame goes back to it, and a window with no recording has nothing.
+    auto later = read(22, 25);
+    RTF_ASSERT(later.first_is_key && later.video.front() == base + 18000 && later.audio.front() == base + 18500);
+    auto empty = read(100, 105);
+    RTF_ASSERT(empty.video.empty() && empty.audio.empty() && !empty.has_audio && empty.video_codec.empty());
+
+    // A picture of a moment before the first key frame is that key frame; later ones are the one before, as before. A
+    // moment before the recording has none.
+    auto key_at = [&](int64_t ms) {
+        auto buf = sfr.query_key(R_STORAGE_MEDIA_TYPE_VIDEO, base + ms);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        return bt["frames"].size() == 1 ? (int)bt["frames"][0]["data"].get_blob()[0] : -1;
+    };
+    RTF_ASSERT_EQUAL(key_at(-1), -1);
+    RTF_ASSERT_EQUAL(key_at(-600000), -1);
+    RTF_ASSERT_EQUAL(key_at(0), 8);
+    RTF_ASSERT_EQUAL(key_at(3300), 8);
+    RTF_ASSERT_EQUAL(key_at(17000), 8);
+    RTF_ASSERT_EQUAL(key_at(18000), 18);
+
+    // A first key frame 400 s into the recording is the picture of the 5 minutes before it, and of nothing earlier.
+    r_storage_file::allocate("late_first_key_test.nts", 65536, 20);
+    r_storage_file late("late_first_key_test.nts");
+    auto lc = late.create_write_context("h265", p, R_STORAGE_MEDIA_TYPE_VIDEO);
+    const int64_t start = _wall_now_ms() - 900000;
+    for(int i = 0; i < 105; ++i)
+    {
+        vector<uint8_t> frame(64, (uint8_t)i);
+        late.write_frame(lc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i == 100, start + i * 4000, i * 4000);
+    }
+    r_storage_file_reader late_reader("late_first_key_test.nts");
+    auto has_picture = [&](int64_t ms) {
+        auto buf = late_reader.query_key(R_STORAGE_MEDIA_TYPE_VIDEO, start + ms);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        return bt["frames"].size() == 1;
+    };
+    RTF_ASSERT(!has_picture(0));
+    RTF_ASSERT(!has_picture(96000));
+    RTF_ASSERT(has_picture(104000));
+    RTF_ASSERT(has_picture(399000));
+}
+
+// The storage is full and its oldest blocks are used again: what is then the oldest video begins between two key frames.
+void test_r_storage::test_r_storage_file_query_reused_block_between_key_frames()
+{
+    r_storage_file::allocate("reused_block_test.nts", 65536, 6);
+    const int64_t base = _wall_now_ms() - 300000;
+    const int KEY_EVERY = 25;
+    {
+        r_storage_file sf("reused_block_test.nts");
+        r_nullable<string> p;
+        p.set_value(string("params"));
+        auto wc = sf.create_write_context("h264", p, R_STORAGE_MEDIA_TYPE_VIDEO);
+        for(int i = 0; i < 200; ++i)
+        {
+            vector<uint8_t> frame(8000, (uint8_t)i);
+            sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % KEY_EVERY == 0, base + i * 100, i * 100);
+        }
+    }
+
+    r_storage_file_reader sfr("reused_block_test.nts");
+    const int64_t oldest_ts = sfr.query_segments().front().first;
+    const int oldest = (int)((oldest_ts - base) / 100);
+    // The setup does what it says: blocks were used again, and the oldest frame left isn't a key frame.
+    RTF_ASSERT(oldest > 0 && oldest % KEY_EVERY != 0);
+    const int next_key = (oldest / KEY_EVERY + 1) * KEY_EVERY;
+
+    auto got = _answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, oldest_ts, oldest_ts + 5000));
+    RTF_ASSERT(!got.empty());
+    RTF_ASSERT_EQUAL(got.front(), next_key);
+    RTF_ASSERT_EQUAL(got.back(), 199);
+
+    // A picture: of the oldest video, its first key frame. Of a moment whose video is gone, none, however near it is.
+    auto pictures = [&](int64_t ts) {
+        auto buf = sfr.query_key(R_STORAGE_MEDIA_TYPE_VIDEO, ts);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        vector<int> out;
+        for(size_t i = 0; i < bt["frames"].size(); ++i)
+            out.push_back((int)bt["frames"][i]["data"].get_blob()[0]);
+        return out;
+    };
+    RTF_ASSERT(pictures(oldest_ts) == vector<int>{next_key});
+    RTF_ASSERT(pictures(oldest_ts + 50) == vector<int>{next_key});
+    for(int64_t before_ms : {1000LL, 600000LL, 86400000LL})
+        RTF_ASSERT(pictures(oldest_ts - before_ms).empty());
 }
