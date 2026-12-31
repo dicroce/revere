@@ -8,6 +8,7 @@
 #include "r_utils/r_file.h"
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_blob_tree.h"
+#include "r_db/r_sqlite_conn.h"
 //#include "r_pipeline/r_gst_source.h"
 //#include "r_pipeline/r_arg.h"
 //#include "r_pipeline/r_stream_info.h"
@@ -23,6 +24,7 @@
 #include <iterator>
 #include <chrono>
 #include <iostream>
+#include <filesystem>
 #include <set>
 
 #include <cstdint>
@@ -2433,6 +2435,77 @@ void test_r_storage::test_r_storage_file_gap_segment_starts_at_a_key_frame()
         for(auto ext : {".rvd", ".nts", ".db", ".db-shm", ".db-wal"})
             if(r_fs::file_exists(string(name) + ext))
                 r_fs::remove_file(string(name) + ext);
+}
+
+// Opening a recording for writing closes the blocks an earlier writer left open. Past 4 GiB that used to delete them, with
+// their video. Twice here: once after a writer that didn't close its last block, as a crash or a power cut leaves it, and
+// again and again while another writer records.
+void test_r_storage::test_r_storage_file_past_4gb_opened_again()
+{
+#ifndef IS_WINDOWS   // Windows would write the 4 GiB out, not leave a hole.
+    const string name = "past_4gb_test";
+    auto clean = [&]() {
+        for(auto ext : {".nts", ".db", ".db-shm", ".db-wal"})
+            if(r_fs::file_exists(name + ext))
+                r_fs::remove_file(name + ext);
+    };
+    const uint32_t block_size = 1024 * 1024;
+    const int64_t first_idx = 4096, n_blocks = 16;   // 4096 * 1 MiB is exactly 2^32
+    const int64_t base = 1'800'000'000'000LL;
+    const vector<uint8_t> frame(100 * 1024, 0x5a);    // ten in a block
+
+    for(bool while_recording : {false, true})
+    {
+        // Free blocks past 4 GiB, and a hole before them: little of it is on the disk. (This is the only place that opens
+        // the index beside nanots: two copies of SQLite in one program undo each other's locks.)
+        clean();
+        nanots_writer::allocate_growable(name + ".nts", block_size);
+        std::filesystem::resize_file(name + ".nts", 65536 + (first_idx + n_blocks) * block_size);
+        {
+            r_db::r_sqlite_conn db(name + ".db", true, true);
+            for(int64_t i = 0; i < n_blocks; ++i)
+                db.exec("INSERT INTO blocks (idx, status) VALUES (" + to_string(first_idx + i) + ", 'free');");
+        }
+
+        int64_t ts = base;
+        {
+            r_storage_file sf(name + ".nts");
+            auto wc = sf.create_write_context("h264", r_nullable<string>(), R_STORAGE_MEDIA_TYPE_VIDEO);
+            auto write = [&](int n) {
+                for(int i = 0; i < n; ++i, ts += 100)
+                    sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i == 0, ts, ts - base);
+            };
+            write(15);
+            {
+                nanots_writer again(name + ".nts", true);
+                RTF_ASSERT_EQUAL((int)again.recovered_open_blocks().size(), 1);
+                RTF_ASSERT(!again.recovered_open_blocks()[0].freed);
+            }
+
+            // All that was written is there.
+            auto segs = r_storage_file_reader(name + ".nts").query_segments();
+            RTF_ASSERT_EQUAL((int)segs.size(), 1);
+            RTF_ASSERT_EQUAL(segs[0].first, base);
+            RTF_ASSERT_EQUAL(segs[0].second, ts - 100);
+
+            if(while_recording)
+                for(int i = 0; i < 20; ++i)
+                {
+                    write(5);
+                    r_storage_file again(name + ".nts");
+                }
+        }
+
+        auto segs = r_storage_file_reader(name + ".nts").query_segments();
+        RTF_ASSERT_EQUAL((int)segs.size(), 1);
+        RTF_ASSERT_EQUAL(segs[0].first, base);
+        RTF_ASSERT_EQUAL(segs[0].second, ts - 100);
+        // By key frame: the start, and with the other writer one for every five frames after the first fifteen.
+        auto keys = r_storage_file_reader(name + ".nts").key_frame_start_times(R_STORAGE_MEDIA_TYPE_VIDEO);
+        RTF_ASSERT_EQUAL((int)keys.size(), while_recording ? 21 : 1);
+    }
+    clean();
+#endif
 }
 
 
