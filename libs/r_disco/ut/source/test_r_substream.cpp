@@ -447,6 +447,67 @@ void test_r_substream::test_main_profile_index()
     RTF_ASSERT_EQUAL(main_profile_index({}, none), (size_t)0);
 }
 
+// Which profile a camera is recorded from, when that wasn't stored: a clear match or none, never the largest for want of
+// a better one.
+void test_r_substream::test_the_recorded_profile_is_found_or_none()
+{
+    // A 640 x 360 picture.
+    const string params = "sprop-parameter-sets=Z0LAFtkAoC/5cBEAAAMAAQAAAwAeDxYuSA==,aMuDyyA=";
+    r_camera camera;
+    camera.rtsp_url.set_value("rtsp://10.0.0.5:554/Streaming/Channels/102?transportmode=unicast");
+    camera.video_codec.set_value("h264");
+    camera.video_codec_parameters.set_value(params);
+
+    map<string, string> urls = {{"large", "rtsp://10.0.0.9:554/Streaming/Channels/101?transportmode=unicast"},
+                                {"mid", "rtsp://10.0.0.9:554/Streaming/Channels/103?transportmode=unicast"},
+                                {"small", "rtsp://user:p@ss@10.0.0.9:8554/Streaming/Channels/102?transportmode=unicast"}};
+    auto uri = [&urls](const onvif_profile_token& token) {
+        if(urls[token].empty())
+            throw runtime_error("no address for it");
+        return urls[token];
+    };
+    auto found = [&](const vector<onvif_profile_info>& profiles) {
+        auto token = recorded_profile(camera, profiles, uri);
+        return token.is_null() ? string("(none)") : token.value();
+    };
+    const vector<onvif_profile_info> profiles = {_profile("large", 2560, 1920), _profile("mid", 640, 360), _profile("small", 320, 240)};
+
+    // By its address: whatever the host, the port and the login. It wins over a picture size.
+    RTF_ASSERT_EQUAL(found(profiles), string("small"));
+    // One that gives no address doesn't stop the others.
+    urls["large"] = "";
+    RTF_ASSERT_EQUAL(found(profiles), string("small"));
+
+    // No address is the stored one (this camera makes a new one each time): the only one with the codec and the size.
+    urls["small"] = "rtsp://10.0.0.9:554/session/7741";
+    RTF_ASSERT_EQUAL(found(profiles), string("mid"));
+    // Two with that size, none with it, or that size with another codec: not known.
+    RTF_ASSERT_EQUAL(found({_profile("large", 2560, 1920), _profile("mid", 640, 360), _profile("small", 640, 360)}), string("(none)"));
+    RTF_ASSERT_EQUAL(found({_profile("large", 2560, 1920), _profile("mid", 1280, 720), _profile("small", 320, 240)}), string("(none)"));
+    {
+        auto other = profiles;
+        other[1].encoding = "H265";
+        RTF_ASSERT_EQUAL(found(other), string("(none)"));
+    }
+    // Every profile gives the stored address: among those, the size again.
+    for(auto& u : urls)
+        u.second = "rtsp://10.0.0.9:554/Streaming/Channels/102?transportmode=unicast";
+    RTF_ASSERT_EQUAL(found(profiles), string("mid"));
+    // ... and only among those.
+    urls["mid"] = "rtsp://10.0.0.9:554/other";
+    RTF_ASSERT_EQUAL(found(profiles), string("(none)"));
+
+    // Nothing stored to compare with.
+    camera.rtsp_url.clear();
+    camera.video_codec_parameters.set_value("sprop-parameter-sets=AAAA,BBBB");
+    RTF_ASSERT_EQUAL(found(profiles), string("(none)"));
+    camera.video_codec_parameters.clear();
+    RTF_ASSERT_EQUAL(found(profiles), string("(none)"));
+    // With one profile there's nothing to tell apart, and with none nothing to find.
+    RTF_ASSERT_EQUAL(found({_profile("large", 2560, 1920)}), string("large"));
+    RTF_ASSERT_EQUAL(found({}), string("(none)"));
+}
+
 // Main's size comes from the SPS in its codec parameters, for either codec; junk reads as 0 x 0.
 void test_r_substream::test_main_picture_size()
 {

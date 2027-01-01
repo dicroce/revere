@@ -21,6 +21,7 @@ public:
       TEST(test_r_substream::test_follow_without_an_sps_is_not_a_change);
       TEST(test_r_substream::test_follow_keeps_a_stream_stored_with_its_coded_size);
       TEST(test_r_substream::test_main_profile_index);
+      TEST(test_r_substream::test_the_recorded_profile_is_found_or_none);
       TEST(test_r_substream::test_stream_titles);
       TEST(test_r_substream::test_none_reason);
       TEST(test_r_substream::test_reason_hints);
@@ -47,6 +48,7 @@ public:
     void test_follow_without_an_sps_is_not_a_change();
     void test_follow_keeps_a_stream_stored_with_its_coded_size();
     void test_main_profile_index();
+    void test_the_recorded_profile_is_found_or_none();
     void test_stream_titles();
     void test_none_reason();
     void test_reason_hints();
