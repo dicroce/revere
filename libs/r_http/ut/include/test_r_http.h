@@ -39,6 +39,9 @@ public:
       TEST(test_r_http::test_web_server_request_check);
       TEST(test_r_http::test_web_server_destroyed_with_request_in_flight);
       TEST(test_r_http::test_web_server_https);
+      TEST(test_r_http::test_a_file_is_sent_however_long_it_takes);
+      TEST(test_r_http::test_a_file_nobody_takes);
+      TEST(test_r_http::test_a_file_over_2_gb);
       TEST(test_r_http::test_tls_peer_closed);
       TEST(test_r_http::test_tls_peer_closed_partial_record);
       TEST(test_r_http::test_tls_peer_closed_before_handshake);
@@ -89,6 +92,9 @@ public:
     void test_web_server_request_check();
     void test_web_server_destroyed_with_request_in_flight();
     void test_web_server_https();
+    void test_a_file_is_sent_however_long_it_takes();
+    void test_a_file_nobody_takes();
+    void test_a_file_over_2_gb();
     void test_tls_peer_closed();
     void test_tls_peer_closed_partial_record();
     void test_tls_peer_closed_before_handshake();

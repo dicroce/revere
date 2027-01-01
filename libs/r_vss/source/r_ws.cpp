@@ -52,6 +52,7 @@
 #include "r_av/r_audio_decoder.h"
 #include "r_av/r_audio_encoder.h"
 #include <functional>
+#include <limits>
 #include <array>
 #include <fstream>
 #include <filesystem>
@@ -307,6 +308,15 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
     // requires a token; see r_ws_auth.h).
     _http(WEB_SERVER_PORT, "127.0.0.1"),
     _https(WEB_SERVER_TLS_PORT, _read_remote_access(top_dir) ? string() : string("127.0.0.1")),
+    _exports(top_dir + PATH_SLASH + "exports", [exports = top_dir + PATH_SLASH + "exports"]() {
+        try
+        {
+            uint64_t size = 0, free = 0;
+            r_fs::get_fs_usage(exports, size, free);
+            return free;
+        }
+        catch(...) { return numeric_limits<uint64_t>::max(); }   // it can't be told
+    }),
     _password(top_dir, _auth)
 {
     _remote_access_active = _read_remote_access(top_dir);
@@ -470,6 +480,7 @@ void r_ws::stop()
         _storage_th.join();
     _http.stop();
     _https.stop();
+    _exports.forget_all_downloaded();
 
     // Withdraw the local token, but only if the file is still ours.
     auto ours = _auth.local_token();
@@ -1422,37 +1433,23 @@ static void _log_export_audio(const string& job_id, const string& codec_name, co
 // a plain export and a transcoded one alike. Throws when too many are running.
 void r_ws::_admit_export(const export_job& job)
 {
-    lock_guard<mutex> lock(_export_progress_mutex);
-
-    size_t inflight = 0;
-    for(const auto& kv : _export_progress)
-        if(kv.second.percent_complete < 100) ++inflight;
-    if(inflight >= MAX_INFLIGHT_EXPORTS)
+    if(!_exports.admit(job.id, job.file_name, MAX_INFLIGHT_EXPORTS))
         R_THROW(("Too many exports in progress; try again later."));
-
-    auto& p = _export_progress[job.id];
-    p.percent_complete = 0;
-    p.completed_at = {};
-    p.file_path = job.exports_path + PATH_SLASH + job.file_name;
-}
-
-// While the export runs. 100 is left to _export_entry_point(), once the file is written and renamed (or the job
-// failed): the last piece is read well before that, and a client that downloads at 100% must find the file there.
-void r_ws::_set_export_percent(const string& job_id, int percent)
-{
-    lock_guard<mutex> lock(_export_progress_mutex);
-    auto it = _export_progress.find(job_id);
-    if(it != _export_progress.end())
-        it->second.percent_complete = min(percent, 99);
 }
 
 void r_ws::_export_entry_point()
 {
     while(true)
     {
-        auto item = _export_q.poll();
+        // Now and then without one, to remove the files that were downloaded.
+        auto item = _export_q.poll(minutes(1));
+        _exports.forget_old(steady_clock::now());
         if(item.is_null())
-            break;
+        {
+            if(!_export_running)
+                break;
+            continue;
+        }
 
         auto job = item.value();
         auto job_id = job.id;
@@ -1471,24 +1468,7 @@ void r_ws::_export_entry_point()
             R_LOG_EXCEPTION_AT(ex, __FILE__, __LINE__);
         }
 
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-            auto it = _export_progress.find(job_id);
-            if(it != _export_progress.end())
-            {
-                it->second.percent_complete = 100;
-                it->second.completed_at = steady_clock::now();
-                it->second.failed = failed;
-            }
-            auto cutoff = steady_clock::now() - minutes(5);
-            for(auto it2 = _export_progress.begin(); it2 != _export_progress.end(); )
-            {
-                if(it2->second.percent_complete == 100 && it2->second.completed_at < cutoff)
-                    it2 = _export_progress.erase(it2);
-                else
-                    ++it2;
-            }
-        }
+        _exports.finished(job_id, failed, steady_clock::now());
     }
 }
 
@@ -1570,7 +1550,7 @@ void r_ws::_export(export_job& job)
         if(!_export_running) break;
 
         auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
-        _set_export_percent(job.id, pieces.percent_done());
+        _exports.set_percent(job.id, pieces.percent_done(), steady_clock::now());
 
         try
         {
@@ -3195,7 +3175,7 @@ void r_ws::_transcode_export(export_job& job)
         if(!_export_running) break;
 
         auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
-        _set_export_percent(job.id, pieces.percent_done());
+        _exports.set_percent(job.id, pieces.percent_done(), steady_clock::now());
 
         try
         {
@@ -3372,15 +3352,14 @@ r_http::r_server_response r_ws::_get_export_progress(r_utils::r_socket_base&, co
 
         auto id = args["id"];
 
-        lock_guard<mutex> lock(_export_progress_mutex);
-        auto it = _export_progress.find(id);
-        if(it == _export_progress.end())
+        const auto job = _exports.find(id);
+        if(!job)
             R_STHROW(r_http_404_exception, ("Export not found: %s", id.c_str()));
 
         json j;
         j["id"] = id;
-        j["percent_complete"] = it->second.percent_complete;
-        j["failed"] = it->second.failed;
+        j["percent_complete"] = job->percent_complete;
+        j["failed"] = job->failed;
 
         r_server_response response;
         response.set_content_type("text/json");
@@ -3395,7 +3374,7 @@ r_http::r_server_response r_ws::_get_export_progress(r_utils::r_socket_base&, co
     R_STHROW(r_http_500_exception, ("Failed to get export progress."));
 }
 
-r_http::r_server_response r_ws::_get_export_download(r_utils::r_socket_base&, const r_http::r_server_request& request)
+r_http::r_server_response r_ws::_get_export_download(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     try
     {
@@ -3404,42 +3383,32 @@ r_http::r_server_response r_ws::_get_export_download(r_utils::r_socket_base&, co
             R_STHROW(r_http_400_exception, ("Missing id."));
         auto id = args["id"];
 
-        std::string file_path;
-        {
-            lock_guard<mutex> lock(_export_progress_mutex);
-            auto it = _export_progress.find(id);
-            if(it == _export_progress.end())
-                R_STHROW(r_http_404_exception, ("Export not found: %s", id.c_str()));
-            if(it->second.percent_complete < 100)
-                R_STHROW(r_http_500_exception, ("Export not yet complete: %s", id.c_str()));
-            file_path = it->second.file_path;
-        }
-
-        if(!r_fs::file_exists(file_path))
-            R_STHROW(r_http_404_exception, ("Export file missing on disk: %s", file_path.c_str()));
-
-        // basename for Content-Disposition.
-        auto slash = file_path.find_last_of("/\\");
-        auto file_name = (slash == std::string::npos) ? file_path : file_path.substr(slash + 1);
-
-        auto bytes = r_fs::read_file(file_path);
-
+        const auto job = _exports.find(id);
+        if(!job)
+            R_STHROW(r_http_404_exception, ("Export not found: %s", id.c_str()));
+        if(job->percent_complete < 100)
+            R_STHROW(r_http_500_exception, ("Export not yet complete: %s", id.c_str()));
         r_server_response response;
         response.set_content_type("video/quicktime");
         response.add_additional_header(
             "Content-Disposition",
-            string("attachment; filename=\"") + file_name + "\""
+            string("attachment; filename=\"") + job->file_name + "\""
         );
-        response.set_body(std::move(bytes));
 
-        // Delete the file and forget the job once we've assembled the response.
-        // If write_response then fails, the user can't retry — but they can just
-        // re-run the export. Cleaner than letting orphaned files accumulate.
-        try { r_fs::remove_file(file_path); } catch(...) {}
+        // The file is removed later (r_export_jobs), so a download that breaks off can be asked for again.
+        const auto file_path = _exports.download_began(id);
+        if(!file_path)
+            R_STHROW(r_http_404_exception, ("Export file missing on disk: %s", job->file_name.c_str()));
+        bool whole = false;
+        try { whole = response.write_file(conn, *file_path); }
+        catch(...)
         {
-            lock_guard<mutex> lock(_export_progress_mutex);
-            _export_progress.erase(id);
+            _exports.download_ended(id, false, steady_clock::now());
+            throw;
         }
+        _exports.download_ended(id, whole, steady_clock::now());
+        if(!whole)
+            R_LOG_WARNING("The download of %s ended before all of it was sent.", job->file_name.c_str());
 
         return response;
     }

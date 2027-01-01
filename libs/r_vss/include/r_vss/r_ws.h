@@ -17,6 +17,7 @@
 #include "r_vss/r_camera_stats.h"
 #include "r_storage/r_storage_file.h"
 #include "r_vss/r_query.h"
+#include "r_vss/r_export_jobs.h"
 #include "r_vss/r_storage_ops.h"
 #include "r_av/r_video_decoder.h"
 #include "r_av/r_video_encoder.h"
@@ -65,14 +66,6 @@ class r_ws final
         uint32_t framerate_den = 0;
         std::string codec;
         int percent_complete = 0;
-    };
-
-    struct export_progress
-    {
-        int percent_complete = 0;
-        std::chrono::steady_clock::time_point completed_at{};
-        std::string file_path;
-        bool failed = false;   // the worker threw; percent_complete is still set to 100 so the entry is pruned
     };
 
 public:
@@ -299,7 +292,6 @@ private:
 
     void _export_entry_point();
     void _admit_export(const export_job& job);
-    void _set_export_percent(const std::string& job_id, int percent);
     void _export(export_job& job);
     void _transcode_export(export_job& job);
 
@@ -344,8 +336,7 @@ private:
     std::thread _export_th;
     std::atomic<bool> _export_running {false};
     r_utils::r_blocking_q<export_job> _export_q;
-    std::map<std::string, export_progress> _export_progress;
-    std::mutex _export_progress_mutex;
+    r_export_jobs _exports;
 
     // Camera-measurement jobs (used by the "Record" web flow). Measuring a
     // camera's bitrate streams RTSP for ~15s, far too long to hold an HTTP

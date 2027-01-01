@@ -9,6 +9,8 @@
 #include "r_http/r_server_response.h"
 #include "r_http/r_web_server.h"
 
+#include <filesystem>
+#include <fstream>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -1202,6 +1204,134 @@ void test_r_http::test_tls_peer_closed_before_handshake()
     quiet.close();
     RTF_ASSERT(_tls_until([&](){ return conn2.peer_closed(); }));
     RTF_ASSERT(!conn2.handshake_done());
+}
+
+// A file sent over HTTPS with write_file(), and `client` at the other end of the connection.
+struct file_sent
+{
+    bool whole {false};
+    long long millis {0};
+};
+static file_sent _send_a_file(const std::filesystem::path& path, uint64_t stalled_millis, const std::function<void(r_utils::r_ssl_socket&)>& client)
+{
+    const int port = RTF_NEXT_PORT();
+    r_utils::r_ssl_server_socket server(_test_tls_config());
+    server.bind(port, "127.0.0.1");
+    server.listen();
+
+    file_sent result;
+    std::exception_ptr failure;
+    std::thread th([&](){
+        try
+        {
+            auto conn = server.accept();
+            r_server_response response;
+            response.set_content_type("video/mp4");
+            const auto began = std::chrono::steady_clock::now();
+            result.whole = response.write_file(conn, path.string(), stalled_millis);
+            result.millis = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+            RTF_ASSERT(response.written());
+            conn.close();
+        }
+        catch(...) { failure = std::current_exception(); }
+    });
+    try
+    {
+        r_utils::r_ssl_socket sok(false);
+        sok.connect("127.0.0.1", port);
+        client(sok);
+        sok.close();
+    }
+    catch(...) { failure = std::current_exception(); }
+    th.join();
+    if(failure)
+        std::rethrow_exception(failure);
+    return result;
+}
+
+static std::filesystem::path _file_to_send(const char* name)
+{
+    return std::filesystem::temp_directory_path() / (std::string("r_http_ut_") + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" + name);
+}
+
+// What the client takes until the connection ends, a record at a time.
+static std::string _take_all(r_utils::r_ssl_socket& sok, std::chrono::milliseconds between)
+{
+    std::string got;
+    std::vector<char> buf(16384);
+    while(true)
+    {
+        const int n = sok.recv(buf.data(), buf.size());
+        if(n <= 0)
+            return got;
+        got.append(buf.data(), (size_t)n);
+        std::this_thread::sleep_for(between);
+    }
+}
+
+// A slow network. The time limit is for as long as nothing gets through, not for the whole file: this one takes longer
+// than the limit, and still arrives complete.
+void test_r_http::test_a_file_is_sent_however_long_it_takes()
+{
+    std::string body(32 * 1024 * 1024, 0);
+    for(size_t i = 0; i < body.size(); ++i)
+        body[i] = (char)((i * 7 + (i >> 14)) & 0xff);
+    const auto path = _file_to_send("slow.mp4");
+    std::ofstream(path, std::ios::binary) << body;
+
+    std::string got;
+    const auto sent = _send_a_file(path, 500, [&](r_utils::r_ssl_socket& sok){ got = _take_all(sok, std::chrono::milliseconds(1)); });
+    std::filesystem::remove(path);
+
+    RTF_ASSERT(sent.whole);
+    RTF_ASSERT(sent.millis > 1000);
+    const auto body_at = got.find("\r\n\r\n");
+    RTF_ASSERT(body_at != std::string::npos);
+    RTF_ASSERT(got.substr(0, body_at).find("Content-Length: " + std::to_string(body.size())) != std::string::npos);
+    RTF_ASSERT(got.compare(body_at + 4, std::string::npos, body) == 0);
+}
+
+// A client that takes nothing more, and one that goes away: not all of it was sent, and that's found out in time.
+void test_r_http::test_a_file_nobody_takes()
+{
+    const auto path = _file_to_send("stalled.mp4");
+    std::ofstream(path, std::ios::binary) << std::string(32 * 1024 * 1024, 'x');
+
+    char some[1024];
+    const auto stalled = _send_a_file(path, 500, [&](r_utils::r_ssl_socket& sok){
+        sok.recv(some, sizeof(some));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    });
+    const auto gone = _send_a_file(path, 20000, [&](r_utils::r_ssl_socket& sok){ sok.recv(some, sizeof(some)); });
+    std::filesystem::remove(path);
+
+    RTF_ASSERT(!stalled.whole);
+    RTF_ASSERT(stalled.millis >= 500 && stalled.millis < 2000);
+    RTF_ASSERT(!gone.whole);
+    RTF_ASSERT(gone.millis < 5000);
+}
+
+// Longer than a 32-bit number can say.
+void test_r_http::test_a_file_over_2_gb()
+{
+    const auto path = _file_to_send("long.mp4");
+    std::ofstream(path, std::ios::binary) << "x";
+    std::filesystem::resize_file(path, 2200000000ull);
+
+    std::string got;
+    const auto sent = _send_a_file(path, 5000, [&](r_utils::r_ssl_socket& sok){
+        char some[4096];
+        while(got.find("\r\n\r\n") == std::string::npos)
+        {
+            const int n = sok.recv(some, sizeof(some));
+            if(n <= 0)
+                break;
+            got.append(some, (size_t)n);
+        }
+    });
+    std::filesystem::remove(path);
+    RTF_ASSERT(got.find("Content-Length: 2200000000\r\n") != std::string::npos);
+    RTF_ASSERT(!sent.whole);
 }
 
 // The same route table served over TLS: the request is read through

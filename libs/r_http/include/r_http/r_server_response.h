@@ -60,6 +60,11 @@ public:
 
     R_API void write_response(r_utils::r_socket_base& socket, uint64_t timeout_millis = 10000);
 
+    // Answers with a file as the body, sent as it is read: of any length, and for as long as it takes. False when not
+    // all of it was sent (the client is gone, has taken nothing for stalled_millis, or the file can't be read to its
+    // end); the client sees that by Content-Length. Throws only before anything is sent, when it can't be opened.
+    R_API bool write_file(r_utils::r_socket_base& socket, const std::string& path, uint64_t stalled_millis = 30000);
+
     // Chunked transfer encoding support...
     R_API void write_chunk(r_utils::r_socket_base& socket, size_t sizeChunk, const void* bits, uint64_t timeout_millis = 10000);
     R_API void write_chunk_finalizer(r_utils::r_socket_base& socket, uint64_t timeout_millis = 10000);
@@ -80,6 +85,7 @@ public:
 private:
     std::string _get_status_message(status_code sc) const;
     bool _write_header(r_utils::r_socket_base& socket, uint64_t timeout_millis);
+    std::string _header_for(uint64_t body_size) const;
 
     status_code _status;
     bool _connectionClose;

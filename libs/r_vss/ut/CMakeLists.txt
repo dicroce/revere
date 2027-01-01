@@ -89,6 +89,8 @@ add_executable(
     source/test_r_transcode_session.cpp
     include/test_r_transcode_check.h
     source/test_r_transcode_check.cpp
+    include/test_r_export_jobs.h
+    source/test_r_export_jobs.cpp
     include/test_r_export_output.h
     source/test_r_export_output.cpp
     include/test_r_export_pieces.h
