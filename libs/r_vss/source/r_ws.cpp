@@ -75,6 +75,7 @@ static substream_setup_hooks _substream_setup_hooks(r_devices& devices, r_agent&
 {
     substream_setup_hooks hooks;
     hooks.get_camera = [&devices](const string& camera_id) { return devices.get_camera_by_id(camera_id); };
+    hooks.address_held = [&devices](const string& camera_id) { return !devices.get_address_check(camera_id).is_null(); };
     hooks.find = [&devices, &agent](r_camera& camera) {
         auto creds = devices.get_credentials(camera.id);
         pair<uint16_t, uint16_t> size {0, 0};
@@ -421,7 +422,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
         _https.start();
         R_LOG_INFO("r_ws: TLS certificate fingerprint (SHA-256) %s", _tls->fingerprint_sha256().c_str());
         if(_remote_access_active)
-            R_LOG_INFO("r_ws: remote access ON: HTTPS listening on all interfaces, port %d", WEB_SERVER_TLS_PORT);
+            R_LOG_INFO("r_ws: local network access ON: HTTPS listening on all interfaces, port %d", WEB_SERVER_TLS_PORT);
     }
 
     _export_running = true;
@@ -460,7 +461,8 @@ void r_ws::stop()
     // waited for while the stream keeper's thread, which serves its restart, is still running.
     _substream_setups.stop();
 
-    // A storage operation runs to its end (only a move's copy can stop early);
+    // A storage operation runs to its end (only its wait for the camera's
+    // recording to finish, and a move's copy, can stop early);
     // its suspend/resume are served by the stream keeper's thread, which is
     // still running here.
     _storage_op.cancel_requested = true;
@@ -570,7 +572,7 @@ bool r_ws::_read_remote_access(const string& top_dir)
     }
     catch(const exception& ex)
     {
-        R_LOG_WARNING("r_ws: ignoring unreadable %s (remote access stays off): %s", path.c_str(), ex.what());
+        R_LOG_WARNING("r_ws: ignoring unreadable %s (local network access stays off): %s", path.c_str(), ex.what());
         return false;
     }
 }
@@ -608,7 +610,7 @@ void r_ws::set_remote_access(bool enabled)
     j["remote_access"] = enabled;
     auto text = j.dump(2);
     r_fs::atomic_write_file((const uint8_t*)text.data(), text.size(), path);
-    R_LOG_INFO("r_ws: remote access set %s (applies when Revere restarts)", enabled ? "on" : "off");
+    R_LOG_INFO("r_ws: local network access set %s (applies when Revere restarts)", enabled ? "on" : "off");
 }
 
 // Clamp a caller-supplied snapshot dimension into something the decode/encode
@@ -989,8 +991,8 @@ static json _coverage_json(const coverage_cache& cache, const string& camera_id)
 
 // Revere's own pressure (r_pressure.h): the level, why, each signal's state (unknown where nothing reports it), the
 // machine's CPU busy fraction now and its 95th percentile over the last day, and the cores, with "enabled": true.
-// What a plugin gets from get_pressure(); the desktop and the web read it for their own displays. Off (the default,
-// r_pressure.h): only {"enabled": false}, and nothing samples the CPU.
+// What a plugin gets from get_pressure(); the desktop and the web read it for their own displays. Turned off
+// (r_pressure.h): only {"enabled": false}, and nothing samples the CPU.
 r_http::r_server_response r_ws::_get_system_load(r_utils::r_socket_base&, const r_http::r_server_request&)
 {
     try
@@ -1685,7 +1687,11 @@ void r_ws::_export(export_job& job)
                     ts_first_frame = ts;
 
                 if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
+                {
+                    if(audio)
+                        audio->picture_at(muxer, ts-ts_first_frame);
                     muxer.write_video_frame(frame.data(), frame.size(), ts-ts_first_frame, ts-ts_first_frame, {1, 1000}, key);
+                }
                 else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio)
                     audio->write(muxer, frame.data(), frame.size(), ts-ts_first_frame);
             }
@@ -2252,49 +2258,6 @@ r_http::r_server_response r_ws::_get_create_transcode_stream(r_utils::r_socket_b
     R_STHROW(r_http_500_exception, ("Failed to create transcode stream."));
 }
 
-// Scan an Annex-B H.264 bitstream and return the first NAL unit of the given type,
-// prefixed with a 4-byte start code (00 00 00 01). Returns empty if not found.
-static vector<uint8_t> _extract_annexb_nalu(const uint8_t* data, size_t size, uint8_t target_type)
-{
-    if(!data || size < 4) return {};
-
-    // Collect (nal_data_start, nal_data_end) pairs by scanning for 00 00 01 patterns.
-    vector<pair<size_t,size_t>> nals;
-    size_t i = 0;
-    while(i + 2 < size)
-    {
-        if(data[i] == 0 && data[i+1] == 0 && data[i+2] == 1)
-        {
-            size_t nal_start = i + 3;
-            if(!nals.empty())
-            {
-                // Close previous NAL, trimming any trailing zero bytes (part of next start code).
-                size_t nal_end = i;
-                while(nal_end > nals.back().first && data[nal_end - 1] == 0)
-                    --nal_end;
-                nals.back().second = nal_end;
-            }
-            nals.push_back({nal_start, size});
-            i = nal_start;
-        }
-        else ++i;
-    }
-
-    for(size_t n = 0; n < nals.size(); ++n)
-    {
-        size_t ns = nals[n].first;
-        size_t ne = nals[n].second;
-        if(ns < ne && ns < size && (data[ns] & 0x1F) == target_type)
-        {
-            vector<uint8_t> result;
-            result.push_back(0); result.push_back(0); result.push_back(0); result.push_back(1);
-            result.insert(result.end(), data + ns, data + ne);
-            return result;
-        }
-    }
-    return {};
-}
-
 r_http::r_server_response r_ws::_get_transcode(r_utils::r_socket_base& conn, const r_http::r_server_request& request)
 {
     try
@@ -2344,149 +2307,7 @@ r_http::r_server_response r_ws::_get_transcode(r_utils::r_socket_base& conn, con
         uint32_t version = 0;
         auto in_bt = r_blob_tree::deserialize(qr_buffer.data(), qr_buffer.size(), version);
 
-        bool has_audio = in_bt.has_key("has_audio") && (in_bt["has_audio"].get_string() == "true");
-
-        // Lazy-initialize decoder and encoder on the first transcode call.
-        if(!session.codec_initialized)
-        {
-            if(!in_bt.has_key("video_codec_name"))
-                R_THROW(("Blob tree missing video_codec_name."));
-            if(!in_bt.has_key("video_codec_parameters"))
-                R_THROW(("Blob tree missing video_codec_parameters."));
-
-            auto video_codec_name   = in_bt["video_codec_name"].get_string();
-            auto video_codec_params = in_bt["video_codec_parameters"].get_string();
-
-            auto codec_id     = r_av::encoding_to_av_codec_id(video_codec_name);
-            auto out_codec_id = r_av::encoding_to_av_codec_id(session.output_codec_name);
-
-            auto extradata = r_pipeline::get_video_codec_extradata(video_codec_name, video_codec_params);
-
-            session.decoder = make_unique<r_video_decoder>(codec_id, r_av::r_find_best_hw_accel(codec_id));
-            if(!extradata.empty())
-                session.decoder->set_extradata(extradata);
-
-            AVRational framerate{(int)session.framerate_num, (int)session.framerate_den};
-
-            bool is_h265 = (session.output_codec_name == "h265" || session.output_codec_name == "hevc");
-            int profile = is_h265 ? AV_PROFILE_HEVC_MAIN : AV_PROFILE_H264_MAIN;
-            int level   = is_h265 ? 120 : 41;
-
-            session.encoder = make_unique<r_video_encoder>(
-                out_codec_id,
-                session.bitrate,
-                session.output_width,
-                session.output_height,
-                framerate,
-                AV_PIX_FMT_YUV420P,
-                0,
-                (uint16_t)session.framerate_num,
-                profile,
-                level,
-                "",
-                "",
-                r_find_best_hw_accel_encoder(out_codec_id)
-            );
-            R_LOG_INFO("[TRANSCODE] Encoding with %s", session.encoder->name());
-
-            float fr = (float)session.framerate_num / (float)session.framerate_den;
-            try
-            {
-                session.output_video_codec_params = r_pipeline::build_video_codec_params(
-                    session.output_codec_name, session.encoder->get_extradata(), fr
-                );
-            }
-            catch(const std::exception& ex)
-            {
-                R_LOG_WARNING("Could not build codec params at encoder init (will retry after first frame): %s", ex.what());
-            }
-
-            // Initialize audio transcoding if the input stream has audio.
-            if(has_audio && in_bt.has_key("audio_codec_name") && in_bt.has_key("audio_codec_parameters"))
-            {
-                auto audio_codec_name   = in_bt["audio_codec_name"].get_string();
-                auto audio_codec_params = in_bt["audio_codec_parameters"].get_string();
-                auto audio_codec_id     = r_av::encoding_to_av_codec_id(audio_codec_name);
-
-                // Parse sample rate and channel count from stored codec parameters.
-                r_nullable<int> audio_rate, audio_channels;
-                for(auto& part : r_string_utils::split(audio_codec_params, ","))
-                {
-                    auto kv = r_string_utils::split(part, "=");
-                    if(kv.size() != 2) continue;
-                    if(r_string_utils::strip(kv[0]) == "sc_audio_rate")
-                        audio_rate.set_value(r_string_utils::s_to_int(kv[1]));
-                    if(r_string_utils::strip(kv[0]) == "sc_audio_channels")
-                        audio_channels.set_value(r_string_utils::s_to_int(kv[1]));
-                }
-                if(audio_channels.is_null()) audio_channels.set_value(1);
-                if(audio_rate.is_null())
-                {
-                    if(audio_codec_id == AV_CODEC_ID_PCM_MULAW || audio_codec_id == AV_CODEC_ID_PCM_ALAW)
-                        audio_rate.set_value(8000);
-                }
-                if(audio_rate.is_null() && session.target_audio_sample_rate == 0)
-                    R_THROW(("Cannot determine audio sample rate for transcoding."));
-
-                // Use caller-requested target params if provided; otherwise use source params.
-                int effective_channels = (session.target_audio_channels != 0) ? session.target_audio_channels : audio_channels.value();
-                int effective_rate     = (session.target_audio_sample_rate != 0) ? session.target_audio_sample_rate : audio_rate.value();
-
-                session.audio_channels    = effective_channels;
-                session.audio_sample_rate = effective_rate;
-
-                session.audio_decoder = make_unique<r_audio_decoder>(audio_codec_id);
-                auto input_asc = r_pipeline::get_audio_codec_extradata(audio_codec_params);
-                if(!input_asc.empty())
-                    session.audio_decoder->set_extradata(input_asc);
-                // PCM codecs have no extradata; sample_rate and channels must be set explicitly.
-                if(audio_codec_id == AV_CODEC_ID_PCM_MULAW || audio_codec_id == AV_CODEC_ID_PCM_ALAW)
-                    session.audio_decoder->set_pcm_params(audio_rate.value(), audio_channels.value());
-
-                // Always transcode to AAC; bitrate scales with channel count.
-                uint32_t audio_bitrate = (uint32_t)(64000 * session.audio_channels);
-                session.audio_encoder = make_unique<r_audio_encoder>(
-                    AV_CODEC_ID_AAC,
-                    audio_bitrate,
-                    session.audio_sample_rate,
-                    session.audio_channels,
-                    AV_SAMPLE_FMT_FLTP
-                );
-
-                session.audio_channel_buffers.assign(session.audio_channels, {});
-                session.output_audio_codec_params = r_pipeline::build_audio_codec_params(
-                    session.audio_encoder->get_extradata(),
-                    session.audio_sample_rate,
-                    session.audio_channels
-                );
-
-                session.audio_initialized = true;
-                R_LOG_INFO("[TRANSCODE] Audio initialized: %s -> aac, rate=%d, channels=%d, frame_size=%d",
-                           audio_codec_name.c_str(), session.audio_sample_rate,
-                           session.audio_channels, session.audio_encoder->get_frame_size());
-            }
-
-            session.codec_initialized = true;
-        }
-
-        // Build the output blobtree with transcoded video and transcoded audio.
-        r_blob_tree out_bt;
-        out_bt["has_audio"]              = string(session.audio_initialized ? "true" : "false");
-        out_bt["video_codec_name"]       = session.output_codec_name;
-        out_bt["video_codec_parameters"] = session.output_video_codec_params;
-
-        if(session.audio_initialized)
-        {
-            out_bt["audio_codec_name"]       = string("aac");
-            out_bt["audio_codec_parameters"] = session.output_audio_codec_params;
-        }
-
-        size_t n_frames     = in_bt.has_key("frames") ? in_bt["frames"].size() : 0;
-        size_t out_frame_idx = 0;
-        size_t video_in = 0, video_decoded = 0;  // transcode_mostly_failed
-
-        for(size_t fi = 0; fi < n_frames; ++fi)
-        {
+        auto out_bt = session.transcode(in_bt, start_ms, [&]() {
             // Cooperative shutdown: abandon a long decode/encode rather than
             // making teardown wait for the whole clip. The connection is being
             // torn down, so the unwound 500 never has to reach the client.
@@ -2495,224 +2316,7 @@ r_http::r_server_response r_ws::_get_transcode(r_utils::r_socket_base& conn, con
             // Likewise once the client has gone (timed out): nobody will read it.
             if(conn.peer_closed())
                 R_THROW(("Transcode aborted: client disconnected."));
-
-            if(!in_bt["frames"].has_index(fi)) continue;
-
-            auto sid = in_bt["frames"][fi]["stream_id"].get_value<int>();
-            auto ts  = in_bt["frames"][fi]["ts"].get_value<int64_t>();
-            auto& frame_data = in_bt["frames"][fi]["data"].get_blob();
-
-            if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
-            {
-                ++video_in;
-                session.decoder->attach_buffer(frame_data.data(), frame_data.size());
-                auto dec_state = session.decoder->decode();
-
-                if(dec_state != R_CODEC_STATE_HAS_OUTPUT && dec_state != R_CODEC_STATE_AGAIN_HAS_OUTPUT)
-                    continue;
-                ++video_decoded;
-
-                auto decoded = session.decoder->get(AV_PIX_FMT_YUV420P, session.output_width, session.output_height, 1);
-
-                // Record the first frame's timestamp so we can compute relative positions.
-                if(session.first_ts == -1)
-                    session.first_ts = ts;
-
-                // Convert relative ms timestamp to encoder timebase units (e.g. 1/30 s for 30fps),
-                // using midpoint rounding: pts = (rel_ms * fps_num + 500 * fps_den) / (1000 * fps_den)
-                int64_t relative_ts  = ts - session.first_ts;
-                int64_t rescaled_pts = (relative_ts  * (int64_t)session.framerate_num
-                                        + 500LL       * (int64_t)session.framerate_den)
-                                       / (1000LL      * (int64_t)session.framerate_den);
-
-                if(session.next_pts == -1)
-                    session.next_pts = rescaled_pts;
-
-                // Drop: frame is behind where the encoder already is — discard it.
-                if(rescaled_pts < session.next_pts)
-                    continue;
-
-                // Fill: input is ahead — duplicate the last encoded frame into the gap.
-                while(rescaled_pts > session.next_pts && session.last_decoded_frame)
-                {
-                    int64_t dup_ts = session.first_ts
-                                     + session.next_pts * 1000LL * (int64_t)session.framerate_den
-                                     / (int64_t)session.framerate_num;
-
-                    session.encoder->attach_buffer(session.last_decoded_frame->data(),
-                                                   session.last_decoded_frame->size(),
-                                                   session.next_pts);
-                    while(true)
-                    {
-                        auto enc_state = session.encoder->encode();
-                        if(enc_state != R_CODEC_STATE_HAS_OUTPUT) break;
-                        auto pi = session.encoder->get();
-                        if(dup_ts >= start_ms)
-                        {
-                            out_bt["frames"][out_frame_idx]["stream_id"] = to_string((int)R_STORAGE_MEDIA_TYPE_VIDEO);
-                            out_bt["frames"][out_frame_idx]["ts"]        = to_string(dup_ts);
-                            out_bt["frames"][out_frame_idx]["key"]       = string(pi.key ? "true" : "false");
-                            out_bt["frames"][out_frame_idx]["data"]      = vector<uint8_t>(pi.data, pi.data + pi.size);
-                            ++out_frame_idx;
-                        }
-                    }
-                    ++session.next_pts;
-                }
-
-                // Encode the current frame at next_pts.
-                session.encoder->attach_buffer(decoded->data(), decoded->size(), session.next_pts);
-                session.last_decoded_frame = decoded;
-
-                while(true)
-                {
-                    auto enc_state = session.encoder->encode();
-                    if(enc_state != R_CODEC_STATE_HAS_OUTPUT)
-                        break;
-
-                    auto pi = session.encoder->get();
-                    if(ts >= start_ms)
-                    {
-                        out_bt["frames"][out_frame_idx]["stream_id"] = to_string((int)R_STORAGE_MEDIA_TYPE_VIDEO);
-                        out_bt["frames"][out_frame_idx]["ts"]        = to_string(ts);
-                        out_bt["frames"][out_frame_idx]["key"]       = string(pi.key ? "true" : "false");
-                        out_bt["frames"][out_frame_idx]["data"]      = vector<uint8_t>(pi.data, pi.data + pi.size);
-                        ++out_frame_idx;
-                    }
-                }
-                ++session.next_pts;
-            }
-            else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && session.audio_initialized && ts >= start_ms)
-            {
-                if(session.audio_first_ts == -1)
-                    session.audio_first_ts = ts;
-
-                session.audio_decoder->attach_buffer(frame_data.data(), frame_data.size());
-                auto dec_state = session.audio_decoder->decode();
-
-                if(dec_state == R_CODEC_STATE_HAS_OUTPUT || dec_state == R_CODEC_STATE_AGAIN_HAS_OUTPUT)
-                {
-                    // Decode to FLTP; channels are stored sequentially in the returned buffer.
-                    auto decoded = session.audio_decoder->get(
-                        AV_SAMPLE_FMT_FLTP, session.audio_sample_rate, session.audio_channels
-                    );
-
-                    int nb_samples = (int)(decoded->size() / (session.audio_channels * sizeof(float)));
-                    const float* src = reinterpret_cast<const float*>(decoded->data());
-                    for(int ch = 0; ch < session.audio_channels; ++ch)
-                    {
-                        auto& chbuf = session.audio_channel_buffers[ch];
-                        chbuf.insert(chbuf.end(), src + ch * nb_samples, src + ch * nb_samples + nb_samples);
-                    }
-
-                    // Encode one AAC frame for every frame_size samples accumulated.
-                    int frame_size = session.audio_encoder->get_frame_size();
-                    while((int)session.audio_channel_buffers[0].size() >= frame_size)
-                    {
-                        // Pack FLTP buffer: [ch0 frame_size floats, ch1 frame_size floats, ...]
-                        vector<uint8_t> enc_buf(session.audio_channels * frame_size * sizeof(float));
-                        float* dst = reinterpret_cast<float*>(enc_buf.data());
-                        for(int ch = 0; ch < session.audio_channels; ++ch)
-                        {
-                            auto& chbuf = session.audio_channel_buffers[ch];
-                            memcpy(dst + ch * frame_size, chbuf.data(), frame_size * sizeof(float));
-                            chbuf.erase(chbuf.begin(), chbuf.begin() + frame_size);
-                        }
-
-                        int64_t frame_sample_pos = session.audio_pts;
-                        session.audio_encoder->attach_buffer(enc_buf.data(), enc_buf.size(), session.audio_pts);
-                        session.audio_pts += frame_size;
-
-                        auto enc_state = session.audio_encoder->encode();
-                        if(enc_state == R_CODEC_STATE_HAS_OUTPUT)
-                        {
-                            // Compute a sample-accurate absolute timestamp so that each encoded
-                            // AAC frame gets a unique PTS even when multiple frames are produced
-                            // from a single decoded input packet.
-                            int64_t audio_out_ts = session.audio_first_ts
-                                                   + frame_sample_pos * 1000LL / session.audio_sample_rate;
-                            auto pi = session.audio_encoder->get();
-                            out_bt["frames"][out_frame_idx]["stream_id"] = to_string((int)R_STORAGE_MEDIA_TYPE_AUDIO);
-                            out_bt["frames"][out_frame_idx]["ts"]        = to_string(audio_out_ts);
-                            out_bt["frames"][out_frame_idx]["key"]       = string("true");
-                            out_bt["frames"][out_frame_idx]["data"]      = vector<uint8_t>(pi.data, pi.data + pi.size);
-                            ++out_frame_idx;
-                        }
-                    }
-                }
-            }
-        }
-
-        // A chunk that mostly didn't decode would go out as the last good picture repeated (see Fill above).
-        if(transcode_mostly_failed(video_in, video_decoded))
-            R_THROW(("Transcode failed: %zu of %zu video frames decoded.", video_decoded, video_in));
-
-        // Some encoders (e.g. h264_mf on Windows) put SPS/PPS inline in IDR frames rather
-        // than in global extradata. Detect this by checking AVCC num_sps==0 (ed[5] & 0x1F).
-        // In that case, pull SPS/PPS from the first key frame and rebuild codec params.
-        {
-            auto ed = session.encoder->get_extradata();
-            bool avcc_no_sps = (ed.size() >= 7 && (ed[5] & 0x1F) == 0);
-            bool needs_rebuild = session.output_video_codec_params.empty() || avcc_no_sps;
-            if(needs_rebuild)
-            {
-                r_nullable<vector<uint8_t>> sps_nal;
-                r_nullable<vector<uint8_t>> pps_nal;
-
-                for(size_t fi = 0; fi < out_frame_idx; ++fi)
-                {
-                    if(!out_bt["frames"].has_index(fi)) continue;
-                    if(out_bt["frames"][fi]["key"].get_string() != "true") continue;
-
-                    auto& fdata = out_bt["frames"][fi]["data"].get_blob();
-                    auto sps = _extract_annexb_nalu(fdata.data(), fdata.size(), 7); // SPS = type 7
-                    auto pps = _extract_annexb_nalu(fdata.data(), fdata.size(), 8); // PPS = type 8
-
-                    if(!sps.empty() && !pps.empty())
-                    {
-                        sps_nal = sps;
-                        pps_nal = pps;
-                        R_LOG_INFO("[TRANSCODE] Extracted SPS(%zu bytes) and PPS(%zu bytes) from key frame %zu",
-                                   sps.size(), pps.size(), fi);
-                        break;
-                    }
-                }
-
-                if(!sps_nal.is_null() && !pps_nal.is_null())
-                {
-                    try
-                    {
-                        auto new_ed = r_pipeline::make_h264_avcc_extradata(sps_nal, pps_nal);
-                        float fr = (float)session.framerate_num / (float)session.framerate_den;
-                        session.output_video_codec_params = r_pipeline::build_video_codec_params(
-                            session.output_codec_name, new_ed, fr
-                        );
-                        out_bt["video_codec_parameters"] = session.output_video_codec_params;
-                        R_LOG_INFO("[TRANSCODE] Rebuilt codec params from inline SPS/PPS: %s",
-                                   session.output_video_codec_params.c_str());
-                    }
-                    catch(const std::exception& ex)
-                    {
-                        R_LOG_WARNING("[TRANSCODE] Failed to rebuild codec params from inline SPS/PPS: %s", ex.what());
-                    }
-                }
-                else if(session.output_video_codec_params.empty())
-                {
-                    // Last resort: try with whatever extradata the encoder has.
-                    float fr = (float)session.framerate_num / (float)session.framerate_den;
-                    try
-                    {
-                        session.output_video_codec_params = r_pipeline::build_video_codec_params(
-                            session.output_codec_name, ed, fr
-                        );
-                        out_bt["video_codec_parameters"] = session.output_video_codec_params;
-                    }
-                    catch(const std::exception& ex)
-                    {
-                        R_LOG_WARNING("[TRANSCODE] Could not build codec params after encoding: %s", ex.what());
-                    }
-                }
-            }
-        }
+        });
 
         auto serialized = r_blob_tree::serialize(out_bt, 0);
 
@@ -3316,8 +2920,8 @@ r_http::r_server_response r_ws::_get_passthrough_fmp4(r_utils::r_socket_base& co
                 // the first key frame (in the start-code-prefixed form the
                 // get_h264_* helpers return) so the init segment is still valid.
                 auto& kf = bt["frames"][vframes[first_i].idx]["data"].get_blob();
-                auto raw_sps = _extract_annexb_nalu(kf.data(), kf.size(), 7);
-                auto raw_pps = _extract_annexb_nalu(kf.data(), kf.size(), 8);
+                auto raw_sps = extract_annexb_nalu(kf.data(), kf.size(), 7);
+                auto raw_pps = extract_annexb_nalu(kf.data(), kf.size(), 8);
                 if(!raw_sps.empty())
                 {
                     vector<uint8_t> v{0, 0, 0, 1}; v.insert(v.end(), raw_sps.begin(), raw_sps.end());
@@ -3691,6 +3295,8 @@ void r_ws::_transcode_export(export_job& job)
                 if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
                 {
                     ++video_in;
+                    if(audio)
+                        audio->picture_at(muxer, rel_ts);
                     decoder->attach_buffer(frame_data.data(), frame_data.size());
                     auto dec_state = decoder->decode();
 
@@ -3863,6 +3469,9 @@ r_http::r_server_response r_ws::_get_camera_profiles(r_utils::r_socket_base&, co
 
         if(camera.ipv4.is_null() || camera.xaddrs.is_null())
             R_STHROW(r_http_400_exception, ("Camera is missing ipv4/xaddrs (not an ONVIF discovery)."));
+        // Held for a different device at its address: nothing is asked there.
+        if(!_devices.get_address_check(args["camera_id"]).is_null())
+            R_STHROW(r_http_400_exception, ("A different device answers at this camera's address; confirm it is your camera first."));
 
         r_nullable<string> username, password;
         if(args.find("username") != args.end()) username.set_value(args["username"]);
@@ -4717,7 +4326,8 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
 // Turning it off puts a camera that records from it back on its main stream. Nothing else about the camera changes.
 // The reply is {"ok": true, "state": {sub_mode, sub_status, sub_profile, record_from, record_from_effective,
 // sub_analysis, analysis_effective, analysis_reason}} or
-// {"ok": false, "code": "no_camera" | "busy" | "no_substream"}; a body that asks for nothing it can do is a 400.
+// {"ok": false, "code": "no_camera" | "busy" | "no_substream" | "address_held"}; address_held: a different device
+// answers at the camera's address, so it can't be asked. A body that asks for nothing it can do is a 400.
 r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
@@ -5320,6 +4930,8 @@ r_http::r_server_response r_ws::_get_storage_op(r_utils::r_socket_base&, const r
         j["camera_id"] = _storage_op_camera_id;
     }
     j["running"] = _storage_op.running.load();
+    // For the camera's recording to finish: a cancel still ends it, whatever it is.
+    j["waiting"] = _storage_op.waiting.load();
     j["done"] = _storage_op.done.load();
     j["error"] = _storage_op.error.load();
     j["progress"] = _storage_op.progress.load();
@@ -5992,10 +5604,15 @@ r_http::r_server_response r_ws::_post_storage_op_cancel(r_utils::r_socket_base&,
 {
     _require_auth(request);
 
-    // Only a move's copy between filesystems can stop part way.
-    if(_storage_op.running)
+    // Only the wait for the camera's recording to finish and a move's copy between filesystems can stop part way. Any other
+    // runs on, and who asked is told, rather than left to think that nothing was deleted.
+    lock_guard<mutex> g(_storage_mutex);
+    const bool running = _storage_op.running;
+    // First asked, then looked at: an operation that stops waiting in between still sees it.
+    if(running)
         _storage_op.cancel_requested = true;
-    return _json_reply(json{{"status", "ok"}});
+    const bool can_stop = running && (_storage_op.waiting || _storage_op_kind == "move");
+    return _json_reply(json{{"status", can_stop ? "ok" : "too late"}});
 }
 
 bool r_ws::_system_password_set() const

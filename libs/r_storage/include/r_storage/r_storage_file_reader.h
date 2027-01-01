@@ -50,6 +50,10 @@ public:
 
     // query() returns an r_blob_tree populated with the query results (same format as original)
     //
+    // The answer starts at the key frame before start_ts. A recording can begin without one (a stream joined midway, a
+    // reused block): then at the first key frame before end_ts. With none there it is empty, as for a window with
+    // nothing recorded: no audio alone, ahead of the first picture.
+    //
     // newest_gop_past_end: a live view's first read. When start_ts is later than the newest stored video frame (the
     // recording's times trail the clock, so a window that starts a little before now holds nothing yet), the answer is
     // the newest GOP, from its key frame to the end of the video, instead of no frames. Only when that frame is at
@@ -68,6 +72,9 @@ public:
     //
     // claim: asked before each frame is loaded, with its size; false stops the query with r_storage_busy_exception
     // (a caller's limit on what all its queries hold at once).
+    //
+    // An answer begins with a picture, and its sound with that picture. Where the first picture from end_ts on is a key
+    // frame, the sound up to it is in this answer, a little past end_ts: a query from end_ts on begins there.
     R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false,
                                      int64_t max_key_backup_bytes = 0, int64_t extend_to_ts = 0,
                                      const std::function<bool(int64_t)>& claim = {});
@@ -75,9 +82,15 @@ public:
     // How far before start_ts the newest frame may be for newest_gop_past_end to answer.
     static constexpr int64_t NEWEST_GOP_REACH_MS = 60000;
 
+    // How far the key frame after an answer's last picture may be for the sound between them to be in it. Longer, and the
+    // video has a gap there.
+    static constexpr int64_t SOUND_TO_NEXT_KEY_MS = 2000;
+
     // The key frame of the GOP showing at ts: the key frame at or before ts.
     // Past the newest frame (by up to 5 minutes), the newest key frame; before
-    // the first frame, the first key frame. In a recording gap, the key frame
+    // the first frame, the first frame if it is a key frame. When the recording
+    // begins between two key frames, a ts in it before the first key frame gets
+    // that one, if it comes within 5 minutes of ts. In a recording gap, the key frame
     // before it if the gap began at most 5 minutes before ts, else the first
     // key frame after it.
     R_API std::vector<uint8_t> query_key(r_storage_media_type media_type, int64_t ts);

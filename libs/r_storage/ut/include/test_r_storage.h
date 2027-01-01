@@ -6,6 +6,7 @@ class test_r_storage : public test_fixture
 public:
     RTF_FIXTURE(test_r_storage);
       TEST(test_r_storage::test_r_storage_file_ts_wobble_clamp);
+      TEST(test_r_storage::test_making_a_recording_never_empties_one);
       TEST(test_r_storage::test_r_storage_file_ts_discontinuity_reanchor);
       TEST(test_r_storage::test_r_storage_file_write_returns_stored_ts);
       TEST(test_r_storage::test_r_storage_file_query_key);
@@ -16,12 +17,15 @@ public:
       TEST(test_r_storage::test_r_storage_file_query_newest_gop_across_blocks);
       TEST(test_r_storage::test_r_storage_file_query_newest_gop_empty);
       TEST(test_r_storage::test_r_storage_file_query_key_backup_limit);
+      TEST(test_r_storage::test_r_storage_file_query_starts_between_key_frames);
+      TEST(test_r_storage::test_r_storage_file_query_reused_block_between_key_frames);
       TEST(test_r_storage::test_r_storage_file_async_writes_reach_storage);
       TEST(test_r_storage::test_r_storage_file_async_full_queue_waits);
       TEST(test_r_storage::test_r_storage_file_async_audio_and_video);
       TEST(test_r_storage::test_r_storage_file_async_write_during_stop);
       TEST(test_r_storage::test_r_storage_file_sync_after_async_stop);
       TEST(test_r_storage::test_r_storage_file_query_all_has_audio);
+      TEST(test_r_storage::test_r_storage_file_query_loses_no_sound);
       TEST(test_r_storage::test_r_storage_file_first_ts_is_videos);
       TEST(test_r_storage::test_r_storage_read_stream_or_warn);
 #if 0
@@ -62,6 +66,7 @@ public:
     virtual void teardown();
 
     void test_r_storage_file_ts_wobble_clamp();
+    void test_making_a_recording_never_empties_one();
     void test_r_storage_file_ts_discontinuity_reanchor();
     void test_r_storage_file_write_returns_stored_ts();
     void test_r_storage_file_query_key();
@@ -72,12 +77,15 @@ public:
     void test_r_storage_file_query_newest_gop_across_blocks();
     void test_r_storage_file_query_newest_gop_empty();
     void test_r_storage_file_query_key_backup_limit();
+    void test_r_storage_file_query_starts_between_key_frames();
+    void test_r_storage_file_query_reused_block_between_key_frames();
     void test_r_storage_file_async_writes_reach_storage();
     void test_r_storage_file_async_full_queue_waits();
     void test_r_storage_file_async_audio_and_video();
     void test_r_storage_file_async_write_during_stop();
     void test_r_storage_file_sync_after_async_stop();
     void test_r_storage_file_query_all_has_audio();
+    void test_r_storage_file_query_loses_no_sound();
     void test_r_storage_file_first_ts_is_videos();
     void test_r_storage_read_stream_or_warn();
 

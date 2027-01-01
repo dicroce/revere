@@ -338,7 +338,7 @@ void control_bar(
     auto current_steady_time = std::chrono::steady_clock::now();
     
     // More frequent updates when in live mode for smooth scrolling
-    bool is_at_live = (cbs.playhead_pos >= timeline_constants::PLAYHEAD_MAX_POSITION);
+    bool is_at_live = cbs.at_live();
     if (is_at_live && playing)
     {
         // Update every 1 second for live mode scrolling
@@ -349,6 +349,10 @@ void control_bar(
         }
     }
     
+    // Before the buttons: on the frame of a click on "Go live" the picture is still the recording's.
+    const auto picture_time = cbs.picture_time();
+    const bool picture_is_live = is_at_live && playing && cbs.old_picture.is_null();
+
     // Regular segment data updates
     if(std::chrono::duration_cast<std::chrono::milliseconds>(current_steady_time - last_timeline_update).count() >= timeline_constants::SEGMENT_UPDATE_INTERVAL.count())
     {
@@ -483,7 +487,7 @@ void control_bar(
         }
     }
 
-    renderer.render_playhead_time(cbs, calc, left_x, right_x, is_at_live && playing);
+    renderer.render_playhead_time(picture_time, calc, left_x, right_x, picture_is_live);
 
     // Playhead bounds check
     cbs.playhead_pos = (std::max)((std::min)(cbs.playhead_pos, 1000), 0);

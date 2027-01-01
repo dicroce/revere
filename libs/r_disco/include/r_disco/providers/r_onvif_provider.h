@@ -169,7 +169,8 @@ public:
         r_utils::r_nullable<std::string> username,
         r_utils::r_nullable<std::string> password,
         const std::string& preferred_profile_token = "",
-        bool force = false  // skip the "skip if already recording" guard; used by background re-interrogation
+        bool force = false, // skip the "skip if already recording" guard; used by background re-interrogation
+        std::shared_ptr<r_onvif::r_onvif_interrupt> interrupt = nullptr  // when interrupted, it soon fails
     );
 
     R_API r_utils::r_nullable<r_stream_config> interrogate_camera(
@@ -196,7 +197,6 @@ public:
 
 private:
     std::vector<r_stream_config> _fetch_configs(const std::string& top_dir, const std::function<bool()>& should_continue);
-    void _cache_check_expiration(const std::string& id);
     std::string _top_dir;
     r_discovery_health _discovery_health;
     r_sweep_backoff _sweep_backoff;
@@ -205,6 +205,7 @@ private:
     struct _r_onvif_provider_cache_entry
     {
         std::chrono::steady_clock::time_point created;
+        std::string preferred_profile_token;    // asked for
         r_stream_config config;
     };
 
@@ -214,6 +215,14 @@ private:
         r_onvif::auth_mode auth_mode;
     };
 
+    // What a camera answered within the last hour, when that profile (empty: the largest) was asked for. False when it
+    // has to be asked.
+    bool _cached(const std::string& id, const std::string& preferred_profile_token, r_stream_config& config);
+    _r_onvif_cam_hints _hints(const std::string& id);
+    void _remember(const std::string& id, const std::string& preferred_profile_token, const r_stream_config& config, const _r_onvif_cam_hints& hints);
+
+    // Cameras are asked from the discovery thread and from workers of the agent at the same time.
+    std::mutex _known_lock;
     std::map<std::string, _r_onvif_provider_cache_entry> _cache;
     std::map<std::string, _r_onvif_cam_hints> _negotiated_params;
 

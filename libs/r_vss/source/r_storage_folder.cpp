@@ -106,10 +106,24 @@ static string _service_user()
     return "its own user";
 }
 
+string r_vss::picked_folder(const string& dir)
+{
+    return (dir.size() == 2 && dir[1] == ':') ? dir + "\\" : dir;
+}
+
+string r_vss::folder_name_problem(const string& dir)
+{
+    if(dir.find(".nts") == string::npos)
+        return string();
+    return "Revere can't keep recordings in " + dir + ": a folder with \".nts\" in its name doesn't work. Choose another folder.";
+}
+
 string r_vss::storage_folder_problem(const string& dir, service_homes homes)
 {
     if(dir.empty() || !fs::path(dir).is_absolute())
         return "Enter the full path of a folder on the machine Revere runs on.";
+    if(const auto problem = folder_name_problem(dir); !problem.empty())
+        return problem;
 
     auto normal = fs::path(dir).lexically_normal();
     // macOS's /tmp and /var/tmp are links to /private/tmp and /private/var/tmp.

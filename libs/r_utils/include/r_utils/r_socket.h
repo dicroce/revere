@@ -110,7 +110,7 @@ public:
     R_API virtual void close();
     /// Ends the connection from another thread and wakes whoever is waiting on it. Once called, wait_till_recv_wont_block()
     /// answers true at once (until create() makes a new socket), so a reader goes on to recv() and sees the end. On
-    /// Windows select() isn't woken by it, so the wait looks at that flag between short slices.
+    /// Windows and macOS the wait looks at that flag between short slices, because the system may not wake it.
     R_API virtual void shutdown() override;
 
     R_API virtual bool wait_till_recv_wont_block( uint64_t& millis ) const;
@@ -273,6 +273,10 @@ R_API std::vector<std::string> r_ipv4_subnet_hosts(const std::string& ipv4_addr,
 // nothing, picks the route). Empty if remote_ip isn't an IPv4 literal, there's no route, or the answer is the
 // wildcard or a loopback address.
 R_API std::string r_local_ip_for(const std::string& remote_ip);
+
+// Whether ipv4 is one of this computer's own addresses, on any adapter (a UDP bind, which sends nothing). Also true when
+// that can't be told: only text that isn't an IPv4 address, or the system's answer that it isn't one of its own, is a no.
+R_API bool r_is_own_ip(const std::string& ipv4);
 
 // A MAC address as "aa:bb:cc:dd:ee:ff" (lower case, colons, two digits each)
 // from any common spelling: colons or dashes, either case, single-digit groups

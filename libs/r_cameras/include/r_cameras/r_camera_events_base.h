@@ -30,6 +30,7 @@ public:
 
     R_API void start() override;
     R_API void request_stop() override;
+    R_API void request_stop_silently() override;
     R_API r_camera_events_status status() const override;
     R_API std::vector<r_camera_span> spans(int64_t since_ms = 0) const override;
 
@@ -47,6 +48,8 @@ protected:
     virtual void _stop_requested() {}
 
     bool _running() const { return _keep_running.load(); }
+    // Whether the camera may still be told that its events end (request_stop_silently).
+    bool _may_say_so() const { return !_silent.load(); }
 
     // Waits up to seconds, returning early (false) if asked to stop.
     R_API bool _wait(int seconds);
@@ -72,6 +75,7 @@ private:
     std::string _log_prefix;
     std::thread _th;
     std::atomic<bool> _keep_running {false};
+    std::atomic<bool> _silent {false};
     mutable std::mutex _lock;
     std::condition_variable _cv;
     r_camera_events_status _status;

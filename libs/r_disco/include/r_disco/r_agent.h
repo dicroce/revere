@@ -16,6 +16,8 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <set>
+#include <condition_variable>
 #include <atomic>
 #include <chrono>
 
@@ -38,6 +40,10 @@ namespace r_disco
 // that changes its id at every reply would grow the list without end. Past it, only what the latest discovery heard
 // is remembered: a camera that missed that one is passed on again when it's next heard.
 constexpr size_t MAX_REMEMBERED_CONFIGS = 1024;
+
+// How long a camera whose answer doesn't fit what's stored has to send video before it gets a notice, which stops it. One
+// that starts slowly is tried again every two minutes at the longest (r_vss's r_restart_backoff).
+constexpr int64_t MISFIT_WAIT_MS = 5 * 60 * 1000;
 
 typedef std::function<void(const std::vector<std::pair<r_stream_config, std::string>>&)> changed_streams_cb;
 typedef std::function<std::pair<r_utils::r_nullable<std::string>, r_utils::r_nullable<std::string>>(const std::string&)> credential_cb;
@@ -80,6 +86,15 @@ enum class move_answer { ok, no_move, moved_again };
 // neighbour table has it), or null. Replaceable for tests.
 typedef std::function<r_utils::r_nullable<std::string>(const std::string& ipv4, int port)> mac_lookup;
 
+// Asks the camera at the config's address for its stream and details and fills them in; throws when it can't.
+// Replaceable for tests.
+typedef std::function<void(r_stream_config& config, const r_utils::r_nullable<std::string>& username, const r_utils::r_nullable<std::string>& password,
+                           const std::string& preferred_profile)> interrogate_fn;
+
+// Which of the camera's profiles it is recorded from (recorded_profile), for one whose profile isn't stored; null when
+// none clearly is. Throws when the camera can't be asked.
+typedef std::function<r_utils::r_nullable<std::string>(const r_camera& camera)> find_profile_fn;
+
 // Now, in milliseconds since the epoch. Replaceable for tests.
 typedef std::function<int64_t()> clock_ms;
 
@@ -102,6 +117,8 @@ public:
     R_API void set_camera_move_cb(camera_move_cb cb) {_camera_move_cb = cb;}
     R_API void set_address_check_cb(address_check_cb cb) {_address_check_cb = cb;}
     R_API void set_mac_lookup(mac_lookup l) {_mac_lookup = l;}
+    R_API void set_interrogate(interrogate_fn f) {_interrogate = f;}
+    R_API void set_find_profile(find_profile_fn f) {_find_profile = f;}
     // Whether to follow, with no pause, a move to an address that can't be checked (no MAC stored, none readable
     // there) rather than hold it until a person confirms (r_camera_move.h's load_camera_move_policy). Off by default.
     // A different MAC at the new address is held whatever this says.
@@ -123,9 +140,9 @@ public:
     // it there (a device that simply took the address of a camera that went away answers no discovery as the camera),
     // and holds the camera when it is another device's (r_address_check.h); a held camera whose own MAC is seen again
     // is released. Each camera is read every ADDRESS_CHECK_INTERVAL_MS (every ADDRESS_CHECK_HELD_INTERVAL_MS while
-    // held). Not a camera with a held move, which is guarded already. A MAC that cannot be read changes nothing: with
-    // nothing at the address there is no neighbour entry, so a camera that is off is not held. A hold for a camera
-    // that is no longer assigned is dropped. Each discovery pass calls it, after note_missing_macs.
+    // held), one with a held move too: it stays at its stored address meanwhile. A MAC that cannot be read changes
+    // nothing: with nothing at the address there is no neighbour entry, so a camera that is off is not held. A hold for
+    // a camera that is no longer assigned is dropped. Each discovery pass calls it, after note_missing_macs.
     R_API void check_stored_addresses();
     // Whether the camera is held for a different device at its address: nothing may send it the camera's login
     // (the stream keeper, PTZ and imaging, re-interrogation, a measurement).
@@ -151,8 +168,14 @@ public:
     // Called after each poll (right after apply_discovered_changes): reads the
     // MAC at each held move's new address and follows the move when
     // decide_camera_move says so, else notes why it's held (hold_reason_for);
-    // drops followed entries after a day.
-    R_API void recheck_held_moves();
+    // drops followed entries after a day. Returns the cameras it followed, as they were heard.
+    R_API std::vector<r_stream_config> recheck_held_moves();
+
+    // Called after each poll, with the devices it heard: asks an assigned camera for its stream address when the one
+    // stored doesn't name the camera's address, or when the camera moved and hasn't answered since. One that doesn't
+    // answer is asked again at later passes (after 1 s, 2 s, 4 s ... up to 5 minutes). Only a camera heard at its
+    // stored address, and never one held for a different device there.
+    R_API void ask_for_stream_addresses(const std::vector<r_stream_config>& heard);
 
     // The user's answer to a held move: confirm writes the new address and
     // re-checks the camera there; dismiss keeps the current address, and the
@@ -273,6 +296,7 @@ public:
     // be asked. Nothing is saved; the caller does that. main_width/main_height are main's picture size (see
     // main_picture_size), 0 when unknown (the profile's own size is used). With only_profile_token, that profile is
     // the only candidate. Blocks while it probes (up to SUBSTREAM_MAX_PROBES streams), so call it off the UI thread.
+    // A camera held for a different device at its address isn't asked: `camera` stays as it is, and the reason says so.
     R_API r_substream_choice find_camera_substream(
         r_camera& camera,
         r_utils::r_nullable<std::string> username,
@@ -288,6 +312,13 @@ public:
     // One discovery pass: of the devices it heard, passes on (apply_discovered_changes) each that is new, or whose
     // config isn't the one last passed on for its id. What the 60 s discovery calls with what answered.
     R_API void process_discovered(const std::vector<r_stream_config>& devices);
+
+    // A whole pass over the devices it heard: process_discovered, recheck_held_moves, note_missing_macs,
+    // check_stored_addresses and ask_for_stream_addresses.
+    R_API void take_pass(const std::vector<r_stream_config>& heard);
+
+    // Returns once no camera is being asked in the background. For tests.
+    R_API void wait_for_questions();
 
     // A found camera's row was dropped to make room for another (r_devices, MAX_DISCOVERED_CAMERAS). Its config is
     // forgotten at the next pass, so if the camera is still out there that pass reports it again; without this it
@@ -305,12 +336,16 @@ private:
     void _process_new_or_changed_streams_configs();
     void _process_discovered_locked(const std::vector<r_stream_config>& devices);
 
-    // Spawns (if eligible and not already in flight) a detached worker that
+    // What a pass does with the devices it heard, in order. Under _device_config_hashes_mutex.
+    void _take_pass_locked(const std::vector<r_stream_config>& heard);
+
+    // Spawns (if eligible and not already in flight) a worker that
     // re-interrogates the given assigned camera in the background and either
     // saves the refreshed config or sets a camera alert when the change is
     // not safe to auto-apply.
     void _maybe_schedule_reinterrogation(const r_stream_config& new_sc);
-    void _do_reinterrogation(const r_stream_config& discovered_sc, r_camera stored);
+    void _do_reinterrogation(const r_stream_config& discovered_sc, r_camera stored,
+                             const std::shared_ptr<r_onvif::r_onvif_interrupt>& interrupt);
 
     // Assigned cameras as reported by the host (empty if no callback wired).
     // Called by r_onvif_provider (friend) to drive unicast self-heal.
@@ -331,10 +366,9 @@ private:
     std::vector<std::string> _dropped;
     // Serializes the on-demand ONVIF operations (get_camera_profiles /
     // interrogate_camera) which can now be driven concurrently by the desktop
-    // "Record" wizard thread and the web server's measure-camera worker. These
-    // write r_onvif_provider's _cache/_negotiated_params maps, which are
-    // otherwise unguarded. The 60s discovery poll() does NOT touch those maps,
-    // so it intentionally runs lock-free and is never stalled by this.
+    // "Record" wizard thread and the web server's measure-camera worker. The
+    // 60s discovery poll() and the background re-interrogation don't take it,
+    // so neither is ever stalled by this.
     std::mutex _interrogation_mutex;
     credential_cb _credential_cb;
     is_recording_cb _is_recording_cb;
@@ -347,14 +381,29 @@ private:
     // Per-camera state for the background re-interrogation worker.
     // `in_flight` blocks a second worker from spawning while one is running.
     // `next_attempt` honors exponential backoff on persistent failures.
+    // `moved_to`: the new address the camera was followed to, until it has answered there: it's asked although its
+    // stream address names that address. `answered_at`: the address it last answered at; a stream address that
+    // names another host all the same is the camera's own doing, and it isn't asked again while it stays there.
     struct _reinterrogation_state
     {
         bool in_flight {false};
+        std::string moved_to;
+        std::string answered_at;
+        int64_t misfit_since_ms {-1};  // since when its answers don't fit what's stored; -1 when they do (_misfit_ms)
         int attempt_count {0};
-        std::chrono::steady_clock::time_point next_attempt;
+        int64_t next_attempt_ms {0};   // _steady_ms()
     };
+    int64_t _steady_ms() const;
+    // Notes that a camera's answer doesn't fit what's stored for it. For how long that's been so since it moved or last
+    // fitted: 0 the first time.
+    int64_t _misfit_ms(const std::string& id);
     std::mutex _reinterrogation_mutex;
     std::map<std::string, _reinterrogation_state> _reinterrogation_state_by_id;
+    // The workers that ask cameras, each by what cuts it short. They use the agent and the host's callbacks: stop() lets
+    // none start, cuts them short, and waits until all are done. Under _reinterrogation_mutex.
+    std::set<std::shared_ptr<r_onvif::r_onvif_interrupt>> _workers;
+    bool _workers_stop {false};
+    std::condition_variable _workers_cv;
 
     // Address changes for assigned cameras (see r_camera_move.h).
     struct _held_move
@@ -378,6 +427,8 @@ private:
     std::mutex _address_hold_save_mutex;
     void _save_address_holds();
     mac_lookup _mac_lookup;
+    interrogate_fn _interrogate;
+    find_profile_fn _find_profile;
     clock_ms _clock_ms;
     int64_t _now() const;
     mutable std::mutex _moves_mutex;
@@ -403,6 +454,11 @@ private:
     // can't be read there, so it's noted again at the confirmed address), then the move is followed.
     void _confirm(const std::string& id, _held_move held);
     void _follow(const std::string& id, _held_move held, const std::string& why);
+    // The camera's stream addresses that name its stored address name `ipv4` instead, so its recording can go on there
+    // before the camera has been asked.
+    void _move_stream_addresses(const std::string& id, const std::string& ipv4);
+    // Ends the camera's address hold, if it has one: the camera isn't at that address any more.
+    void _drop_address_hold(const std::string& id);
 };
 
 }

@@ -115,6 +115,24 @@ void test_r_storage_folder::test_a_folder_revere_can_write_in_is_taken()
     // With a separator at the end too.
     RTF_ASSERT(storage_folder_problem(dir.string() + "/").empty());
     RTF_ASSERT(_empty_folder(dir));
+
+    // One whose name would send the recordings' indexes elsewhere is refused by it.
+    dir = _root / "a.nts.b";
+    fs::create_directories(dir);
+    RTF_ASSERT(storage_folder_problem(dir.string()).find("in its name doesn't work") != string::npos);
+}
+
+void test_r_storage_folder::test_the_top_of_a_drive_is_a_folder()
+{
+    // The folder picker leaves the separator off.
+    RTF_ASSERT_EQUAL(picked_folder("E:"), string("E:\\"));
+    for(const char* p : {"E:\\video", "/srv/video", "/", ""})
+        RTF_ASSERT_EQUAL(picked_folder(p), string(p));
+#ifdef IS_WINDOWS
+    const auto drive = fs::temp_directory_path().root_name().string();
+    RTF_ASSERT(storage_folder_problem(drive).find("full path") != string::npos);
+    RTF_ASSERT(storage_folder_problem(picked_folder(drive)).find("full path") == string::npos);
+#endif
 }
 
 void test_r_storage_folder::test_every_folder_it_cant_use_gets_one_answer()
