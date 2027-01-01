@@ -468,6 +468,7 @@ void r_ws::stop()
     _storage_op.cancel_requested = true;
     if(_storage_th.joinable())
         _storage_th.join();
+    _servers_stopping = true;
     _http.stop();
     _https.stop();
 
@@ -476,11 +477,6 @@ void r_ws::stop()
     auto published = r_local_api_token::read(_top_dir);
     if(!ours.empty() && !published.is_null() && published.value() == ours)
         r_local_api_token::remove(_top_dir);
-}
-
-bool r_ws::_stopping() const
-{
-    return _http.stopping() || _https.stopping();
 }
 
 void r_ws::_publish_local_token()
