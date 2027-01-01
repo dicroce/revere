@@ -461,7 +461,8 @@ void r_ws::stop()
     // waited for while the stream keeper's thread, which serves its restart, is still running.
     _substream_setups.stop();
 
-    // A storage operation runs to its end (only a move's copy can stop early);
+    // A storage operation runs to its end (only its wait for the camera's
+    // recording to finish, and a move's copy, can stop early);
     // its suspend/resume are served by the stream keeper's thread, which is
     // still running here.
     _storage_op.cancel_requested = true;
@@ -4923,6 +4924,8 @@ r_http::r_server_response r_ws::_get_storage_op(r_utils::r_socket_base&, const r
         j["camera_id"] = _storage_op_camera_id;
     }
     j["running"] = _storage_op.running.load();
+    // For the camera's recording to finish: a cancel still ends it, whatever it is.
+    j["waiting"] = _storage_op.waiting.load();
     j["done"] = _storage_op.done.load();
     j["error"] = _storage_op.error.load();
     j["progress"] = _storage_op.progress.load();
@@ -5595,10 +5598,15 @@ r_http::r_server_response r_ws::_post_storage_op_cancel(r_utils::r_socket_base&,
 {
     _require_auth(request);
 
-    // Only a move's copy between filesystems can stop part way.
-    if(_storage_op.running)
+    // Only the wait for the camera's recording to finish and a move's copy between filesystems can stop part way. Any other
+    // runs on, and who asked is told, rather than left to think that nothing was deleted.
+    lock_guard<mutex> g(_storage_mutex);
+    const bool running = _storage_op.running;
+    // First asked, then looked at: an operation that stops waiting in between still sees it.
+    if(running)
         _storage_op.cancel_requested = true;
-    return _json_reply(json{{"status", "ok"}});
+    const bool can_stop = running && (_storage_op.waiting || _storage_op_kind == "move");
+    return _json_reply(json{{"status", can_stop ? "ok" : "too late"}});
 }
 
 bool r_ws::_system_password_set() const

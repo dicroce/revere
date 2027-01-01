@@ -303,6 +303,8 @@ public:
     R_API int64_t key_interval_ms() const { return _key_interval.interval_ms(); }
     // Milliseconds since the newest video frame arrived; a very large number when none has.
     R_API int64_t video_age_ms() const;
+    // The same, but since the context was made when no frame has come yet: a stream just started isn't a silent one.
+    R_API int64_t quiet_ms() const;
     // From the first video frame to the newest; zero before the first.
     R_API std::chrono::milliseconds streamed_for() const;
 

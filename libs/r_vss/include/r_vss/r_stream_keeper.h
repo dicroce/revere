@@ -3,6 +3,7 @@
 #define __r_vss_r_stream_keeper_h
 
 #include "r_vss/r_md_writers.h"
+#include "r_vss/r_settings_change.h"
 #include "r_vss/r_restream_track.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_vss/r_motion_event_plugin_host.h"
@@ -274,6 +275,8 @@ struct r_stream_keeper_cmd
 struct r_stream_keeper_result
 {
     bool is_recording;
+    // R_SK_SUSPEND: it wasn't suspended before.
+    bool suspended_now {false};
     std::vector<r_stream_status> stream_infos;
 };
 
@@ -320,8 +323,9 @@ public:
     static constexpr size_t BEST_FRAMES_MAX = 12;
 
     R_API bool is_recording(const std::string& id);
-    // What is_recording() answers, on the caller's thread: a stream up, or (for a camera no longer assigned) its analytics
-    // writer still open, which this lets go of. is_recording() asks it on the keeper's thread.
+    // What is_recording() answers, on the caller's thread: a stream up, an ended one still closing its files, or (for a
+    // camera no longer assigned) its analytics writer still open, which this lets go of. is_recording() asks it on the
+    // keeper's thread, where a stream taken out of the list is always already counted as closing.
     R_API bool recording_now(const std::string& id);
     // Each camera's analytics writer (r_md_writers): what its recording contexts write through.
     R_API r_md_writers& md_writers() { return _md_writers; }
@@ -334,6 +338,13 @@ public:
                                std::vector<std::shared_ptr<r_recording_context>>& doomed,
                                std::vector<std::string>& substreams_to_give_up,
                                const std::function<bool(const std::string&, const r_recording_context&)>& lagging = nullptr);
+
+    // bounce()'s part of the keeper's thread, over `streams` (its own, _streams_mutex not held): the camera's recording is
+    // stopped, taken out and closed, to be started again in the next pass, when what was saved differs from what it was
+    // started from in anything it depends on. True when it was. For the keeper and its tests.
+    R_API bool settings_saved(std::map<std::string, std::shared_ptr<r_recording_context>>& streams, const std::string& camera_id);
+    // The camera, as saved, that a recording is being started from. For the keeper and its tests.
+    R_API void starting_from(const r_disco::r_camera& saved) { _started_from.started(saved); }
 
     // Camera-reported event spans since since_ms (ONVIF, shadow mode); empty
     // for a camera that isn't recording or has no subscription.
@@ -400,7 +411,9 @@ public:
     // pictures too (r_event_pictures.h take): for a camera nothing here decodes a frame of.
     R_API void notify_motion(const std::string& camera_id, bool started, int64_t ts_ms, bool take_picture = false);
 
-    R_API std::string add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_utils::r_nullable<r_pipeline::r_encoding> video_encoding, r_utils::r_nullable<r_pipeline::r_encoding> audio_encoding);
+    // Again for a camera that is mounted: new viewers get the new one, those connected stay. sound_quiet: the camera's
+    // sound is announced but quiet (r_restream_offer), so the picture alone, at the same paths, its <path>/opus included.
+    R_API std::string add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_utils::r_nullable<r_pipeline::r_encoding> video_encoding, r_utils::r_nullable<r_pipeline::r_encoding> audio_encoding, bool sound_quiet = false);
     R_API void remove_restream_mount(const std::string& path) override;   // and its <path>/opus
     // The camera's substream mount ("<main mount>/sub", video only) for its substream recorder; the recorder removes
     // it with remove_restream_mount. Throws when the SDP has no video.
@@ -444,6 +457,9 @@ public:
     R_API void keep_folder_private(const std::string& dir) { _recording_access.tend({dir}); }
     R_API std::string recording_folder_note(const r_disco::r_camera& camera) const;
 
+    // The camera's settings were saved: its recording starts again with them, unless nothing that it depends on changed
+    // (r_settings_change.h). Returns once the old one has stopped; it closes its files after that, and the next starts then.
+    // Not a fault: it counts as no reconnect and no stream failure.
     R_API void bounce(const std::string& camera_id);
 
     // Whether each camera's audio is recorded (r_audio_policy.h), as the cloud last said. set_audio_policy keeps it
@@ -461,8 +477,17 @@ public:
     // since revere started; see health_event_log.
     R_API const health_event_log& health_events() const { return _health_events; }
 
-    R_API void suspend(const std::string& camera_id);
+    // Stops recording the camera until resume(). When it returns, nothing of the keeper's has the camera's files open: they
+    // may be moved or deleted: true. False when a recording of it (this one, or one that ended before) hasn't closed them
+    // after `wait`, or when give_up said so first; the camera is then not suspended, and records on by itself once they are
+    // closed. It can't before that: closing, once begun, isn't taken back.
+    // One at a time: while another caller has the camera suspended, or waits for that, it throws what refuse_suspended()
+    // does, and changes nothing. Only the caller that suspended it resumes it.
+    R_API bool suspend(const std::string& camera_id, std::chrono::milliseconds wait, const std::function<bool()>& give_up);
     R_API void resume(const std::string& camera_id);
+    // Throws "Another storage operation is still running." while the camera is suspended. Asking first gives no right to it
+    // (suspend() does): it's for saying so before anything else is said about the camera's files.
+    R_API void refuse_suspended(const std::string& camera_id) const;
 
     R_API static std::string create_restream_launch_string(r_pipeline::r_encoding video_encoding, int video_format, r_utils::r_nullable<r_pipeline::r_encoding> maybe_audio_encoding, int audio_format);
 
@@ -568,7 +593,8 @@ private:
     void _entry_point();
     void _rtsp_server_entry_point();
     std::vector<r_disco::r_camera> _get_current_cameras();
-    void _add_recording_contexts(const std::vector<r_disco::r_camera>& cameras);
+    // True when one was left out only because its old recording is still closing, and hasn't been for long.
+    bool _add_recording_contexts(const std::vector<r_disco::r_camera>& cameras);
     // Takes the cameras' contexts out of _streams and returns them, for the
     // caller to destroy after releasing _streams_mutex.
     std::vector<std::shared_ptr<r_recording_context>> _remove_recording_contexts(const std::vector<r_disco::r_camera>& cameras);
@@ -584,10 +610,17 @@ private:
     static void _live_restream_media_configure(GstRTSPMediaFactory* factory, GstRTSPMedia* media, gpointer user_data);
     void _remove_mount(const std::string& mount_path);
     void _stop(const std::string& id);
+    void _release_pictures(const std::string& camera_id);
+    // Closes the camera's thumbnail strip and pictures, and gives a stopped context to _teardowns. Not under
+    // _streams_mutex: the strips' worker takes that under its own lock.
+    void _tear_down(std::shared_ptr<r_recording_context> rc);
     static void _client_connected_cbs(GstRTSPServer* server, GstRTSPClient* client, r_stream_keeper* sk);
     static void _options_cbs(GstRTSPClient * client, GstRTSPContext * ctx, r_stream_keeper* sk);
     void _options_cb(GstRTSPClient * client, GstRTSPContext * ctx);
     void _create_playback_mount(const std::string& friendly_name, const std::string& url, uint64_t start_ts, uint64_t end_ts);
+
+    friend struct r_stream_keeper_closing;   // the tests': a camera's files that take long to close
+    friend struct r_stream_keeper_streams;   // the tests': a running keeper's recordings
 
     r_disco::r_devices& _devices;
     r_disco::r_agent& _agent;
@@ -642,6 +675,8 @@ private:
     // is still pending. _stuck_warned: per camera, the 30 s steps of a stuck
     // teardown already logged (keeper thread only).
     r_teardown_queue _teardowns;
+    // What the last pass's _add_recording_contexts said: the next pass comes soon.
+    std::atomic<bool> _restart_soon {false};
     r_camera_network_watches _network_watches;
     // PTZ view pictures (ptz_view_frame).
     r_frame_taps _frame_taps;
@@ -669,6 +704,8 @@ private:
     std::set<std::string> _record_file_clash_logged;
     // Per camera, kept across reconnects; protected by _streams_mutex
     std::map<std::string, r_rtsp_transport> _rtsp_transports;
+    // The settings each camera's recording was started from (keeper thread only).
+    r_started_from _started_from;
     // Asks each camera which logins its stream offers, on its own thread (r_rtsp_login.h).
     r_rtsp_login_watch _login_watch;
     // Per camera: how soon a stream that died may start again (r_restart_backoff).
