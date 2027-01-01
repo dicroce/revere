@@ -60,9 +60,9 @@ struct r_video_decoder::gap_guard
     std::string tag;
     r_decoder_gap_stats stats;
 
-    // The current GOP, from its IDR, for a software replay (with read padding).
-    vector<vector<uint8_t>> gop;
-    vector<size_t> gop_sizes;
+    // The current GOP, from its IDR, for a software replay (with read padding, which size leaves out).
+    struct packet { vector<uint8_t> data; size_t size; int64_t pts; };
+    vector<packet> gop;
     size_t gop_bytes {0};
     bool gop_ok {false};
 
@@ -97,14 +97,25 @@ struct r_video_decoder::gap_guard
             avcodec_free_context(&sw_ctx);
     }
 
+    // Another stretch of the video begins: nothing from before it counts.
+    void restart()
+    {
+        end_episode();
+        tracker.reset();
+        gop_ok = false;
+        gop.clear();
+        gop_bytes = 0;
+    }
+
     // Sends one packet to the software decoder; sw_out_ready says whether a
-    // picture came out of it (the newest, in sw_out).
-    void sw_decode(const uint8_t* data, size_t size)
+    // picture came out of it (the newest, in sw_out, with its packet's pts).
+    void sw_decode(const uint8_t* data, size_t size, int64_t pts)
     {
         sw_out_ready = false;
         auto pkt = shared_ptr<AVPacket>(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
         pkt->data = const_cast<uint8_t*>(data);
         pkt->size = (int)size;
+        pkt->pts = pts;
         if(avcodec_send_packet(sw_ctx, pkt.get()) < 0)
             return;
         auto got = shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
@@ -591,7 +602,7 @@ r_codec_state r_video_decoder::decode()
             R_LOG_WARNING("video decode: packets are accepted again after %llu failed in a row (%llu not logged above)",
                           (unsigned long long)run, (unsigned long long)left_out);
         if(_gaps)
-            _gap_after_send(packet->data, packet->size);
+            _gap_after_send(packet->data, packet->size, packet->pts);
 
         if(!_parse_input)
         {
@@ -771,17 +782,25 @@ r_codec_state r_video_decoder::flush()
 
     _release_hw_frame();
 
+    // AVERROR_EOF: an earlier call already said there is no more input. The decoder can hold more than the one picture that
+    // call gave.
     int ret = avcodec_send_packet(_context, nullptr);
-    if(ret == AVERROR(EAGAIN))
-    {
+    if(ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
         return _flush_receive();
-    }
-    else if(ret == AVERROR_EOF)
-        return R_CODEC_STATE_EOF;
     else if(ret < 0)
         R_THROW(("Failed to flush decoder: %s", _ff_rc_to_msg(ret).c_str()));
 
     return _flush_receive();
+}
+
+void r_video_decoder::restart()
+{
+    _release_hw_frame();
+    _remaining_size = 0;
+    if(_codec_opened)
+        avcodec_flush_buffers(_context);
+    if(_gaps)
+        _gaps->restart();
 }
 
 // The next picture still in the decoder, skipping any held back after lost frames.
@@ -941,7 +960,7 @@ r_decoder_gap_stats r_video_decoder::gap_stats() const
 }
 
 // Called with each packet the hardware decoder accepted.
-void r_video_decoder::_gap_after_send(const uint8_t* data, size_t size)
+void r_video_decoder::_gap_after_send(const uint8_t* data, size_t size, int64_t pts)
 {
     auto& g = *_gaps;
     auto r = g.tracker.feed(data, size);
@@ -950,7 +969,6 @@ void r_video_decoder::_gap_after_send(const uint8_t* data, size_t size)
     {
         g.end_episode();
         g.gop.clear();
-        g.gop_sizes.clear();
         g.gop_bytes = 0;
         g.gop_ok = true;
     }
@@ -959,14 +977,12 @@ void r_video_decoder::_gap_after_send(const uint8_t* data, size_t size)
     {
         vector<uint8_t> copy(size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
         memcpy(copy.data(), data, size);
-        g.gop.push_back(std::move(copy));
-        g.gop_sizes.push_back(size);
+        g.gop.push_back({std::move(copy), size, pts});
         g.gop_bytes += size;
         if(g.gop_bytes > GAP_MAX_GOP_BYTES)
         {
             g.gop_ok = false;
             g.gop.clear();
-            g.gop_sizes.clear();
             g.gop_bytes = 0;
         }
     }
@@ -990,7 +1006,7 @@ void r_video_decoder::_gap_after_send(const uint8_t* data, size_t size)
 
     if(g.sw_ctx)
     {
-        g.sw_decode(data, size);
+        g.sw_decode(data, size, pts);
         return;
     }
 
@@ -1036,10 +1052,10 @@ void r_video_decoder::_gap_after_send(const uint8_t* data, size_t size)
     if(!ps.empty())
     {
         ps.resize(ps.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-        g.sw_decode(ps.data(), ps.size() - AV_INPUT_BUFFER_PADDING_SIZE);
+        g.sw_decode(ps.data(), ps.size() - AV_INPUT_BUFFER_PADDING_SIZE, AV_NOPTS_VALUE);
     }
-    for(size_t i = 0; i < g.gop.size(); ++i)
-        g.sw_decode(g.gop[i].data(), g.gop_sizes[i]);
+    for(auto& p : g.gop)
+        g.sw_decode(p.data.data(), p.size, p.pts);
 }
 
 // Called with each picture the hardware decoder put out (in _frame): false
