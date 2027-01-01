@@ -52,6 +52,43 @@ r_url_login r_disco::split_url_login(const string& url)
     return result;
 }
 
+// Where the URL's host is, as {start, length}: after the login, up to the port or the path. An IPv6 address is taken
+// with its brackets.
+static pair<size_t, size_t> _host_at(const string& url)
+{
+    auto scheme_end = url.find("://");
+    if(scheme_end == string::npos || scheme_end == 0)
+        return {0, 0};
+    auto start = scheme_end + 3;
+    auto authority_end = min(url.find_first_of("/?", start), url.size());
+    auto at = authority_end == start ? string::npos : url.rfind('@', authority_end - 1);
+    if(at != string::npos && at >= start)
+        start = at + 1;
+    auto end = start;
+    if(start < authority_end && url[start] == '[')
+    {
+        auto bracket = url.find(']', start);
+        end = bracket == string::npos || bracket >= authority_end ? start : bracket + 1;
+    }
+    else end = min(url.find(':', start), authority_end);
+    return {start, end - start};
+}
+
+string r_disco::url_host(const string& url)
+{
+    auto [start, length] = _host_at(url);
+    auto host = url.substr(start, length);
+    return host.size() > 2 && host[0] == '[' ? host.substr(1, host.size() - 2) : host;
+}
+
+string r_disco::url_with_host(const string& url, const string& host)
+{
+    auto [start, length] = _host_at(url);
+    if(length == 0)
+        return url;
+    return url.substr(0, start) + (host.find(':') == string::npos ? host : "[" + host + "]") + url.substr(start + length);
+}
+
 bool r_disco::move_url_login(r_camera& camera)
 {
     r_url_login main, sub;

@@ -2,7 +2,7 @@ name: Build & Release macOS
 
 # Two triggers (mirrors Windows/Linux):
 #   - push of a v* tag  -> build AND attach the .dmg + cloud .command to the
-#                          PUBLIC GitHub Release for that tag
+#                          public GitHub pre-release for that tag
 #   - workflow_dispatch -> build only (assets named with the short git hash)
 #
 # Two builds, unsigned (users clear quarantine):
@@ -962,16 +962,25 @@ jobs:
             fi
           done
 
-      - name: Create/update public release and upload macOS assets
+      - name: Create/update the pre-release and upload macOS assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          # A new release starts as a pre-release. "Make a release public" (make-release-public.yml) turns it into the
+          # normal one when every platform's files are there. A page that exists keeps its state.
           # Shared per-tag Release; tolerate the cross-workflow create race.
           if ! gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" --title "$tag" --generate-notes \
+            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" --prerelease --title "$tag" --generate-notes \
               || gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1
+          fi
+          # Never replace the files of a normal release: people have them, with their checksums. Asked right before the
+          # upload, because a signature may have been approved long after the build.
+          prerelease="$(gh release view "$tag" --repo "${GITHUB_REPOSITORY}" --json isPrerelease --jq .isPrerelease)"
+          if [ "$prerelease" != true ]; then
+            echo "::error::$tag is a normal release already, so its files stay as they are. Making it a pre-release again would allow it, and would give everybody the release before it until the next time it's made public."
+            exit 1
           fi
           gh release upload "$tag" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
           echo "Published macOS assets to release $tag."

@@ -38,6 +38,8 @@ void test_r_recap::teardown()
 {
     std::filesystem::remove_all(RECAP_TOP);
     std::filesystem::remove(RECAP_NTS);
+    for(const auto& f : r_storage::recording_index_files(RECAP_NTS))
+        std::filesystem::remove(f);
     std::filesystem::remove(RECAP_OUT);
     std::filesystem::remove("recap_bad_guy.mp4");
 }

@@ -106,6 +106,26 @@ static void aspect_correct_video_dimensions(
     }
 }
 
+// The parameter sets in codec_parameters (an SDP's fmtp, or the recording's as revere stores them) as Annex-B extradata.
+static shared_ptr<const r_av::r_video_format> _make_video_format(r_encoding encoding, const string& codec_parameters)
+{
+    if(encoding != H264_ENCODING && encoding != H265_ENCODING)
+        R_THROW(("Unsupported video codec."));
+
+    auto format = make_shared<r_av::r_video_format>();
+    if(encoding == H264_ENCODING)
+    {
+        format->codec_id = AV_CODEC_ID_H264;
+        format->extradata = make_h264_extradata(get_h264_sps(codec_parameters), get_h264_pps(codec_parameters));
+    }
+    else
+    {
+        format->codec_id = AV_CODEC_ID_H265;
+        format->extradata = make_h265_extradata(get_h265_vps(codec_parameters), get_h265_sps(codec_parameters), get_h265_pps(codec_parameters));
+    }
+    return format;
+}
+
 pipeline_state::pipeline_state(const stream_info& si, pipeline_host* ph, uint16_t w, uint16_t h, configure_state& cfg_state) :
     _si(si),
     _ph(ph),
@@ -240,17 +260,22 @@ pipeline_state::pipeline_state(const stream_info& si, pipeline_host* ph, uint16_
 
     _source.set_video_sample_cb([this](const sample_context& sc, const r_gst_buffer& buffer, bool key, int64_t pts){
 
-        if(!_have_video_decoder)
+        // Asked for every sample: this source plays live and recordings one after the other, and the camera's recording
+        // may be from its other stream.
+        auto media = sc.sdp_media(VIDEO_MEDIA);
+
+        auto video_encoding = media.rtpmaps[media.formats.front()].encoding;
+
+        string video_codec_name, video_codec_parameters;
+        int video_timebase;
+        tie(video_codec_name, video_codec_parameters, video_timebase) = sdp_media_to_s(media);
+
+        if(!_stream_format || video_encoding != _stream_encoding || video_codec_parameters != _stream_codec_parameters)
         {
-            auto media = sc.sdp_media(VIDEO_MEDIA);
-
-            auto video_encoding = media.rtpmaps[media.formats.front()].encoding;
-
-            string video_codec_name, video_codec_parameters;
-            int video_timebase;
-            tie(video_codec_name, video_codec_parameters, video_timebase) = sdp_media_to_s(media);
-
-            _make_video_decoder(video_encoding, video_codec_parameters);
+            _stream_format = _make_video_format(video_encoding, video_codec_parameters);
+            _stream_encoding = video_encoding;
+            _stream_codec_parameters = video_codec_parameters;
+            _playing_encoding = video_encoding;
         }
 
         if(_live)
@@ -259,11 +284,18 @@ pipeline_state::pipeline_state(const stream_info& si, pipeline_host* ph, uint16_
         sample s;
         s.buffer = move(buffer);
         s.media_type = VIDEO_MEDIA;
+        s.format = _stream_format;
+        s.play = _play_generation;
         // Calculate absolute timestamp: stream start + pts
         s.pts = sc.stream_start_ts() + pts;
         this->_last_v_pts = s.pts;
         this->_received_first_frame = true;
-        this->_last_v_arrival_ms.store(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+        auto arrival_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        // The time without a picture counts from the first frame, not from play(): connecting alone can take longer than
+        // the wait for a picture, and nothing would be wrong yet.
+        if(this->_frames_since_play.load() == 0)
+            this->_last_picture_ms.store(arrival_ms);
+        this->_last_v_arrival_ms.store(arrival_ms);
         this->_frames_since_play.fetch_add(1);
 
         // Pre-decode arrival stats (vision_net): jitter measured here comes from
@@ -439,12 +471,28 @@ void pipeline_state::resize(uint16_t w, uint16_t h)
     }
 }
 
+static uint32_t _next_play_generation()
+{
+    static atomic<uint32_t> last {0};
+    return ++last;
+}
+
+// What starts now may have no sound where the last one had: a camera's smaller stream has none. check_pane() would wait for
+// it and call the pane dead. The first sound that arrives says that there is some.
+void pipeline_state::_forget_sound()
+{
+    _has_audio = false;
+    _last_a_pts = 0;
+    _a_pts_at_check = 0;
+}
+
 void pipeline_state::play_live()
 {
+    _forget_sound();
     _denoise_reset.store(true);
     _last_play_time = steady_clock::now();
     _playback = false;
-    _play_generation++;
+    _play_generation = _next_play_generation();
     _frames_since_play.store(0);
     _got_live_sample = false;
     _live = true;
@@ -500,13 +548,14 @@ void pipeline_state::play(const system_clock::time_point& start, const system_cl
     _play_start = start;
     _play_end = end;
     _playback = true;
-    _play_generation++;
+    _forget_sound();
+    _play_generation = _next_play_generation();
     _denoise_reset.store(true);
     _frames_since_play.store(0);
 
     string url = r_string_utils::format(
         "%s_%s_%s",
-        _si.rtsp_url.c_str(),
+        recorded_stream_url(_si.rtsp_url).c_str(),
         r_time_utils::tp_to_iso_8601(start, false).c_str(),
         r_time_utils::tp_to_iso_8601(end, false).c_str()
     );
@@ -524,11 +573,21 @@ void pipeline_state::play(const system_clock::time_point& start, const system_cl
     _source.play();
 }
 
+bool pipeline_state::codec_check_due()
+{
+    auto now = steady_clock::now();
+    if(now - _last_codec_check < milliseconds(PLAYBACK_END_STALL_MS))
+        return false;
+    _last_codec_check = now;
+    return true;
+}
+
 void pipeline_state::stop()
 {
-    _play_generation++;
     _live = false;
     _source.stop();
+    // Only now: a frame that arrives while the source is stopping still belongs to the play that ends.
+    _play_generation = _next_play_generation();
 }
 
 void pipeline_state::request_poster()
@@ -566,21 +625,26 @@ void pipeline_state::_poster_entry_point(string revere_ip, uint16_t w, uint16_t 
     }
 }
 
-void pipeline_state::_make_video_decoder(r_encoding encoding, const string& codec_parameters)
+bool pipeline_state::_choose_video_decoder(const sample& s)
 {
-    if(encoding != H264_ENCODING && encoding != H265_ENCODING)
-        R_THROW(("Unsupported video codec."));
+    // Said once, not for every sample of the stream.
+    if(s.format && s.format == _no_decoder_for)
+        return false;
 
-    lock_guard<mutex> g(_decoder_lok);
-    if(!_video_decoder.is_null())
-        return;
-    auto codec = (encoding == H264_ENCODING) ? AV_CODEC_ID_H264 : AV_CODEC_ID_H265;
-    _video_decoder.assign(r_av::r_video_decoder(codec, r_av::r_find_best_hw_accel(codec)));
-    if(encoding == H264_ENCODING)
-        _video_decoder.raw().set_extradata(make_h264_extradata(get_h264_sps(codec_parameters), get_h264_pps(codec_parameters)));
-    else
-        _video_decoder.raw().set_extradata(make_h265_extradata(get_h265_vps(codec_parameters), get_h265_sps(codec_parameters), get_h265_pps(codec_parameters)));
-    _have_video_decoder = true;
+    try
+    {
+        if(!s.format)
+            _video_decoder.raw();
+        else if(_video_decoder.use(*s.format))
+            R_LOG_INFO("vision: decoding %s as %s", _si.name.c_str(), avcodec_get_name(s.format->codec_id));
+        return true;
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
+        _no_decoder_for = s.format;
+        return false;
+    }
 }
 
 void pipeline_state::control_bar(const system_clock::time_point& pos)
@@ -606,28 +670,29 @@ void pipeline_state::control_bar(const system_clock::time_point& pos)
             {
                 if(bt["frames"][0].has_key("data"))
                 {
-                    // A camera that has never sent this pane video (one that's offline) has no decoder yet: make it
-                    // from the recording's codec, as the reply gives it. Without, scrubbing showed nothing at all.
-                    if(!_have_video_decoder)
-                    {
-                        if(!bt.has_key("video_codec_name"))
-                            return;
-                        auto codec_parameters = bt.has_key("video_codec_parameters") ? bt["video_codec_parameters"].get_string() : string();
-                        _make_video_decoder(str_to_encoding(bt["video_codec_name"].get_string()), codec_parameters);
-                    }
-
                     auto frame = bt["frames"][0]["data"].get_blob();
 
-                    auto s_ts = bt["frames"][0]["ts"].get_string();
+                    // Where nothing was recorded, revere answers with a picture from before or after it. Its own time stands
+                    // beside it, and Play goes on from it.
+                    const auto ts = r_string_utils::s_to_int64(bt["frames"][0]["ts"].get_string());
+                    if(ts > 0)
+                        _last_control_bar_pos = system_clock::time_point(milliseconds(ts));
 
                     r_gst_buffer buffer(frame.data(), frame.size());
 
-                    // Note: 
                     sample s;
+                    s.pts = ts;
                     s.buffer = move(buffer);
                     s.media_type = VIDEO_MEDIA;
                     s.still = true;
-                    
+                    s.play = _play_generation;
+                    // As the recording says it is there, which may not be what live is, or what the last still was.
+                    if(bt.has_key("video_codec_name"))
+                    {
+                        auto codec_parameters = bt.has_key("video_codec_parameters") ? bt["video_codec_parameters"].get_string() : string();
+                        s.format = _make_video_format(str_to_encoding(bt["video_codec_name"].get_string()), codec_parameters);
+                    }
+
                     // result here is a future, and we COULD call .get() on it to block until the frame is processed.
                     auto result = this->_process_q.post(s);
                 }
@@ -662,6 +727,8 @@ void pipeline_state::_entry_point()
                 _last_video_sample.set_value(maybe_sample.value().first);
 
                 int tries = (maybe_sample.raw().first.still) ? 10 : 1;
+                if(!_choose_video_decoder(maybe_sample.raw().first))
+                    tries = 0;
 
                 auto m = maybe_sample.raw().first.buffer.map(r_gst_buffer::MT_READ);
 
@@ -676,6 +743,7 @@ void pipeline_state::_entry_point()
                     if(decode_state == r_av::R_CODEC_STATE_HAS_OUTPUT)
                     {
                         tries = 0;
+                        _last_picture_ms.store(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 
                         // If we are behind, drop the frame here (stills always display)
                         const auto& s = maybe_sample.raw().first;
@@ -733,7 +801,8 @@ void pipeline_state::_entry_point()
                                 dest_height,
                                 input_width,
                                 input_height,
-                                s.pts
+                                s.pts,
+                                s.play
                             );
                         }
                     }

@@ -101,7 +101,7 @@ R_API r_utils::r_nullable<r_disco::r_camera> playback_camera(const std::vector<r
 
 // Mounts `url` to play camera_id's recording from start_ts to end_ts (epoch
 // ms), from storage under top_dir. False, with nothing mounted, when nothing is
-// recorded in that range. Throws when the recording can't be read. The mount
+// recorded in that range, or nothing with a picture. Throws when the recording can't be read. The mount
 // goes when a session played from it ends (each playback URL is mounted again by
 // the next request for it: r_stream_keeper's OPTIONS handler), or, if no session
 // ever uses it, UNUSED_PLAYBACK_MOUNT_MS after it was made: each call first

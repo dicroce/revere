@@ -505,8 +505,8 @@ void test_r_pressure::test_real_cpu_reading()
     RTF_ASSERT(cpu_core_count() >= 1);
 }
 
-// The switch (config/pressure.json): off when nothing was saved or it can't be read; kept across restarts.
-void test_r_pressure::test_pressure_is_off_unless_turned_on()
+// The switch (config/pressure.json): on when nothing was saved, off when it can't be read; kept across restarts.
+void test_r_pressure::test_pressure_is_on_unless_turned_off()
 {
     RTF_ASSERT(!parse_pressure_enabled(""));
     RTF_ASSERT(!parse_pressure_enabled("not json"));
@@ -519,10 +519,16 @@ void test_r_pressure::test_pressure_is_off_unless_turned_on()
 
     const auto top = (std::filesystem::temp_directory_path() / ("r_vss_pressure_" + to_string(random_device()()))).string();
     r_utils::r_fs::mkdir_p(top);
+    // Nobody has used the switch: on.
+    RTF_ASSERT(load_pressure_enabled(top));
+    // Turned off stays off, and on again is on.
+    RTF_ASSERT(save_pressure_enabled(top, false));
     RTF_ASSERT(!load_pressure_enabled(top));
     RTF_ASSERT(save_pressure_enabled(top, true));
     RTF_ASSERT(load_pressure_enabled(top));
-    RTF_ASSERT(save_pressure_enabled(top, false));
+    // Somebody chose, but it can't be read any more: off.
+    const string broken = "{\"enabled\": tr";
+    r_utils::r_fs::write_file((const uint8_t*)broken.c_str(), broken.size(), top + PATH_SLASH + "config" + PATH_SLASH + "pressure.json");
     RTF_ASSERT(!load_pressure_enabled(top));
     std::error_code ec;
     std::filesystem::remove_all(top, ec);

@@ -76,6 +76,7 @@ static substream_setup_hooks _substream_setup_hooks(r_devices& devices, r_agent&
 {
     substream_setup_hooks hooks;
     hooks.get_camera = [&devices](const string& camera_id) { return devices.get_camera_by_id(camera_id); };
+    hooks.address_held = [&devices](const string& camera_id) { return !devices.get_address_check(camera_id).is_null(); };
     hooks.find = [&devices, &agent](r_camera& camera) {
         auto creds = devices.get_credentials(camera.id);
         pair<uint16_t, uint16_t> size {0, 0};
@@ -422,7 +423,7 @@ r_ws::r_ws(const string& top_dir, r_devices& devices, r_agent& agent, r_stream_k
         _https.start();
         R_LOG_INFO("r_ws: TLS certificate fingerprint (SHA-256) %s", _tls->fingerprint_sha256().c_str());
         if(_remote_access_active)
-            R_LOG_INFO("r_ws: remote access ON: HTTPS listening on all interfaces, port %d", WEB_SERVER_TLS_PORT);
+            R_LOG_INFO("r_ws: local network access ON: HTTPS listening on all interfaces, port %d", WEB_SERVER_TLS_PORT);
     }
 
     _export_running = true;
@@ -461,7 +462,8 @@ void r_ws::stop()
     // waited for while the stream keeper's thread, which serves its restart, is still running.
     _substream_setups.stop();
 
-    // A storage operation runs to its end (only a move's copy can stop early);
+    // A storage operation runs to its end (only its wait for the camera's
+    // recording to finish, and a move's copy, can stop early);
     // its suspend/resume are served by the stream keeper's thread, which is
     // still running here.
     _storage_op.cancel_requested = true;
@@ -571,7 +573,7 @@ bool r_ws::_read_remote_access(const string& top_dir)
     }
     catch(const exception& ex)
     {
-        R_LOG_WARNING("r_ws: ignoring unreadable %s (remote access stays off): %s", path.c_str(), ex.what());
+        R_LOG_WARNING("r_ws: ignoring unreadable %s (local network access stays off): %s", path.c_str(), ex.what());
         return false;
     }
 }
@@ -609,7 +611,7 @@ void r_ws::set_remote_access(bool enabled)
     j["remote_access"] = enabled;
     auto text = j.dump(2);
     r_fs::atomic_write_file((const uint8_t*)text.data(), text.size(), path);
-    R_LOG_INFO("r_ws: remote access set %s (applies when Revere restarts)", enabled ? "on" : "off");
+    R_LOG_INFO("r_ws: local network access set %s (applies when Revere restarts)", enabled ? "on" : "off");
 }
 
 // Clamp a caller-supplied snapshot dimension into something the decode/encode
@@ -990,8 +992,8 @@ static json _coverage_json(const coverage_cache& cache, const string& camera_id)
 
 // Revere's own pressure (r_pressure.h): the level, why, each signal's state (unknown where nothing reports it), the
 // machine's CPU busy fraction now and its 95th percentile over the last day, and the cores, with "enabled": true.
-// What a plugin gets from get_pressure(); the desktop and the web read it for their own displays. Off (the default,
-// r_pressure.h): only {"enabled": false}, and nothing samples the CPU.
+// What a plugin gets from get_pressure(); the desktop and the web read it for their own displays. Turned off
+// (r_pressure.h): only {"enabled": false}, and nothing samples the CPU.
 r_http::r_server_response r_ws::_get_system_load(r_utils::r_socket_base&, const r_http::r_server_request&)
 {
     try
@@ -1701,7 +1703,11 @@ bool r_ws::_copy_export(export_job& job, r_copied_format& format)
                     ts_first_frame = ts;
 
                 if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
+                {
+                    if(audio)
+                        audio->picture_at(muxer, ts-ts_first_frame);
                     muxer.write_video_frame(frame.data(), frame.size(), ts-ts_first_frame, ts-ts_first_frame, {1, 1000}, key);
+                }
                 else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio)
                     audio->write(muxer, frame.data(), frame.size(), ts-ts_first_frame);
             }
@@ -3356,6 +3362,8 @@ void r_ws::_transcode_export(export_job& job)
                 if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
                 {
                     ++video_in;
+                    if(audio)
+                        audio->picture_at(muxer, rel_ts);
                     decoder->attach_buffer(frame_data.data(), frame_data.size());
                     auto dec_state = decoder->decode();
 
@@ -3528,6 +3536,9 @@ r_http::r_server_response r_ws::_get_camera_profiles(r_utils::r_socket_base&, co
 
         if(camera.ipv4.is_null() || camera.xaddrs.is_null())
             R_STHROW(r_http_400_exception, ("Camera is missing ipv4/xaddrs (not an ONVIF discovery)."));
+        // Held for a different device at its address: nothing is asked there.
+        if(!_devices.get_address_check(args["camera_id"]).is_null())
+            R_STHROW(r_http_400_exception, ("A different device answers at this camera's address; confirm it is your camera first."));
 
         r_nullable<string> username, password;
         if(args.find("username") != args.end()) username.set_value(args["username"]);
@@ -4382,7 +4393,8 @@ r_http::r_server_response r_ws::_post_update_camera_properties(r_utils::r_socket
 // Turning it off puts a camera that records from it back on its main stream. Nothing else about the camera changes.
 // The reply is {"ok": true, "state": {sub_mode, sub_status, sub_profile, record_from, record_from_effective,
 // sub_analysis, analysis_effective, analysis_reason}} or
-// {"ok": false, "code": "no_camera" | "busy" | "no_substream"}; a body that asks for nothing it can do is a 400.
+// {"ok": false, "code": "no_camera" | "busy" | "no_substream" | "address_held"}; address_held: a different device
+// answers at the camera's address, so it can't be asked. A body that asks for nothing it can do is a 400.
 r_http::r_server_response r_ws::_post_camera_substream(r_utils::r_socket_base&, const r_http::r_server_request& request)
 {
     _require_auth(request);
@@ -4985,6 +4997,8 @@ r_http::r_server_response r_ws::_get_storage_op(r_utils::r_socket_base&, const r
         j["camera_id"] = _storage_op_camera_id;
     }
     j["running"] = _storage_op.running.load();
+    // For the camera's recording to finish: a cancel still ends it, whatever it is.
+    j["waiting"] = _storage_op.waiting.load();
     j["done"] = _storage_op.done.load();
     j["error"] = _storage_op.error.load();
     j["progress"] = _storage_op.progress.load();
@@ -5657,10 +5671,15 @@ r_http::r_server_response r_ws::_post_storage_op_cancel(r_utils::r_socket_base&,
 {
     _require_auth(request);
 
-    // Only a move's copy between filesystems can stop part way.
-    if(_storage_op.running)
+    // Only the wait for the camera's recording to finish and a move's copy between filesystems can stop part way. Any other
+    // runs on, and who asked is told, rather than left to think that nothing was deleted.
+    lock_guard<mutex> g(_storage_mutex);
+    const bool running = _storage_op.running;
+    // First asked, then looked at: an operation that stops waiting in between still sees it.
+    if(running)
         _storage_op.cancel_requested = true;
-    return _json_reply(json{{"status", "ok"}});
+    const bool can_stop = running && (_storage_op.waiting || _storage_op_kind == "move");
+    return _json_reply(json{{"status", can_stop ? "ok" : "too late"}});
 }
 
 bool r_ws::_system_password_set() const

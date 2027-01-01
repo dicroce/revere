@@ -8,6 +8,7 @@
 #include "r_utils/r_file.h"
 #include "r_utils/r_time_utils.h"
 #include "r_utils/r_blob_tree.h"
+#include "r_db/r_sqlite_conn.h"
 //#include "r_pipeline/r_gst_source.h"
 //#include "r_pipeline/r_arg.h"
 //#include "r_pipeline/r_stream_info.h"
@@ -19,10 +20,12 @@
 #include <thread>
 #include <vector>
 #include <functional>
+#include <filesystem>
 #include <algorithm>
 #include <iterator>
 #include <chrono>
 #include <iostream>
+#include <filesystem>
 #include <set>
 
 #include <cstdint>
@@ -57,7 +60,10 @@ static void _whack_files()
                    "bad_magic_test.nts", "bad_magic_test.db",
                    "gop_past_end_test.nts", "gop_past_end_test.db", "gop_past_end_test.db-wal", "gop_past_end_test.db-shm",
                    "gop_blocks_test.nts", "gop_blocks_test.db", "gop_blocks_test.db-wal", "gop_blocks_test.db-shm",
-                   "gop_empty_test.nts", "gop_empty_test.db", "gop_empty_test.db-wal", "gop_empty_test.db-shm"})
+                   "gop_empty_test.nts", "gop_empty_test.db", "gop_empty_test.db-wal", "gop_empty_test.db-shm",
+                   "no_first_key_test.nts", "no_first_key_test.db", "no_first_key_test.db-wal", "no_first_key_test.db-shm",
+                   "reused_block_test.nts", "reused_block_test.db", "reused_block_test.db-wal", "reused_block_test.db-shm",
+                   "late_first_key_test.nts", "late_first_key_test.db", "late_first_key_test.db-wal", "late_first_key_test.db-shm"})
         if(r_fs::file_exists(f))
             r_fs::remove_file(f);
 
@@ -93,6 +99,60 @@ void test_r_storage::teardown()
 static int64_t _wall_now_ms()
 {
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+// Making a recording file empties one that is there, and its real name isn't always the one it was asked for by: "front" is
+// "front.nts" too.
+void test_r_storage::test_making_a_recording_never_empties_one()
+{
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("r_storage_ut_" + to_string(steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const auto in = [&](const char* name) { return (dir / name).string(); };
+    const auto newest = [&]() { auto ts = r_storage_file_reader(in("front.nts")).last_ts(); return ts.is_null() ? int64_t(0) : ts.value(); };
+    const auto refused = [&](const string& path) {
+        try { r_storage_file::allocate(path, 65536, 10); }
+        catch(const exception&) { return true; }
+        return false;
+    };
+
+    const auto now = _wall_now_ms();
+    r_storage_file::allocate(in("front.nts"), 65536, 10);
+    {
+        r_storage_file sf(in("front.nts"));
+        r_nullable<string> vp;
+        vp.set_value(string("vparams"));
+        auto wc = sf.create_write_context("h264", vp, R_STORAGE_MEDIA_TYPE_VIDEO);
+        const vector<uint8_t> frame(256, 0xAA);
+        sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), true, now, 0);
+    }
+    RTF_ASSERT_EQUAL(newest(), now);
+    RTF_ASSERT(refused(in("front.nts")) && refused(in("front.mp4")));
+    // nanots would keep its index in front.db.
+    RTF_ASSERT(refused(in("front.nts.nts")) && refused(in("front.nts2.nts")));
+    RTF_ASSERT_EQUAL(newest(), now);
+    RTF_ASSERT(!fs::exists(dir / "front.nts.nts") && !fs::exists(dir / "front.nts2.nts"));
+
+    // An index without its recording is another's still.
+    fs::copy_file(dir / "front.db", dir / "gate.db");
+    const auto size = fs::file_size(dir / "gate.db");
+    RTF_ASSERT(refused(in("gate.nts")));
+    RTF_ASSERT(!fs::exists(dir / "gate.nts") && fs::file_size(dir / "gate.db") == size);
+    RTF_ASSERT(refused((dir / "no such folder" / "yard.nts").string()));
+
+#ifndef IS_WINDOWS
+    // A file no question shows, a link to a recording on a disk that isn't there: making the file is what fails.
+    fs::create_symlink(dir / "elsewhere.nts", dir / "yard.nts");
+    RTF_ASSERT(!r_fs::file_exists(in("yard.nts")) && refused(in("yard.nts")));
+    RTF_ASSERT(!fs::exists(dir / "elsewhere.nts") && fs::is_symlink(dir / "yard.nts") && !fs::exists(dir / "yard.db"));
+#endif
+
+    // A person asked for this camera's recording to be deleted.
+    r_storage_file::allocate(in("front.nts"), 65536, 10, true);
+    RTF_ASSERT_EQUAL(newest(), int64_t(0));
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 // A small backward wobble in source timestamps (jitter/reordering) is clamped
@@ -417,6 +477,68 @@ void test_r_storage::test_r_storage_file_query_codec_changes()
     RTF_ASSERT(!none.has_key("frames") || none["frames"].size() == 0);
     RTF_ASSERT(!r_next_codec(none, R_STORAGE_MEDIA_TYPE_VIDEO, now) && !r_next_codec(none, R_STORAGE_MEDIA_TYPE_AUDIO, now));
     RTF_ASSERT(!r_next_codec(last, R_STORAGE_MEDIA_TYPE_VIDEO, now) && now.name == "h265");
+}
+
+// A clip or a view reads a recording in windows, one after the other, and each begins at a key frame, with its sound. The
+// sound between the last picture before a key frame and that key frame has to be in one of them, wherever they join.
+void test_r_storage::test_r_storage_file_query_loses_no_sound()
+{
+    r_storage_file::allocate("no_sound_lost_test.nts", 65536, 20);
+    const int64_t base = _wall_now_ms() - 60000;
+    r_nullable<string> none;
+    {
+        // A picture every 67 ms, a key frame every 15th, sound every 20 ms. No pictures from 12 to 20 s.
+        r_storage_file sf("no_sound_lost_test.nts");
+        auto vwc = sf.create_write_context("h264", none, R_STORAGE_MEDIA_TYPE_VIDEO);
+        auto awc = sf.create_write_context("pcmu", none, R_STORAGE_MEDIA_TYPE_AUDIO);
+        vector<uint8_t> data(64, 1);
+        for(int i = 0; i < 30 * 15; ++i)
+            if(i < 12 * 15 || i >= 20 * 15)
+                sf.write_frame(vwc, R_STORAGE_MEDIA_TYPE_VIDEO, data.data(), data.size(), (i % 15) == 0, base + i * 1000 / 15, i * 1000 / 15);
+        for(int64_t t = 0; t < 30000; t += 20)
+            sf.write_frame(awc, R_STORAGE_MEDIA_TYPE_AUDIO, data.data(), 16, true, base + t, t);
+    }
+
+    r_storage_file_reader sfr("no_sound_lost_test.nts");
+    // The times of one answer's pictures and sound.
+    auto read = [&](int64_t from, int64_t to) {
+        auto buf = sfr.query(R_STORAGE_MEDIA_TYPE_ALL, base + from, base + to);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        pair<vector<int64_t>, vector<int64_t>> got;
+        for(size_t fi = 0; bt.has_key("frames") && fi < bt["frames"].size(); ++fi)
+        {
+            const bool video = bt["frames"][fi]["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO;
+            RTF_ASSERT(video || fi > 0);   // a picture first
+            (video ? got.first : got.second).push_back(r_string_utils::s_to_int64(bt["frames"][fi]["ts"].get_string()) - base);
+        }
+        return got;
+    };
+
+    for(int64_t piece : {1000, 3000, 3333})
+        for(int64_t start = 0; start < 1000; start += 10)
+        {
+            int64_t last = -1;
+            for(int64_t from = start; from + piece <= 11900; from += piece)
+                for(auto t : read(from, from + piece).second)
+                    if(t > last)
+                    {
+                        RTF_ASSERT(last < 0 || t == last + 20);
+                        last = t;
+                    }
+            RTF_ASSERT(last > 7000);
+        }
+
+    // Up to the key frame at 5 s and not further, when the window ends between it and the picture before.
+    RTF_ASSERT(read(3000, 4950).second.back() == 4980);
+    RTF_ASSERT(read(3000, 5000).second.back() == 4980);
+    // The windows that go on from there repeat none of it.
+    RTF_ASSERT(read(4950, 8000).second.front() == 5000);
+    RTF_ASSERT(read(5000, 8000).second.front() == 5000);
+    // The next picture isn't a key frame: a window from there on begins earlier, so the sound ends as asked.
+    RTF_ASSERT(read(3000, 4850).second.back() == 4840);
+    // The next key frame comes after a gap in the video.
+    RTF_ASSERT(read(10000, 11950).second.back() == 11940);
 }
 
 // One stream's read: a nanots error stops that stream only (false, logged, not thrown); anything else passes through.
@@ -2529,6 +2651,77 @@ void test_r_storage::test_r_storage_file_gap_segment_starts_at_a_key_frame()
                 r_fs::remove_file(string(name) + ext);
 }
 
+// Opening a recording for writing closes the blocks an earlier writer left open. Past 4 GiB that used to delete them, with
+// their video. Twice here: once after a writer that didn't close its last block, as a crash or a power cut leaves it, and
+// again and again while another writer records.
+void test_r_storage::test_r_storage_file_past_4gb_opened_again()
+{
+#ifndef IS_WINDOWS   // Windows would write the 4 GiB out, not leave a hole.
+    const string name = "past_4gb_test";
+    auto clean = [&]() {
+        for(auto ext : {".nts", ".db", ".db-shm", ".db-wal"})
+            if(r_fs::file_exists(name + ext))
+                r_fs::remove_file(name + ext);
+    };
+    const uint32_t block_size = 1024 * 1024;
+    const int64_t first_idx = 4096, n_blocks = 16;   // 4096 * 1 MiB is exactly 2^32
+    const int64_t base = 1'800'000'000'000LL;
+    const vector<uint8_t> frame(100 * 1024, 0x5a);    // ten in a block
+
+    for(bool while_recording : {false, true})
+    {
+        // Free blocks past 4 GiB, and a hole before them: little of it is on the disk. (This is the only place that opens
+        // the index beside nanots: two copies of SQLite in one program undo each other's locks.)
+        clean();
+        nanots_writer::allocate_growable(name + ".nts", block_size);
+        std::filesystem::resize_file(name + ".nts", 65536 + (first_idx + n_blocks) * block_size);
+        {
+            r_db::r_sqlite_conn db(name + ".db", true, true);
+            for(int64_t i = 0; i < n_blocks; ++i)
+                db.exec("INSERT INTO blocks (idx, status) VALUES (" + to_string(first_idx + i) + ", 'free');");
+        }
+
+        int64_t ts = base;
+        {
+            r_storage_file sf(name + ".nts");
+            auto wc = sf.create_write_context("h264", r_nullable<string>(), R_STORAGE_MEDIA_TYPE_VIDEO);
+            auto write = [&](int n) {
+                for(int i = 0; i < n; ++i, ts += 100)
+                    sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i == 0, ts, ts - base);
+            };
+            write(15);
+            {
+                nanots_writer again(name + ".nts", true);
+                RTF_ASSERT_EQUAL((int)again.recovered_open_blocks().size(), 1);
+                RTF_ASSERT(!again.recovered_open_blocks()[0].freed);
+            }
+
+            // All that was written is there.
+            auto segs = r_storage_file_reader(name + ".nts").query_segments();
+            RTF_ASSERT_EQUAL((int)segs.size(), 1);
+            RTF_ASSERT_EQUAL(segs[0].first, base);
+            RTF_ASSERT_EQUAL(segs[0].second, ts - 100);
+
+            if(while_recording)
+                for(int i = 0; i < 20; ++i)
+                {
+                    write(5);
+                    r_storage_file again(name + ".nts");
+                }
+        }
+
+        auto segs = r_storage_file_reader(name + ".nts").query_segments();
+        RTF_ASSERT_EQUAL((int)segs.size(), 1);
+        RTF_ASSERT_EQUAL(segs[0].first, base);
+        RTF_ASSERT_EQUAL(segs[0].second, ts - 100);
+        // By key frame: the start, and with the other writer one for every five frames after the first fifteen.
+        auto keys = r_storage_file_reader(name + ".nts").key_frame_start_times(R_STORAGE_MEDIA_TYPE_VIDEO);
+        RTF_ASSERT_EQUAL((int)keys.size(), while_recording ? 21 : 1);
+    }
+    clean();
+#endif
+}
+
 
 // A 60 s GOP (key frames at 0, 60 and 120 s, one frame a second, 64 bytes each), and the byte limit on the walk back.
 void test_r_storage::test_r_storage_file_query_key_backup_limit()
@@ -2624,4 +2817,170 @@ void test_r_storage::test_r_storage_file_query_key_backup_limit()
     try { afr.query(R_STORAGE_MEDIA_TYPE_ALL, base + 61000, base + 71000, false, 0, 0, [&](int64_t n) { taken += n; return taken <= video_only; }); }
     catch(const r_storage_busy_exception&) { audio_busy = true; }
     RTF_ASSERT(audio_busy);
+}
+
+// What a query of both streams answered.
+struct _av_answer
+{
+    vector<int64_t> video, audio;   // the frames' times
+    bool first_is_key {false};      // the first video frame
+    bool has_audio {false};
+    string video_codec, audio_codec;
+};
+
+static _av_answer _read_answer(const vector<uint8_t>& buf)
+{
+    uint32_t version = 0;
+    auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+    _av_answer a;
+    a.has_audio = bt["has_audio"].get_string() == "true";
+    a.video_codec = bt["video_codec_name"].get_string();
+    a.audio_codec = bt["audio_codec_name"].get_string();
+    const size_t n = bt.has_key("frames") ? bt["frames"].size() : 0;
+    for(size_t i = 0; i < n; ++i)
+    {
+        auto& f = bt["frames"][i];
+        const bool video = f["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO;
+        if(video && a.video.empty())
+            a.first_is_key = f["key"].get_string() == "true";
+        (video ? a.video : a.audio).push_back(f["ts"].get_value<int64_t>());
+    }
+    return a;
+}
+
+// A recording whose first frames have no key frame before them: a camera's stream joined midway.
+void test_r_storage::test_r_storage_file_query_starts_between_key_frames()
+{
+    r_storage_file::allocate("no_first_key_test.nts", 65536, 20);
+    r_storage_file sf("no_first_key_test.nts");
+
+    r_nullable<string> p;
+    p.set_value(string("params"));
+    auto vc = sf.create_write_context("h265", p, R_STORAGE_MEDIA_TYPE_VIDEO);
+    auto ac = sf.create_write_context("pcmu", p, R_STORAGE_MEDIA_TYPE_AUDIO);
+
+    // A frame a second for 40 s, its key frames at 8, 18, 28 and 38 s, and sound half a second after each.
+    const int64_t base = _wall_now_ms() - 300000;
+    for(int i = 0; i < 40; ++i)
+    {
+        vector<uint8_t> frame(64, (uint8_t)i);
+        sf.write_frame(vc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % 10 == 8, base + i * 1000, i * 1000);
+        sf.write_frame(ac, R_STORAGE_MEDIA_TYPE_AUDIO, frame.data(), frame.size(), true, base + i * 1000 + 500, i * 1000 + 500);
+    }
+
+    r_storage_file_reader sfr("no_first_key_test.nts");
+    auto read = [&](int from_s, int to_s, int64_t max_bytes = 0) {
+        return _read_answer(sfr.query(R_STORAGE_MEDIA_TYPE_ALL, base + from_s * 1000, base + to_s * 1000, false, max_bytes));
+    };
+
+    // From the first key frame on, and no sound from before it.
+    for(int from_s : {0, 3})
+    {
+        auto a = read(from_s, 15);
+        RTF_ASSERT(a.first_is_key);
+        RTF_ASSERT_EQUAL(a.video.size(), (size_t)7);
+        RTF_ASSERT_EQUAL(a.video.front(), base + 8000);
+        RTF_ASSERT_EQUAL(a.video.back(), base + 14000);
+        RTF_ASSERT_EQUAL(a.audio.front(), base + 8500);
+        RTF_ASSERT_EQUAL(a.audio.back(), base + 14500);
+        RTF_ASSERT(a.has_audio && a.video_codec == "h265" && a.audio_codec == "pcmu");
+    }
+
+    // The first key frame comes after the window: as empty as a window with nothing recorded, and no sound alone.
+    auto none = read(0, 5);
+    RTF_ASSERT(none.video.empty() && none.audio.empty());
+    RTF_ASSERT(!none.has_audio && none.video_codec.empty() && none.audio_codec.empty());
+    // A key frame exactly at the window's end isn't in it.
+    RTF_ASSERT(read(0, 8).video.empty());
+    // With no limit reached on the walk back, a limit changes nothing.
+    RTF_ASSERT(read(0, 15, 64 * 100).video == read(0, 15).video);
+
+    // As before: a start after a key frame goes back to it, and a window with no recording has nothing.
+    auto later = read(22, 25);
+    RTF_ASSERT(later.first_is_key && later.video.front() == base + 18000 && later.audio.front() == base + 18500);
+    auto empty = read(100, 105);
+    RTF_ASSERT(empty.video.empty() && empty.audio.empty() && !empty.has_audio && empty.video_codec.empty());
+
+    // A picture of a moment before the first key frame is that key frame; later ones are the one before, as before. A
+    // moment before the recording has none.
+    auto key_at = [&](int64_t ms) {
+        auto buf = sfr.query_key(R_STORAGE_MEDIA_TYPE_VIDEO, base + ms);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        return bt["frames"].size() == 1 ? (int)bt["frames"][0]["data"].get_blob()[0] : -1;
+    };
+    RTF_ASSERT_EQUAL(key_at(-1), -1);
+    RTF_ASSERT_EQUAL(key_at(-600000), -1);
+    RTF_ASSERT_EQUAL(key_at(0), 8);
+    RTF_ASSERT_EQUAL(key_at(3300), 8);
+    RTF_ASSERT_EQUAL(key_at(17000), 8);
+    RTF_ASSERT_EQUAL(key_at(18000), 18);
+
+    // A first key frame 400 s into the recording is the picture of the 5 minutes before it, and of nothing earlier.
+    r_storage_file::allocate("late_first_key_test.nts", 65536, 20);
+    r_storage_file late("late_first_key_test.nts");
+    auto lc = late.create_write_context("h265", p, R_STORAGE_MEDIA_TYPE_VIDEO);
+    const int64_t start = _wall_now_ms() - 900000;
+    for(int i = 0; i < 105; ++i)
+    {
+        vector<uint8_t> frame(64, (uint8_t)i);
+        late.write_frame(lc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i == 100, start + i * 4000, i * 4000);
+    }
+    r_storage_file_reader late_reader("late_first_key_test.nts");
+    auto has_picture = [&](int64_t ms) {
+        auto buf = late_reader.query_key(R_STORAGE_MEDIA_TYPE_VIDEO, start + ms);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        return bt["frames"].size() == 1;
+    };
+    RTF_ASSERT(!has_picture(0));
+    RTF_ASSERT(!has_picture(96000));
+    RTF_ASSERT(has_picture(104000));
+    RTF_ASSERT(has_picture(399000));
+}
+
+// The storage is full and its oldest blocks are used again: what is then the oldest video begins between two key frames.
+void test_r_storage::test_r_storage_file_query_reused_block_between_key_frames()
+{
+    r_storage_file::allocate("reused_block_test.nts", 65536, 6);
+    const int64_t base = _wall_now_ms() - 300000;
+    const int KEY_EVERY = 25;
+    {
+        r_storage_file sf("reused_block_test.nts");
+        r_nullable<string> p;
+        p.set_value(string("params"));
+        auto wc = sf.create_write_context("h264", p, R_STORAGE_MEDIA_TYPE_VIDEO);
+        for(int i = 0; i < 200; ++i)
+        {
+            vector<uint8_t> frame(8000, (uint8_t)i);
+            sf.write_frame(wc, R_STORAGE_MEDIA_TYPE_VIDEO, frame.data(), frame.size(), i % KEY_EVERY == 0, base + i * 100, i * 100);
+        }
+    }
+
+    r_storage_file_reader sfr("reused_block_test.nts");
+    const int64_t oldest_ts = sfr.query_segments().front().first;
+    const int oldest = (int)((oldest_ts - base) / 100);
+    // The setup does what it says: blocks were used again, and the oldest frame left isn't a key frame.
+    RTF_ASSERT(oldest > 0 && oldest % KEY_EVERY != 0);
+    const int next_key = (oldest / KEY_EVERY + 1) * KEY_EVERY;
+
+    auto got = _answer_indexes(sfr.query(R_STORAGE_MEDIA_TYPE_VIDEO, oldest_ts, oldest_ts + 5000));
+    RTF_ASSERT(!got.empty());
+    RTF_ASSERT_EQUAL(got.front(), next_key);
+    RTF_ASSERT_EQUAL(got.back(), 199);
+
+    // A picture: of the oldest video, its first key frame. Of a moment whose video is gone, none, however near it is.
+    auto pictures = [&](int64_t ts) {
+        auto buf = sfr.query_key(R_STORAGE_MEDIA_TYPE_VIDEO, ts);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        vector<int> out;
+        for(size_t i = 0; i < bt["frames"].size(); ++i)
+            out.push_back((int)bt["frames"][i]["data"].get_blob()[0]);
+        return out;
+    };
+    RTF_ASSERT(pictures(oldest_ts) == vector<int>{next_key});
+    RTF_ASSERT(pictures(oldest_ts + 50) == vector<int>{next_key});
+    for(int64_t before_ms : {1000LL, 600000LL, 86400000LL})
+        RTF_ASSERT(pictures(oldest_ts - before_ms).empty());
 }

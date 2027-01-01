@@ -1,6 +1,8 @@
 #include "r_storage/r_md_storage_file.h"
 #include "r_utils/r_exception.h"
+#include "r_utils/r_file.h"
 #include <memory>
+#include <stdexcept>
 
 using namespace r_utils;
 using namespace r_storage;
@@ -69,6 +71,13 @@ void r_md_storage_file::allocate(const string& file_name, size_t block_size, siz
 {
     auto base_name = file_name.substr(0, (file_name.find_last_of('.')));
     auto nanots_file_name = base_name + ".mdnts";
-    
+
+    for(const auto& f : {nanots_file_name, nanots_file_name + ".db"})
+        if(r_fs::file_exists(f))
+            throw runtime_error("There is " + f + " already, and Revere doesn't write over it.");
+    // nanots names the index after the first ".nts" in the path: with one in a folder's name it would replace another file.
+    if(nanots_file_name.find(".nts") != string::npos)
+        throw runtime_error("Revere can't keep analytics at " + nanots_file_name + ": \".nts\" may not be in its path.");
+
     nanots_writer::allocate(nanots_file_name, static_cast<uint32_t>(block_size), static_cast<uint32_t>(num_blocks));
 }

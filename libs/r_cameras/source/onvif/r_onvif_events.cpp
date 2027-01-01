@@ -109,8 +109,8 @@ void r_onvif_events::_run()
 
             stage = "connecting";
             r_onvif::r_onvif_cam cam(ep.value().host, ep.value().port, ep.value().protocol, ep.value().uri,
-                                     _camera.rtsp_username, _camera.rtsp_password);
-            cam.set_interrupt(_interrupt);
+                                     _camera.rtsp_username, _camera.rtsp_password,
+                                     r_onvif::soap_version::unknown, r_onvif::auth_mode::unknown, _interrupt);
             _read_clock(cam, true);
             stage = "GetCapabilities";
             auto caps = cam.get_camera_capabilities();
@@ -152,11 +152,12 @@ void r_onvif_events::_run()
             // keeps only a few, and a camera that is asked again gets another while the old one waits to expire.
             struct unsubscribe_on_exit
             {
+                r_onvif_events& events;
                 r_onvif::r_onvif_cam& cam;
                 r_onvif::onvif_pull_point& pp;
                 // Not cut short by a stop: the interrupt only ends the pull in flight.
-                ~unsubscribe_on_exit() { try { cam.set_interrupt(nullptr); cam.unsubscribe(pp); } catch (...) {} }
-            } unsubscribe_it{cam, pp};
+                ~unsubscribe_on_exit() { try { if (events._may_say_so()) { cam.set_interrupt(nullptr); cam.unsubscribe(pp); } } catch (...) {} }
+            } unsubscribe_it{*this, cam, pp};
             {
                 int port = ep.value().port;
                 _update([port](r_camera_events_status& s) { s.up = true; s.answered = false; s.state = "subscribed"; s.port = port; s.last_error.clear(); });
@@ -312,11 +313,12 @@ void r_onvif_events::_push_session(r_onvif::r_onvif_cam& cam, const string& even
     // camera that doesn't answer isn't waited for long. (Declared after forget_it, so it runs before the listener forgets.)
     struct unsubscribe_on_exit
     {
+        r_onvif_events& events;
         r_onvif::r_onvif_cam& cam;
         r_onvif::onvif_pull_point& sub;
         // Not cut short by a stop: the interrupt only ends the request in flight.
-        ~unsubscribe_on_exit() { try { cam.set_interrupt(nullptr); cam.unsubscribe(sub); } catch (...) {} }
-    } unsubscribe_it{cam, sub};
+        ~unsubscribe_on_exit() { try { if (events._may_say_so()) { cam.set_interrupt(nullptr); cam.unsubscribe(sub); } } catch (...) {} }
+    } unsubscribe_it{*this, cam, sub};
     _update([port](r_camera_events_status& s) { s.up = true; s.answered = false; s.state = "subscribed"; s.port = port; s.last_error.clear(); });
     backoff_s = 10;
     R_LOG_INFO("%ssubscribed for push events on port %d (notifications to %s:%d)", _prefix().c_str(), port, local_ip.c_str(), listener->port());

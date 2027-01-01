@@ -54,6 +54,7 @@ public:
     // start() also runs a thread that calls tick() every CHECK_MS.
     R_API void start() override;
     R_API void request_stop() override;
+    R_API void request_stop_silently() override;
     R_API r_camera_events_status status() const override;
     R_API std::vector<r_camera_span> spans(int64_t since_ms = 0) const override;
     // To both sources (the primary reads the clock as its session allows: once it's back, if it's down).

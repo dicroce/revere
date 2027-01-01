@@ -6,6 +6,7 @@
 #include "r_disco/r_agent.h"
 #include "r_storage/r_storage_file.h"
 #include <gst/gst.h>
+#include <chrono>
 #include <filesystem>
 #include "r_storage/r_md_storage_file.h"
 #include "r_storage/r_md_storage_file_reader.h"
@@ -207,8 +208,8 @@ void test_r_md_writers::test_writes_from_many_threads_are_all_kept()
 }
 
 // The stream keeper's wiring, read from its source (a keeper needs live cameras): every recording context it makes takes
-// the camera's writer from the keeper's r_md_writers, and the writer is let go when the camera is suspended (before the
-// ack, as the caller may move or delete the .mdnts next), changed or removed, or no longer assigned.
+// the camera's writer from the keeper's r_md_writers, and the writer is let go when the camera is suspended (before its
+// context goes, which suspend() waits for: the caller may move or delete the .mdnts next), changed or removed, or no longer assigned.
 void test_r_md_writers::test_the_keeper_lends_its_writers_and_lets_them_go()
 {
     std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_stream_keeper.cpp");
@@ -226,8 +227,14 @@ void test_r_md_writers::test_the_keeper_lends_its_writers_and_lets_them_go()
     auto suspend = src.find("cmd.first.cmd == R_SK_SUSPEND");
     RTF_ASSERT(suspend != string::npos);
     auto released = src.find("_md_writers.release(cmd.first.id)", suspend);
-    auto reset = src.find("rc.reset()", suspend);
-    RTF_ASSERT(released != string::npos && reset != string::npos && released < reset);
+    auto torn_down = src.find("_tear_down(std::move(rc))", suspend);
+    RTF_ASSERT(released != string::npos && torn_down != string::npos && released < torn_down);
+    auto resume = src.find("cmd.first.cmd == R_SK_RESUME");
+    RTF_ASSERT(resume != string::npos && torn_down < resume);
+    auto suspending = src.find("bool r_stream_keeper::suspend(");
+    RTF_ASSERT(suspending != string::npos);
+    auto waited = src.find("_teardowns.wait_gone(camera_id", suspending);
+    RTF_ASSERT(waited != string::npos && waited < src.find("void r_stream_keeper::resume("));
 
     auto removing = src.find("r_stream_keeper::_remove_recording_contexts(");
     RTF_ASSERT(removing != string::npos);
@@ -309,6 +316,50 @@ void _end(shared_ptr<r_recording_context>& rc)
     rc->stop();
     rc.reset();
 }
+}
+
+// The camera's settings were saved (r_stream_keeper::settings_saved): its recording is taken out, closed on another thread,
+// and counts as recording until it is. Not a fault, and nothing at all when what changed doesn't concern the recording.
+void test_r_md_writers::test_saved_settings_start_the_recording_again()
+{
+    keeper_rig rig;
+    std::map<string, shared_ptr<r_recording_context>> streams;
+    streams[CAM_ID] = rig.context();
+    auto saved = [&]() { return rig.devices.get_camera_by_id(CAM_ID).value(); };
+    rig.sk->starting_from(saved());
+
+    // Saved as it was, and with other hours to keep: it records on.
+    RTF_ASSERT(!rig.sk->settings_saved(streams, CAM_ID));
+    auto c = saved();
+    c.min_continuous_recording_hours.set_value(72);
+    rig.devices.save_camera(c);
+    RTF_ASSERT(!rig.sk->settings_saved(streams, CAM_ID));
+    RTF_ASSERT_EQUAL(streams.size(), (size_t)1);
+    RTF_ASSERT(!rig.sk->recording_now(CAM_ID));   // (these streams aren't the keeper's own)
+
+    // Motion detection off. Something still looks at the old recording: it stays open, and the camera counts as recording.
+    auto looking = streams[CAM_ID];
+    c.do_motion_detection.set_value(false);
+    rig.devices.save_camera(c);
+    RTF_ASSERT(rig.sk->settings_saved(streams, CAM_ID));
+    RTF_ASSERT(streams.empty());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    RTF_ASSERT(rig.sk->recording_now(CAM_ID));
+    std::weak_ptr<r_recording_context> old = looking;
+    looking.reset();
+
+    // Saved again before it's back: there's nothing to stop, and nothing goes wrong.
+    c.do_motion_detection.set_value(true);
+    rig.devices.save_camera(c);
+    RTF_ASSERT(!rig.sk->settings_saved(streams, CAM_ID));
+
+    for(int i = 0; i < 1000 && rig.sk->recording_now(CAM_ID); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    RTF_ASSERT(!rig.sk->recording_now(CAM_ID));
+    RTF_ASSERT(old.expired());
+
+    for(auto kind : {health_event::stream_failure, health_event::lag_reconnect, health_event::stall})
+        RTF_ASSERT_EQUAL(rig.sk->health_events().count_since(CAM_ID, kind, std::chrono::system_clock::time_point()), (size_t)0);
 }
 
 // A camera's stream reconnecting: the context after it writes on in the same segment and block.

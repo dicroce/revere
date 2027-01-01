@@ -443,7 +443,7 @@ bool control_bar_renderer::render_playhead(ImDrawList* draw_list, const control_
             
             // Draw playhead
             double playhead_x;
-            bool is_at_live = (cbs.playhead_pos >= timeline_constants::PLAYHEAD_MAX_POSITION);
+            bool is_at_live = cbs.at_live();
             
             if (is_at_live && playing) {
                 // When playing live, fix playhead to right edge
@@ -608,7 +608,7 @@ float control_bar_renderer::render_timerange_picker(const control_bar_layout& la
     return p.x + btn_w;
 }
 
-void control_bar_renderer::render_playhead_time(const control_bar_state& cbs, const control_bar_calculated_layout& calc, float left_x, float right_x, bool live)
+void control_bar_renderer::render_playhead_time(const system_clock::time_point& tp, const control_bar_calculated_layout& calc, float left_x, float right_x, bool live)
 {
     const float pad = 12.0f;
     left_x += pad;
@@ -616,7 +616,6 @@ void control_bar_renderer::render_playhead_time(const control_bar_state& cbs, co
     if(right_x <= left_x)
         return;
 
-    auto tp = cbs.playhead_time();
     auto now = system_clock::now();
     std::tm bdt = safe_localtime(system_clock::to_time_t(tp));
     std::tm now_bdt = safe_localtime(system_clock::to_time_t(now));

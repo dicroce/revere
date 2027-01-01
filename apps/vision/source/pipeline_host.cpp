@@ -118,6 +118,8 @@ void pipeline_host::change_layout(int window, layout l)
         std::map<std::string, std::shared_ptr<render_context>> new_rc;
         std::map<std::string, stream_presentation> new_pres;
         std::map<std::string, stream_view> new_views;
+        std::map<std::string, std::chrono::system_clock::time_point> new_start_positions;
+        std::map<std::string, int64_t> new_start_pts;
         std::set<std::string> reused_posting_names;
 
         for(auto& si : sis)
@@ -148,6 +150,16 @@ void pipeline_host::change_layout(int window, layout l)
                         auto view_it = _views.find(map_name);
                         if(view_it != end(_views))
                             new_views[si.name] = view_it->second;
+
+                        // Without these, the pictures of a recording that goes on playing would get the time they
+                        // arrive instead of the time they were recorded.
+                        auto pos_it = _playback_start_positions.find(map_name);
+                        if(pos_it != end(_playback_start_positions))
+                            new_start_positions[si.name] = pos_it->second;
+
+                        auto pts_it = _playback_start_pts.find(map_name);
+                        if(pts_it != end(_playback_start_pts))
+                            new_start_pts[si.name] = pts_it->second;
                         break;
                     }
                 }
@@ -173,10 +185,24 @@ void pipeline_host::change_layout(int window, layout l)
         _render_contexts = std::move(new_rc);
         _presentations = std::move(new_pres);
         _views = std::move(new_views);
+        _playback_start_positions = std::move(new_start_positions);
+        _playback_start_pts = std::move(new_start_pts);
         _posters.clear();
 
         _retry_window = window;
         _retry_layout = l;
+
+        // The pane can want the camera's other stream: a grid may show the smaller one, a camera opened alone the main one.
+        // Until that has a picture, the one that is there stays. A recording goes on: there's one for both streams.
+        for(auto& [name, pipe] : _pipes)
+        {
+            auto si = _stream_infos.find(name);
+            if(si == end(_stream_infos) || pipe->url() == si->second.rtsp_url)
+                continue;
+            pipe->set_url(si->second.rtsp_url);
+            if(pipe->live())
+                _start_live(name, pipe);
+        }
     }  // Lock is released here
 
     // Destroy old pipelines outside the critical section
@@ -205,6 +231,8 @@ void pipeline_host::update_stream(int window, stream_info si)
 
         _render_contexts.erase(si.name);
         _presentations.erase(si.name);
+        _playback_start_positions.erase(si.name);
+        _playback_start_pts.erase(si.name);
         _posters.erase(si.name);
         _views.erase(si.name);
         _stream_infos[si.name] = si;
@@ -239,6 +267,8 @@ void pipeline_host::disconnect_stream(int window, const string& name)
         }
 
         _presentations.erase(name);
+        _playback_start_positions.erase(name);
+        _playback_start_pts.erase(name);
         _posters.erase(name);
         _views.erase(name);
         _stream_infos.erase(name);
@@ -282,7 +312,7 @@ bool pipeline_host::has_audio(const string& name) const
     return it != end(_pipes) && it->second->has_audio();
 }
 
-void pipeline_host::post_video_frame(const string& name, shared_ptr<vector<uint8_t>> buffer, bool nv12, uint16_t w, uint16_t h, uint16_t original_w, uint16_t original_h, int64_t pts)
+void pipeline_host::post_video_frame(const string& name, shared_ptr<vector<uint8_t>> buffer, bool nv12, uint16_t w, uint16_t h, uint16_t original_w, uint16_t original_h, int64_t pts, uint32_t play)
 {
     lock_guard<mutex> g(_internals_lok);
 
@@ -326,6 +356,12 @@ void pipeline_host::post_video_frame(const string& name, shared_ptr<vector<uint8
     // Translate the pipeline's internal name to the current layout name if it was reused.
     auto remap_it = _name_remap.find(name);
     const string& effective_name = (remap_it != end(_name_remap)) ? remap_it->second : name;
+
+    // From a play that has ended since: the decoder can have waited for the lock while a click stopped the recording and
+    // started live. Shown now, this picture would pass for the first live one.
+    auto pipe_it = _pipes.find(effective_name);
+    if(pipe_it == end(_pipes) || pipe_it->second->play_generation() != play)
+        return;
 
     // A frame means the stream is back (or up for the first time): drop the Offline badge.
     _stalled.erase(effective_name);
@@ -374,6 +410,8 @@ void pipeline_host::post_video_frame(const string& name, shared_ptr<vector<uint8
     f.original_w = original_w;
     f.original_h = original_h;
     f.pts = display_pts;
+    f.play = play;
+    f.recorded = !pipe_it->second->live();
 
     // Signal that new frames are available
     _has_new_frames.store(true);
@@ -443,6 +481,7 @@ void pipeline_host::post_video_frame(const string& name, shared_ptr<vector<uint8
 
 r_nullable<shared_ptr<render_context>> pipeline_host::lookup_render_context(const std::string& name, uint16_t w, uint16_t h)
 {
+    shared_ptr<render_context> retired; // destroyed after the lock is released
     lock_guard<mutex> pipes_lock(_internals_lok);
 
     // Input validation
@@ -466,8 +505,6 @@ r_nullable<shared_ptr<render_context>> pipeline_host::lookup_render_context(cons
     }
 
     r_nullable<shared_ptr<render_context>> rc;
-
-    bool resized = false;
 
     // First lookup in _stream_infos to see if this name should have a running pipeline...
     auto found_si = _stream_infos.find(name);
@@ -518,7 +555,6 @@ r_nullable<shared_ptr<render_context>> pipeline_host::lookup_render_context(cons
 
                 try
                 {
-                    resized = true;
                     found_ps->second->resize(w, h);
                 }
                 catch(const std::exception& e)
@@ -533,23 +569,24 @@ r_nullable<shared_ptr<render_context>> pipeline_host::lookup_render_context(cons
     // Finally, once a buffer makes it to the end of the a pipeline we will create a render_context for it
     // If we have then get the texture id and return it.
     auto found_rc = _render_contexts.find(name);
+
+    // Live was started from a recording and doesn't come: the recording's picture bridges the usual second or so, but
+    // doesn't stay for longer. The pane is empty then, but for what view_label() says. (A poster stays: it's the
+    // camera's newest picture.)
+    auto live_ps = _pipes.find(name);
+    if(found_rc != end(_render_contexts) && found_rc->second->recorded && found_rc->second->play != 0 &&
+       live_ps != end(_pipes) && live_ps->second->live() && live_ps->second->since_play() >= r_ui_utils::VIEW_STALL_AFTER)
+    {
+        retired = found_rc->second;
+        _render_contexts.erase(found_rc);
+        found_rc = end(_render_contexts);
+    }
+
+    // After a change of size this is the picture as it was, in its own proportions, until the next one comes.
     if(found_rc != end(_render_contexts))
     {
-        if(resized)
-        {
-            // Validate dimensions before updating render context
-            if (state_validate::is_valid_frame_dimensions(w, h))
-            {
-                found_rc->second->w = w;
-                found_rc->second->h = h;
-            }
-            else
-            {
-                R_LOG_ERROR("Invalid dimensions for render context update: %dx%d", w, h);
-                return r_nullable<shared_ptr<render_context>>();
-            }
-        }
         rc.set_value(found_rc->second);
+        _drawing.push_back(found_rc->second);
     }
     return rc;
 }
@@ -581,6 +618,7 @@ void pipeline_host::post_poster(const string& name, const r_vss::r_display_key_f
     f.original_w = kf.source_w;
     f.original_h = kf.source_h;
     f.pts = kf.ts;
+    f.recorded = true;
     f.arrival = steady_clock::now();
     _posters[effective_name] = f;
     _has_new_frames.store(true);
@@ -616,6 +654,8 @@ string pipeline_host::view_label(const string& name)
 
 bool pipeline_host::load_video_textures()
 {
+    _drawing.clear(); // the frame before is drawn
+
     // Phase 1 (locked): for each stream, decide which queued frame (if any) is
     // due for presentation and snapshot the render context pointer. All texture
     // work happens after the lock is released so decode threads posting frames
@@ -869,6 +909,8 @@ bool pipeline_host::load_video_textures()
             rc->h = u.f.h;
             rc->nv12 = u.f.nv12;
             rc->pts = u.f.pts;
+            rc->play = u.f.play;
+            rc->recorded = u.f.recorded;
             rc->last_frame = u.f.buffer;
             rc->last_frame_nv12 = u.f.nv12;
             rc->last_frame_w = u.f.w;
@@ -883,6 +925,8 @@ bool pipeline_host::load_video_textures()
             else
                 u.rc->tex->update_rgb(u.f.buffer->data(), u.f.w, u.f.h);
             u.rc->pts = u.f.pts;
+            u.rc->play = u.f.play;
+            u.rc->recorded = u.f.recorded;
             u.rc->last_frame = u.f.buffer;
             u.rc->last_frame_nv12 = u.f.nv12;
             u.rc->last_frame_w = u.f.w;
@@ -958,15 +1002,18 @@ void pipeline_host::sync_live_cb()
 {
     lock_guard<mutex> pipes_lock(_internals_lok);
     for(auto& [name, pipe] : _pipes)
-    {
-        if(pipe->running())
-            pipe->stop();
-        _playback_start_positions.erase(name);
-        _playback_start_pts.erase(name);
-        _reset_presentation(name);
-        _views[name].presented = false;
-        pipe->play_live();
-    }
+        _start_live(name, pipe);
+}
+
+void pipeline_host::_start_live(const std::string& name, const std::shared_ptr<pipeline_state>& pipe)
+{
+    if(pipe->running())
+        pipe->stop();
+    _playback_start_positions.erase(name);
+    _playback_start_pts.erase(name);
+    _reset_presentation(name);
+    _views[name].presented = false;
+    pipe->play_live();
 }
 
 void pipeline_host::sync_pause_cb()
@@ -976,19 +1023,26 @@ void pipeline_host::sync_pause_cb()
         _pause_pipe(name, pipe);
 }
 
+system_clock::time_point pipeline_host::_resume_pos(const std::string& name, const std::shared_ptr<pipeline_state>& pipe) const
+{
+    // The frame on screen is the one to hold: its display pts is already an
+    // absolute time (ms since epoch; see post_video_frame), so resuming from
+    // it continues exactly where the picture stopped. If this play hasn't
+    // presented anything yet, resume from where it started: what's on screen
+    // then can be a still from an earlier place.
+    auto rc_it = _render_contexts.find(name);
+    if(rc_it != end(_render_contexts) && rc_it->second->pts > 0 &&
+       (rc_it->second->play == pipe->play_generation() || !pipe->is_playback()))
+        return system_clock::time_point(milliseconds(rc_it->second->pts));
+    return pipe->get_last_control_bar_pos();
+}
+
 void pipeline_host::_pause_pipe(const std::string& name, const std::shared_ptr<pipeline_state>& pipe)
 {
     if(!pipe->running())
         return;
 
-    // The frame on screen is the one to hold: its display pts is already an
-    // absolute time (ms since epoch; see post_video_frame), so resuming from
-    // it continues exactly where the picture stopped. If nothing has been
-    // presented yet, resume from where this play started.
-    auto resume_pos = pipe->get_last_control_bar_pos();
-    auto rc_it = _render_contexts.find(name);
-    if(rc_it != end(_render_contexts) && rc_it->second->pts > 0)
-        resume_pos = system_clock::time_point(milliseconds(rc_it->second->pts));
+    auto resume_pos = _resume_pos(name, pipe);
 
     pipe->stop();
 
@@ -1010,15 +1064,9 @@ void pipeline_host::control_bar_button_cb(const string& name, control_bar_button
 
         if(type == CONTROL_BAR_BUTTON_LIVE)
         {
-            if(!pipe->running())
-            {
-                // Clear playback tracking when going live
-                _playback_start_positions.erase(name);
-                _playback_start_pts.erase(name);
-                _reset_presentation(name);
-                _views[name].presented = false;
-                pipe->play_live();
-            }
+            // A stream that is live already goes on; a recording that is playing ends.
+            if(!pipe->running() || !pipe->live())
+                _start_live(name, pipe);
         }
         else if(type == CONTROL_BAR_BUTTON_PLAY)
         {
@@ -1150,7 +1198,7 @@ void pipeline_host::control_bar_export_cb(const std::string& stream_name, const 
         // timestamps are filesystem-safe ISO 8601 (':' is illegal on Windows and
         // rejected by the server's file_name check). The restream URL path is the
         // camera's friendly name with spaces already replaced by '_'.
-        auto camera_name = found_si->second.rtsp_url;
+        auto camera_name = recorded_stream_url(found_si->second.rtsp_url);
         auto slash = camera_name.rfind('/');
         if(slash != string::npos)
             camera_name = camera_name.substr(slash + 1);
@@ -1179,51 +1227,65 @@ void pipeline_host::control_bar_export_cb(const std::string& stream_name, const 
             fmt_for_file(end).c_str()
         );
 
-        auto sok = revere_connect(revere_ip);
-
-        r_http::r_client_request req(revere_ip, revere_port(revere_ip));
-        req.set_uri(
-            r_string_utils::format(
-                "/export?camera_id=%s&start_time=%s&end_time=%s&file_name=%s",
-                found_si->second.camera_id.c_str(),
-                r_time_utils::tp_to_iso_8601(start, false).c_str(),
-                r_time_utils::tp_to_iso_8601(end, false).c_str(),
-                file_name.c_str()
-            )
-        );
-        authorize(req, revere_ip);
-        req.write_request(*sok);
-
-        r_http::r_client_response res;
-        res.read_response(*sok);
-        note_status(revere_ip, res.get_status());
-
-        if(res.is_success())
+        try
         {
-            auto body = res.get_body_as_string();
-            if(!body.is_null())
-                cbs.export_id = json::parse(body.value())["id"].get<string>();
-            cbs.export_percent_complete = 0;
-            cbs.exp_state = EXPORT_STATE_IN_PROGRESS;
-            R_LOG_INFO("Export enqueued, id=%s", cbs.export_id.c_str());
+            auto sok = revere_connect(revere_ip);
+
+            r_http::r_client_request req(revere_ip, revere_port(revere_ip));
+            req.set_uri(
+                r_string_utils::format(
+                    "/export?camera_id=%s&start_time=%s&end_time=%s&file_name=%s",
+                    found_si->second.camera_id.c_str(),
+                    r_time_utils::tp_to_iso_8601(start, false).c_str(),
+                    r_time_utils::tp_to_iso_8601(end, false).c_str(),
+                    file_name.c_str()
+                )
+            );
+            authorize(req, revere_ip);
+            req.write_request(*sok);
+
+            r_http::r_client_response res;
+            res.read_response(*sok);
+            note_status(revere_ip, res.get_status());
+
+            if(res.is_success())
+            {
+                auto body = res.get_body_as_string();
+                if(!body.is_null())
+                    cbs.export_id = json::parse(body.value())["id"].get<string>();
+                cbs.export_percent_complete = 0;
+                cbs.exp_state = EXPORT_STATE_IN_PROGRESS;
+                R_LOG_INFO("Export enqueued, id=%s", cbs.export_id.c_str());
+            }
+            else
+            {
+                cbs.exp_state = EXPORT_STATE_FINISHED_ERROR;
+                R_LOG_INFO("Export request failed.");
+            }
         }
-        else
+        catch(const std::exception& e)
         {
+            // Revere can't be reached, or doesn't answer in time.
+            R_LOG_EXCEPTION_AT(e, __FILE__, __LINE__);
             cbs.exp_state = EXPORT_STATE_FINISHED_ERROR;
-            R_LOG_INFO("Export request failed.");
         }
     }
 }
 
 void pipeline_host::control_bar_export_progress_cb(const std::string& /*stream_name*/, control_bar_state& cbs)
 {
-    int percent = query_export_progress(_cfg, cbs.export_id);
-    if(percent < 0)
+    auto progress = query_export_progress(_cfg, cbs.export_id);
+    if(progress.is_null())
         return;  // transient error, retry next poll
 
-    cbs.export_percent_complete = percent;
+    cbs.export_percent_complete = progress.value().percent;
 
-    if(percent >= 100)
+    if(progress.value().failed)
+    {
+        R_LOG_ERROR("Export %s failed, or Revere doesn't know it any more.", cbs.export_id.c_str());
+        cbs.exp_state = EXPORT_STATE_FINISHED_ERROR;
+    }
+    else if(progress.value().percent >= 100)
         cbs.exp_state = EXPORT_STATE_FINISHED_SUCCESS;
 }
 
@@ -1239,13 +1301,68 @@ bool pipeline_host::playing(const std::string& stream_name) const
     return false;
 }
 
-bool pipeline_host::playback_active(const std::string& stream_name) const
+bool pipeline_host::follows_live(const std::string& stream_name) const
 {
     lock_guard<mutex> pipes_lock(_internals_lok);
     auto found_pipe = _pipes.find(stream_name);
     if(found_pipe != end(_pipes))
-        return found_pipe->second->running() && found_pipe->second->is_playback();
-    return false;
+        return found_pipe->second->live();
+    // No pipeline: about to start live, or a dead live stream is being started again. A paused recording comes back paused.
+    return _resume_paused.find(stream_name) == end(_resume_paused);
+}
+
+r_nullable<system_clock::time_point> pipeline_host::_picture_time(const std::string& name) const
+{
+    r_nullable<system_clock::time_point> t;
+    auto found_pipe = _pipes.find(name);
+    auto found_rc = _render_contexts.find(name);
+    if(found_pipe != end(_pipes) && found_rc != end(_render_contexts) && found_pipe->second->running() &&
+       found_rc->second->play == found_pipe->second->play_generation() && found_rc->second->pts > 0)
+        t.set_value(system_clock::time_point(milliseconds(found_rc->second->pts)));
+    return t;
+}
+
+r_nullable<system_clock::time_point> pipeline_host::picture_time(const std::string& stream_name) const
+{
+    lock_guard<mutex> pipes_lock(_internals_lok);
+    return _picture_time(stream_name);
+}
+
+r_nullable<system_clock::time_point> pipeline_host::old_picture_time(const std::string& stream_name) const
+{
+    lock_guard<mutex> pipes_lock(_internals_lok);
+    r_nullable<system_clock::time_point> t;
+    auto found_pipe = _pipes.find(stream_name);
+    auto found_rc = _render_contexts.find(stream_name);
+    if(found_pipe == end(_pipes) || found_rc == end(_render_contexts) || !found_rc->second->recorded)
+        return t;
+    auto pts = found_rc->second->pts;
+    auto pos = pts > 0 ? system_clock::time_point(milliseconds(pts)) : found_pipe->second->get_last_control_bar_pos();
+    if(pos != system_clock::time_point{})
+        t.set_value(pos);
+    return t;
+}
+
+r_nullable<system_clock::time_point> pipeline_host::recording_time(const std::string& stream_name) const
+{
+    lock_guard<mutex> pipes_lock(_internals_lok);
+    r_nullable<system_clock::time_point> t;
+    auto found_pipe = _pipes.find(stream_name);
+    if(found_pipe == end(_pipes))
+    {
+        auto paused = _resume_paused.find(stream_name);
+        if(paused != end(_resume_paused))
+            t.set_value(paused->second);
+        return t;
+    }
+    if(found_pipe->second->live())
+        return t;
+    t = _picture_time(stream_name);
+    // Paused, or a play that has shown nothing yet. One that was paused before it had any position has none.
+    auto pos = found_pipe->second->get_last_control_bar_pos();
+    if(t.is_null() && pos != system_clock::time_point{})
+        t.set_value(pos);
+    return t;
 }
 
 void pipeline_host::_check_playback_advance()
@@ -1278,6 +1395,10 @@ void pipeline_host::_check_playback_advance()
         system_clock::time_point pos;         // where playback stopped
         system_clock::time_point search_from; // where to look for footage
         bool skip_containing {false};
+        // Frames arrive, but no picture comes of them: they are from about `arriving`, and the play was told `codec`.
+        bool unreadable {false};
+        std::string codec;
+        system_clock::time_point arriving;
     };
     std::vector<candidate> cands;
 
@@ -1290,7 +1411,13 @@ void pipeline_host::_check_playback_advance()
 
             bool got_frames = pipe->received_frame_since_play();
             auto quiet = pipe->since_last_video_frame();
-            if(quiet.count() < (got_frames ? PLAYBACK_END_STALL_MS : PLAYBACK_EMPTY_RANGE_MS))
+            bool flowing = quiet.count() < (got_frames ? PLAYBACK_END_STALL_MS : PLAYBACK_EMPTY_RANGE_MS);
+            // A play is told one codec, the one its range begins with. Past a change of the camera's stream ("Record
+            // from") the recording can go on in another, and what arrives then can't be decoded. Whether it is that is
+            // looked up below.
+            auto no_picture = pipe->since_last_picture();
+            bool unreadable = flowing && got_frames && no_picture.count() >= PLAYBACK_END_STALL_MS && pipe->codec_check_due();
+            if(flowing && !unreadable)
             {
                 // Playing fine. Enough footage shown since this play started
                 // means the last advance worked: forget the no-progress streak.
@@ -1311,7 +1438,7 @@ void pipeline_host::_check_playback_advance()
             if(got_frames && rc_it != end(_render_contexts) && rc_it->second->pts > 0)
                 pos = system_clock::time_point(milliseconds(rc_it->second->pts));
 
-            if(pipe->auto_advance_streak() >= PLAYBACK_MAX_ADVANCE_STREAK)
+            if(!unreadable && pipe->auto_advance_streak() >= PLAYBACK_MAX_ADVANCE_STREAK)
             {
                 R_LOG_WARNING("playback[%s]: %d advances without progress, stopping", name.c_str(), pipe->auto_advance_streak());
                 _pause_pipe(name, pipe);
@@ -1335,6 +1462,13 @@ void pipeline_host::_check_playback_advance()
             // "jump to the segment end"), so pass over the containing segment.
             c.skip_containing = pipe->auto_advance_streak() > 0 &&
                 c.search_from <= pipe->last_auto_advance_pos() + seconds(1);
+            if(unreadable)
+            {
+                c.unreadable = true;
+                c.codec = r_pipeline::encoding_to_str(pipe->playing_encoding());
+                c.arriving = pos + no_picture + seconds(1);
+                c.search_from = pipe->play_start();
+            }
             if(c.camera_id.empty())
                 continue;
             cands.push_back(std::move(c));
@@ -1350,13 +1484,39 @@ void pipeline_host::_check_playback_advance()
         r_nullable<segment> next;
         try
         {
-            auto first_end = (std::min)(now, c.search_from + hours(PLAYBACK_SEGMENT_LOOKAHEAD_H));
+            auto first_end = (std::min)(now, (c.unreadable ? c.arriving : c.search_from) + hours(PLAYBACK_SEGMENT_LOOKAHEAD_H));
             auto cr = query_segments(_cfg, c.camera_id, c.search_from - seconds(2), first_end);
-            next = pick_segment(cr.segments, c.search_from, c.skip_containing);
-            if(next.is_null() && first_end < now)
+            if(c.unreadable)
             {
-                cr = query_segments(_cfg, c.camera_id, first_end, now);
+                // On to where another codec begins, if what arrives is from there. Anything else that can't be decoded
+                // (a damaged stretch) plays on as it is: it may get better, and nothing is passed over for it.
+                auto revere_ipv4 = _cfg.get_revere_ipv4();
+                if(revere_ipv4.is_null())
+                    continue;
+                std::vector<system_clock::time_point> starts;
+                for(const auto& s : cr.segments)
+                    starts.push_back(s.start);
+                std::string codec;
+                auto change = r_vss::codec_change_start(starts, c.search_from, c.arriving, c.codec, [&](const system_clock::time_point& at)
+                {
+                    auto there = r_vss::key_frame_reply_codec(query_key(revere_ipv4.value(), c.camera_id, r_time_utils::tp_to_iso_8601(at, false)));
+                    if(!there.empty() && there != c.codec)
+                        codec = there;
+                    return there;
+                });
+                if(change.is_null())
+                    continue;
+                next.set_value(*std::find_if(begin(cr.segments), end(cr.segments), [&](const segment& s) {return s.start == change.value();}));
+                R_LOG_INFO("playback[%s]: the recording goes on in %s instead of %s", c.name.c_str(), codec.c_str(), c.codec.c_str());
+            }
+            else
+            {
                 next = pick_segment(cr.segments, c.search_from, c.skip_containing);
+                if(next.is_null() && first_end < now)
+                {
+                    cr = query_segments(_cfg, c.camera_id, first_end, now);
+                    next = pick_segment(cr.segments, c.search_from, c.skip_containing);
+                }
             }
         }
         catch(const std::exception& e)
@@ -1421,15 +1581,6 @@ void pipeline_host::_check_playback_advance()
         pipe->set_last_auto_advance_pos(next_start);
         pipe->play(next_start, next_end);
     }
-}
-
-std::chrono::system_clock::time_point pipeline_host::last_control_bar_pos(const std::string& stream_name) const
-{
-    lock_guard<mutex> pipes_lock(_internals_lok);
-    auto found_pipe = _pipes.find(stream_name);
-    if(found_pipe != end(_pipes))
-        return found_pipe->second->get_last_control_bar_pos();
-    return std::chrono::system_clock::time_point{};
 }
 
 stream_status pipeline_host::get_stream_status(const std::string& name) const
@@ -1537,10 +1688,7 @@ void pipeline_host::_entry_point()
                         // restart is: a dead source can take seconds to stop. Its render context stays, so the pane
                         // keeps its picture, and lookup_render_context makes the pane again, paused there.
                         R_LOG_WARNING("playback[%s]: no video since the last check, pausing", curr->first.c_str());
-                        auto resume_pos = curr->second->get_last_control_bar_pos();
-                        auto rc_it = _render_contexts.find(curr->first);
-                        if(rc_it != end(_render_contexts) && rc_it->second->pts > 0)
-                            resume_pos = system_clock::time_point(milliseconds(rc_it->second->pts));
+                        auto resume_pos = _resume_pos(curr->first, curr->second);
                         _playback_start_positions.erase(curr->first);
                         _playback_start_pts.erase(curr->first);
                         _reset_presentation(curr->first);

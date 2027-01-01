@@ -6,6 +6,8 @@ class test_r_restream_track : public test_fixture
 public:
     RTF_FIXTURE(test_r_restream_track);
       TEST(test_r_restream_track::test_gate);
+      TEST(test_r_restream_track::test_offer);
+      TEST(test_r_restream_track::test_offer_isnt_a_stall);
       TEST(test_r_restream_track::test_format_overflow);
       TEST(test_r_restream_track::test_feed_survives_a_pause);
       TEST(test_r_restream_track::test_breaks);
@@ -19,6 +21,8 @@ public:
     virtual void teardown() {}
 
     void test_gate();
+    void test_offer();
+    void test_offer_isnt_a_stall();
     void test_format_overflow();
     void test_feed_survives_a_pause();
     void test_breaks();
