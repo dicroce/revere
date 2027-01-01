@@ -48,6 +48,10 @@ struct r_recorded_codec
 // counts as another codec: the picture's size is in them.
 R_API bool r_next_codec(r_utils::r_blob_tree& node, r_storage_media_type media_type, r_recorded_codec& now);
 
+// The sound a clip that begins with this answer of query() has: the answer's own, or what comes later in the clip (see
+// sound_until_ts). Its name is empty when there is none.
+R_API r_recorded_codec r_sound_of_clip(r_utils::r_blob_tree& answer);
+
 class r_storage_file_reader final
 {
 public:
@@ -93,9 +97,14 @@ public:
     //
     // An answer begins with a picture, and its sound with that picture. Where the first picture from end_ts on is a key
     // frame, the sound up to it is in this answer, a little past end_ts: a query from end_ts on begins there.
+    //
+    // sound_until_ts: for whoever reads a clip piece by piece and has to know with the first one what sound it will have.
+    // When the answer has pictures but no sound, and sound begins after it and before sound_until_ts,
+    // later_audio_codec_name and later_audio_codec_parameters say which. has_audio stays false. One search, however far
+    // away the sound is. 0 doesn't look.
     R_API std::vector<uint8_t> query(r_storage_media_type media_type, int64_t start_ts, int64_t end_ts, bool newest_gop_past_end = false,
                                      int64_t max_key_backup_bytes = 0, int64_t extend_to_ts = 0,
-                                     const std::function<bool(int64_t)>& claim = {});
+                                     const std::function<bool(int64_t)>& claim = {}, int64_t sound_until_ts = 0);
 
     // How far before start_ts the newest frame may be for newest_gop_past_end to answer.
     static constexpr int64_t NEWEST_GOP_REACH_MS = 60000;

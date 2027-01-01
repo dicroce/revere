@@ -303,6 +303,7 @@ private:
     void _admit_export(const export_job& job);
     void _set_export_percent(const std::string& job_id, int percent);
     void _export(export_job& job);
+    std::vector<uint8_t> _export_piece(const export_job& job, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, bool begun);
     bool _copy_export(export_job& job, r_copied_format& format);
     void _convert_export(export_job& job, const r_copied_format& format);
     void _transcode_export(export_job& job);

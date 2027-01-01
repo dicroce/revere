@@ -447,6 +447,28 @@ void test_r_storage::test_r_storage_file_query_codec_changes()
     auto within = answer(2300, 3500);
     RTF_ASSERT((followed(within, R_STORAGE_MEDIA_TYPE_VIDEO) == vector<pair<int64_t, string>>{{-1, "h264/small"}}));
     RTF_ASSERT(within["has_audio"].get_string() == "false");
+
+    // Asked what sound comes later in the clip: the first that begins after the answer and before the clip's end. The next is
+    // at 6050.
+    auto asked = [&](int64_t from, int64_t to, int64_t until, r_storage_media_type type = R_STORAGE_MEDIA_TYPE_ALL) {
+        auto buf = sfr.query(type, base + from, base + to, false, 0, 0, {}, base + until);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        auto sound = r_sound_of_clip(bt);
+        const bool later = bt.has_key("later_audio_codec_name");
+        RTF_ASSERT(!later || bt["has_audio"].get_string() == "false");
+        return sound.name.empty() ? string("none") : (later ? "later " : "now ") + sound.name + "/" + sound.parameters;
+    };
+    RTF_ASSERT(asked(2300, 3500, 10000) == "later aac/asc");
+    RTF_ASSERT(asked(2300, 3500, 6051) == "later aac/asc");
+    RTF_ASSERT(asked(2300, 3500, 6050) == "none");
+    RTF_ASSERT(asked(2300, 3500, 3500) == "none");
+    RTF_ASSERT(asked(2300, 3500, 10000, R_STORAGE_MEDIA_TYPE_VIDEO) == "none");
+    RTF_ASSERT(asked(500, 3500, 10000) == "now pcma/8000");     // its own comes first
+    RTF_ASSERT(asked(20000, 21000, 30000) == "none");
+    auto unasked = answer(2300, 3500);
+    RTF_ASSERT(!unasked.has_key("later_audio_codec_name") && r_sound_of_clip(unasked).name.empty());
+
     auto last = answer(8000, 9900);
     RTF_ASSERT((followed(last, R_STORAGE_MEDIA_TYPE_VIDEO) == vector<pair<int64_t, string>>{{-1, "h265/main"}}));
 

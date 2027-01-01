@@ -60,6 +60,8 @@ public:
     // still can. check is called before each frame, and may throw to stop.
     R_API void add(r_utils::r_blob_tree& piece, int64_t start_ms, const std::function<void()>& check);
     R_API void skipped(const std::string& why) { _output.skipped(why); }
+    // Whether the file has been begun: from then on, its tracks are settled.
+    R_API bool begun() const { return _output.is_open(); }
 
     // After the last piece. Throws when none was written, or most of the recording couldn't be decoded.
     R_API void finish();

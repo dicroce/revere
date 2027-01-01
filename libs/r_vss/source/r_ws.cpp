@@ -1410,6 +1410,13 @@ static void _check_timestamps(const r_blob_tree& bt)
     }
 }
 
+// sound_until=<time>, with the first pieces of a clip that goes on up to then: the answer says too which sound comes later
+// in it (r_storage_file_reader::query). 0 when it isn't asked for.
+static int64_t sound_until_ms(map<string, string>& args)
+{
+    return args.find("sound_until") == args.end() ? 0 : r_time_utils::tp_to_epoch_millis(request_time(args["sound_until"], "sound_until"));
+}
+
 // Says how an export carries the camera's audio when it isn't copied as stored.
 static void _log_export_audio(const string& job_id, const string& codec_name, const r_export_audio& audio)
 {
@@ -1417,6 +1424,17 @@ static void _log_export_audio(const string& job_id, const string& codec_name, co
         R_LOG_INFO("[EXPORT] Job %s: the camera's %s audio is encoded as AAC for this file type.", job_id.c_str(), codec_name.c_str());
     else if(audio.what() == r_export_audio::mode::drop)
         R_LOG_WARNING("[EXPORT] Job %s: exported without audio: %s.", job_id.c_str(), audio.why_dropped().c_str());
+}
+
+// The export's sound track; null when the recording has no sound anywhere in it.
+static unique_ptr<r_export_audio> _open_export_audio(const string& job_id, const string& file_name, const r_recorded_codec& sound, r_muxer& muxer)
+{
+    if(sound.name.empty())
+        return nullptr;
+    auto audio = make_unique<r_export_audio>(sound.name, sound.parameters, file_name);
+    _log_export_audio(job_id, sound.name, *audio);
+    audio->add_stream(muxer);
+    return audio;
 }
 
 // A new export's place among those in progress, with the file it will leave: /export_download finds the file here, for
@@ -1552,6 +1570,14 @@ void r_ws::_export(export_job& job)
         _convert_export(job, format);
 }
 
+// One piece of the export's recording. Until the file is begun, it says too which sound comes later in the export: a
+// file's tracks are settled when it begins.
+vector<uint8_t> r_ws::_export_piece(const export_job& job, system_clock::time_point start, system_clock::time_point end, bool begun)
+{
+    return query_get_video(_top_dir, _devices, job.camera_id, start, end, false, false, 0, 0, {},
+                           begun ? 0 : r_time_utils::tp_to_epoch_millis(job.end_time));
+}
+
 // The camera's own frames, as recorded. False, with no file written, when the recording goes on in a format one file can't
 // hold (see r_copied_format).
 bool r_ws::_copy_export(export_job& job, r_copied_format& format)
@@ -1579,7 +1605,7 @@ bool r_ws::_copy_export(export_job& job, r_copied_format& format)
     {
         if(!_export_running) break;
 
-        auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
+        auto qr_buffer = _export_piece(job, rs, re, output.is_open());
         _set_export_percent(job.id, pieces.percent_done());
 
         try
@@ -1602,7 +1628,7 @@ bool r_ws::_copy_export(export_job& job, r_copied_format& format)
                 if(!bt.has_key("has_audio"))
                     R_THROW(("Blob tree missing audio indicator."));
 
-                bool has_audio = (bt["has_audio"].get_string() == "true")?true:false;
+                const auto sound = r_sound_of_clip(bt);
 
                 if(!bt.has_key("video_codec_name"))
                     R_THROW(("Blob tree missing video codec name."));
@@ -1613,18 +1639,6 @@ bool r_ws::_copy_export(export_job& job, r_copied_format& format)
                     R_THROW(("Blob tree missing video codec parameters."));
 
                 auto video_codec_parameters = bt["video_codec_parameters"].get_string();
-
-                string audio_codec_name, audio_codec_parameters;
-                if(has_audio)
-                {
-                    if(!bt.has_key("audio_codec_name"))
-                        R_THROW(("Blob tree missing audio codec name but has audio!"));
-                    audio_codec_name = bt["audio_codec_name"].get_string();
-
-                    if(!bt.has_key("audio_codec_parameters"))
-                        R_THROW(("Blob tree missing audio codec parameters but has audio!"));
-                    audio_codec_parameters = bt["audio_codec_parameters"].get_string();
-                }
 
                 auto fr = r_pipeline::get_video_codec_framerate(video_codec_parameters);
 
@@ -1657,12 +1671,7 @@ bool r_ws::_copy_export(export_job& job, r_copied_format& format)
                     muxer.set_video_extradata(r_pipeline::make_h265_extradata(maybe_vps, maybe_sps, maybe_pps));
                 }
 
-                if(has_audio)
-                {
-                    audio = make_unique<r_export_audio>(audio_codec_name, audio_codec_parameters, job.file_name);
-                    _log_export_audio(job.id, audio_codec_name, *audio);
-                    audio->add_stream(muxer);
-                }
+                audio = _open_export_audio(job.id, job.file_name, sound, muxer);
 
                 muxer.open();
                 output.opened();
@@ -1746,7 +1755,7 @@ void r_ws::_convert_export(export_job& job, const r_copied_format& format)
     system_clock::time_point rs, re;
     while(pieces.next(rs, re))
     {
-        auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
+        auto qr_buffer = _export_piece(job, rs, re, converted.begun());
         _set_export_percent(job.id, pieces.percent_done());
 
         try
@@ -2230,7 +2239,11 @@ r_http::r_server_response r_ws::_get_video(r_utils::r_socket_base&, const r_http
             start,
             end,
             substream,
-            newest_gop
+            newest_gop,
+            0,
+            0,
+            {},
+            sound_until_ms(args)
         );
 
         r_server_response response;
@@ -2368,7 +2381,7 @@ r_http::r_server_response r_ws::_get_transcode(r_utils::r_socket_base& conn, con
         auto t_locked = steady_clock::now();
 
         // Fetch the raw video blobtree for the requested range.
-        auto qr_buffer = query_get_video(_top_dir, _devices, args["camera_id"], start_tp, end_tp);
+        auto qr_buffer = query_get_video(_top_dir, _devices, args["camera_id"], start_tp, end_tp, false, false, 0, 0, {}, sound_until_ms(args));
         auto t_read = steady_clock::now();
 
         uint32_t version = 0;
@@ -3240,7 +3253,6 @@ void r_ws::_transcode_export(export_job& job)
     string output_codec = job.codec;
     AVRational framerate{(int)framerate_num, (int)framerate_den};
 
-    bool has_audio = false;
     int64_t ts_first_frame = 0;
     int64_t encoder_frame_count = 0;
 
@@ -3261,7 +3273,7 @@ void r_ws::_transcode_export(export_job& job)
     {
         if(!_export_running) break;
 
-        auto qr_buffer = query_get_video(_top_dir, _devices, job.camera_id, rs, re);
+        auto qr_buffer = _export_piece(job, rs, re, output.is_open());
         _set_export_percent(job.id, pieces.percent_done());
 
         try
@@ -3283,8 +3295,6 @@ void r_ws::_transcode_export(export_job& job)
 
                 auto in_codec_name   = bt["video_codec_name"].get_string();
                 auto in_codec_params = bt["video_codec_parameters"].get_string();
-
-                has_audio = bt.has_key("has_audio") && (bt["has_audio"].get_string() == "true");
 
                 auto in_codec_id  = r_av::encoding_to_av_codec_id(in_codec_name);
                 auto in_extradata = r_pipeline::get_video_codec_extradata(in_codec_name, in_codec_params);
@@ -3322,15 +3332,7 @@ void r_ws::_transcode_export(export_job& job)
                 muxer.add_video_stream(framerate, out_codec_id, output_width, output_height, profile, level);
                 muxer.set_video_extradata(enc_extradata);
 
-                if(has_audio)
-                {
-                    if(!bt.has_key("audio_codec_name") || !bt.has_key("audio_codec_parameters"))
-                        R_THROW(("Blob tree missing audio codec name or parameters but has audio!"));
-                    auto audio_codec_name = bt["audio_codec_name"].get_string();
-                    audio = make_unique<r_export_audio>(audio_codec_name, bt["audio_codec_parameters"].get_string(), job.file_name);
-                    _log_export_audio(job.id, audio_codec_name, *audio);
-                    audio->add_stream(muxer);
-                }
+                audio = _open_export_audio(job.id, job.file_name, r_sound_of_clip(bt), muxer);
 
                 muxer.open();
                 output.opened();

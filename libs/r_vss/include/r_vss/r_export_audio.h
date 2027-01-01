@@ -18,9 +18,9 @@ namespace r_vss
 // and encoded as AAC at the same rate. When neither works, the export has no audio, and why_dropped() says why: the
 // header write would otherwise fail and the export would write nothing.
 //
-// A pause in G.711 is filled with silence, copied into a .mov or as AAC: what follows would otherwise play too early by
-// its length. A .mov holds G.711 as one run of samples without times, and not every player waits for the time of an AAC
-// packet.
+// A pause in G.711 is filled with silence, copied into a .mov or as AAC, and so is the time before its first packet:
+// what follows would otherwise play too early by as much. A .mov holds G.711 as one run of samples without times, and
+// not every player waits for the time of an AAC packet.
 class r_export_audio final
 {
 public:
@@ -67,8 +67,7 @@ private:
     std::unique_ptr<r_av::r_audio_decoder> _decoder;
     std::unique_ptr<r_av::r_audio_encoder> _encoder;
     std::vector<std::vector<float>> _pending;   // decoded samples not yet encoded, per channel
-    bool _anchored {false};
-    bool _in_pause {false};                     // picture_at() has written silence since the last packet
+    bool _in_pause {true};                      // before the first packet, and since picture_at() has written silence
     int64_t _next_sample {0};                   // the next pending sample's time, in samples from the export's start
     bool _too_much {false};                     // sound is being left out until the export is back in time
     int64_t _packet_end {0};                    // where the last copied packet ends by its own time, in samples

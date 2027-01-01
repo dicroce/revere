@@ -175,8 +175,6 @@ r_blob_tree r_transcode_session::finish()
 // last: nothing comes after this window that these decoders and this encoder have to go on with.
 r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms, const function<void()>& check, bool last)
 {
-    bool has_audio = in_bt.has_key("has_audio") && (in_bt["has_audio"].get_string() == "true");
-
     // Lazy-initialize decoder and encoder on the first transcode call.
     if(!codec_initialized)
     {
@@ -204,12 +202,13 @@ r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms
             R_LOG_WARNING("Could not build codec params at encoder init (will retry after first frame): %s", ex.what());
         }
 
-        // Initialize audio transcoding if the input stream has audio.
-        if(has_audio && in_bt.has_key("audio_codec_name") && in_bt.has_key("audio_codec_parameters"))
+        // Initialize audio transcoding if the recording has sound here, or later in the clip.
+        auto sound = r_sound_of_clip(in_bt);
+        if(!sound.name.empty())
         {
             try
             {
-                r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_AUDIO, audio_codec);
+                audio_codec = sound;
                 open_audio_decoder();
 
                 // Always transcode to AAC; bitrate scales with channel count.

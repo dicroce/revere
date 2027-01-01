@@ -142,8 +142,9 @@ R_API std::vector<uint8_t> query_get_rgb24_frame(const std::string& top_dir, r_d
 
 // The camera's video (and audio) between start and end, as a blob tree. substream: from the camera's substream ring
 // instead (r_substream_recorder.h), video only; not found when the camera has none. newest_gop_past_end: a start past
-// the newest frame answers with the newest GOP instead of nothing (r_storage_file_reader::query).
-R_API std::vector<uint8_t> query_get_video(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, bool substream = false, bool newest_gop_past_end = false, int64_t max_key_backup_bytes = 0, int64_t extend_to_ms = 0, const std::function<bool(int64_t)>& claim = {});
+// the newest frame answers with the newest GOP instead of nothing (r_storage_file_reader::query). sound_until_ms: with
+// the codec of sound that begins later, but before then (the same).
+R_API std::vector<uint8_t> query_get_video(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end, bool substream = false, bool newest_gop_past_end = false, int64_t max_key_backup_bytes = 0, int64_t extend_to_ms = 0, const std::function<bool(int64_t)>& claim = {}, int64_t sound_until_ms = 0);
 
 R_API contents query_get_contents(const std::string& top_dir, r_disco::r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point start, std::chrono::system_clock::time_point end);
 

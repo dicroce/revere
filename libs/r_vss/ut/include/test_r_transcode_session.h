@@ -21,8 +21,10 @@ public:
       TEST(test_r_transcode_session::test_a_streams_input_changes_on_the_way);
       TEST(test_r_transcode_session::test_what_a_copied_export_holds);
       TEST(test_r_transcode_session::test_a_converted_export_keeps_every_picture_at_its_time);
+      TEST(test_r_transcode_session::test_sound_that_begins_in_a_later_piece);
       TEST(test_r_transcode_session::test_an_export_keeps_what_was_converted_around_a_piece_that_failed);
       TEST(test_r_transcode_session::test_an_export_begins_with_its_first_picture);
+      TEST(test_r_transcode_session::test_an_export_goes_on_where_a_piece_failed_in_a_group_of_pictures);
     RTF_FIXTURE_END();
 
     virtual ~test_r_transcode_session() throw() {}
@@ -47,6 +49,8 @@ public:
     void test_a_streams_input_changes_on_the_way();
     void test_what_a_copied_export_holds();
     void test_a_converted_export_keeps_every_picture_at_its_time();
+    void test_sound_that_begins_in_a_later_piece();
     void test_an_export_keeps_what_was_converted_around_a_piece_that_failed();
     void test_an_export_begins_with_its_first_picture();
+    void test_an_export_goes_on_where_a_piece_failed_in_a_group_of_pictures();
 };
