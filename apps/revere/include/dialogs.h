@@ -120,6 +120,7 @@ public:
         bool entered = hint ?
             ImGui::InputTextWithHint(id, hint, buf, size, flags | ImGuiInputTextFlags_EnterReturnsTrue) :
             ImGui::InputText(id, buf, size, flags | ImGuiInputTextFlags_EnterReturnsTrue);
+        main_window_detail::field_focus();
         ImGui::PopStyleVar();
         _enter |= entered;
         return entered;
@@ -153,14 +154,32 @@ public:
     {
         using namespace main_window_detail;
         const auto row = ImGui::GetCursorScreenPos();
-        ImGui::TextUnformatted(label_text);
-        const auto below = ImGui::GetCursorScreenPos();
+        // The label is level with the switch, whose top is the row's: it's taller than a line of text.
+        const float toggle_h = compact_toggle_height(g_dialog_fonts);
+        // A long one takes a second line in a narrow pane, rather than run into the switch.
         const float toggle_w = compact_toggle_width(id, g_dialog_fonts);
-        ImGui::SetCursorScreenPos(ImVec2(row.x + _width - toggle_w, row.y + std::floor((ImGui::GetTextLineHeight() - compact_toggle_height(g_dialog_fonts)) * 0.5f)));
+        const float beside_w = std::max(80.0f, _width - toggle_w - 16.0f);
+        const float label_h = ImGui::CalcTextSize(label_text, nullptr, false, beside_w).y;
+        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + std::max(0.0f, std::floor((toggle_h - label_h) * 0.5f))));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + beside_w);
+        ImGui::TextUnformatted(label_text);
+        ImGui::PopTextWrapPos();
+        const auto below = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(ImVec2(row.x + _width - toggle_w, row.y));
         bool clicked = compact_toggle(id, v, g_dialog_fonts);
+        const float switch_bottom = ImGui::GetItemRectMax().y;
         ImGui::SetCursorScreenPos(below);
         if(description && *description)
+        {
+            // Beside the switch, which is taller than the label's line.
+            const float full = _width;
+            _width = beside_w;
             body(description);
+            _width = full;
+        }
+        const auto end = ImGui::GetCursorScreenPos();
+        if(end.y < switch_bottom + ImGui::GetStyle().ItemSpacing.y)
+            ImGui::SetCursorScreenPos(ImVec2(end.x, switch_bottom + ImGui::GetStyle().ItemSpacing.y));
         return clicked;
     }
 
@@ -352,163 +371,6 @@ private:
     void push_small() { if(_embedded) ImGui::PushFont(main_window_detail::font(g_dialog_fonts.key_18)); }
     void pop_small() { if(_embedded) ImGui::PopFont(); }
 };
-
-// ---- Local web password ----
-
-// The local web password dialog (the web interface's login password; stored
-// as the "system password"). Remove password sits at the left when one is
-// set, with an inline confirm. ok_cb(password) when the fields are non-empty
-// and match.
-template<typename OK_CB, typename CANCEL_CB, typename DELETE_CB>
-void web_password_modal(const char* popup_name, bool password_is_set, OK_CB ok_cb, CANCEL_CB cancel_cb, DELETE_CB delete_cb)
-{
-    namespace txt = web_password_text;
-    dialog_frame d(popup_name, 420.0f);
-    if(!d)
-        return;
-
-    static char password[64] = {0};
-    static char confirm[64] = {0};
-    static bool tried = false;
-    static bool confirming_remove = false;
-    if(d.appearing())
-    {
-        password[0] = '\0';
-        confirm[0] = '\0';
-        tried = false;
-        confirming_remove = false;
-    }
-    auto close = [&]() {
-        password[0] = '\0';
-        confirm[0] = '\0';
-        d.close();
-    };
-
-    d.body(txt::description);
-    d.gap(4.0f);
-    d.field(txt::password_label, "##password", password, sizeof(password), ImGuiInputTextFlags_Password, nullptr, true);
-    d.field(txt::confirm_label, "##confirm", confirm, sizeof(confirm), ImGuiInputTextFlags_Password);
-
-    const bool empty = password[0] == '\0';
-    const bool mismatch = std::string(password) != std::string(confirm);
-    if(tried && (empty || mismatch))
-        d.error(empty ? txt::error_empty : txt::error_mismatch);
-
-    if(confirming_remove)
-    {
-        d.gap(4.0f);
-        d.error(txt::remove_confirm);
-        int a = d.actions({{txt::remove_confirm_no}, {txt::remove_confirm_yes, button_kind::destructive}});
-        if(a == 0 || d.escape())
-            confirming_remove = false;
-        else if(a == 1)
-        {
-            close();
-            delete_cb();
-        }
-        return;
-    }
-
-    dialog_frame::button remove {txt::remove, button_kind::ghost_destructive};
-    int a = d.actions({{txt::cancel}, {txt::save, button_kind::primary}}, password_is_set ? &remove : nullptr);
-    if(a == dialog_frame::left)
-        confirming_remove = true;
-    else if(a == 0 || d.escape())
-    {
-        close();
-        cancel_cb();
-    }
-    else if(a == 1 || d.enter())
-    {
-        tried = true;
-        if(!empty && !mismatch)
-        {
-            std::string pw(password);
-            close();
-            ok_cb(pw);
-        }
-    }
-}
-
-// ---- Remote access ----
-
-// Whether the HTTPS listener accepts other computers (applied at once), plus
-// the certificate fingerprint those computers will ask the user to confirm.
-// configured is the stored choice, status what the listener is doing.
-// ok_cb(enabled) on Save, also to try again after a failure.
-template<typename OK_CB, typename CANCEL_CB>
-void remote_access_modal(const char* popup_name, bool configured, const r_vss::network_access_status& status, const std::string& fingerprint, bool password_set, OK_CB ok_cb, CANCEL_CB cancel_cb)
-{
-    namespace txt = remote_access_text;
-    dialog_frame d(popup_name, 480.0f);
-    if(!d)
-        return;
-
-    static bool enabled = false;
-    static bool copied = false;
-    if(d.appearing())
-    {
-        enabled = configured;
-        copied = false;
-    }
-
-    d.body(txt::description);
-    d.gap(6.0f);
-    d.toggle("##remote_access", txt::toggle_label, txt::toggle_description, &enabled);
-    if(status.state == r_vss::network_access_state::changing)
-    {
-        d.gap(2.0f);
-        d.body(txt::changing, r_ui_utils::theme::text_primary);
-    }
-    else if(enabled && status.state == r_vss::network_access_state::failed)
-    {
-        d.gap(2.0f);
-        d.error(status.problem == r_vss::network_access_problem::port_in_use ? txt::failed_port :
-                status.problem == r_vss::network_access_problem::port_not_allowed ? txt::failed_not_allowed :
-                status.problem == r_vss::network_access_problem::no_encryption ? txt::failed_encryption : txt::failed_other);
-    }
-    if(enabled && !password_set)
-    {
-        d.gap(2.0f);
-        d.error(txt::no_password);
-    }
-
-    d.gap(8.0f);
-    d.label(txt::fingerprint_label);
-    d.gap(2.0f);
-    if(fingerprint.empty())
-        d.error(txt::no_tls);
-    else
-    {
-        d.body(fingerprint, r_ui_utils::theme::text_primary);
-        d.gap(2.0f);
-        d.body(copied ? txt::copied : txt::fingerprint_help);
-    }
-
-    if(enabled)
-    {
-        d.gap(6.0f);
-        d.body(txt::video_note);
-    }
-
-    dialog_frame::button copy {txt::copy, button_kind::ghost};
-    int a = d.actions({{txt::cancel}, {txt::save, button_kind::primary}}, fingerprint.empty() ? nullptr : &copy);
-    if(a == dialog_frame::left)
-    {
-        ImGui::SetClipboardText(fingerprint.c_str());
-        copied = true;
-    }
-    else if(a == 0 || d.escape())
-    {
-        d.close();
-        cancel_cb();
-    }
-    else if(a == 1 || d.enter())
-    {
-        d.close();
-        ok_cb(enabled);
-    }
-}
 
 // ---- RTSP transport ----
 

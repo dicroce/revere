@@ -113,7 +113,7 @@ r_pressure_result r_vss::evaluate_pressure(const r_pressure_inputs& in)
             if(in.motion_drop_age_ms >= 0 && in.motion_drop_age_ms <= PRESSURE_MOTION_RECENT_MS)
                 state = signal_state::high;
         }
-        add("motion_drop", state, "motion detection is falling behind", "motion detection is dropping frames");
+        add("motion_drop", state, "motion detection is falling behind", "motion detection is skipping pictures");
     }
 
     // Detection slower than usual.
@@ -143,7 +143,7 @@ r_pressure_result r_vss::evaluate_pressure(const r_pressure_inputs& in)
             if(in.write_delay_ms > PRESSURE_WRITE_HIGH_MS || (in.write_delay_growing && in.write_delay_ms > PRESSURE_WRITE_ELEVATED_MS))
                 state = signal_state::high;
         }
-        add("write_delay", state, "recording writes are behind", "recording writes are far behind");
+        add("write_delay", state, "saving recordings is falling behind", "saving recordings is far behind");
     }
 
     // The CPU comes before the cameras behind live, which counts only while it is elevated.
@@ -162,10 +162,10 @@ r_pressure_result r_vss::evaluate_pressure(const r_pressure_inputs& in)
         auto state = signal_state::unknown;
         if(in.lag_known)
             state = (in.lag_camera_flagged && at_least_elevated(cpu_state)) ? signal_state::elevated : signal_state::ok;
-        add("camera_lag", state, "a camera is falling behind live while the computer is busy", "");
+        add("camera_lag", state, "a camera's picture is running late because the computer is busy", "");
     }
 
-    add("cpu_busy", cpu_state, "the computer is busy", "the computer is very busy");
+    add("cpu_busy", cpu_state, "the processor is busy", "the processor is very busy");
 
     // Hardware encoder sessions.
     {
@@ -178,7 +178,7 @@ r_pressure_result r_vss::evaluate_pressure(const r_pressure_inputs& in)
             if(in.hw_used >= in.hw_limit)
                 state = signal_state::high;
         }
-        add("hw_encoder", state, "the hardware encoder is nearly all in use", "the hardware encoder is all in use");
+        add("hw_encoder", state, "the graphics chip is converting almost as many videos as it can", "the graphics chip is converting as many videos as it can");
     }
 
     for(const auto& s : r.signals)

@@ -297,7 +297,7 @@ public:
 
     // Whether revere measures its pressure: on by default, kept in config/pressure.json (r_pressure.h). Turning it on
     // starts the CPU sampling (once start() has run); off stops it. Saved on each change. Safe from any thread. Set
-    // from the local API (POST /system_load_enabled) and the desktop's Settings menu; a cloud or app toggle later
+    // from the local API (POST /system_load_enabled) and the desktop's Settings page; a cloud or app toggle later
     // would go through that same local API, as the audio policy does.
     R_API bool pressure_enabled() const { return _pressure_enabled; }
     R_API void set_pressure_enabled(bool enabled);

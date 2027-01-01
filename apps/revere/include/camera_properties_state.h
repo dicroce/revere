@@ -235,6 +235,8 @@ struct camera_properties_session
     bool resume_reboot {false};
     // The section tabs and the scroll.
     properties_nav nav;
+    // How high Cancel and Save are, with their line: measured as they're drawn, for the sections' room on the next frame.
+    float footer_h {72.0f};
 
     void begin(const std::string& id, bool doorbell_on, bool motion_on, bool prune_on, const std::string& hours_now, const std::string& tier_now,
                const std::string& transport_now, const std::string& record_from_now, const std::string& press_source_now = "onvif")

@@ -134,6 +134,8 @@ struct main_window_state
     // The selected camera's detail pane shows its properties for editing (actions.draw_properties) instead of its
     // summary.
     bool properties_open {false};
+    // The detail pane shows the Settings page (actions.draw_settings), whatever is selected; that is what it goes back to.
+    bool settings_open {false};
     // False until r_devices' first cache fill; the camera sections say
     // "Loading cameras..." rather than that they're empty.
     bool cameras_loaded {true};
@@ -162,6 +164,8 @@ struct main_window_actions
     std::function<void(int)> view;
     std::function<void(int)> properties;    // opens the properties in the camera's pane
     std::function<void()> draw_properties;  // draws them, in the detail pane's remaining space
+    // Draws the Settings page in the detail pane; what "Back" returns to, by name, or "" with nothing selected.
+    std::function<void(const std::string&)> draw_settings;
     // Called with what a click on a list row would do. While properties are being edited the owner asks about
     // unsaved changes first and may run it later, or never; unset, it runs at once.
     std::function<void(std::function<void()>)> leave_properties;
@@ -794,66 +798,107 @@ inline void stat_cards(const std::vector<std::pair<std::string, std::string>>& s
     stat_cards(cards, fonts);
 }
 
-// An on/off switch sized to sit beside a title rather than in a form: the
-// label in secondary text at body size, then a small square-cornered track
-// whose knob sits right and fills with accent when on. Label and track are
-// one click target. Returns true when clicked (and flips *v).
+// Around the text field just drawn while it's being typed in: the cursor alone is easy to miss between two fields.
+inline void field_focus()
+{
+    if(ImGui::IsItemActive())
+        ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), ImGui::GetColorU32(r_ui_utils::theme::border_focus), 0.0f, 0, 2.0f);
+}
+
+// The switch: Off | On side by side in one outline, the chosen one filled. A click chooses the half it's on; the keyboard
+// (Space or Enter) changes it. Returns true when *v changed.
+inline float switch_height(const main_window_fonts& fonts)
+{
+    return std::floor(font(fonts.key_18)->FontSize + 14.0f);   // a small button's
+}
+
+inline float switch_width(const main_window_fonts& fonts)
+{
+    auto* f = font(fonts.key_18, true);
+    const float word = std::max(f->CalcTextSizeA(f->FontSize, FLT_MAX, 0.0f, "Off").x, f->CalcTextSizeA(f->FontSize, FLT_MAX, 0.0f, "On").x);
+    return std::max(44.0f, std::floor(word + 20.0f)) * 2.0f;
+}
+
+inline void draw_switch(ImVec2 at, bool on, bool hovered, const main_window_fonts& fonts)
+{
+    using namespace r_ui_utils::theme;
+    auto* dl = ImGui::GetWindowDrawList();
+    auto* f = font(fonts.key_18, true);
+    const ImVec2 size(switch_width(fonts), switch_height(fonts));
+    const float half = size.x * 0.5f;
+    dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), ImGui::GetColorU32(surface_card));
+    const float chosen = at.x + (on ? half : 0.0f);
+    dl->AddRectFilled(ImVec2(chosen, at.y), ImVec2(chosen + half, at.y + size.y), ImGui::GetColorU32(hovered ? action_primary_hover : action_primary));
+    dl->AddRect(at, ImVec2(at.x + size.x, at.y + size.y), ImGui::GetColorU32(hovered ? border_strong : border_default));
+    for(int i = 0; i < 2; ++i)
+    {
+        const char* word = i ? "On" : "Off";
+        const auto t = f->CalcTextSizeA(f->FontSize, FLT_MAX, 0.0f, word);
+        dl->AddText(f, f->FontSize, ImVec2(std::floor(at.x + half * i + (half - t.x) * 0.5f), std::floor(at.y + (size.y - t.y) * 0.5f)),
+                    ImGui::GetColorU32((i == 1) == on ? text_on_primary : text_secondary), word);
+    }
+}
+
+inline bool off_on_switch(const char* id, bool* v, const main_window_fonts& fonts)
+{
+    const auto at = ImGui::GetCursorScreenPos();
+    const ImVec2 size(switch_width(fonts), switch_height(fonts));
+    const bool clicked = invisible_button(id, size);
+    const bool hovered = ImGui::IsItemHovered();
+    if(hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    const bool was = *v;
+    if(clicked)
+        *v = ImGui::IsMouseReleased(0) ? ImGui::GetIO().MousePos.x >= at.x + size.x * 0.5f : !*v;
+    draw_switch(at, *v, hovered, fonts);
+    ImGui::RenderNavHighlight(ImRect(at, ImVec2(at.x + size.x, at.y + size.y)), ImGui::GetItemID());
+    return *v != was;
+}
+
+// The same switch beside a title rather than in a form: the label in secondary text at body size, then the switch. A click
+// on the label changes it too. Returns true when *v changed.
 inline float compact_toggle_width(const char* label, const main_window_fonts& fonts)
 {
     ImGui::PushFont(font(fonts.key_22));
-    float w = ImGui::CalcTextSize(label, nullptr, true).x + 8.0f + 28.0f;
+    const float label_w = ImGui::CalcTextSize(label, nullptr, true).x;
     ImGui::PopFont();
-    return w;
+    return label_w + 8.0f + switch_width(fonts);
 }
 
 inline float compact_toggle_height(const main_window_fonts& fonts)
 {
-    return font(fonts.key_22)->FontSize;
+    return std::max(font(fonts.key_22)->FontSize, switch_height(fonts));
 }
 
 inline bool compact_toggle(const char* label, bool* v, const main_window_fonts& fonts)
 {
     using namespace r_ui_utils::theme;
-    const float track_w = 28.0f;
-    const float track_h = 16.0f;
-    const float knob_inset = 3.0f;
-
     ImGui::PushFont(font(fonts.key_22));
     const auto label_size = ImGui::CalcTextSize(label, nullptr, true);
-    const float h = std::max(label_size.y, track_h);
+    const float h = compact_toggle_height(fonts);
     const auto p = ImGui::GetCursorScreenPos();
-    const ImVec2 size(label_size.x + 8.0f + track_w, h);
+    const ImVec2 size(label_size.x + 8.0f + switch_width(fonts), h);
+    const ImVec2 at(p.x + label_size.x + 8.0f, p.y + std::floor((h - switch_height(fonts)) * 0.5f));
 
     ImGui::PushID(label);
-    bool clicked = invisible_button("##toggle", size);
+    const bool clicked = invisible_button("##toggle", size);
     ImGui::PopID();
-    bool hovered = ImGui::IsItemHovered();
+    const bool hovered = ImGui::IsItemHovered();
     if(hovered)
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    const bool was = *v;
     if(clicked)
-        *v = !*v;
-
-    auto* dl = ImGui::GetWindowDrawList();
-    dl->AddText(ImVec2(p.x, p.y + std::floor((h - label_size.y) * 0.5f)), ImGui::GetColorU32(hovered ? text_primary : text_secondary), label, ImGui::FindRenderedTextEnd(label));
-
-    ImVec2 ta(p.x + label_size.x + 8.0f, p.y + std::floor((h - track_h) * 0.5f));
-    ImVec2 tb(ta.x + track_w, ta.y + track_h);
-    const float knob = track_h - knob_inset * 2.0f;
-    if(*v)
     {
-        dl->AddRectFilled(ta, tb, ImGui::GetColorU32(hovered ? blue_300 : accent));
-        ImVec2 ka(tb.x - knob_inset - knob, ta.y + knob_inset);
-        dl->AddRectFilled(ka, ImVec2(ka.x + knob, ka.y + knob), ImGui::GetColorU32(text_on_primary));
+        const float x = ImGui::GetIO().MousePos.x;
+        *v = ImGui::IsMouseReleased(0) && x >= at.x ? x >= at.x + switch_width(fonts) * 0.5f : !*v;
     }
-    else
-    {
-        dl->AddRectFilled(ta, tb, ImGui::GetColorU32(surface_sunken));
-        dl->AddRect(ta, tb, ImGui::GetColorU32(hovered ? text_secondary : border_default));
-        ImVec2 ka(ta.x + knob_inset, ta.y + knob_inset);
-        dl->AddRectFilled(ka, ImVec2(ka.x + knob, ka.y + knob), ImGui::GetColorU32(text_tertiary));
-    }
+
+    ImGui::GetWindowDrawList()->AddText(ImVec2(p.x, p.y + std::floor((h - label_size.y) * 0.5f)), ImGui::GetColorU32(hovered ? text_primary : text_secondary),
+                                        label, ImGui::FindRenderedTextEnd(label));
+    draw_switch(at, *v, hovered, fonts);
+    ImGui::RenderNavHighlight(ImRect(at, ImVec2(at.x + switch_width(fonts), at.y + switch_height(fonts))), ImGui::GetItemID());
     ImGui::PopFont();
-    return clicked;
+    return *v != was;
 }
 
 // Where the camera's motion and objects come from (its motion tier), and how
@@ -1769,6 +1814,17 @@ inline void main_window(
     if(sel != kind::recording)
         state.properties_open = false;
 
+    // The Settings page takes the pane: the selection stays for the way back, but no row is marked meanwhile.
+    std::string settings_back;
+    if(state.settings_open)
+    {
+        if(sel == kind::plugin)
+            settings_back = plugin_display_name(plugins[sel_index]);
+        else if(sel != kind::none)
+            settings_back = (sel == kind::recording ? recording : discovered)[sel_index].label;
+        sel = kind::none;
+    }
+
     // Selecting something else while a camera's properties are open asks first about unsaved changes.
     auto leave_then = [&](std::function<void()> go) {
         if(actions.leave_properties)
@@ -1778,6 +1834,7 @@ inline void main_window(
     };
 
     auto select_plugin = [&](const std::string& name) {
+        state.settings_open = false;
         state.selected_plugin = name;
         actions.select_plugin();
     };
@@ -1838,6 +1895,7 @@ inline void main_window(
             if(list_row("##rec" + std::to_string(i), sel == kind::recording && sel_index == i, camera_dot(item.health), item.label, item.sub_label, fonts))
             {
                 auto go = [&state, &actions, i]() {
+                    state.settings_open = false;
                     state.selected_plugin.clear();
                     actions.select_recording(i);
                 };
@@ -1866,6 +1924,7 @@ inline void main_window(
             if(list_row("##disc" + std::to_string(i), sel == kind::discovered && sel_index == i, status_neutral_dot, item.label, item.sub_label, fonts))
             {
                 auto go = [&state, &actions, i]() {
+                    state.settings_open = false;
                     state.selected_plugin.clear();
                     actions.select_discovered(i);
                 };
@@ -1884,6 +1943,7 @@ inline void main_window(
             std::string right = p.has_status ? p.status_label : (p.enabled ? "Enabled" : "Disabled");
             if(list_row("##plugin" + std::to_string(i), sel == kind::plugin && sel_index == i, dot, plugin_display_name(p), right, fonts))
                 leave_then([&state, &actions, name = p.name]() {
+                    state.settings_open = false;
                     state.selected_plugin = name;
                     actions.select_plugin();
                 });
@@ -1903,7 +1963,9 @@ inline void main_window(
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 10.0f));
     ImGui::BeginChild("##detail", ImVec2(0.0f, top_h), false, ImGuiWindowFlags_AlwaysUseWindowPadding);
     {
-        if(sel == kind::recording && state.properties_open && actions.draw_properties)
+        if(state.settings_open && actions.draw_settings)
+            actions.draw_settings(settings_back);
+        else if(sel == kind::recording && state.properties_open && actions.draw_properties)
         {
             detail_title(recording[sel_index].label, "Camera properties", fonts);
             actions.draw_properties();

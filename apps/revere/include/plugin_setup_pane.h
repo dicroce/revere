@@ -227,6 +227,7 @@ inline bool text_field(const char* id, std::string& value, size_t max_chars, ImG
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
     ImGui::SetNextItemWidth(std::min(360.0f, ImGui::GetContentRegionAvail().x));
     bool changed = hint ? ImGui::InputTextWithHint(id, hint, buf.data(), buf.size(), flags) : ImGui::InputText(id, buf.data(), buf.size(), flags);
+    main_window_detail::field_focus();
     ImGui::PopStyleVar();
     if(changed)
         value = buf.data();

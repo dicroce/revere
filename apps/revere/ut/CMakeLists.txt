@@ -40,6 +40,8 @@ add_executable(
     source/test_x11_errors.cpp
     include/test_camera_properties_pane.h
     source/test_camera_properties_pane.cpp
+    include/test_settings_page.h
+    source/test_settings_page.cpp
     include/test_scope_end.h
     source/test_scope_end.cpp
     include/test_service_unit.h
