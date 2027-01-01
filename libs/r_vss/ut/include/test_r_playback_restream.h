@@ -5,6 +5,9 @@ class test_r_playback_restream : public test_fixture
 public:
     RTF_FIXTURE(test_r_playback_restream);
       TEST(test_r_playback_restream::test_plays_with_no_camera_connected);
+      TEST(test_r_playback_restream::test_plays_a_recording_that_starts_between_key_frames);
+      TEST(test_r_playback_restream::test_plays_when_the_first_key_frame_comes_late);
+      TEST(test_r_playback_restream::test_no_mount_without_a_key_frame);
       TEST(test_r_playback_restream::test_plays_to_the_end_of_its_range);
       TEST(test_r_playback_restream::test_mount_goes_with_its_session);
       TEST(test_r_playback_restream::test_newer_mount_stays);
@@ -26,6 +29,9 @@ public:
     virtual void teardown();
 
     void test_plays_with_no_camera_connected();
+    void test_plays_a_recording_that_starts_between_key_frames();
+    void test_plays_when_the_first_key_frame_comes_late();
+    void test_no_mount_without_a_key_frame();
     void test_plays_to_the_end_of_its_range();
     void test_mount_goes_with_its_session();
     void test_newer_mount_stays();
