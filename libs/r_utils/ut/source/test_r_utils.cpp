@@ -886,7 +886,7 @@ void test_r_utils::test_raw_socket_shutdown_wakes_a_waiting_recv()
     RTF_ASSERT( client._shut );             // what the Windows wait looks at between its slices
     waiter.join();
 
-    // Woken long before the 20 s (slices of 100 ms on Windows), and told it won't block: its recv() sees the end.
+    // Woken long before the 20 s (slices of 100 ms on Windows and macOS), and told it won't block: its recv() sees the end.
     RTF_ASSERT( woke_to_read );
     RTF_ASSERT( waited_ms >= 0 && waited_ms < 3000 );
     char c = 0;
@@ -901,8 +901,8 @@ void test_r_utils::test_raw_socket_shutdown_wakes_a_waiting_recv()
     server.join();
 }
 
-// close() from another thread ends a long wait too, and the wait says false (the socket is gone): on Windows the wait
-// looks at whether its socket is still the object's between its slices.
+// close() from another thread ends a long wait too, and the wait says false (the socket is gone): on Windows and
+// macOS the wait looks at whether its socket is still the object's between its slices.
 void test_r_utils::test_raw_socket_close_ends_a_waiting_recv()
 {
     using namespace std::chrono;
