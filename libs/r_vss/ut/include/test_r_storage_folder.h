@@ -6,6 +6,7 @@ public:
     RTF_FIXTURE(test_r_storage_folder);
       TEST(test_r_storage_folder::test_a_temp_folder_is_refused);
       TEST(test_r_storage_folder::test_a_folder_revere_can_write_in_is_taken);
+      TEST(test_r_storage_folder::test_the_top_of_a_drive_is_a_folder);
       TEST(test_r_storage_folder::test_every_folder_it_cant_use_gets_one_answer);
       TEST(test_r_storage_folder::test_a_path_that_isnt_full_is_refused);
       TEST(test_r_storage_folder::test_a_service_says_why_a_home_folder_cant_be_used);
@@ -21,6 +22,7 @@ public:
 
     void test_a_temp_folder_is_refused();
     void test_a_folder_revere_can_write_in_is_taken();
+    void test_the_top_of_a_drive_is_a_folder();
     void test_every_folder_it_cant_use_gets_one_answer();
     void test_a_path_that_isnt_full_is_refused();
     void test_a_service_says_why_a_home_folder_cant_be_used();
