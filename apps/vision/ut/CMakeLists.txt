@@ -6,6 +6,8 @@ add_executable(
     vision_ut
     include/test_control_bar_state.h
     source/test_control_bar_state.cpp
+    include/test_export_progress.h
+    source/test_export_progress.cpp
     ../source/timerange.cpp
 )
 
