@@ -85,6 +85,53 @@ unique_ptr<r_video_encoder> r_transcode_session::open_encoder() const
     );
 }
 
+void r_transcode_session::open_audio_decoder()
+{
+    audio_decoder.reset();
+    auto codec_id = r_av::encoding_to_av_codec_id(audio_codec_name);
+
+    // Parse sample rate and channel count from stored codec parameters.
+    r_nullable<int> source_rate, source_channels;
+    for(auto& part : r_string_utils::split(audio_codec_params, ","))
+    {
+        auto kv = r_string_utils::split(part, "=");
+        if(kv.size() != 2) continue;
+        if(r_string_utils::strip(kv[0]) == "sc_audio_rate")
+            source_rate.set_value(r_string_utils::s_to_int(kv[1]));
+        if(r_string_utils::strip(kv[0]) == "sc_audio_channels")
+            source_channels.set_value(r_string_utils::s_to_int(kv[1]));
+    }
+    if(source_channels.is_null()) source_channels.set_value(1);
+    const bool pcm = codec_id == AV_CODEC_ID_PCM_MULAW || codec_id == AV_CODEC_ID_PCM_ALAW;
+    if(source_rate.is_null() && pcm)
+        source_rate.set_value(8000);
+
+    // What comes out is settled by the first sound: the caller's target if there is one, otherwise that sound's own.
+    if(!audio_initialized)
+    {
+        if(source_rate.is_null() && target_audio_sample_rate == 0)
+            R_THROW(("Cannot determine audio sample rate for transcoding."));
+        audio_channels    = (target_audio_channels != 0) ? target_audio_channels : source_channels.value();
+        audio_sample_rate = (target_audio_sample_rate != 0) ? target_audio_sample_rate : source_rate.value();
+    }
+
+    auto next = make_unique<r_audio_decoder>(codec_id);
+    auto input_asc = r_pipeline::get_audio_codec_extradata(audio_codec_params);
+    if(!input_asc.empty())
+        next->set_extradata(input_asc);
+    // PCM codecs have no extradata; sample_rate and channels must be set explicitly.
+    if(pcm)
+        next->set_pcm_params(source_rate.value(), source_channels.value());
+    audio_decoder = std::move(next);
+}
+
+void r_transcode_session::leave_sound_out(const exception& why)
+{
+    audio_decoder.reset();
+    sound_left_out = true;
+    R_LOG_WARNING("[TRANSCODE] Without the recording's sound (%s) from here on: %s", audio_codec_name.c_str(), why.what());
+}
+
 r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms, const function<void()>& check)
 {
     bool has_audio = in_bt.has_key("has_audio") && (in_bt["has_audio"].get_string() == "true");
@@ -127,66 +174,35 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         // Initialize audio transcoding if the input stream has audio.
         if(has_audio && in_bt.has_key("audio_codec_name") && in_bt.has_key("audio_codec_parameters"))
         {
-            auto audio_codec_name   = in_bt["audio_codec_name"].get_string();
-            auto audio_codec_params = in_bt["audio_codec_parameters"].get_string();
-            auto audio_codec_id     = r_av::encoding_to_av_codec_id(audio_codec_name);
-
-            // Parse sample rate and channel count from stored codec parameters.
-            r_nullable<int> source_rate, source_channels;
-            for(auto& part : r_string_utils::split(audio_codec_params, ","))
+            try
             {
-                auto kv = r_string_utils::split(part, "=");
-                if(kv.size() != 2) continue;
-                if(r_string_utils::strip(kv[0]) == "sc_audio_rate")
-                    source_rate.set_value(r_string_utils::s_to_int(kv[1]));
-                if(r_string_utils::strip(kv[0]) == "sc_audio_channels")
-                    source_channels.set_value(r_string_utils::s_to_int(kv[1]));
+                audio_codec_name   = in_bt["audio_codec_name"].get_string();
+                audio_codec_params = in_bt["audio_codec_parameters"].get_string();
+                open_audio_decoder();
+
+                // Always transcode to AAC; bitrate scales with channel count.
+                uint32_t audio_bitrate = (uint32_t)(64000 * audio_channels);
+                audio_encoder = make_unique<r_audio_encoder>(
+                    AV_CODEC_ID_AAC,
+                    audio_bitrate,
+                    audio_sample_rate,
+                    audio_channels,
+                    AV_SAMPLE_FMT_FLTP
+                );
+
+                audio_channel_buffers.assign(audio_channels, {});
+                output_audio_codec_params = r_pipeline::build_audio_codec_params(
+                    audio_encoder->get_extradata(),
+                    audio_sample_rate,
+                    audio_channels
+                );
+
+                audio_initialized = true;
+                R_LOG_INFO("[TRANSCODE] Audio initialized: %s -> aac, rate=%d, channels=%d, frame_size=%d",
+                           audio_codec_name.c_str(), audio_sample_rate,
+                           audio_channels, audio_encoder->get_frame_size());
             }
-            if(source_channels.is_null()) source_channels.set_value(1);
-            if(source_rate.is_null())
-            {
-                if(audio_codec_id == AV_CODEC_ID_PCM_MULAW || audio_codec_id == AV_CODEC_ID_PCM_ALAW)
-                    source_rate.set_value(8000);
-            }
-            if(source_rate.is_null() && target_audio_sample_rate == 0)
-                R_THROW(("Cannot determine audio sample rate for transcoding."));
-
-            // Use caller-requested target params if provided; otherwise use source params.
-            int effective_channels = (target_audio_channels != 0) ? target_audio_channels : source_channels.value();
-            int effective_rate     = (target_audio_sample_rate != 0) ? target_audio_sample_rate : source_rate.value();
-
-            audio_channels    = effective_channels;
-            audio_sample_rate = effective_rate;
-
-            audio_decoder = make_unique<r_audio_decoder>(audio_codec_id);
-            auto input_asc = r_pipeline::get_audio_codec_extradata(audio_codec_params);
-            if(!input_asc.empty())
-                audio_decoder->set_extradata(input_asc);
-            // PCM codecs have no extradata; sample_rate and channels must be set explicitly.
-            if(audio_codec_id == AV_CODEC_ID_PCM_MULAW || audio_codec_id == AV_CODEC_ID_PCM_ALAW)
-                audio_decoder->set_pcm_params(source_rate.value(), source_channels.value());
-
-            // Always transcode to AAC; bitrate scales with channel count.
-            uint32_t audio_bitrate = (uint32_t)(64000 * audio_channels);
-            audio_encoder = make_unique<r_audio_encoder>(
-                AV_CODEC_ID_AAC,
-                audio_bitrate,
-                audio_sample_rate,
-                audio_channels,
-                AV_SAMPLE_FMT_FLTP
-            );
-
-            audio_channel_buffers.assign(audio_channels, {});
-            output_audio_codec_params = r_pipeline::build_audio_codec_params(
-                audio_encoder->get_extradata(),
-                audio_sample_rate,
-                audio_channels
-            );
-
-            audio_initialized = true;
-            R_LOG_INFO("[TRANSCODE] Audio initialized: %s -> aac, rate=%d, channels=%d, frame_size=%d",
-                       audio_codec_name.c_str(), audio_sample_rate,
-                       audio_channels, audio_encoder->get_frame_size());
+            catch(const exception& ex) { leave_sound_out(ex); }
         }
 
         codec_initialized = true;
@@ -194,15 +210,8 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
 
     // Build the output blobtree with transcoded video and transcoded audio.
     r_blob_tree out_bt;
-    out_bt["has_audio"]              = string(audio_initialized ? "true" : "false");
     out_bt["video_codec_name"]       = output_codec_name;
     out_bt["video_codec_parameters"] = output_video_codec_params;
-
-    if(audio_initialized)
-    {
-        out_bt["audio_codec_name"]       = string("aac");
-        out_bt["audio_codec_parameters"] = output_audio_codec_params;
-    }
 
     size_t n_frames     = in_bt.has_key("frames") ? in_bt["frames"].size() : 0;
     size_t video_in = 0, video_decoded = 0;  // transcode_mostly_failed
@@ -212,6 +221,50 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     auto add_frame = [&](r_storage_media_type type, int64_t ts, bool key, const r_packet_info& pi)
     {
         out_frames.push_back({type, ts, key, vector<uint8_t>(pi.data, pi.data + pi.size)});
+    };
+
+    // At its own time, counted in samples: the encoder returns the packet before the one it was just given. Its first is from
+    // before the sound begins (the encoder's own delay), and is left out.
+    auto add_sound = [&]()
+    {
+        auto pi = audio_encoder->get();
+        if(pi.pts >= 0)
+        {
+            add_frame(R_STORAGE_MEDIA_TYPE_AUDIO, audio_first_ts + pi.pts * 1000LL / audio_sample_rate, true, pi);
+            sound_given = true;
+        }
+    };
+
+    // One AAC frame for every frame_size samples there are.
+    auto encode_sound = [&]()
+    {
+        const int frame_size = audio_encoder->get_frame_size();
+        while((int)audio_channel_buffers[0].size() >= frame_size)
+        {
+            // Pack FLTP buffer: [ch0 frame_size floats, ch1 frame_size floats, ...]
+            vector<uint8_t> enc_buf(audio_channels * frame_size * sizeof(float));
+            float* dst = reinterpret_cast<float*>(enc_buf.data());
+            for(int ch = 0; ch < audio_channels; ++ch)
+            {
+                auto& chbuf = audio_channel_buffers[ch];
+                memcpy(dst + ch * frame_size, chbuf.data(), frame_size * sizeof(float));
+                chbuf.erase(chbuf.begin(), chbuf.begin() + frame_size);
+            }
+
+            audio_encoder->attach_buffer(enc_buf.data(), enc_buf.size(), audio_pts);
+            audio_pts += frame_size;
+
+            if(audio_encoder->encode() == R_CODEC_STATE_HAS_OUTPUT)
+                add_sound();
+        }
+    };
+
+    // The samples that don't make a frame yet, filled up with silence.
+    auto fill_up_sound = [&]()
+    {
+        for(auto& samples : audio_channel_buffers)
+            samples.resize(audio_encoder->get_frame_size(), 0.f);
+        encode_sound();
     };
 
     // The time of a picture in the encoder's timebase units.
@@ -321,8 +374,13 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
             while(has_picture(decoder->decode()))
                 take_picture();
         }
+        else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && !audio_initialized && !sound_left_out)
+        {
+            sound_left_out = true;
+            R_LOG_WARNING("[TRANSCODE] Without the recording's sound: it begins at %lld, and there was none where the pictures begin", (long long)ts);
+        }
         // A window can begin before the end of the last one's sound: each packet goes in once.
-        else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio_initialized && ts >= sound_from && ts > audio_last_ts)
+        else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio_decoder && ts >= sound_from && ts > audio_last_ts)
         {
             audio_last_ts = ts;
             if(audio_first_ts == -1)
@@ -332,19 +390,32 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
             // follows a gap would play as much too early.
             const int64_t due = (ts - audio_first_ts) * audio_sample_rate / 1000;
             const int64_t counted = audio_pts + (int64_t)audio_channel_buffers[0].size();
-            if(due - counted > audio_sample_rate * AUDIO_GAP_MS / 1000)
-                audio_pts += due - counted;
-
-            audio_decoder->attach_buffer(frame_data.data(), frame_data.size());
-            auto dec_state = audio_decoder->decode();
-
-            if(dec_state == R_CODEC_STATE_HAS_OUTPUT || dec_state == R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+            const bool gap = due - counted > audio_sample_rate * AUDIO_GAP_MS / 1000;
+            if(gap)
             {
-                // Decode to FLTP; channels are stored sequentially in the returned buffer.
-                auto decoded = audio_decoder->get(
-                    AV_SAMPLE_FMT_FLTP, audio_sample_rate, audio_channels
-                );
+                // The last samples from before it stay there.
+                if(!audio_channel_buffers[0].empty())
+                    fill_up_sound();
+                audio_pts = due;
+            }
 
+            shared_ptr<vector<uint8_t>> decoded;
+            try
+            {
+                // A decoder blends each packet into the one after it: what was heard before a gap isn't heard again there.
+                if(gap)
+                    open_audio_decoder();
+                // Opened with its first packet: this is where one that can't be opened throws.
+                audio_decoder->attach_buffer(frame_data.data(), frame_data.size());
+                auto dec_state = audio_decoder->decode();
+                // FLTP: channels are stored sequentially in the returned buffer.
+                if(dec_state == R_CODEC_STATE_HAS_OUTPUT || dec_state == R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+                    decoded = audio_decoder->get(AV_SAMPLE_FMT_FLTP, audio_sample_rate, audio_channels);
+            }
+            catch(const exception& ex) { leave_sound_out(ex); }
+
+            if(decoded)
+            {
                 int nb_samples = (int)(decoded->size() / (audio_channels * sizeof(float)));
                 const float* src = reinterpret_cast<const float*>(decoded->data());
                 for(int ch = 0; ch < audio_channels; ++ch)
@@ -353,32 +424,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
                     chbuf.insert(chbuf.end(), src + ch * nb_samples, src + ch * nb_samples + nb_samples);
                 }
 
-                // Encode one AAC frame for every frame_size samples accumulated.
-                int frame_size = audio_encoder->get_frame_size();
-                while((int)audio_channel_buffers[0].size() >= frame_size)
-                {
-                    // Pack FLTP buffer: [ch0 frame_size floats, ch1 frame_size floats, ...]
-                    vector<uint8_t> enc_buf(audio_channels * frame_size * sizeof(float));
-                    float* dst = reinterpret_cast<float*>(enc_buf.data());
-                    for(int ch = 0; ch < audio_channels; ++ch)
-                    {
-                        auto& chbuf = audio_channel_buffers[ch];
-                        memcpy(dst + ch * frame_size, chbuf.data(), frame_size * sizeof(float));
-                        chbuf.erase(chbuf.begin(), chbuf.begin() + frame_size);
-                    }
-
-                    audio_encoder->attach_buffer(enc_buf.data(), enc_buf.size(), audio_pts);
-                    audio_pts += frame_size;
-
-                    if(audio_encoder->encode() == R_CODEC_STATE_HAS_OUTPUT)
-                    {
-                        // At its own time, counted in samples: the encoder returns the packet before the one it was just
-                        // given. Its first is from before the sound begins (the encoder's own delay), and is left out.
-                        auto pi = audio_encoder->get();
-                        if(pi.pts >= 0)
-                            add_frame(R_STORAGE_MEDIA_TYPE_AUDIO, audio_first_ts + pi.pts * 1000LL / audio_sample_rate, true, pi);
-                    }
-                }
+                encode_sound();
             }
         }
     }
@@ -413,6 +459,15 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     // A chunk that mostly didn't decode would go out as the last good picture repeated (see Fill above).
     if(transcode_mostly_failed(video_in, video_decoded))
         R_THROW(("Transcode failed: %zu of %zu video frames decoded.", video_decoded, video_in));
+
+    // A decoder can refuse its parameters as late as at its first packet. A clip that never gets any sound doesn't promise it.
+    const bool with_sound = audio_initialized && (sound_given || !sound_left_out);
+    out_bt["has_audio"] = string(with_sound ? "true" : "false");
+    if(with_sound)
+    {
+        out_bt["audio_codec_name"]       = string("aac");
+        out_bt["audio_codec_parameters"] = output_audio_codec_params;
+    }
 
     // In the order of their times: pictures wait for others, and sound gets ahead of them. A reader may take the first
     // frame's time as the clip's beginning.
