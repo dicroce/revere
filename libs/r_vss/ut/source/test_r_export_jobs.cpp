@@ -106,7 +106,7 @@ void test_r_export_jobs::test_somebodys_own_files_stay()
     const string almost = id.substr(0, 35);
     auto write = [](const fs::path& p) { fs::create_directories(p.parent_path()); ofstream(p, ios::binary) << "mine"; };
     vector<fs::path> own;
-    fs::path folder;
+    fs::path folder, subfolder;
     {
         r_export_jobs jobs(_dir.string(), []() { return PLENTY; });
         _exported(jobs, id, "a.mp4", t);
@@ -118,15 +118,16 @@ void test_r_export_jobs::test_somebodys_own_files_stay()
             write(f);
             own.push_back(f);
         }
-        fs::create_directories(folder / r_utils::r_uuid::generate());
+        subfolder = folder / r_utils::r_uuid::generate();
+        fs::create_directories(subfolder);
         jobs.forget_all_downloaded();   // it stops
-        RTF_ASSERT(!fs::exists(folder / id));
+        RTF_ASSERT(!fs::exists(folder / id) && fs::exists(subfolder));
         for(auto& f : own)
             RTF_ASSERT(fs::file_size(f) == 4);
     }
     write(folder / id);   // left behind, and it starts
     r_export_jobs again(_dir.string(), []() { return PLENTY; });
-    RTF_ASSERT(!fs::exists(folder / id));
+    RTF_ASSERT(!fs::exists(folder / id) && fs::exists(subfolder));
     for(auto& f : own)
         RTF_ASSERT(fs::file_size(f) == 4);
 }
