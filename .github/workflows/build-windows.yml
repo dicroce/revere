@@ -397,6 +397,7 @@ jobs:
           $asset = Get-ChildItem plugin -Filter '*-cloud-plugin.dll' | Select-Object -First 1
           if (-not $asset) { throw 'no cloud plugin' }
           $version = (Get-Content "$($asset.FullName).json" -Raw | ConvertFrom-Json).revere_version
+          if (-not $version) { throw 'no version in the plugin manifest' }
           New-Item -ItemType Directory -Force -Path stage\system_plugins, dist | Out-Null
           $name = 'revere_cloud_system_plugin.dll'
           Copy-Item $asset.FullName "stage\system_plugins\$name"
@@ -404,7 +405,7 @@ jobs:
             if (Test-Path "$($asset.FullName)$suffix") { Copy-Item "$($asset.FullName)$suffix" "stage\system_plugins\$name$suffix" }
           }
           Get-ChildItem stage -Recurse | Select-Object FullName, Length
-          & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' "/O$PWD\out" "/DStagingDir=$PWD\stage" revere_cloud\RevereCloudSetup.iss
+          & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' "/O$PWD\out" "/DStagingDir=$PWD\stage" "/DMyAppVersion=$version" revere_cloud\RevereCloudSetup.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
           Move-Item out\RevereCloudSetup.exe "dist\revere-v$version-windows-cloud-setup.exe"
           Copy-Item plugin\* dist\
