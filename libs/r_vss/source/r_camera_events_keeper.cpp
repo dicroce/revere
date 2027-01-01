@@ -20,10 +20,31 @@ string r_camera_events_keeper::settings_key(const r_disco::r_camera& camera)
     return key;
 }
 
-r_camera_events_keeper::r_camera_events_keeper(factory_fn factory, always_fn always) :
+r_camera_events_keeper::r_camera_events_keeper(factory_fn factory, always_fn always, contact_fn may_contact) :
     _factory(std::move(factory)),
-    _always(std::move(always))
+    _always(std::move(always)),
+    _may_contact(std::move(may_contact))
 {
+}
+
+bool r_camera_events_keeper::_silently(const slot& s) const noexcept
+{
+    try
+    {
+        return _may_contact && !_may_contact(s.camera_id, s.ipv4);
+    }
+    catch (const exception&)
+    {
+        return true;    // not known: nothing is sent
+    }
+}
+
+void r_camera_events_keeper::_end(const slot& s, r_camera_events& events) const
+{
+    if (_silently(s))
+        events.request_stop_silently();
+    else
+        events.request_stop();
 }
 
 r_camera_events_keeper::~r_camera_events_keeper() noexcept
@@ -93,6 +114,7 @@ vector<r_camera_events_keeper::events_ptr> r_camera_events_keeper::ensure(const 
         auto s = make_shared<slot>();
         s->camera_id = camera.id;
         s->key = key;
+        s->ipv4 = camera.ipv4.is_null() ? string() : camera.ipv4.value();
         weak_ptr<slot> w = s;
         auto always = _always;
         auto id = camera.id;
@@ -121,7 +143,7 @@ vector<r_camera_events_keeper::events_ptr> r_camera_events_keeper::ensure(const 
         }
         if (e)
         {
-            e->request_stop();
+            _end(*old, *e);
             replaced.push_back(std::move(e));
         }
     }
@@ -193,7 +215,7 @@ r_camera_events_keeper::events_ptr r_camera_events_keeper::drop(const string& ca
         lock_guard<mutex> g(s->lock);
         e = std::move(s->events);
     }
-    e->request_stop();
+    _end(*s, *e);
     return e;
 }
 
@@ -215,12 +237,22 @@ vector<r_camera_events_keeper::events_ptr> r_camera_events_keeper::drop_except(c
 
 void r_camera_events_keeper::request_stop_all()
 {
-    lock_guard<mutex> g(_lock);
-    for (auto& kv : _slots)
+    vector<shared_ptr<slot>> slots;
     {
-        lock_guard<mutex> s(kv.second->lock);
-        if (kv.second->events)
-            kv.second->events->request_stop();
+        lock_guard<mutex> g(_lock);
+        for (auto& kv : _slots)
+            slots.push_back(kv.second);
+    }
+    for (auto& s : slots)
+    {
+        const bool silently = _silently(*s);
+        lock_guard<mutex> g(s->lock);
+        if (!s->events)
+            continue;
+        if (silently)
+            s->events->request_stop_silently();
+        else
+            s->events->request_stop();
     }
 }
 

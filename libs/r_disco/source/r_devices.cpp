@@ -205,6 +205,7 @@ void r_devices::remove_camera(const r_camera& camera)
         cmd.type = REMOVE_CAMERA;
         cmd.cameras.push_back(camera);
         _db_work_q.post(cmd).wait();
+        clear_camera_alert(camera.id);
     }
     catch(const std::exception& e)
     {
@@ -231,12 +232,14 @@ void r_devices::assign_camera(r_camera& camera)
 
     camera.state = "assigned";
     save_camera(camera);
+    clear_camera_alert(camera.id);
 }
 
 void r_devices::unassign_camera(r_camera& camera)
 {
     camera.state = "discovered";
     save_camera(camera);
+    clear_camera_alert(camera.id);
 }
 
 pair<r_nullable<string>, r_nullable<string>> r_devices::get_credentials(const std::string& id)
@@ -283,6 +286,26 @@ r_nullable<r_address_check> r_devices::get_address_check(const std::string& came
     if(it != _address_checks.end())
         result.set_value(it->second);
     return result;
+}
+
+r_nullable<r_camera> r_devices::get_camera_to_contact(const std::string& id)
+{
+    return get_address_check(id).is_null() ? get_camera_by_id(id) : r_nullable<r_camera>();
+}
+
+vector<r_camera> r_devices::get_assigned_cameras_to_contact()
+{
+    auto cameras = get_assigned_cameras();
+    cameras.erase(remove_if(cameras.begin(), cameras.end(), [this](const r_camera& c){ return !get_address_check(c.id).is_null(); }), cameras.end());
+    return cameras;
+}
+
+bool r_devices::may_contact_at(const std::string& id, const std::string& ipv4)
+{
+    if(!get_address_check(id).is_null())
+        return false;
+    auto camera = get_camera_by_id(id);
+    return camera.is_null() || camera.value().ipv4.is_null() || camera.value().ipv4.value() == ipv4;
 }
 
 void r_devices::set_camera_move(const std::string& camera_id, const r_camera_move& move)

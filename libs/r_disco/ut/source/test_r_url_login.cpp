@@ -123,3 +123,27 @@ void test_r_url_login::test_the_smaller_streams_url()
     RTF_ASSERT(both.rtsp_username.value() == "main" && both.rtsp_password.value() == "one");
     RTF_ASSERT(both.sub_rtsp_url.value() == "rtsp://10.0.0.5/sub");
 }
+
+void test_r_url_login::test_the_host_a_url_names()
+{
+    struct { const char* url; const char* host; const char* moved; } cases[] = {
+        {"rtsp://10.0.0.5:554/main", "10.0.0.5", "rtsp://10.0.0.9:554/main"},
+        {"rtsp://10.0.0.5", "10.0.0.5", "rtsp://10.0.0.9"},
+        {"rtsp://10.0.0.5?ip=10.0.0.5", "10.0.0.5", "rtsp://10.0.0.9?ip=10.0.0.5"},
+        {"rtsp://admin:p@ss:word@10.0.0.5:8554/a@b:c", "10.0.0.5", "rtsp://admin:p@ss:word@10.0.0.9:8554/a@b:c"},
+        {"rtsps://camera.local/live", "camera.local", "rtsps://10.0.0.9/live"},
+        {"rtsp://[fe80::1]:554/main", "fe80::1", "rtsp://10.0.0.9:554/main"},
+    };
+    for(auto& c : cases)
+    {
+        RTF_ASSERT(url_host(c.url) == c.host);
+        RTF_ASSERT(url_with_host(c.url, "10.0.0.9") == c.moved);
+    }
+    RTF_ASSERT(url_with_host("rtsp://10.0.0.5:554/main", "fe80::1") == "rtsp://[fe80::1]:554/main");
+    // Nothing that names a host: nothing to change.
+    for(const char* url : {"", "10.0.0.5/main", "rtsp://", "rtsp:///main", "rtsp://admin:pass@/main", "rtsp://[fe80::1/main"})
+    {
+        RTF_ASSERT(url_host(url).empty());
+        RTF_ASSERT(url_with_host(url, "10.0.0.9") == url);
+    }
+}

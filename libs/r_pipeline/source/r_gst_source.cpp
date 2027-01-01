@@ -78,7 +78,8 @@ void r_pipeline::gstreamer_deinit()
 map<string, r_sdp_media> r_pipeline::fetch_sdp_media(
     const string& rtsp_url,
     const r_nullable<string>& username,
-    const r_nullable<string>& password
+    const r_nullable<string>& password,
+    const std::function<bool()>& should_continue
 )
 {
     vector<r_arg> arguments;
@@ -106,7 +107,14 @@ map<string, r_sdp_media> r_pipeline::fetch_sdp_media(
 
     src.play();
 
-    auto res = q.poll(seconds(10));
+    if(!should_continue)
+        q.poll(seconds(10));
+    else
+    {
+        const auto until = steady_clock::now() + seconds(10);
+        while(should_continue() && steady_clock::now() < until && q.poll(milliseconds(200)).is_null())
+            ;
+    }
 
     src.stop();
 

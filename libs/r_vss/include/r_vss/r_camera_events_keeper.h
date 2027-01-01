@@ -36,7 +36,11 @@ public:
     using always_fn = std::function<void(const std::string& camera_id, const r_cameras::r_camera_transition&)>;
     using sink_fn = r_cameras::r_camera_events::transition_fn;
 
-    R_API r_camera_events_keeper(factory_fn factory, always_fn always);
+    // Whether a camera may be contacted at the address its subscription was made for. When it may not (another device has
+    // the address, or the camera moved), a subscription ends without telling it. Asked outside this class's locks.
+    using contact_fn = std::function<bool(const std::string& camera_id, const std::string& ipv4)>;
+
+    R_API r_camera_events_keeper(factory_fn factory, always_fn always, contact_fn may_contact = contact_fn());
     // Stops and waits for every subscription.
     R_API ~r_camera_events_keeper() noexcept;
 
@@ -80,6 +84,7 @@ private:
     {
         std::string camera_id;
         std::string key;
+        std::string ipv4;    // where the camera was when it was made
         // Held while a sink is called, so a detach returns only once no call to its sink is under way.
         std::mutex deliver;
         // Guards what follows.
@@ -93,9 +98,13 @@ private:
     static void _deliver(const std::weak_ptr<slot>& w, const r_cameras::r_camera_transition& t);
     static void _detach(slot& s);
     std::shared_ptr<slot> _find(const std::string& camera_id) const;
+    // Tells a subscription to stop: silently when its camera may not be contacted.
+    void _end(const slot& s, r_cameras::r_camera_events& events) const;
+    bool _silently(const slot& s) const noexcept;
 
     factory_fn _factory;
     always_fn _always;
+    contact_fn _may_contact;
     mutable std::mutex _lock;
     std::map<std::string, std::shared_ptr<slot>> _slots;
 };

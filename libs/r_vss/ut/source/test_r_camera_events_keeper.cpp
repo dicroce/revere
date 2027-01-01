@@ -1,6 +1,13 @@
 #include "test_r_camera_events_keeper.h"
 #include "r_vss/r_camera_events_keeper.h"
+#include "r_vss/r_stream_keeper.h"
+#include "r_disco/r_agent.h"
+#include "r_disco/r_devices.h"
+#include "r_vss/r_system_plugin.h"
+#include <chrono>
+#include <filesystem>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -19,11 +26,13 @@ struct fake_events : public r_camera_events
     transition_fn fn;
     bool started {false};
     bool stop_asked {false};
+    bool silently {false};
     bool* destroyed;
     explicit fake_events(transition_fn f, bool* d) : fn(std::move(f)), destroyed(d) {}
     ~fake_events() noexcept override { if (destroyed) *destroyed = true; }
     void start() override { started = true; }
     void request_stop() override { stop_asked = true; }
+    void request_stop_silently() override { silently = true; stop_asked = true; }
     r_camera_events_status status() const override { r_camera_events_status s; s.up = started && !stop_asked; s.state = "subscribed"; return s; }
     vector<r_camera_span> spans(int64_t) const override { return {}; }
 };
@@ -33,6 +42,7 @@ struct rig
     vector<fake_events*> made;          // every subscription made, newest last (owned by the keeper)
     vector<unique_ptr<bool>> destroyed; // whether each was destroyed
     vector<string> always;              // "<camera> <what> on|off", everything
+    set<string> not_there;              // "<camera> <address>" where the camera may not be contacted
     unique_ptr<r_camera_events_keeper> keeper;
 
     rig()
@@ -46,7 +56,8 @@ struct rig
                 made.push_back(e.get());
                 return e;
             },
-            [this](const string& id, const r_camera_transition& t) { always.push_back(id + " " + t.what + (t.active ? " on" : " off")); });
+            [this](const string& id, const r_camera_transition& t) { always.push_back(id + " " + t.what + (t.active ? " on" : " off")); },
+            [this](const string& id, const string& ipv4) { return not_there.count(id + " " + ipv4) == 0; });
     }
     void emit(const string& what, bool active, const string& source = "")
     {
@@ -248,4 +259,100 @@ void test_r_camera_events_keeper::test_new_settings_with_no_events_still_end_the
     // Nothing reaches the old sink after.
     r.keeper->detach("cam", &owner);
     RTF_ASSERT_EQUAL(s.got.size(), (size_t)2);
+}
+
+// Another device may have the camera's address (it's held), or the camera moved: its subscription ends without a message
+// to that address.
+void test_r_camera_events_keeper::test_a_camera_that_may_not_be_contacted_is_not_told()
+{
+    // Dropped while held, and not held.
+    {
+        rig r;
+        r.keeper->ensure(camera());
+        auto other = camera();
+        other.id = "cam2";
+        r.keeper->ensure(other);
+        r.not_there = {"cam 10.0.0.5"};
+        auto gone = r.keeper->drop_except({});
+        RTF_ASSERT_EQUAL(gone.size(), (size_t)2);
+        RTF_ASSERT(r.made[0]->stop_asked && r.made[0]->silently);
+        RTF_ASSERT(r.made[1]->stop_asked && !r.made[1]->silently);
+    }
+    // Moved: what is asked about is the address the subscription was made for, not the new one.
+    {
+        rig r;
+        r.keeper->ensure(camera());
+        r.not_there = {"cam 10.0.0.5"};
+        auto moved = camera();
+        moved.ipv4 = string("10.0.0.6");
+        auto replaced = r.keeper->ensure(moved);
+        RTF_ASSERT_EQUAL(replaced.size(), (size_t)1);
+        RTF_ASSERT(r.made[0]->silently);
+        auto dropped = r.keeper->drop("cam");
+        RTF_ASSERT((bool)dropped && r.made[1]->stop_asked && !r.made[1]->silently);
+    }
+    // Revere stops while a camera is held.
+    {
+        rig r;
+        r.keeper->ensure(camera());
+        r.not_there = {"cam 10.0.0.5"};
+        r.keeper->request_stop_all();
+        RTF_ASSERT(r.made[0]->stop_asked && r.made[0]->silently);
+    }
+}
+
+// The recorder's own rules, with real devices and a stream keeper that isn't started.
+void test_r_camera_events_keeper::test_a_held_camera_has_no_events_and_no_talk()
+{
+    namespace fs = std::filesystem;
+    const auto top = fs::temp_directory_path() / ("r_vss_held_camera_ut_" + to_string(chrono::steady_clock::now().time_since_epoch().count()));
+    fs::remove_all(top);
+    fs::create_directories(top / "config");
+    fs::create_directories(top / "db");
+    {
+        gst_init(nullptr, nullptr);
+        r_disco::r_devices devices(top.string());
+        r_disco::r_agent agent(top.string());
+        devices.start();
+        for (const string id : {"cam", "cam2"})
+        {
+            auto c = camera();
+            c.id = id;
+            c.state = "assigned";
+            devices.save_camera(c);
+        }
+        {
+            r_stream_keeper sk(devices, agent, top.string(), RTF_NEXT_PORT());
+            RTF_ASSERT(sk.cameras_with_events() == (set<string>{"cam", "cam2"}));
+
+            devices.set_address_check("cam", r_disco::r_address_check());
+            RTF_ASSERT(sk.cameras_with_events() == (set<string>{"cam2"}));
+            // Whether it can talk isn't asked (one without a stream address can't, once it's asked) ...
+            sk.talks().probe_now();
+            RTF_ASSERT_EQUAL(sk.talk_capable("cam"), -1);
+            RTF_ASSERT_EQUAL(sk.talk_capable("cam2"), 0);
+
+            devices.clear_address_check("cam");
+            sk.talks().probe_now();
+            RTF_ASSERT_EQUAL(sk.talk_capable("cam"), 0);
+
+            // ... and no talk is opened.
+            auto c = devices.get_camera_by_id("cam").value();
+            c.rtsp_url = string("rtsp://127.0.0.1:1/none");
+            devices.save_camera(c);
+            int error = 0;
+            RTF_ASSERT_EQUAL(sk.talks().open("cam", error), (uint64_t)0);
+            RTF_ASSERT_EQUAL(error, (int)R_TALK_UNSUPPORTED);
+            devices.set_address_check("cam", r_disco::r_address_check());
+            RTF_ASSERT_EQUAL(sk.talks().open("cam", error), (uint64_t)0);
+            RTF_ASSERT_EQUAL(error, (int)R_TALK_UNAVAILABLE);
+        }
+        // Where a camera may be contacted: what the subscriptions ask.
+        RTF_ASSERT(!devices.may_contact_at("cam", "10.0.0.5"));
+        RTF_ASSERT(devices.may_contact_at("cam2", "10.0.0.5"));
+        RTF_ASSERT(!devices.may_contact_at("cam2", "10.0.0.6"));
+        RTF_ASSERT(devices.may_contact_at("removed", "10.0.0.5"));
+        devices.stop();
+    }
+    fs::remove_all(top);
 }

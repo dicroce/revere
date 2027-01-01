@@ -198,6 +198,17 @@ void r_talk_manager::talk::run()
         return true;
     };
 
+    // While the backchannel is open: false when the camera was removed, may not be contacted (another device has its
+    // address) or has another stream address now. A lookup that fails says nothing.
+    auto still_there = [&]() {
+        try
+        {
+            auto current = lookup(camera_id);
+            return !current.is_null() && !current.value().rtsp_url.is_null() && current.value().rtsp_url.value() == url;
+        }
+        catch(...) { return true; }
+    };
+
     // At the talk's end: what was still waiting, so its stats add up (in, and the payloads made).
     auto note_left = [&]() {
         lock_guard<mutex> g(lock);
@@ -237,6 +248,7 @@ void r_talk_manager::talk::run()
         return;
     }
     last_audio = now_ms();
+    uint64_t last_check = last_audio;
 
     while(true)
     {
@@ -266,6 +278,19 @@ void r_talk_manager::talk::run()
             R_LOG_INFO("talk[%s]: the talk reached its %llu s cap", camera_id.c_str(), (unsigned long long)(opts.max_talk_ms / 1000));
             end(R_TALK_ENDED_CAP);
             break;
+        }
+
+        if(bc && now - last_check >= opts.camera_check_ms)
+        {
+            last_check = now;
+            if(!still_there())
+            {
+                R_LOG_INFO("talk[%s]: the camera was removed, moved or is held, so the talk ended", camera_id.c_str());
+                // Closed without a TEARDOWN: nothing more goes to that address.
+                bc->interrupt();
+                end(R_TALK_ENDED_CAMERA_UNREACHABLE);
+                break;
+            }
         }
 
         if(!batch.empty())
