@@ -325,6 +325,68 @@ void test_r_storage::test_r_storage_file_query_all_has_audio()
     RTF_ASSERT(in_order);
 }
 
+// A clip or a view reads a recording in windows, one after the other, and each begins at a key frame, with its sound. The
+// sound between the last picture before a key frame and that key frame has to be in one of them, wherever they join.
+void test_r_storage::test_r_storage_file_query_loses_no_sound()
+{
+    r_storage_file::allocate("no_sound_lost_test.nts", 65536, 20);
+    const int64_t base = _wall_now_ms() - 60000;
+    r_nullable<string> none;
+    {
+        // A picture every 67 ms, a key frame every 15th, sound every 20 ms. No pictures from 12 to 20 s.
+        r_storage_file sf("no_sound_lost_test.nts");
+        auto vwc = sf.create_write_context("h264", none, R_STORAGE_MEDIA_TYPE_VIDEO);
+        auto awc = sf.create_write_context("pcmu", none, R_STORAGE_MEDIA_TYPE_AUDIO);
+        vector<uint8_t> data(64, 1);
+        for(int i = 0; i < 30 * 15; ++i)
+            if(i < 12 * 15 || i >= 20 * 15)
+                sf.write_frame(vwc, R_STORAGE_MEDIA_TYPE_VIDEO, data.data(), data.size(), (i % 15) == 0, base + i * 1000 / 15, i * 1000 / 15);
+        for(int64_t t = 0; t < 30000; t += 20)
+            sf.write_frame(awc, R_STORAGE_MEDIA_TYPE_AUDIO, data.data(), 16, true, base + t, t);
+    }
+
+    r_storage_file_reader sfr("no_sound_lost_test.nts");
+    // The times of one answer's pictures and sound.
+    auto read = [&](int64_t from, int64_t to) {
+        auto buf = sfr.query(R_STORAGE_MEDIA_TYPE_ALL, base + from, base + to);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(buf.data(), buf.size(), version);
+        pair<vector<int64_t>, vector<int64_t>> got;
+        for(size_t fi = 0; bt.has_key("frames") && fi < bt["frames"].size(); ++fi)
+        {
+            const bool video = bt["frames"][fi]["stream_id"].get_value<int>() == R_STORAGE_MEDIA_TYPE_VIDEO;
+            RTF_ASSERT(video || fi > 0);   // a picture first
+            (video ? got.first : got.second).push_back(r_string_utils::s_to_int64(bt["frames"][fi]["ts"].get_string()) - base);
+        }
+        return got;
+    };
+
+    for(int64_t piece : {1000, 3000, 3333})
+        for(int64_t start = 0; start < 1000; start += 10)
+        {
+            int64_t last = -1;
+            for(int64_t from = start; from + piece <= 11900; from += piece)
+                for(auto t : read(from, from + piece).second)
+                    if(t > last)
+                    {
+                        RTF_ASSERT(last < 0 || t == last + 20);
+                        last = t;
+                    }
+            RTF_ASSERT(last > 7000);
+        }
+
+    // Up to the key frame at 5 s and not further, when the window ends between it and the picture before.
+    RTF_ASSERT(read(3000, 4950).second.back() == 4980);
+    RTF_ASSERT(read(3000, 5000).second.back() == 4980);
+    // The windows that go on from there repeat none of it.
+    RTF_ASSERT(read(4950, 8000).second.front() == 5000);
+    RTF_ASSERT(read(5000, 8000).second.front() == 5000);
+    // The next picture isn't a key frame: a window from there on begins earlier, so the sound ends as asked.
+    RTF_ASSERT(read(3000, 4850).second.back() == 4840);
+    // The next key frame comes after a gap in the video.
+    RTF_ASSERT(read(10000, 11950).second.back() == 11940);
+}
+
 // One stream's read: a nanots error stops that stream only (false, logged, not thrown); anything else passes through.
 void test_r_storage::test_r_storage_read_stream_or_warn()
 {
