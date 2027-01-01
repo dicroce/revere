@@ -1506,7 +1506,10 @@ int main(int argc, char** argv)
 
                     try
                     {
-                        auto path = vision::save_snapshot_png(camera_label, frame_buf->data(), frame_nv12, frame_w, frame_h, frame_orig_h);
+                        // Null for a live picture: that's from now.
+                        auto recorded_at = ph.old_picture_time(sel);
+                        auto taken_at = recorded_at.is_null() ? std::chrono::system_clock::now() : recorded_at.value();
+                        auto path = vision::save_snapshot_png(camera_label, taken_at, frame_buf->data(), frame_nv12, frame_w, frame_h, frame_orig_h);
                         R_LOG_INFO("Snapshot saved: %s", path.c_str());
                         set_transient_status("Saved " + path);
                     }
