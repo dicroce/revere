@@ -2277,3 +2277,51 @@ void test_r_http::test_client_response_continue_limit()
         RTF_ASSERT(r.body == "ok");
     }
 }
+
+// bind() before start(): a second server on the port learns of it from the call, and the first goes on answering, also
+// after the second one is gone.
+void test_r_http::test_web_server_bind_says_the_port_is_taken()
+{
+    const int port = RTF_NEXT_PORT();
+    r_web_server<r_socket> first(port, "127.0.0.1");
+    first.add_route(METHOD_GET, "/", [](const r_web_server<r_socket>&, r_socket&, const r_server_request&) {
+        r_server_response response;
+        response.set_body("first");
+        return response;
+    });
+    first.bind();
+    first.start();
+
+    auto ask = [&]() {
+        r_socket sok;
+        sok.connect("127.0.0.1", port);
+        r_client_request request("127.0.0.1", port);
+        request.write_request(sok, 5000);
+        r_client_response response;
+        response.read_response(sok, 5000);
+        return response.get_body_as_string().value();
+    };
+    RTF_ASSERT(ask() == "first");
+
+    {
+        r_web_server<r_socket> second(port, "127.0.0.1");
+        bool said = false;
+        try
+        {
+            second.bind();
+        }
+        catch(const r_socket_in_use_exception& ex)
+        {
+            said = true;
+            RTF_ASSERT(ex.code() != 0);
+#ifndef IS_WINDOWS
+            RTF_ASSERT(ex.taken());
+#endif
+            RTF_ASSERT(string(ex.what()).find(to_string(port)) != string::npos);
+        }
+        RTF_ASSERT(said);
+        RTF_ASSERT(ask() == "first");
+    }
+    RTF_ASSERT(ask() == "first");
+    first.stop();
+}

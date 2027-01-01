@@ -7,6 +7,7 @@
 #include "rtsp_source_camera_config.h"
 #include "streams_state.h"
 #include "r_storage/r_thumb_storage_file.h"
+#include "r_vss/r_network_access.h"
 #include <initializer_list>
 
 // The desktop app's dialogs, on one frame so they share a look: a fixed
@@ -431,12 +432,12 @@ void web_password_modal(const char* popup_name, bool password_is_set, OK_CB ok_c
 
 // ---- Remote access ----
 
-// Whether the HTTPS listener accepts other computers (applied at the next
-// start), plus the certificate fingerprint those computers will ask the user
-// to confirm. configured is the stored choice, active what this run does.
-// ok_cb(enabled) on Save.
+// Whether the HTTPS listener accepts other computers (applied at once), plus
+// the certificate fingerprint those computers will ask the user to confirm.
+// configured is the stored choice, status what the listener is doing.
+// ok_cb(enabled) on Save, also to try again after a failure.
 template<typename OK_CB, typename CANCEL_CB>
-void remote_access_modal(const char* popup_name, bool configured, bool active, const std::string& fingerprint, bool password_set, OK_CB ok_cb, CANCEL_CB cancel_cb)
+void remote_access_modal(const char* popup_name, bool configured, const r_vss::network_access_status& status, const std::string& fingerprint, bool password_set, OK_CB ok_cb, CANCEL_CB cancel_cb)
 {
     namespace txt = remote_access_text;
     dialog_frame d(popup_name, 480.0f);
@@ -454,10 +455,17 @@ void remote_access_modal(const char* popup_name, bool configured, bool active, c
     d.body(txt::description);
     d.gap(6.0f);
     d.toggle("##remote_access", txt::toggle_label, txt::toggle_description, &enabled);
-    if(enabled != active)
+    if(status.state == r_vss::network_access_state::changing)
     {
         d.gap(2.0f);
-        d.body(txt::restart_note, r_ui_utils::theme::text_primary);
+        d.body(txt::changing, r_ui_utils::theme::text_primary);
+    }
+    else if(enabled && status.state == r_vss::network_access_state::failed)
+    {
+        d.gap(2.0f);
+        d.error(status.problem == r_vss::network_access_problem::port_in_use ? txt::failed_port :
+                status.problem == r_vss::network_access_problem::port_not_allowed ? txt::failed_not_allowed :
+                status.problem == r_vss::network_access_problem::no_encryption ? txt::failed_encryption : txt::failed_other);
     }
     if(enabled && !password_set)
     {

@@ -1098,7 +1098,7 @@ void configure_camera_setup_wizard(
             revere::remote_access_modal(
                 revere::remote_access_text::name,
                 stream_keeper.remote_access_configured(),
-                stream_keeper.remote_access_active(),
+                stream_keeper.remote_access_status(),
                 stream_keeper.tls_fingerprint(),
                 stream_keeper.system_password_set(),
                 [&](bool enabled){
