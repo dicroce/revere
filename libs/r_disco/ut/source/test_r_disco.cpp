@@ -156,6 +156,8 @@ struct fake_host
     vector<r_stream_config> written;
     map<string, r_nullable<r_camera_move>> moves;
     vector<r_camera> saved;
+    // Saves that only moved the camera's stream addresses to its new address, apart from the others.
+    vector<r_camera> urls_moved;
     r_nullable<string> new_mac;
     int lookups {0};
     // Every address-check change the host was told (null: released), in order.
@@ -178,7 +180,13 @@ struct fake_host
             for(auto& p : scs) written.push_back(p.first);
         });
         agent.set_camera_move_cb([this](const string& id, const r_nullable<r_camera_move>& m){ moves[id] = m; told.push_back({id, m}); });
-        agent.set_save_camera_cb([this](const r_camera& c){ saved.push_back(c); cameras[c.id] = c; });
+        agent.set_save_camera_cb([this](const r_camera& c){
+            const auto& was = cameras[c.id];
+            const bool same_mac = was.mac.is_null() == c.mac.is_null() && (c.mac.is_null() || was.mac.value() == c.mac.value());
+            const bool same_url = was.rtsp_url.is_null() == c.rtsp_url.is_null() && (c.rtsp_url.is_null() || was.rtsp_url.value() == c.rtsp_url.value());
+            (same_mac && !same_url ? urls_moved : saved).push_back(c);
+            cameras[c.id] = c;
+        });
         agent.set_mac_lookup([this](const string&, int){ ++lookups; return new_mac; });
         agent.set_address_check_cb([this](const string& id, const r_nullable<r_address_check>& c){ checks.push_back({id, c}); });
         agent.set_clock_ms([this](){ return now_ms; });
@@ -473,6 +481,7 @@ void test_r_disco::test_agent_holds_unverified_moves_unless_set_to_follow()
             RTF_ASSERT(msg.find("MAC") != string::npos);
             // The stored MAC stays as it was: only a person's confirm teaches a new one.
             RTF_ASSERT(host.saved.empty());
+            RTF_ASSERT(host.urls_moved.size() == 1 && host.urls_moved[0].rtsp_url.value().find("10.0.0.78") != string::npos);
             agent.forget("garage");   // the unconfirmed address, so the next case starts clean
         }
     }
@@ -1875,7 +1884,7 @@ void test_r_disco::test_a_different_device_at_a_cameras_address_holds_it()
         RTF_ASSERT(f.holds() == 0 && f.host.checks.back().first == "garage" && f.host.checks.back().second.is_null());
         RTF_ASSERT(load_address_holds(f.own_dir).empty());      // and the file says so
     }
-    // A camera whose move is held is not read: what answers at its stored address is in question already.
+    // A camera whose move is held stays at its stored address meanwhile, so that address is read too.
     {
         address_fixture f;
         f.host.new_mac = _s("0c:cd:d0:03:7b:d9");
@@ -1884,7 +1893,7 @@ void test_r_disco::test_a_different_device_at_a_cameras_address_holds_it()
         RTF_ASSERT(f.host.moves["garage"].value().status == "held");
         const int before = f.host.lookups;
         f.agent.check_stored_addresses();
-        RTF_ASSERT(f.host.lookups == before && f.holds() == 0);
+        RTF_ASSERT(f.host.lookups == before + 1 && f.holds() == 1);
     }
     // How often: every five minutes while not held, every minute while held; a held camera whose own MAC is seen
     // again is released at once, and a different device than the first one is held again, as new.

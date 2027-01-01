@@ -1,5 +1,6 @@
 
 #include "r_disco/r_agent.h"
+#include "r_disco/r_url_login.h"
 #include "r_onvif/r_onvif_session.h"
 #include "r_pipeline/r_gst_source.h"
 #include "r_pipeline/r_stream_info.h"
@@ -43,24 +44,41 @@ r_agent::~r_agent() noexcept
 
 void r_agent::start()
 {
+    {
+        lock_guard<mutex> g(_reinterrogation_mutex);
+        _workers_stop = false;
+    }
     _running = true;
     _th = std::thread(&r_agent::_entry_point, this);
 }
 
 void r_agent::stop()
 {
+    auto started = std::chrono::steady_clock::now();
+    {
+        lock_guard<mutex> g(_reinterrogation_mutex);
+        _workers_stop = true;
+        for(const auto& w : _workers)
+            w->interrupt();
+    }
     if(_running)
     {
         _running = false;
         // Discovery checks _running between sends and receives, so this
         // returns within a few seconds. Log a slow one, so a stop that drags
         // shows up in the log.
-        auto started = std::chrono::steady_clock::now();
         _th.join();
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
-        if(ms > 5000)
-            R_LOG_WARNING("r_agent::stop() took %lld ms waiting for the discovery thread", (long long)ms);
     }
+    wait_for_questions();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    if(ms > 5000)
+        R_LOG_WARNING("r_agent::stop() took %lld ms waiting for the discovery thread and the cameras being asked", (long long)ms);
+}
+
+void r_agent::wait_for_questions()
+{
+    unique_lock<mutex> g(_reinterrogation_mutex);
+    _workers_cv.wait(g, [this]() { return _workers.empty(); });
 }
 
 vector<r_onvif::onvif_profile_info> r_agent::get_camera_profiles(
@@ -86,17 +104,20 @@ struct onvif_media
 };
 
 // Asks the camera for its profiles; throws when it can't be asked.
-onvif_media _ask_camera(const r_camera& camera, const r_nullable<string>& username, const r_nullable<string>& password)
+onvif_media _ask_camera(const r_camera& camera, const r_nullable<string>& username, const r_nullable<string>& password,
+                        const shared_ptr<r_onvif::r_onvif_interrupt>& interrupt = nullptr)
 {
     if(camera.ipv4.is_null() || camera.xaddrs.is_null())
         R_THROW(("The camera has no ONVIF address."));
 
-    auto ep = r_onvif::find_device_service(camera.ipv4.value(), camera.xaddrs.value(), camera.onvif_port, camera.onvif_protocol);
+    auto ep = r_onvif::find_device_service(camera.ipv4.value(), camera.xaddrs.value(), camera.onvif_port, camera.onvif_protocol,
+                                           [&interrupt]() { return !interrupt || !interrupt->interrupted(); });
     if(ep.is_null())
         R_THROW(("No ONVIF device service answers at %s.", camera.ipv4.value().c_str()));
 
     onvif_media m;
-    m.cam = make_unique<r_onvif::r_onvif_cam>(ep.value().host, ep.value().port, ep.value().protocol, ep.value().uri, username, password);
+    m.cam = make_unique<r_onvif::r_onvif_cam>(ep.value().host, ep.value().port, ep.value().protocol, ep.value().uri, username, password,
+                                              r_onvif::soap_version::unknown, r_onvif::auth_mode::unknown, interrupt);
     m.oms = m.cam->get_media_service(m.cam->get_camera_capabilities());
     m.profiles = m.cam->get_profile_tokens(m.oms);
     if(m.profiles.empty())
@@ -111,6 +132,8 @@ r_substream_candidate_list r_agent::list_substream_candidates(
     r_nullable<string> password
 )
 {
+    if(is_address_held(camera.id))
+        R_THROW(("A different device answers at the camera's address."));
     auto m = _ask_camera(camera, username, password);
     r_substream_candidate_list list;
     list.main = m.profiles[main_profile_index(m.profiles, camera.onvif_profile_token)];
@@ -128,6 +151,12 @@ r_substream_choice r_agent::find_camera_substream(
 )
 {
     r_substream_choice choice;
+    if(is_address_held(camera.id))
+    {
+        // Nothing is asked there, and what the camera has stays as it is.
+        choice.reason = "a different device answers at the camera's address";
+        return choice;
+    }
     try
     {
         auto m = _ask_camera(camera, username, password);
@@ -286,6 +315,17 @@ void r_agent::forget(const std::string& id)
         lock_guard<mutex> lock(_device_config_hashes_mutex);
         _device_config_hashes.erase(id);
     }
+    {
+        // Nor is it still to be asked at the address it had. A question under way ends by itself.
+        std::lock_guard<std::mutex> g(_reinterrogation_mutex);
+        auto it = _reinterrogation_state_by_id.find(id);
+        if(it != _reinterrogation_state_by_id.end())
+        {
+            const bool in_flight = it->second.in_flight;
+            it->second = _reinterrogation_state();
+            it->second.in_flight = in_flight;
+        }
+    }
     // A forgotten camera's unconfirmed address goes with it: added again, it's a camera a person chose, and its MAC
     // is noted where it is.
     _set_unconfirmed_address(id, string());
@@ -344,9 +384,20 @@ void r_agent::_process_new_or_changed_streams_configs()
     // stop()'s _th.join() can stall for the full multi-interface listen window.
     auto devices = _onvif_provider->poll([this]{ return _running.load(); });
 
+    _take_pass_locked(devices);
+}
+
+void r_agent::take_pass(const vector<r_stream_config>& heard)
+{
+    lock_guard<mutex> lock(_device_config_hashes_mutex);
+    _take_pass_locked(heard);
+}
+
+void r_agent::_take_pass_locked(const vector<r_stream_config>& devices)
+{
     _process_discovered_locked(devices);
 
-    recheck_held_moves();
+    const auto followed = recheck_held_moves();
     // A camera discovery never reports as new or changed (assigned after it was first seen, or added by its RTSP URL)
     // would otherwise have no MAC until the next restart, and its first move would be held for want of one. Every
     // device this pass saw, changed or not, vouches for its own address.
@@ -356,6 +407,13 @@ void r_agent::_process_new_or_changed_streams_configs()
             seen_at[sc.id] = sc.ipv4.value();
     note_missing_macs(seen_at);
     check_stored_addresses();
+    // Last, so that each camera is asked once a pass, and a hold that just ended, or began, counts for this one. A camera
+    // followed now may have been heard at an earlier pass.
+    auto to_ask = devices;
+    for(const auto& sc : followed)
+        if(none_of(begin(devices), end(devices), [&sc](const r_stream_config& d){ return d.id == sc.id; }))
+            to_ask.push_back(sc);
+    ask_for_stream_addresses(to_ask);
 }
 
 void r_agent::process_discovered(const vector<r_stream_config>& devices)
@@ -477,6 +535,12 @@ int64_t r_agent::_now() const
     return _clock_ms ? _clock_ms() : _now_ms();
 }
 
+// For a wait: a change of the computer's clock doesn't touch it.
+int64_t r_agent::_steady_ms() const
+{
+    return _clock_ms ? _clock_ms() : std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 void r_agent::_notify_move(const std::string& id, const r_nullable<r_camera_move>& move)
 {
     if(_camera_move_cb)
@@ -544,13 +608,6 @@ void r_agent::apply_discovered_changes(const vector<pair<r_stream_config, string
     if(!pass.empty() && _changed_streams_cb)
         _changed_streams_cb(pass);
 
-    // For every changed device, see if it's an already-assigned camera whose
-    // stored rtsp_url no longer names its address (followed or confirmed moves
-    // write the new address; the rtsp_url still has the old host). Schedule a
-    // background re-interrogation so the URL gets refreshed.
-    for(const auto& p : pass)
-        _maybe_schedule_reinterrogation(p.first);
-
     // A camera seen at its stored address without a MAC: note it now, so a
     // later move can be checked against it.
     for(const auto& id : backfill_mac)
@@ -583,25 +640,6 @@ bool r_agent::_note_mac(const std::string& id)
     return true;
 }
 
-namespace
-{
-// The host an RTSP URL names (rtsp://user:pass@host:port/path -> host); empty when it has none.
-std::string _rtsp_host(const std::string& url)
-{
-    auto at = url.find("://");
-    if(at == std::string::npos)
-        return std::string();
-    auto rest = url.substr(at + 3);
-    rest = rest.substr(0, rest.find('/'));
-    auto creds = rest.rfind('@');
-    if(creds != std::string::npos)
-        rest = rest.substr(creds + 1);
-    if(!rest.empty() && rest[0] == '[')
-        return rest.substr(1, rest.find(']') - 1);
-    return rest.substr(0, rest.find(':'));
-}
-}
-
 void r_agent::note_missing_macs(const std::map<std::string, std::string>& seen_at)
 {
     auto now = _now();
@@ -612,7 +650,7 @@ void r_agent::note_missing_macs(const std::map<std::string, std::string>& seen_a
         // The camera itself must be at its stored address now, not just something that answers there.
         auto seen = seen_at.find(cam.id);
         bool vouched = seen != seen_at.end() && seen->second == cam.ipv4.value();
-        if(!vouched && _receiving_video_cb && !cam.rtsp_url.is_null() && _rtsp_host(cam.rtsp_url.value()) == cam.ipv4.value())
+        if(!vouched && _receiving_video_cb && !cam.rtsp_url.is_null() && url_host(cam.rtsp_url.value()) == cam.ipv4.value())
             vouched = _receiving_video_cb(cam.id);
         if(!vouched)
             continue;
@@ -674,9 +712,6 @@ void r_agent::check_stored_addresses()
         bool held = false;
         {
             lock_guard<mutex> g(_moves_mutex);
-            // A held move: guarded already, and what answers at the stored address is in question.
-            if(_held_moves.count(cam.id))
-                continue;
             held = _address_holds.count(cam.id) > 0;
             auto tried = _address_check_tries.find(cam.id);
             if(tried != _address_check_tries.end() && now - tried->second < (held ? ADDRESS_CHECK_HELD_INTERVAL_MS : ADDRESS_CHECK_INTERVAL_MS))
@@ -688,6 +723,13 @@ void r_agent::check_stored_addresses()
         if(mac.is_null())
             continue;
         const bool differs = mac_differs(cam.mac, mac);
+        // Not held for what was at its old address, when a person moved it while that was read.
+        if(differs && _camera_lookup_cb)
+        {
+            auto now_n = _camera_lookup_cb(cam.id);
+            if(!now_n.is_null() && !now_n.value().ipv4.is_null() && now_n.value().ipv4.value() != cam.ipv4.value())
+                continue;
+        }
         auto seen_norm = r_utils::r_networking::r_normalize_mac(mac.value());
         const string seen_mac = seen_norm.is_null() ? mac.value() : seen_norm.value();
 
@@ -835,12 +877,59 @@ void r_agent::_follow(const std::string& id, _held_move held, const std::string&
         _followed_moves[id] = held.move;
     }
     R_LOG_WARNING("Camera %s moved %s -> %s: followed (%s)", id.c_str(), held.move.old_ipv4.c_str(), held.move.new_ipv4.c_str(), why.c_str());
+    // Its stream addresses first: the new address, written next, starts its recording again, and the end of the hold
+    // lets it start.
+    _move_stream_addresses(id, held.move.new_ipv4);
     if(_changed_streams_cb)
         _changed_streams_cb({{held.discovered, held.hash}});
     r_nullable<r_camera_move> m;
     m.set_value(held.move);
     _notify_move(id, m);
-    _maybe_schedule_reinterrogation(held.discovered);
+    _drop_address_hold(id);
+    if(held.move.old_ipv4 != held.move.new_ipv4)
+    {
+        std::lock_guard<std::mutex> g(_reinterrogation_mutex);
+        auto& st = _reinterrogation_state_by_id[id];
+        st.moved_to = held.move.new_ipv4;
+        st.misfit_since_ms = -1;
+        st.attempt_count = 0;
+        st.next_attempt_ms = 0;
+    }
+}
+
+void r_agent::_move_stream_addresses(const std::string& id, const std::string& ipv4)
+{
+    if(!_camera_lookup_cb || !_save_camera_cb || ipv4.empty())
+        return;
+    auto cam_n = _camera_lookup_cb(id);
+    if(cam_n.is_null() || cam_n.value().ipv4.is_null() || cam_n.value().ipv4.value() == ipv4)
+        return;
+    auto cam = cam_n.value();
+    bool moved = false;
+    for(auto* url : {&cam.rtsp_url, &cam.sub_rtsp_url})
+    {
+        // One that names another host than the camera's address didn't move with it.
+        if(url->is_null() || url_host(url->value()) != cam.ipv4.value())
+            continue;
+        url->set_value(url_with_host(url->value(), ipv4));
+        moved = true;
+    }
+    if(moved)
+        _save_camera_cb(cam);
+}
+
+void r_agent::_drop_address_hold(const std::string& id)
+{
+    {
+        lock_guard<mutex> g(_moves_mutex);
+        if(_address_holds.erase(id) == 0)
+            return;
+        _address_check_tries.erase(id);
+    }
+    R_LOG_INFO("Camera %s: at its new address, so the hold for its old one ends", id.c_str());
+    _save_address_holds();
+    if(_address_check_cb)
+        _address_check_cb(id, r_nullable<r_address_check>());
 }
 
 void r_agent::_confirm(const std::string& id, _held_move held)
@@ -873,6 +962,7 @@ void r_agent::_confirm(const std::string& id, _held_move held)
     }
     _set_unconfirmed_address(id, string());
     _follow(id, held, "confirmed by the user");
+    _maybe_schedule_reinterrogation(held.discovered);
 }
 
 void r_agent::_set_unconfirmed_address(const std::string& id, const std::string& ipv4)
@@ -899,8 +989,9 @@ void r_agent::_set_unconfirmed_address(const std::string& id, const std::string&
     save_unconfirmed_addresses(_top_dir, now);
 }
 
-void r_agent::recheck_held_moves()
+vector<r_stream_config> r_agent::recheck_held_moves()
 {
+    vector<r_stream_config> followed;
     auto now_ms = _now();
     vector<pair<string, _held_move>> held;
     vector<string> expired;
@@ -947,6 +1038,7 @@ void r_agent::recheck_held_moves()
         {
             h.move.mac_check = mac_check_for(reason);
             _follow(id, h, "the new address has the camera's MAC address");
+            followed.push_back(h.discovered);
             continue;
         }
 
@@ -962,6 +1054,7 @@ void r_agent::recheck_held_moves()
             _set_unconfirmed_address(id, reason == "no_stored_mac" ? h.move.new_ipv4 : string());
             _follow(id, h, string("this computer follows moves it can't check; the camera's MAC ") +
                     (reason == "no_stored_mac" ? "wasn't on file" : "couldn't be read there"));
+            followed.push_back(h.discovered);
             continue;
         }
 
@@ -987,6 +1080,20 @@ void r_agent::recheck_held_moves()
                           shown(stored.mac).c_str(), shown(new_mac).c_str());
             _notify_move(id, changed);
         }
+    }
+    return followed;
+}
+
+void r_agent::ask_for_stream_addresses(const vector<r_stream_config>& heard)
+{
+    for(const auto& sc : heard)
+    {
+        auto stored_n = _camera_lookup_cb ? _camera_lookup_cb(sc.id) : r_nullable<r_camera>();
+        // Not where a move waits, or was turned down (to another address, port or path): the question would go there.
+        if(stored_n.is_null() || stored_n.value().ipv4.is_null() || sc.ipv4.is_null() || stored_n.value().ipv4.value() != sc.ipv4.value() ||
+           !camera_move_from(stored_n.value(), sc).is_null())
+            continue;
+        _maybe_schedule_reinterrogation(sc);
     }
 }
 
@@ -1139,58 +1246,71 @@ void r_agent::_maybe_schedule_reinterrogation(const r_stream_config& new_sc)
     if(is_address_held(new_sc.id))
         return;
 
-    // Detect "rtsp_url has gone stale". Note that by the time we get here, the
-    // _changed_streams_cb has already written the freshly-discovered ipv4 into
-    // the stored record — but it does NOT touch rtsp_url (set only by the
-    // interrogate_camera path). So we check whether the stored rtsp_url string
-    // still references the current ipv4. If it does, URL is fresh. If it
-    // doesn't, the IP changed (router DHCP swap, etc.) and the URL is now
-    // pointing at the old host.
+    // Asked when the stored rtsp_url names another host than the camera's
+    // address (one that moved before its stream address moved with it), and
+    // after a move, since the stream may have another path or port now.
     if(stored.rtsp_url.is_null() || stored.ipv4.is_null())
         return;
-    if(stored.rtsp_url.value().find(stored.ipv4.value()) != std::string::npos)
-        return;
+    const bool elsewhere = url_host(stored.rtsp_url.value()) != stored.ipv4.value();
 
-    auto now = std::chrono::steady_clock::now();
+    auto interrupt = std::make_shared<r_onvif::r_onvif_interrupt>();
     {
         std::lock_guard<std::mutex> g(_reinterrogation_mutex);
         auto& st = _reinterrogation_state_by_id[new_sc.id];
+        // It's at another address than the one it was followed to: that's where it's asked, until it has answered.
+        if(!st.moved_to.empty())
+            st.moved_to = stored.ipv4.value();
+        if(st.moved_to.empty() && (!elsewhere || st.answered_at == stored.ipv4.value()))
+            return;
         if(st.in_flight)
             return;
-        if(st.next_attempt > now)
+        if(st.next_attempt_ms > _steady_ms())
             return;  // backoff window
+        if(_workers_stop)
+            return;
         st.in_flight = true;
+        _workers.insert(interrupt);
     }
 
     R_LOG_INFO("Network change detected for assigned camera %s — scheduling background re-interrogation",
         new_sc.id.c_str());
 
-    // Detach the worker. It captures stored + discovered config by value so it
-    // doesn't depend on the agent's polling thread, and it accesses the agent
-    // only through stable references (callbacks + the onvif provider, both
-    // owned by an r_agent that outlives the worker in normal app lifecycle).
-    std::thread([this, new_sc, stored]() mutable {
-        // Held since it was scheduled: nothing is sent to the camera's address now.
-        if(is_address_held(new_sc.id))
-        {
-            std::lock_guard<std::mutex> g(_reinterrogation_mutex);
-            _reinterrogation_state_by_id[new_sc.id].in_flight = false;
-            return;
-        }
-        _do_reinterrogation(new_sc, std::move(stored));
-    }).detach();
+    // The worker captures stored + discovered config by value, so it doesn't depend on the agent's polling thread. It uses
+    // the agent and the host's callbacks: stop() waits for it (_workers).
+    auto done = [this, interrupt](const string& id, bool asked) {
+        std::lock_guard<std::mutex> g(_reinterrogation_mutex);
+        if(!asked)
+            _reinterrogation_state_by_id[id].in_flight = false;
+        _workers.erase(interrupt);
+        _workers_cv.notify_all();   // under the lock: the agent may be gone as soon as it's let go
+    };
+    try
+    {
+        std::thread([this, new_sc, stored, interrupt, done]() mutable {
+            // Held since it was scheduled: nothing is sent to the camera's address now.
+            const bool ask = !is_address_held(new_sc.id);
+            if(ask)
+                _do_reinterrogation(new_sc, std::move(stored), interrupt);
+            done(new_sc.id, ask);
+        }).detach();
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_ERROR("Couldn't start asking camera %s: %s", new_sc.id.c_str(), e.what());
+        done(new_sc.id, false);
+    }
 }
 
 // The camera moved, so its substream's address did too: ask for the chosen profile's address again and check
 // it's still the same stream. A substream that can't be followed (the camera didn't answer) is dropped, with the
 // reason, rather than kept at the old address.
-static void _follow_substream(r_camera& camera)
+static void _follow_substream(r_camera& camera, const shared_ptr<r_onvif::r_onvif_interrupt>& interrupt)
 {
     if(!substream_on(camera) || camera.sub_onvif_profile_token.is_null())
         return;
     try
     {
-        auto m = _ask_camera(camera, camera.rtsp_username, camera.rtsp_password);
+        auto m = _ask_camera(camera, camera.rtsp_username, camera.rtsp_password, interrupt);
         const auto& token = camera.sub_onvif_profile_token.value();
         bool exists = false;
         for(auto& p : m.profiles)
@@ -1201,7 +1321,7 @@ static void _follow_substream(r_camera& camera)
             return;
         }
         auto url = m.cam->get_stream_uri(m.oms, token);
-        auto sdp_media = r_pipeline::fetch_sdp_media(url, camera.rtsp_username, camera.rtsp_password);
+        auto sdp_media = r_pipeline::fetch_sdp_media(url, camera.rtsp_username, camera.rtsp_password, [&interrupt]() { return !interrupt->interrupted(); });
         if(sdp_media.find("video") == sdp_media.end())
             R_THROW(("The substream has no video."));
         string codec, parameters;
@@ -1218,9 +1338,38 @@ static void _follow_substream(r_camera& camera)
     }
 }
 
-void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera stored)
+// The profile an added camera is recorded from, asked of the camera (r_disco::recorded_profile).
+static r_nullable<string> _recorded_profile(const r_camera& camera, const shared_ptr<r_onvif::r_onvif_interrupt>& interrupt)
 {
-    bool succeeded = false;
+    auto m = _ask_camera(camera, camera.rtsp_username, camera.rtsp_password, interrupt);
+    return recorded_profile(camera, m.profiles, [&](const r_onvif::onvif_profile_token& token){ return m.cam->get_stream_uri(m.oms, token); });
+}
+
+int64_t r_agent::_misfit_ms(const std::string& id)
+{
+    std::lock_guard<std::mutex> g(_reinterrogation_mutex);
+    auto& st = _reinterrogation_state_by_id[id];
+    const auto now = _steady_ms();
+    if(st.misfit_since_ms < 0)
+        st.misfit_since_ms = now;
+    return now - st.misfit_since_ms;
+}
+
+void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera stored,
+                                  const shared_ptr<r_onvif::r_onvif_interrupt>& interrupt)
+{
+    bool succeeded = false, discarded = false;
+    const auto asked = stored;
+    auto same = [](const auto& a, const auto& b){ return a.is_null() == b.is_null() && (a.is_null() || a.value() == b.value()); };
+    // The questions take a while. The camera as it is now, or null when the answer isn't about it any more: removed,
+    // held, moved again, or to be recorded with another profile.
+    auto current = [&]() {
+        auto now_n = _camera_lookup_cb(discovered_sc.id);
+        if(now_n.is_null() || now_n.value().state != "assigned" || is_address_held(discovered_sc.id) ||
+           !same(now_n.value().ipv4, discovered_sc.ipv4) || !same(now_n.value().onvif_profile_token, asked.onvif_profile_token))
+            return r_nullable<r_camera>();
+        return now_n;
+    };
     try
     {
         // Drop any cached interrogation result for this id so we don't get back
@@ -1235,24 +1384,51 @@ void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera
         std::string preferred_profile;
         if(!stored.onvif_profile_token.is_null())
             preferred_profile = stored.onvif_profile_token.value();
+        // None stored (added before that was): the one it's recorded from, never a guess.
+        bool known_profile = true;
+        if(preferred_profile.empty())
+        {
+            auto found = _find_profile ? _find_profile(stored) : _recorded_profile(stored, interrupt);
+            known_profile = !found.is_null();
+            if(known_profile)
+                preferred_profile = found.value();
+        }
 
-        _onvif_provider->interrogate_camera(
-            sc,
-            stored.rtsp_username,
-            stored.rtsp_password,
-            preferred_profile,
-            /*force=*/true
-        );
+        if(known_profile)
+        {
+            if(_interrogate)
+                _interrogate(sc, stored.rtsp_username, stored.rtsp_password, preferred_profile);
+            else
+                _onvif_provider->interrogate_camera(sc, stored.rtsp_username, stored.rtsp_password, preferred_profile, /*force=*/true, interrupt);
+            // The camera no longer has it, and gave another one's stream.
+            known_profile = sc.onvif_profile_token.is_null() || sc.onvif_profile_token.value() == preferred_profile;
+        }
 
         // Diff vs stored. Pure URL/host changes are auto-applied; anything else
         // surfaces as an alert and the stored record stays untouched.
-        std::string diff_reason;
-        if(!_stream_config_compat(stored, sc, &diff_reason))
+        std::string diff_reason = "none of its streams is clearly the recorded one";
+        const bool fits = known_profile && _stream_config_compat(stored, sc, &diff_reason);
+        if(current().is_null())
+            discarded = true;
+        else if(!fits)
         {
-            std::string msg = "Camera reconfigured (codec or profile changed). Remove + re-add to reconfigure.";
-            R_LOG_WARNING("Re-interrogation of %s succeeded but config changed beyond URL — %s [diff: %s]",
-                discovered_sc.id.c_str(), msg.c_str(), diff_reason.c_str());
-            _camera_alert_cb(discovered_sc.id, msg);
+            // An alert stops the camera, and it may only not have started at its new address yet. So it's asked again at the
+            // next passes, until its video arrives or it has had its time.
+            const auto misfit_ms = _receiving_video_cb ? _misfit_ms(discovered_sc.id) : MISFIT_WAIT_MS;
+            if(misfit_ms > 0 && _receiving_video_cb && _receiving_video_cb(discovered_sc.id))
+                R_LOG_WARNING("Re-interrogation of %s: config changed beyond URL [diff: %s], but its video arrives, so it stays as it is", discovered_sc.id.c_str(), diff_reason.c_str());
+            else if(misfit_ms < MISFIT_WAIT_MS)
+            {
+                R_LOG_WARNING("Re-interrogation of %s: config changed beyond URL [diff: %s]; asked again while its video may still come", discovered_sc.id.c_str(), diff_reason.c_str());
+                discarded = true;
+            }
+            else
+            {
+                std::string msg = "Camera reconfigured (codec or profile changed). Remove + re-add to reconfigure.";
+                R_LOG_WARNING("Re-interrogation of %s succeeded but config changed beyond URL — %s [diff: %s]",
+                    discovered_sc.id.c_str(), msg.c_str(), diff_reason.c_str());
+                _camera_alert_cb(discovered_sc.id, msg);
+            }
         }
         else
         {
@@ -1269,6 +1445,7 @@ void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera
             if(!sc.model.is_null())                     stored.model = sc.model;
             if(!sc.firmware_version.is_null())          stored.firmware_version = sc.firmware_version;
             if(!sc.rtsp_url.is_null())                  stored.rtsp_url = sc.rtsp_url;
+            stored.onvif_profile_token = preferred_profile;
             if(!sc.video_codec.is_null())               stored.video_codec = sc.video_codec;
             if(!sc.video_codec_parameters.is_null())    stored.video_codec_parameters = sc.video_codec_parameters;
             if(!sc.video_timebase.is_null())            stored.video_timebase = sc.video_timebase;
@@ -1276,48 +1453,81 @@ void r_agent::_do_reinterrogation(const r_stream_config& discovered_sc, r_camera
             if(!sc.audio_codec_parameters.is_null())    stored.audio_codec_parameters = sc.audio_codec_parameters;
             if(!sc.audio_timebase.is_null())            stored.audio_timebase = sc.audio_timebase;
             stored.stream_config_hash = hash_stream_config(sc);
-            _follow_substream(stored);
+            _follow_substream(stored, interrupt);
 
-            _save_camera_cb(stored);
-            _camera_alert_cb(discovered_sc.id, "");  // clear any prior alert
-            R_LOG_INFO("Re-interrogation of %s succeeded — updated rtsp_url (host change auto-applied)",
-                discovered_sc.id.c_str());
+            // What was changed meanwhile (its settings) stays as it is.
+            auto now_n = current();
+            if(now_n.is_null())
+                discarded = true;
+            else
+            {
+                auto camera = now_n.value();
+                camera.camera_name = stored.camera_name;
+                camera.xaddrs = stored.xaddrs;
+                camera.onvif_port = stored.onvif_port;
+                camera.onvif_protocol = stored.onvif_protocol;
+                camera.address = stored.address;
+                camera.manufacturer = stored.manufacturer;
+                camera.model = stored.model;
+                camera.firmware_version = stored.firmware_version;
+                camera.rtsp_url = stored.rtsp_url;
+                camera.onvif_profile_token = stored.onvif_profile_token;
+                camera.video_codec = stored.video_codec;
+                camera.video_codec_parameters = stored.video_codec_parameters;
+                camera.video_timebase = stored.video_timebase;
+                camera.audio_codec = stored.audio_codec;
+                camera.audio_codec_parameters = stored.audio_codec_parameters;
+                camera.audio_timebase = stored.audio_timebase;
+                camera.stream_config_hash = stored.stream_config_hash;
+                // The smaller stream that was followed, unless another was chosen, or none, meanwhile. A stop that cut its
+                // question short says nothing about it: it stays as it is.
+                if(!interrupt->interrupted() && same(camera.sub_mode, asked.sub_mode) && same(camera.sub_onvif_profile_token, asked.sub_onvif_profile_token))
+                {
+                    const auto analysis = camera.sub_analysis;
+                    substream_copy(stored, camera);
+                    if(substream_on(camera))
+                        camera.sub_analysis = analysis;
+                }
+                _save_camera_cb(camera);
+                _camera_alert_cb(discovered_sc.id, "");  // clear any prior alert
+                R_LOG_INFO("Re-interrogation of %s succeeded — updated rtsp_url (host change auto-applied)",
+                    discovered_sc.id.c_str());
+            }
         }
-        succeeded = true;
+        succeeded = !discarded;
+        if(discarded)
+            R_LOG_INFO("Re-interrogation of %s: its answer isn't used", discovered_sc.id.c_str());
     }
     catch(const std::exception& e)
     {
+        // Not an alert: one stops the camera's recording, and its stream may
+        // well work. It's asked again at a later pass.
         R_LOG_ERROR("Background re-interrogation failed for %s: %s",
             discovered_sc.id.c_str(), e.what());
-        // Don't surface the alert on first failure — discovery may have caught
-        // the camera mid-reboot. Wait until a few attempts have failed before
-        // bothering the user.
-        std::lock_guard<std::mutex> g(_reinterrogation_mutex);
-        auto& st = _reinterrogation_state_by_id[discovered_sc.id];
-        if(st.attempt_count >= 2)  // 3rd consecutive failure
-        {
-            _camera_alert_cb(discovered_sc.id,
-                std::string("Camera unreachable for re-interrogation: ") + e.what());
-        }
     }
 
-    // Update backoff state. On success: reset. On failure: exponential, capped 5 min.
+    // Update backoff state. On success: reset. On failure: exponential, capped 5 min. An answer that wasn't used is
+    // neither: a camera that still needs it is asked again at the next pass.
     {
         std::lock_guard<std::mutex> g(_reinterrogation_mutex);
         auto& st = _reinterrogation_state_by_id[discovered_sc.id];
         st.in_flight = false;
         if(succeeded)
         {
+            st.answered_at = discovered_sc.ipv4.is_null() ? std::string() : discovered_sc.ipv4.value();
+            st.misfit_since_ms = -1;
+            if(st.moved_to == st.answered_at)   // else it moved again meanwhile
+                st.moved_to.clear();
             st.attempt_count = 0;
-            st.next_attempt = std::chrono::steady_clock::time_point{};
+            st.next_attempt_ms = 0;
         }
-        else
+        else if(!discarded)
         {
             st.attempt_count++;
             // Parens around std::min to suppress the Windows.h min() macro.
             int shift = (std::min)(8, st.attempt_count - 1);
             int delay_seconds = (std::min)(300, 1 << shift);
-            st.next_attempt = std::chrono::steady_clock::now() + std::chrono::seconds(delay_seconds);
+            st.next_attempt_ms = _steady_ms() + (int64_t)delay_seconds * 1000;
         }
     }
 }

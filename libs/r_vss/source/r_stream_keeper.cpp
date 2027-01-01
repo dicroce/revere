@@ -51,6 +51,18 @@ using namespace std;
 // longer) and shown as the camera's failure. On quit, the wait for teardowns.
 static const int64_t TEARDOWN_STUCK_MS = 30000;
 static const int TEARDOWN_FINISH_S = 10;
+// A stream quiet for this long gets a fresh start when its settings are saved, even if nothing changed: a person's way to
+// get a stuck camera going, without waiting for it to be found dead.
+static const int64_t SETTINGS_QUIET_MS = 10000;
+// How long the keeper itself waits for a camera's files to be closed before it starts it again with new settings. Short:
+// one that takes longer mustn't hold up the others, and is started in a later pass.
+static const int64_t RESTART_WAIT_MS = 250;
+// How long the keeper waits between two passes. While a camera is only waiting for its old recording to close, the next one
+// comes sooner, so a reconnect doesn't miss 2 s of picture. Only for so long after that recording ended: one that is stuck
+// mustn't keep the keeper busy.
+static const int64_t PASS_EVERY_MS = 2000;
+static const int64_t PASS_SOON_MS = 100;
+static const int64_t PASS_SOON_FOR_MS = 5000;
 
 static string _display_name(const r_camera& c)
 {
@@ -227,16 +239,17 @@ r_stream_keeper::r_stream_keeper(r_devices& devices, r_agent& agent, const strin
         };
         _pressure = std::make_unique<r_pressure_monitor>(std::move(sources));
         _motionEngine.set_pressure(_pressure.get());
-        // Off unless it was turned on (r_pressure.h): nothing samples until then.
+        // On unless it was turned off (r_pressure.h). start() starts the sampling.
         _pressure_enabled = load_pressure_enabled(top_dir);
     }
     _motionEngine.start();
     _system_plugin_host.connect_detection_bus(_meph);
     // Plugins may talk to doorbells (r_system_plugin.h's talk functions).
     _talk = std::make_unique<r_talk_manager>(
-        [this](const string& camera_id) { return _devices.get_camera_by_id(camera_id); },
+        // Neither opened nor asked while another device has the camera's address.
+        [this](const string& camera_id) { return _devices.get_camera_to_contact(camera_id); },
         // Only the cameras assigned here are asked: a discovered one nobody added isn't streaming, and may not answer.
-        [this]() { return _devices.get_assigned_cameras(); });
+        [this]() { return _devices.get_assigned_cameras_to_contact(); });
     // Whether each camera can talk is asked once, when it's paired, and kept with it (cameras.db's camera_talk).
     _talk->set_store([this]() { return _devices.get_talk_capabilities(); },
                      [this](const string& id, const r_disco::r_camera_talk& t) { _devices.set_talk_capability(id, t); });
@@ -371,10 +384,11 @@ reboot_reply r_stream_keeper::camera_reboot_request(const string& body)
 void r_stream_keeper::set_pressure_enabled(bool enabled)
 {
     std::lock_guard<std::mutex> g(_pressure_switch_lock);
+    // Saved even if it changes nothing: somebody chose it, and it has to outlast another default.
+    save_pressure_enabled(_top_dir, enabled);
     if(enabled == _pressure_enabled)
         return;
     _pressure_enabled = enabled;
-    save_pressure_enabled(_top_dir, enabled);
     if(_pressure && _pressure_may_run)
     {
         if(enabled)
@@ -532,6 +546,7 @@ void r_stream_keeper::start()
                     rc = it->second;
             }
             auto kf = rc ? rc->latest_key_frame() : r_nullable<r_live_key_frame>();
+            rc.reset();   // not held while the picture is made: a stream that ends meanwhile closes at once
             if(kf.is_null() || kf.value().data.empty())
                 return false;
             ts_ms = kf.value().ts;
@@ -592,6 +607,7 @@ void r_stream_keeper::start()
                 if(!rc)
                     return out;
                 auto kf = rc->latest_key_frame();
+                rc.reset();   // as above
                 if(kf.is_null())
                     return out;
                 auto frame = decode_letterboxed_key_frame(kf.value().codec_name, kf.value().codec_parameters, kf.value().data, 640, _best_frame_edge(camera_id));
@@ -1736,6 +1752,9 @@ bool r_stream_keeper::recording_now(const string& id)
         std::lock_guard<std::mutex> lock(_streams_mutex);
         recording = _streams.find(id) != _streams.end();
     }
+    // One that ended but is still closing its files has them open, as one that records does.
+    if(!recording && _teardowns.pending(id))
+        return true;
     // Not recording: its thumbnail strip is closed before this says so. The keeper's own thread closes it a moment after
     // it takes the stream out of the list, and a caller that deletes the camera's files on this answer may get here in
     // that moment.
@@ -1762,7 +1781,7 @@ bool r_stream_keeper::recording_now(const string& id)
     return recording;
 }
 
-std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_nullable<r_pipeline::r_encoding> video_encoding, r_nullable<r_pipeline::r_encoding> audio_encoding)
+std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_nullable<r_pipeline::r_encoding> video_encoding, r_nullable<r_pipeline::r_encoding> audio_encoding, bool sound_quiet)
 {
     auto factory = gst_rtsp_media_factory_new();
     if(!factory)
@@ -1780,7 +1799,7 @@ std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pi
     // fetch audio encoding (it's not mandatory)
     r_nullable<r_pipeline::r_sdp_media> sdp_audio;
 
-    if(sdp_medias.find("audio") != sdp_medias.end())
+    if(!sound_quiet && sdp_medias.find("audio") != sdp_medias.end())
     {
         sdp_audio.set_value(sdp_medias.at("audio"));
 
@@ -1788,7 +1807,8 @@ std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pi
             R_THROW(("No audio formats found in SDP!"));
     }
 
-    auto launch_str = create_restream_launch_string(video_encoding.value(), sdp_video.formats.front(), audio_encoding, (audio_encoding.is_null())?0:sdp_audio.value().formats.front());
+    const auto offered_audio = sound_quiet ? r_nullable<r_pipeline::r_encoding>() : audio_encoding;
+    auto launch_str = create_restream_launch_string(video_encoding.value(), sdp_video.formats.front(), offered_audio, (offered_audio.is_null())?0:sdp_audio.value().formats.front());
 
     gst_rtsp_media_factory_set_launch(factory, launch_str.c_str());
 
@@ -1805,11 +1825,13 @@ std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pi
 
     // Also at /camera/<id> (restream_id_mount_path), which a rename leaves where it is.
     const auto id_path = restream_id_mount_path(camera.id);
-    add_factory_at_both(_mounts, factory, mount_path, id_path);
-
     // The same with its audio as Opus, at <mount>/opus, when the audio can be.
     auto opus_str = create_restream_opus_launch_string(video_encoding.value(), sdp_video.formats.front(), audio_encoding);
-    if(!opus_str.empty())
+    if(!opus_str.empty() && sound_quiet)
+        add_factory_at_both(_mounts, (GstRTSPMediaFactory*)g_object_ref(factory), mount_path + "/opus", id_path + "/opus");
+    add_factory_at_both(_mounts, factory, mount_path, id_path);
+
+    if(!opus_str.empty() && !sound_quiet)
     {
         auto opus_factory = gst_rtsp_media_factory_new();
         if(opus_factory)
@@ -2033,6 +2055,14 @@ void r_stream_keeper::_update_retention_cache()
     }
 }
 
+std::set<std::string> r_stream_keeper::cameras_with_events()
+{
+    std::set<std::string> ids;
+    for(const auto& c : _devices.get_assigned_cameras_to_contact())
+        ids.insert(c.id);
+    return ids;
+}
+
 int r_stream_keeper::talk_capable(const string& camera_id) const
 {
     return _talk ? _talk->talk_capable(camera_id) : -1;
@@ -2214,13 +2244,34 @@ bool r_stream_keeper::records_audio(const std::string& camera_id) const
     return _audio_policy.records_audio(camera_id);
 }
 
-void r_stream_keeper::suspend(const std::string& camera_id)
+static const char* const ANOTHER_STORAGE_OPERATION = "Another storage operation is still running.";
+
+bool r_stream_keeper::suspend(const std::string& camera_id, std::chrono::milliseconds wait, const std::function<bool()>& give_up)
 {
     r_stream_keeper_cmd cmd;
     cmd.cmd = R_SK_SUSPEND;
     cmd.id = camera_id;
 
-    _cmd_q.post(cmd).get();
+    // Asked and taken in one step, on the keeper's thread: of two at the same moment one gets it.
+    if(!_cmd_q.post(cmd).get().suspended_now)
+        throw std::runtime_error(ANOTHER_STORAGE_OPERATION);
+
+    // Whatever recorded it closes its files on a thread of _teardowns. Waited for here, on the caller's thread, so a camera
+    // that takes long holds up no other.
+    if(_teardowns.wait_gone(camera_id, wait, give_up))
+        return true;
+
+    // The caller never got its suspend, so it won't resume.
+    std::lock_guard<std::mutex> lock(_streams_mutex);
+    _suspended_cameras.erase(camera_id);
+    return false;
+}
+
+void r_stream_keeper::refuse_suspended(const std::string& camera_id) const
+{
+    std::lock_guard<std::mutex> lock(_streams_mutex);
+    if(_suspended_cameras.count(camera_id) > 0)
+        throw std::runtime_error(ANOTHER_STORAGE_OPERATION);
 }
 
 void r_stream_keeper::resume(const std::string& camera_id)
@@ -2353,16 +2404,16 @@ void r_stream_keeper::_entry_point()
             // A tapped camera that stopped sending frames is never reaped by its own posts.
             _frame_taps.reap();
 
-            // The network changed (Wi-Fi to Ethernet, a new address): every session was made over what is gone. Mark
-            // them all dead here, so the pass below ends each one properly (TEARDOWN, sockets closed, each bounded) and
-            // the next pass connects again once its teardown is done.
+            // The address of this computer that a camera's session was made from is gone (Wi-Fi to Ethernet, a new lease).
+            // Mark those dead here, so the pass below ends each one properly (TEARDOWN, sockets closed, each bounded) and
+            // the next pass connects again once its teardown is done. The others record on (r_camera_network_watches).
             if(!_stopping)
             {
                 std::lock_guard<std::mutex> lock(_streams_mutex);
-                auto dropped = r_drop_streams_on_network_change(_network_watch, std::chrono::steady_clock::now(),
-                                                               [](){ return r_utils::r_networking::r_network_signature(); }, _streams);
+                auto dropped = _network_watches.drop_changed(std::chrono::steady_clock::now(), _streams, way_to, any_still_here);
                 if(dropped > 0)
-                    R_LOG_WARNING("The network changed: ending %d camera sessions to connect again", (int)dropped);
+                    R_LOG_WARNING("The network changed on the way to %d of %d cameras: ending their sessions to connect again",
+                                  (int)dropped, (int)_streams.size());
             }
 
             // All _streams map modifications are protected by _streams_mutex.
@@ -2430,14 +2481,8 @@ void r_stream_keeper::_entry_point()
                 for(auto& rc : doomed)
                 {
                     // Its thumbnail strip is closed now: a camera removed or changed may have its files deleted as soon
-                    // as it no longer counts as recording, and an open file can't be deleted on Windows. (Outside
-                    // _streams_mutex: the strips' worker takes that under its own lock.)
-                    if(_thumb_maker)
-                        _thumb_maker->release(rc->camera().id);
-                    if(_event_pictures)
-                        _event_pictures->release(rc->camera().id);
-                    _release_best_frames(rc->camera().id);
-                    _teardowns.push(rc->camera().id, _display_name(rc->camera()), rc);
+                    // as it no longer counts as recording, and an open file can't be deleted on Windows.
+                    _tear_down(std::move(rc));
                 }
                 doomed.clear();
                 _warn_stuck_teardowns();
@@ -2450,9 +2495,9 @@ void r_stream_keeper::_entry_point()
                 {
                     std::lock_guard<std::mutex> lock(_streams_mutex);
                     if(_streams.empty())
-                        _add_recording_contexts(_devices.get_assigned_cameras());
+                        _restart_soon = _add_recording_contexts(_devices.get_assigned_cameras());
                     else
-                        _add_recording_contexts(_devices.get_assigned_cameras_added(_get_current_cameras()));
+                        _restart_soon = _add_recording_contexts(_devices.get_assigned_cameras_added(_get_current_cameras()));
                 }
                 // The new contexts attach to their cameras' events, outside the lock.
                 _settle_camera_events();
@@ -2472,7 +2517,7 @@ void r_stream_keeper::_entry_point()
                 for(const auto& c : assigned)
                     assigned_ids.insert(c.id);
                 // A camera no longer assigned has no subscription, whether or not its stream was up.
-                _reap_events(_camera_events.drop_except(assigned_ids));
+                _reap_events(_camera_events.drop_except(cameras_with_events()));
                 // Nor an analytics writer: one whose stream was down when it was forgotten would otherwise hold its
                 // .mdnts open (r_md_writers).
                 _md_writers.release_except(assigned_ids);
@@ -2488,7 +2533,7 @@ void r_stream_keeper::_entry_point()
 
             _tier_tick();
 
-            auto c = _cmd_q.poll(std::chrono::seconds(2));
+            auto c = _cmd_q.poll(std::chrono::milliseconds(_restart_soon ? PASS_SOON_MS : PASS_EVERY_MS));
 
             if(!c.is_null())
             {
@@ -2503,33 +2548,12 @@ void r_stream_keeper::_entry_point()
                 else if(cmd.first.cmd == R_SK_STOP)
                 {
                     r_stream_keeper_result result;
-
-                    // Get the recording context reference while holding the lock
-                    std::shared_ptr<r_recording_context> rc;
-                    {
-                        std::lock_guard<std::mutex> lock(_streams_mutex);
-                        auto it = _streams.find(cmd.first.id);
-                        if(it != _streams.end())
-                            rc = it->second;
-                        // A bounce follows a settings change: try TCP afresh
-                        _rtsp_transports.erase(cmd.first.id);
-                        _login_watch.forget(cmd.first.id);
-                    }
-
-                    // Stop the recording context WITHOUT holding _streams_mutex
-                    // This prevents deadlock if stop() triggers callbacks that need the lock
-                    if(rc)
-                    {
-                        rc->stop();
-                        // Clean up motion engine work context for this camera
-                        _remove_motion_work_context(cmd.first.id);
-                    }
-                    else
-                    {
-                        R_LOG_ERROR("Attempt to stop recording for camera %s that is not being recorded!", cmd.first.id.c_str());
-                    }
-
+                    const bool again = settings_saved(_streams, cmd.first.id);
                     cmd.second.set_value(result);
+                    // The pass after this one starts it again, if it has closed its files by then. That takes milliseconds;
+                    // without waiting for them it would be the one after that, 2 s later.
+                    if(again)
+                        _teardowns.wait_gone(cmd.first.id, std::chrono::milliseconds(RESTART_WAIT_MS));
                 }
                 else if(cmd.first.cmd == R_SK_SUSPEND)
                 {
@@ -2544,7 +2568,7 @@ void r_stream_keeper::_entry_point()
                             rc = it->second;
                             _streams.erase(it);
                         }
-                        _suspended_cameras.insert(cmd.first.id);
+                        result.suspended_now = _suspended_cameras.insert(cmd.first.id).second;
                         // Not recording here now: plugins' feeds of it close.
                         _frame_feeds.close_camera(cmd.first.id);
                     }
@@ -2566,28 +2590,22 @@ void r_stream_keeper::_entry_point()
 
                     // And its thumbnail strip, closed before the ack for the same reason: the caller may delete, move
                     // or re-create the camera's files next, the strip among them.
-                    if(_thumb_maker)
-                        _thumb_maker->release(cmd.first.id);
-                    if(_event_pictures)
-                        _event_pictures->release(cmd.first.id);
-                    _release_best_frames(cmd.first.id);
+                    _release_pictures(cmd.first.id);
 
                     if(rc)
                     {
                         rc->stop();
                         _remove_motion_work_context(cmd.first.id);
-                        // Fully destroy the recording context here — before we ack the
-                        // suspend — so its nanots write context flushes and finalizes
-                        // the current segment against the SQLite DB while that DB still
-                        // exists. _streams held the only owning ref (see
-                        // _add_recording_contexts), so this reset runs the destructor
-                        // now. Otherwise suspend() returns while ~r_recording_context is
-                        // still pending on this thread, and a caller that immediately
-                        // deletes the camera's storage files (Change Retention, or Move
-                        // Storage "start fresh") races the destructor's
-                        // "UPDATE segment_blocks" finalize, which aborts the process on a
-                        // now-missing table.
-                        rc.reset();
+                        // Its destructor flushes its nanots write context and finalizes
+                        // the current segment in the camera's index. suspend() waits
+                        // for that before it returns: a caller that then deletes or moves
+                        // the camera's storage files (Change Retention, Move Storage)
+                        // would otherwise do it under an open writer. Windows refuses to
+                        // delete an open file, and elsewhere the last segment would be
+                        // finalized in whatever index is there by then. The same goes for
+                        // a recording that ended just before and is still closing, which
+                        // is why it's waited for there and not destroyed here.
+                        _tear_down(std::move(rc));
                     }
 
                     cmd.second.set_value(result);
@@ -2759,10 +2777,11 @@ vector<r_camera> r_stream_keeper::_get_current_cameras()
     return cameras;
 }
 
-void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
+bool r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
 {
     if(_stopping)
-        return;
+        return false;
+    bool soon = false;
     auto now = std::chrono::steady_clock::now();
     const auto all_assigned = _devices.get_assigned_cameras();
     for(const auto& camera : cameras)
@@ -2770,9 +2789,14 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         if(_streams.count(camera.id) > 0 || _suspended_cameras.count(camera.id) > 0)
             continue;
 
-        // Its old context still holds the camera's files and stream tags.
+        // Its old context still holds the camera's files and stream tags. That's usually over in milliseconds.
         if(_teardowns.pending(camera.id))
+        {
+            // Asked this way round, one that closes between the two questions counts as closing, and is started soon.
+            if(!camera.stopped && !_teardowns.pending_for_at_least(camera.id, std::chrono::milliseconds(PASS_SOON_FOR_MS)))
+                soon = true;
             continue;
+        }
 
         // Stopped by a person: not started, and not a failure either (its card says stopped, from /cameras).
         if(camera.stopped)
@@ -2848,12 +2872,14 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
         auto protocols = (!camera.rtsp_transport.is_null() && camera.rtsp_transport.value() == "UDP") ?
             string("UDP") : _rtsp_transports[camera.id].protocols();
         R_LOG_INFO("Starting camera stream: %s (%s) over RTSP/%s", name.c_str(), camera.id.c_str(), protocols.c_str());
+        starting_from(camera);
         try
         {
             // From the camera's smaller stream when it is set to record from it and that works: its address and details
             // stand in for main's, and main is not opened.
             const bool sub_away = _sub_record_governor.away(camera.id, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
             const bool from_sub = recording_from_sub(camera, sub_away);
+            _network_watches.starting(now, camera.id, stream_address(recording_camera(camera, sub_away)), way_to);
             _streams[camera.id] = make_shared<r_recording_context>(this, recording_camera(camera, sub_away), _top_dir, _ws, _sim_mttf_seconds, protocols, &_md_writers);
             _recording_from_sub[camera.id] = from_sub;
             _recording_access_due = true;
@@ -2893,6 +2919,7 @@ void r_stream_keeper::_add_recording_contexts(const vector<r_camera>& cameras)
                 name.c_str(), camera.id.c_str(), e.what(), delay_seconds, fc.attempt_count);
         }
     }
+    return soon;
 }
 
 // Starts, keeps or stops each recording camera's substream recorder (r_substream_recorder.h). A recorder is only
@@ -3246,6 +3273,73 @@ void r_stream_keeper::_stop(const string& camera_id)
 
     // Clean up motion engine work context for this camera
     _remove_motion_work_context(camera_id);
+}
+
+bool r_stream_keeper::settings_saved(map<string, shared_ptr<r_recording_context>>& streams, const string& camera_id)
+{
+    auto saved = _devices.get_camera_by_id(camera_id);
+    const bool changed = saved.is_null() || _started_from.differs(saved.value());
+
+    std::shared_ptr<r_recording_context> rc;
+    {
+        std::lock_guard<std::mutex> lock(_streams_mutex);
+        auto it = streams.find(camera_id);
+        if(it != streams.end())
+            rc = it->second;
+        if(!changed && (!rc || rc->quiet_ms() < SETTINGS_QUIET_MS))
+        {
+            R_LOG_INFO("Settings of camera %s saved: nothing its recording has to start again for", camera_id.c_str());
+            return false;
+        }
+        // Another connection, maybe: TCP is tried afresh, and which logins it offers is asked again.
+        _rtsp_transports.erase(camera_id);
+        _login_watch.forget(camera_id);
+        // One that was waiting to try again doesn't wait out what the old settings ran into.
+        if(changed)
+            _restart_backoffs.erase(camera_id);
+    }
+    if(changed)
+        _failed_cameras.erase(camera_id);
+
+    // Between its old recording and the next, which starts with what is saved now, or not recorded at all.
+    if(!rc)
+    {
+        R_LOG_INFO("Settings of camera %s saved: it isn't recording now, and starts with them when it does", camera_id.c_str());
+        return false;
+    }
+
+    R_LOG_INFO("Settings of camera %s saved: starting its recording again", camera_id.c_str());
+
+    // Stopped WITHOUT holding _streams_mutex: that prevents a deadlock if stop() triggers callbacks that need the lock.
+    // Then the motion engine's context goes: a frame that came before the stop would make it again.
+    rc->stop();
+    _remove_motion_work_context(camera_id);
+
+    // Out of the list, so the next pass starts it again. Left there, it would first have to be found dead, 20 s without
+    // video later, and would count as a stream failure and a reconnect. Plugins' feeds of it stay open, as in a reconnect.
+    {
+        std::lock_guard<std::mutex> lock(_streams_mutex);
+        streams.erase(camera_id);
+        _frame_feeds.camera_restarted(camera_id);
+    }
+    _tear_down(std::move(rc));
+    return true;
+}
+
+void r_stream_keeper::_release_pictures(const string& camera_id)
+{
+    if(_thumb_maker)
+        _thumb_maker->release(camera_id);
+    if(_event_pictures)
+        _event_pictures->release(camera_id);
+    _release_best_frames(camera_id);
+}
+
+void r_stream_keeper::_tear_down(std::shared_ptr<r_recording_context> rc)
+{
+    const auto camera = rc->camera();
+    _release_pictures(camera.id);
+    _teardowns.push(camera.id, _display_name(camera), std::move(rc));
 }
 
 void r_stream_keeper::_client_connected_cbs(GstRTSPServer*, GstRTSPClient* client, r_stream_keeper* sk)

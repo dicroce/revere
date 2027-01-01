@@ -648,11 +648,17 @@ void r_vss::query_configure_camera(const string& top_dir, r_devices& devices, co
         auto dot = file_name.find_last_of('.');
         auto motion_file_name = (dot == string::npos) ? (file_name + ".mdb") : (file_name.substr(0, dot) + ".mdb");
         motion_path = video_path + PATH_SLASH + motion_file_name;
-        create_motion_files(motion_path);
     }
 
-    r_storage_file::allocate(storage_path, block_size, num_blocks);
-    allocate_camera_pictures(storage_path, retention_days, do_motion_detection);
+    try
+    {
+        create_camera_files(storage_path, block_size, num_blocks, retention_days, motion_path);
+    }
+    catch(const std::exception& e)
+    {
+        // Said to the person, as too little space is above.
+        throw r_http::r_http_exception(r_http::response_insufficient_storage, "%s", e.what());
+    }
 
     // Populate the camera row and flip it to "assigned"; the stream keeper's
     // poll loop (~2s) notices the new assignment and starts recording.
@@ -740,7 +746,14 @@ void r_vss::query_update_camera_properties(const string& top_dir, r_devices& dev
             auto base = camera.record_file_path.value();
             auto dot = base.find_last_of('.');
             motion_file_name = (dot == string::npos) ? (base + ".mdb") : (base.substr(0, dot) + ".mdb");
-            create_motion_files(_get_storage_path(motion_file_name, top_dir));
+            try
+            {
+                create_motion_files(_get_storage_path(motion_file_name, top_dir));
+            }
+            catch(const std::exception& e)
+            {
+                throw r_http::r_http_exception(r_http::response_insufficient_storage, "%s Nothing was saved. Without motion detection the settings can be saved.", e.what());
+            }
         }
         camera.motion_detection_file_path.set_value(motion_file_name);
     }
@@ -1492,6 +1505,46 @@ r_display_key_frame r_vss::decode_key_frame_reply(const std::vector<uint8_t>& re
         R_LOG_WARNING("decode_key_frame_reply: %s", e.what());
     }
     return out;
+}
+
+string r_vss::key_frame_reply_codec(const std::vector<uint8_t>& reply)
+{
+    if(reply.empty())
+        return string();
+
+    try
+    {
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(reply.data(), reply.size(), version);
+        if(bt.has_key("video_codec_name"))
+            return r_string_utils::to_lower(bt["video_codec_name"].get_string());
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_WARNING("key_frame_reply_codec: %s", e.what());
+    }
+    return string();
+}
+
+r_nullable<system_clock::time_point> r_vss::codec_change_start(
+    vector<system_clock::time_point> starts, const system_clock::time_point& after, const system_clock::time_point& until,
+    const string& codec, const function<string(const system_clock::time_point&)>& codec_at)
+{
+    r_nullable<system_clock::time_point> change;
+    sort(rbegin(starts), rend(starts));
+    for(const auto& start : starts)
+    {
+        if(start > until)
+            continue;
+        if(start <= after)
+            break;
+        auto there = codec_at(start);
+        if(there.empty() || there == codec)
+            break;
+        // More than one segment can have come in the other codec since: back to the first of them.
+        change.set_value(start);
+    }
+    return change;
 }
 
 r_letterboxed_frame r_vss::query_get_letterboxed_key_frame(const std::string& top_dir, r_devices& devices, const std::string& camera_id, std::chrono::system_clock::time_point ts, uint16_t size, uint16_t large_edge)

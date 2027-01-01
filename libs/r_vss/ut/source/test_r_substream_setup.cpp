@@ -585,3 +585,28 @@ void test_r_substream_setup::test_an_unknown_camera()
     RTF_ASSERT(!plan.ok && plan.code == "no_camera");
     RTF_ASSERT(r.saves == 0 && r.searches == 0 && !setups.busy("nope"));
 }
+
+// A camera isn't asked while a different device answers at its address. What needs no question still works.
+void test_r_substream_setup::test_a_camera_whose_address_another_device_has()
+{
+    recorder r;
+    r.cameras["cam-1"] = _camera_with_sub();
+    r.cameras["cam-2"] = _camera();
+    r.cameras["cam-2"].id = "cam-2";
+    auto hooks = r.hooks();
+    bool held = true;
+    hooks.address_held = [&held](const string&) { return held; };
+    r_substream_setups setups(hooks);
+
+    auto refused = setups.request("cam-2", _change("on", nullptr));
+    RTF_ASSERT(!refused.ok && refused.code == "address_held");
+    RTF_ASSERT(r.saves == 0 && r.searches == 0);
+    RTF_ASSERT(setups.request("cam-1", _change("off", nullptr)).ok);
+    RTF_ASSERT(!substream_on(r.stored()) && r.searches == 0);
+
+    // And once the camera is back, the same request sets it up.
+    held = false;
+    RTF_ASSERT(setups.request("cam-2", _change("on", nullptr)).ok);
+    RTF_ASSERT(r.wait_for_search());
+    setups.stop();
+}

@@ -1,6 +1,7 @@
 #include "r_vss/r_restream_track.h"
 #include "r_vss/r_recording_context.h"
 #include "r_utils/r_string_utils.h"
+#include <algorithm>
 
 #include "r_utils/r_macro.h"
 R_THIRD_PARTY_HEADERS_BEGIN
@@ -46,6 +47,21 @@ bool r_restream_track_gate::breaks(int64_t pts_ns, int64_t duration_ns)
     bool brk = _next_pts_ns < 0 || pts_ns > _next_pts_ns + RESTREAM_DISCONT_NS || pts_ns < _next_pts_ns - RESTREAM_DISCONT_NS;
     _next_pts_ns = duration_ns >= 0 ? pts_ns + duration_ns : pts_ns;
     return brk;
+}
+
+bool r_restream_offer::picture(int64_t steady_ms)
+{
+    if(_has_picture)
+        _quiet_ms += min<int64_t>(max<int64_t>(steady_ms - _picture_ms, 0), HOP_MS);
+    _has_picture = true;
+    _picture_ms = steady_ms;
+    return _quiet_ms >= QUIET_MS && _made != PICTURE;
+}
+
+bool r_restream_offer::sound()
+{
+    _quiet_ms = 0;
+    return _has_picture && _made != BOTH;
 }
 
 void r_vss::restream_feed(GstElement* appsrc, r_blocking_q<_frame_context>& q, r_restream_track_gate& gate, bool audio)

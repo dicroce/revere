@@ -1,22 +1,33 @@
 #include "test_r_storage_ops.h"
 #include "r_vss/r_storage_ops.h"
 #include "r_vss/r_substream_recorder.h"
+#include "r_disco/r_record_file.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_storage/r_storage_file.h"
+#include "r_storage/r_md_storage_file.h"
 #include "r_storage/r_storage_file_reader.h"
 #include "r_disco/r_agent.h"
 #include "r_disco/r_devices.h"
+#include "r_db/r_sqlite_conn.h"
 #include "r_vss/r_query.h"
 #include "r_vss/r_stream_keeper.h"
+#include "r_vss/r_teardown_queue.h"
 #include "r_disco/r_camera.h"
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+#ifdef IS_LINUX
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 using namespace r_vss;
 using namespace std;
@@ -239,6 +250,25 @@ void test_r_storage_ops::test_failed_save_puts_everything_back()
     }
 }
 
+void test_r_storage_ops::test_cancel_as_a_copy_ends()
+{
+    // A cancel is looked for after each chunk, and then the copy is written out to the disk, which can take long. One that
+    // came after the last look left the whole copy there, and the next move was refused because of it. An empty file has no
+    // chunk to look after.
+    auto moves = _camera_files();
+    std::ofstream((_from / "cam.mdb").string(), std::ios::binary | std::ios::trunc).close();
+    r_storage_op op;
+    bool committed = false;
+    string why;
+    auto cancel_at_the_second = [&](const string& src, const string&) { op.cancel_requested = src == moves[1].first; return false; };
+    try { move_storage_files(moves, op, [&]() { committed = true; }, cancel_at_the_second); }
+    catch(const std::exception& e) { why = e.what(); }
+    RTF_ASSERT(why.find("Cancelled") != string::npos);
+    RTF_ASSERT(!committed);
+    RTF_ASSERT(fs::exists(_from / "cam.nts") && fs::exists(_from / "cam.mdb"));
+    RTF_ASSERT(!fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb"));
+}
+
 void test_r_storage_ops::test_failed_copy_leaves_no_partial_file()
 {
     // The second file can't be read: the first file's copy is removed, its original kept.
@@ -253,6 +283,44 @@ void test_r_storage_ops::test_failed_copy_leaves_no_partial_file()
     RTF_ASSERT(!committed);
     RTF_ASSERT(fs::exists(_from / "cam.nts") && fs::exists(_from / "cam.mdb"));
     RTF_ASSERT(!fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb") && !fs::exists(_to / "missing.mdnts"));
+}
+
+// Copies the camera's files with a recording that can't be read whole in the place of cam.nts, and says whether the
+// move was refused with nothing saved, no original gone and no copy left.
+static bool _refused_and_put_back(const string& unreadable)
+{
+    auto moves = _camera_files();
+    fs::remove(_from / "cam.nts");
+    fs::create_symlink(unreadable, _from / "cam.nts");
+    std::swap(moves[0], moves[1]);   // the motion file is copied before it
+    r_storage_op op;
+    bool committed = false;
+    bool threw = false;
+    try { move_storage_files(moves, op, [&]() { committed = true; }, _no_rename); }
+    catch(const std::exception& e) { threw = string(e.what()).find("could read only part of") != string::npos; }
+    return threw && !committed && fs::is_symlink(_from / "cam.nts") && _read(_from / "cam.mdb") == "motion" &&
+           !fs::exists(_to / "cam.nts") && !fs::exists(_to / "cam.mdb");
+}
+
+// A disk that has begun to fail: a read returns an error, and what was copied up to there must not be taken for the
+// recording. Here it's the first read, of a file whose length says nothing; the next test has the length.
+void test_r_storage_ops::test_a_read_error_is_not_the_end_of_the_file()
+{
+    // Reading its first byte is a read error (EIO) for everybody: nothing is mapped there.
+    if(!fs::exists("/proc/self/mem"))
+        RTF_SKIP("needs a file whose reads fail, which only Linux has");
+    RTF_ASSERT(_refused_and_put_back("/proc/self/mem"));
+}
+
+// The same where the read only comes back short, with no error to see (Windows).
+void test_r_storage_ops::test_a_short_copy_is_not_a_copy()
+{
+    // Said to be 4096 bytes long, and at its end after a few.
+    std::error_code ec;
+    const string shorter = "/sys/class/net/lo/mtu";
+    if(!fs::exists(shorter, ec) || fs::file_size(shorter, ec) <= _read(shorter).size())
+        RTF_SKIP("needs a file that ends before its size, which only Linux has");
+    RTF_ASSERT(_refused_and_put_back(shorter));
 }
 
 // A camera's substream ring (<name>_sub.nts, 130 MiB) goes with its other files when they're deleted, and only that
@@ -705,6 +773,128 @@ void test_r_storage_ops::test_a_move_that_didnt_work_is_undone()
     RTF_ASSERT(saved && fs::exists(_to / "Garage.nts"));
 }
 
+namespace
+{
+// A move of cam "garage" to _to that copies, as to another disk; `meanwhile` runs once, before the first file is copied.
+// Returns why it failed, "" when it didn't.
+string _move_copying(r_disco::r_devices& devices, const std::function<void()>& meanwhile)
+{
+    const auto camera = devices.get_camera_by_id("garage").value();
+    bool ran = false;
+    r_storage_op op;
+    try
+    {
+        move_camera_files(_root.string(), camera, _to.string(), true, op, [&](const r_disco::r_camera& moved) { save_moved_camera(devices, camera, moved); },
+                          [&](const string&, const string&) { if(!ran) { ran = true; meanwhile(); } return false; });
+    }
+    catch(const std::exception& e) { return e.what(); }
+    return string();
+}
+}
+
+// A move to another disk can take hours, and the camera can be changed meanwhile.
+void test_r_storage_ops::test_a_move_keeps_what_was_changed_meanwhile()
+{
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    _write(_from / "Garage.mdb", "motion");
+    r_disco::r_devices devices(_root.string());
+    devices.start();
+    auto camera = _entry("garage", "assigned", (_from / "Garage.nts").string(), (_from / "Garage.mdb").string());
+    camera.friendly_name.set_value("Garage");
+    devices.save_camera(camera);
+
+    RTF_ASSERT_EQUAL(_move_copying(devices, [&]() {
+        auto changed = devices.get_camera_by_id("garage").value();
+        changed.friendly_name.set_value("Workshop");
+        changed.rtsp_password.set_value("a new one");
+        changed.ipv4.set_value("192.0.2.9");
+        devices.save_camera(changed);
+        devices.set_camera_stopped("garage", true, "person");
+    }), string());
+
+    const auto after = devices.get_camera_by_id("garage").value();
+    RTF_ASSERT((fs::path(after.record_file_path.value()) == _to / "Garage.nts"));
+    RTF_ASSERT((fs::path(after.motion_detection_file_path.value()) == _to / "Garage.mdb"));
+    RTF_ASSERT_EQUAL(after.friendly_name.value(), string("Workshop"));
+    RTF_ASSERT_EQUAL(after.rtsp_password.value(), string("a new one"));
+    RTF_ASSERT_EQUAL(after.ipv4.value(), string("192.0.2.9"));
+    RTF_ASSERT(after.stopped && after.state == "assigned");
+    RTF_ASSERT_EQUAL(_newest(_to / "Garage.nts"), newest);
+    RTF_ASSERT_EQUAL(_files_in(_from), (size_t)0);
+
+    // Motion detection turned on during a move: its files are made beside the old recording, and stay the camera's.
+    auto plain = devices.get_camera_by_id("garage").value();
+    plain.motion_detection_file_path.clear();
+    devices.save_camera(plain);
+    fs::remove(_to / "Garage.mdb");
+    std::swap(_from, _to);
+    RTF_ASSERT_EQUAL(_move_copying(devices, [&]() {
+        auto changed = devices.get_camera_by_id("garage").value();
+        _write(_from / "Garage.mdb", "new motion");
+        changed.motion_detection_file_path.set_value((_from / "Garage.mdb").string());
+        devices.save_camera(changed);
+    }), string());
+    const auto last = devices.get_camera_by_id("garage").value();
+    RTF_ASSERT((fs::path(last.record_file_path.value()) == _to / "Garage.nts"));
+    RTF_ASSERT((fs::path(last.motion_detection_file_path.value()) == _from / "Garage.mdb"));
+    RTF_ASSERT_EQUAL(_read(_from / "Garage.mdb"), string("new motion"));
+    devices.stop();
+}
+
+void test_r_storage_ops::test_a_camera_removed_during_a_move_stays_removed()
+{
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    r_disco::r_devices devices(_root.string());
+    devices.start();
+    // Removed, and forgotten altogether.
+    for(bool forgotten : {false, true})
+    {
+        devices.save_camera(_entry("garage", "assigned", (_from / "Garage.nts").string()));
+        const auto why = _move_copying(devices, [&]() {
+            auto c = devices.get_camera_by_id("garage").value();
+            devices.unassign_camera(c);
+            if(forgotten)
+                devices.remove_camera(c);
+        });
+        RTF_ASSERT(why.find("everything was put back") != string::npos);
+        RTF_ASSERT(devices.get_assigned_cameras().empty());
+        RTF_ASSERT_EQUAL(devices.get_camera_by_id("garage").is_null(), forgotten);
+        if(!forgotten)
+            RTF_ASSERT((fs::path(devices.get_camera_by_id("garage").value().record_file_path.value()) == _from / "Garage.nts"));
+        RTF_ASSERT_EQUAL(_files_in(_to), (size_t)0);
+        RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+    }
+    devices.stop();
+}
+
+// The camera's entry still names the old folder when it can't be written, so the files have to be there.
+void test_r_storage_ops::test_a_move_that_couldnt_be_saved_is_undone()
+{
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    r_disco::r_devices devices(_root.string());
+    devices.start();
+    devices.save_camera(_entry("garage", "assigned", (_from / "Garage.nts").string()));
+    {
+        // Another program writing to the database for longer than a save waits for it.
+        unique_ptr<r_db::r_sqlite_conn> other;
+        const auto why = _move_copying(devices, [&]() {
+            other = make_unique<r_db::r_sqlite_conn>((_root / "db" / "cameras.db").string());
+            other->exec("BEGIN IMMEDIATE;");
+        });
+        RTF_ASSERT(!why.empty());
+        other->exec("ROLLBACK;");
+    }
+    RTF_ASSERT((fs::path(devices.get_camera_by_id("garage").value().record_file_path.value()) == _from / "Garage.nts"));
+    RTF_ASSERT_EQUAL(_files_in(_to), (size_t)0);
+    RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+
+    // And the next try works.
+    RTF_ASSERT_EQUAL(_move_copying(devices, []() {}), string());
+    RTF_ASSERT((fs::path(devices.get_camera_by_id("garage").value().record_file_path.value()) == _to / "Garage.nts"));
+    RTF_ASSERT_EQUAL(_newest(_to / "Garage.nts"), newest);
+    devices.stop();
+}
+
 void test_r_storage_ops::test_deleting_a_camera_takes_the_index()
 {
     _record(_from / "Garage.nts", AN_HOUR_AGO);
@@ -863,10 +1053,28 @@ void test_r_storage_ops::test_a_smaller_stream_is_kept_out_of_other_recordings()
     RTF_ASSERT_EQUAL(delete_camera_files(top, {door}, door), string());
     RTF_ASSERT(fs::exists(ring));
 
-    // Its own is, from the last time it ran.
+    // Its index alone, the recording gone: not replaced, and the note names it.
     fs::remove(ring);
+    RTF_ASSERT(!substream_file_check(top, {door}, door).ok);
+    RTF_ASSERT(substream_file_check(top, {door}, door).note.find("another recording's Front_door_sub.db") != string::npos);
+    RTF_ASSERT_THROWS(ensure_substream_ring(ring), std::exception);
+    RTF_ASSERT(!fs::exists(ring) && fs::exists(_from / "Front_door_sub.db"));
+
+    // Its own is, from the last time it ran. Deleted without its index, it is made again.
+    fs::remove(_from / "Front_door_sub.db");
     ensure_substream_ring(ring);
     RTF_ASSERT(substream_file_check(top, {door}, door).ok);
+    fs::remove(ring);
+#ifndef IS_WINDOWS
+    // Not where it can't be made, as when it is a link to a disk that isn't there: its index stays for when that is back.
+    fs::create_symlink(_root / "gone" / "ring.nts", ring);
+    RTF_ASSERT_THROWS(ensure_substream_ring(ring), std::exception);
+    RTF_ASSERT(fs::is_symlink(ring) && fs::exists(_from / "Front_door_sub.db"));
+    fs::remove(ring);
+#endif
+    RTF_ASSERT(substream_file_check(top, {door}, door).ok);
+    ensure_substream_ring(ring);
+    RTF_ASSERT(fs::exists(ring) && recorded_blocks(ring) == 0);
     // One that can't be read isn't taken for someone's recording.
     fs::remove(ring);
     _write(ring, "x");
@@ -923,6 +1131,7 @@ void test_r_storage_ops::test_a_file_in_use_is_not_taken_by_another_camera()
     };
     RTF_ASSERT(refused(nts, "records to"));
     RTF_ASSERT(refused((_from / ".." / _from.filename() / "Garage.nts").string(), "records to"));
+    RTF_ASSERT(refused((_from / "Garage.old").string(), "records to"));   // recorded to as Garage.nts
     RTF_ASSERT(refused(ring, "keeps its smaller stream in"));
 
     // Set up on such a file ("Existing recording file").
@@ -938,6 +1147,348 @@ void test_r_storage_ops::test_a_file_in_use_is_not_taken_by_another_camera()
     garage.sub_mode.set_value("off");
     rig.devices.save_camera(garage);
     RTF_ASSERT(!taken(ring));
+}
+
+static size_t _count_in(const fs::path& dir)
+{
+    return (size_t)std::distance(fs::directory_iterator(dir), fs::directory_iterator());
+}
+
+static string _why_not_made(const fs::path& nts, const fs::path& mdb, int64_t blocks = 4)
+{
+    try { create_camera_files(nts.string(), 1024 * 1024, blocks, 1.0, mdb.string()); }
+    catch(const std::exception& e) { return e.what(); }
+    return string();
+}
+
+// Adding a camera makes its files together. One that can't be made is told to the person, and leaves nothing behind.
+void test_r_storage_ops::test_a_new_cameras_files_are_all_made_or_none()
+{
+    create_camera_files((_to / "cam.nts").string(), 1024 * 1024, 4, 1.0, (_to / "cam.mdb").string());
+    for(const auto& made : {_to / "cam.nts", _to / "cam.db", _to / "cam.mdb", _to / "cam.mdnts"})
+        RTF_ASSERT(fs::exists(made));
+    for(const auto& picture : {r_storage::thumb_file_path((_to / "cam.nts").string()), r_storage::event_pictures_file_path((_to / "cam.nts").string())})
+        RTF_ASSERT(fs::exists(picture));
+
+    // The motion files can't be made, once the recording is: their folder isn't there.
+    auto why = _why_not_made(_from / "cam.nts", _from / "gone" / "cam.mdb");
+    RTF_ASSERT(why.find("couldn't make this camera's motion files in " + (_from / "gone").string()) != string::npos);
+    RTF_ASSERT_EQUAL(_count_in(_from), (size_t)0);
+
+    // Nor can the recording.
+    why = _why_not_made(_from / "gone" / "cam.nts", _from / "cam.mdb");
+    RTF_ASSERT(why.find("couldn't make this camera's recording file") != string::npos && why.find((_from / "gone").string()) != string::npos);
+    RTF_ASSERT_EQUAL(_count_in(_from), (size_t)0);
+}
+
+// A file that was there before is another camera's, or was: a new camera doesn't get its name, and doesn't touch it.
+void test_r_storage_ops::test_a_new_camera_leaves_what_is_there()
+{
+    for(const char* end : {".nts", ".db", ".db-wal", "_sub.nts", "_sub.db", ".thumbs", ".thumbs.db", ".pics", ".pics.db", ".best", ".mdb", ".mdnts", ".mdnts.db"})
+    {
+        teardown();
+        setup();
+        const auto there = _from / (string("Garage") + end);
+        _write(there, "before");
+        const auto why = _why_not_made(_from / "Garage.nts", _from / "Garage.mdb");
+        RTF_ASSERT(why.find(there.filename().string() + " in ") != string::npos && why.find("already. Choose another name.") != string::npos);
+        RTF_ASSERT_EQUAL(_read(there), string("before"));
+        RTF_ASSERT_EQUAL(_count_in(_from), (size_t)1);
+        // The name that is suggested isn't that one.
+        RTF_ASSERT_EQUAL(free_recording_name(_from.string(), "Garage", {}, "new"), string("Garage_1.nts"));
+    }
+
+    // In a folder with ".nts" in its name the indexes would be files beside the folder.
+    fs::create_directories(_root / "cams.nts");
+    _write(_root / "cams.db", "before");
+    RTF_ASSERT(_why_not_made(_root / "cams.nts" / "Garage.nts", _root / "cams.nts" / "Garage.mdb").find("in its name doesn't work") != string::npos);
+    RTF_ASSERT_THROWS(create_motion_files((_root / "cams.nts" / "Garage.mdb").string()), std::exception);
+    RTF_ASSERT_THROWS(r_storage::r_md_storage_file::allocate((_root / "cams.nts" / "Garage.mdb").string(), 65536, 4), std::exception);
+    RTF_ASSERT_EQUAL(_read(_root / "cams.db"), string("before"));
+    RTF_ASSERT_EQUAL(_count_in(_root / "cams.nts"), (size_t)0);
+
+    // A name that doesn't end in .nts names another file.
+    fs::create_directories(_root / "ann" / ".local" / "video");
+    RTF_ASSERT(!_why_not_made(_root / "ann" / ".local" / "video" / "Front", _root / "ann" / ".local" / "video" / "Front.mdb").empty());
+    RTF_ASSERT(!fs::exists(_root / "ann" / ".nts") && fs::is_empty(_root / "ann" / ".local" / "video"));
+}
+
+// Turning motion detection on, for a camera that has some of its files.
+void test_r_storage_ops::test_motion_files_that_are_there_stay()
+{
+    const auto mdb = (_from / "cam.mdb").string();
+    _write(_from / "cam.mdnts", "old analytics");
+    _write(_from / "cam.mdnts.db", "old index");
+    create_motion_files(mdb);
+    RTF_ASSERT(fs::file_size(mdb) > 28000000);
+    RTF_ASSERT(_read(_from / "cam.mdnts") == "old analytics" && _read(_from / "cam.mdnts.db") == "old index");
+
+    // The index alone: its analytics may be somewhere, so it isn't replaced, and the person is told which file it is.
+    fs::remove(mdb);
+    fs::remove(_from / "cam.mdnts");
+    string why;
+    try { create_motion_files(mdb); }
+    catch(const std::exception& e) { why = e.what(); }
+    RTF_ASSERT(why.find("there is cam.mdnts.db, but not") != string::npos);
+    RTF_ASSERT_EQUAL(_read(_from / "cam.mdnts.db"), string("old index"));
+    RTF_ASSERT_EQUAL(_count_in(_from), (size_t)1);
+
+    // The storage code asks for itself too.
+    RTF_ASSERT_THROWS(r_storage::r_md_storage_file::allocate(mdb, 65536, 4), std::exception);
+    fs::rename(_from / "cam.mdnts.db", _from / "cam.mdnts");
+    RTF_ASSERT_THROWS(r_storage::r_md_storage_file::allocate(mdb, 65536, 4), std::exception);
+    RTF_ASSERT_EQUAL(_read(_from / "cam.mdnts"), string("old index"));
+}
+
+// A disk too full for the motion file: said as an error. It used to go on and write to the part that isn't there, which
+// ends the whole recorder. The same for the recording.
+void test_r_storage_ops::test_files_a_disk_cant_hold()
+{
+#ifdef IS_LINUX
+    // A limit on how large this program's files may get stands for the full disk: the file can't be made that long.
+    auto old_handler = signal(SIGXFSZ, SIG_IGN);
+    struct rlimit old_limit {};
+    RTF_ASSERT(getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    auto at_most = [&](rlim_t mb) { auto l = old_limit; l.rlim_cur = mb * 1024 * 1024; return setrlimit(RLIMIT_FSIZE, &l) == 0; };
+
+    // Analytics that were there before without the motion ring stay.
+    _write(_from / "cam.mdnts", "old analytics");
+    const bool small = at_most(8);
+    bool threw = false;
+    try { create_motion_files((_from / "cam.mdb").string()); }
+    catch(const std::exception&) { threw = true; }
+    const auto left = _read(_from / "cam.mdnts");
+    const auto files = _count_in(_from);
+
+    // The recording fits, the motion files (28.5 MB is the largest) don't.
+    const auto why_motion = _why_not_made(_to / "cam.nts", _to / "cam.mdb", 4);
+    const auto files_motion = _count_in(_to);
+    // The other way round.
+    const bool larger = at_most(40);
+    const auto why = _why_not_made(_to / "cam.nts", _to / "cam.mdb", 64);
+    const auto files_to = _count_in(_to);
+    setrlimit(RLIMIT_FSIZE, &old_limit);
+    signal(SIGXFSZ, old_handler);
+
+    RTF_ASSERT(small && larger);
+    RTF_ASSERT(threw);
+    RTF_ASSERT_EQUAL(left, string("old analytics"));
+    RTF_ASSERT_EQUAL(files, (size_t)1);
+    RTF_ASSERT(why_motion.find("couldn't make this camera's motion files") != string::npos);
+    RTF_ASSERT_EQUAL(files_motion, (size_t)0);
+    RTF_ASSERT(why.find("couldn't make this camera's recording file") != string::npos);
+    RTF_ASSERT_EQUAL(files_to, (size_t)0);
+#else
+    RTF_SKIP("needs a limit on the size of files, set on Linux");
+#endif
+}
+
+// The recording is kept in a file ending in .nts whatever a person types, so that is the name to ask about: "Garage" passed
+// every check beside a camera that records to Garage.nts, and making it emptied that camera's recording.
+void test_r_storage_ops::test_a_typed_name_never_empties_a_recording()
+{
+    RTF_ASSERT_EQUAL(typed_recording_name("Garage.nts"), string("Garage.nts"));
+    RTF_ASSERT_EQUAL(typed_recording_name("Garage"), string("Garage.nts"));
+    RTF_ASSERT_EQUAL(typed_recording_name("Garage.NTS"), string("Garage.nts"));
+    RTF_ASSERT_EQUAL(typed_recording_name("Garage.mp4"), string("Garage.mp4.nts"));
+    RTF_ASSERT_EQUAL(typed_recording_name("Cam 1.5"), string("Cam 1.5.nts"));
+    for(const char* no : {"a/b", "..\\b", "C:b", "a:b", "what?", "a*", "a\"b", "<a>", "a|b", "a\nb", "Garage.nts2", "Garage.nts.nts"})
+        RTF_ASSERT_THROWS(typed_recording_name(no), std::exception);
+
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    RTF_ASSERT(_why_not_made(_from / "Garage.nts", _from / "Garage.mdb").find("already") != string::npos);
+    for(const char* name : {"Garage", "Garage.mp4"})   // by a caller that didn't ask typed_recording_name
+        RTF_ASSERT(!_why_not_made(_from / name, _from / "Garage.mdb").empty());
+    RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+    RTF_ASSERT(!fs::exists(_from / "Garage.mdb") && !fs::exists(_from / "Garage.mdnts"));
+
+    // Nor one that is another file of a camera's, whose index would be that file's: "Gate.pics.nts" has its at "Gate.pics.db",
+    // and so have the pictures of a camera "Gate", also when they are only made later. In any case of the letters.
+    for(const string end : {".db", ".thumbs", ".thumbs.db", ".thumbs.new", ".pics", ".pics.db", ".best", ".best.db", ".mdb", ".mdnts", ".mdnts.db", ".PICS", ".Best", ".MDNTS"})
+    {
+        string why;
+        try { typed_recording_name("Gate" + end); }
+        catch(const std::exception& e) { why = e.what(); }
+        RTF_ASSERT(why.find("can't end in " + end + ", because Revere uses that ending") != string::npos);
+        RTF_ASSERT(_why_not_made(_to / ("Gate" + end + ".nts"), _to / ("Gate" + end + ".mdb")).find("uses that ending") != string::npos);
+        const auto name = free_recording_name(_to.string(), "Gate" + end, {}, "new");
+        RTF_ASSERT_EQUAL(typed_recording_name(name), name);
+        RTF_ASSERT(name.find("Gate_") == 0);
+    }
+    RTF_ASSERT(fs::is_empty(_to));
+
+    // A name suggested from a camera's is one that can be typed.
+    for(const char* camera : {"Front/Back", "10:30 cam", "a.nts.b", "Hall.NTSC", ""})
+    {
+        const auto name = free_recording_name(_from.string(), camera, {}, "new");
+        RTF_ASSERT_EQUAL(typed_recording_name(name), name);
+    }
+}
+
+// Cameras were added with such names, and their recordings are where they are. In a folder like ~/.local the last dot is the
+// folder's, so "Front" in it is kept in "~/.nts".
+void test_r_storage_ops::test_a_camera_with_an_odd_name_goes_on()
+{
+    ops_rig rig(_root.string());
+    const auto dir = _root / "ann" / ".local" / "video";
+    fs::create_directories(dir);
+    const auto path = (dir / "Front").string();
+    const auto really = _root / "ann" / ".nts";
+    auto front = _with_smaller_stream(_entry("front", "assigned", path));
+    front.n_record_file_blocks.set_value(10);
+    front.record_file_block_size.set_value(65536);
+    rig.devices.save_camera(front);
+    auto newest = _record(path, AN_HOUR_AGO);
+    RTF_ASSERT(fs::exists(really));
+    RTF_ASSERT_EQUAL(_newest(path), newest);
+
+    // Its smaller stream would be kept in the same file, and was, emptying it each time it started.
+    auto answer = substream_file_check(rig.top, {front}, front);
+    RTF_ASSERT(!answer.ok && answer.note.find("both would be kept in one file") != string::npos && answer.note.find("Start fresh") == string::npos);
+    ensure_substream_ring(substream_ring_path(path));
+    RTF_ASSERT_EQUAL(_newest(path), newest);
+
+    // Where that has happened the file is as small as a smaller stream's, which is still its recording. The person is told how
+    // it gets its size back and what that costs, but not where it isn't smaller than set, or can't be started fresh.
+    {
+        const auto was = _root / "ben" / ".local" / "video";
+        fs::create_directories(was);
+        auto ben = _with_smaller_stream(_entry("ben", "assigned", (was / "Yard").string()));
+        ensure_substream_ring(substream_ring_path((was / "Yard").string()));
+        ben.record_file_block_size.set_value((int64_t)SUBSTREAM_RING_BLOCK_SIZE);
+        ben.n_record_file_blocks.set_value(1000);
+        answer = substream_file_check(rig.top, {ben}, ben);
+        RTF_ASSERT(!answer.ok && answer.note.find("choose Start fresh. That deletes what this camera has recorded so far.") != string::npos);
+        const auto twin = _entry("twin", "assigned", (was / "Gate").string());
+        RTF_ASSERT(substream_file_check(rig.top, {ben, twin}, ben).note.find("Start fresh") == string::npos);
+        ben.n_record_file_blocks.set_value((int64_t)SUBSTREAM_RING_BLOCKS);
+        answer = substream_file_check(rig.top, {ben}, ben);
+        RTF_ASSERT(!answer.ok && answer.note.find("Start fresh") == string::npos);
+    }
+
+    // A move would leave the recording behind: refused before the camera is even stopped.
+    {
+        r_storage_op op;
+        storage_move(rig.top, *rig.sk, rig.devices, front, _to.string(), op);
+        RTF_ASSERT(op.error && op.get_status().find("recording goes on as before") != string::npos);
+        RTF_ASSERT_EQUAL(_newest(path), newest);
+        RTF_ASSERT(fs::is_empty(_to));
+    }
+
+    // A new camera gets neither its recording nor its name.
+    RTF_ASSERT_EQUAL(free_recording_name(dir.string(), "Front", {front}, "new"), string("Front_1.nts"));
+    RTF_ASSERT(r_disco::record_file_owner({front}, (dir / "Front.nts").string(), "new") != nullptr);
+
+    // Start fresh and a new retention empty its own recording, as a person asked, by the same path.
+    RTF_ASSERT_THROWS(r_storage::r_storage_file::allocate(path, 65536, 12), std::exception);
+    RTF_ASSERT_EQUAL(_newest(path), newest);
+    r_storage::r_storage_file::allocate(path, 65536, 12, true);
+    uint32_t block_size = 0, blocks = 0;
+    RTF_ASSERT(recording_file_geometry(really.string(), block_size, blocks) && blocks == 12);
+    RTF_ASSERT_EQUAL(_newest(path), (int64_t)0);
+
+    // Starting fresh in a folder where its file would really be another camera's: refused before anything is deleted.
+    fs::create_directories(_root / "new.disk");
+    const auto there = _record(_root / "new.nts", AN_HOUR_AGO);
+    newest = _record(really, AN_HOUR_AGO);
+    {
+        r_storage_op op;
+        storage_reset(rig.top, *rig.sk, rig.devices, front, (_root / "new.disk").string(), op);
+        RTF_ASSERT(op.error && op.get_status().find("already exists") != string::npos);
+        RTF_ASSERT_EQUAL(_newest(_root / "new.nts"), there);
+        RTF_ASSERT_EQUAL(_newest(path), newest);
+    }
+    // Nor in one where no recording can be made.
+    fs::create_directories(_root / "a.nts.b");
+    {
+        r_storage_op op;
+        storage_reset(rig.top, *rig.sk, rig.devices, front, (_root / "a.nts.b").string(), op);
+        RTF_ASSERT(op.error && op.get_status().find("in its name") != string::npos);
+        RTF_ASSERT_EQUAL(_newest(path), newest);
+    }
+
+    // Two such cameras are in one file already. Neither's recordings can be deleted or made anew: they're the other's too.
+    rig.devices.save_camera(_entry("back", "assigned", (dir / "Back").string()));
+    {
+        r_storage_op op;
+        storage_change_retention(rig.top, *rig.sk, rig.devices, front, 5, 65536, 1.0, op);
+        RTF_ASSERT(op.error && op.get_status().find("back name") != string::npos);
+        RTF_ASSERT_EQUAL(_newest(path), newest);
+    }
+
+    // Deleted: its other files go, and the person is told that the recording stays, and where.
+    for(const char* end : {".db", ".thumbs"})
+        _write(dir / (string("Front") + end), "x");
+    RTF_ASSERT(recording_stays_note(rig.top, front).find(really.string()) != string::npos);
+    const auto garage = _entry("garage", "assigned", (dir / "Front.nts").string());
+    RTF_ASSERT(!delete_camera_files(rig.top, {front, garage}, front).empty());
+    RTF_ASSERT(fs::exists(dir / "Front.db") && fs::exists(dir / "Front.thumbs"));   // a camera named Front.nts has the same
+    RTF_ASSERT(!delete_camera_files(rig.top, {front, garage}, garage).empty());
+    RTF_ASSERT_EQUAL(delete_camera_files(rig.top, {front}, front), recording_stays_note(rig.top, front));
+    RTF_ASSERT(fs::is_empty(dir));
+    RTF_ASSERT_EQUAL(_newest(path), newest);
+    RTF_ASSERT_EQUAL(recording_stays_note(rig.top, garage), string());
+}
+
+// A name with ".nts" before its end, which Revere used to take: "Front.nts.2" is kept in Front.nts.nts, with its index at
+// Front.db, where a camera "Front.nts" has its own. It can't be made again, there or anywhere, so nothing is deleted for that.
+void test_r_storage_ops::test_a_name_with_nts_inside_is_not_made_again()
+{
+    ops_rig rig(_root.string());
+    auto odd = _with_smaller_stream(_entry("odd", "assigned", (_from / "Front.nts.2").string()));
+    odd.n_record_file_blocks.set_value(4);
+    odd.record_file_block_size.set_value(65536);
+    rig.devices.save_camera(odd);
+    for(const char* there : {"Front.nts.nts", "Front.nts", "Front.db", "Front.nts.thumbs"})
+        _write(_from / there, "before");
+    r_storage_op same_place, elsewhere, days;
+    storage_reset(rig.top, *rig.sk, rig.devices, odd, string(), same_place);
+    storage_reset(rig.top, *rig.sk, rig.devices, odd, _to.string(), elsewhere);
+    storage_change_retention(rig.top, *rig.sk, rig.devices, odd, 5, 65536, 1.0, days);
+    for(auto* o : {&same_place, &elsewhere, &days})
+        RTF_ASSERT(o->error && o->get_status().find("remove the camera and add it again") != string::npos);
+    for(const char* there : {"Front.nts.nts", "Front.nts", "Front.db", "Front.nts.thumbs"})
+        RTF_ASSERT_EQUAL(_read(_from / there), string("before"));
+    RTF_ASSERT(_count_in(_from) == (size_t)4 && fs::is_empty(_to));
+    RTF_ASSERT(!substream_file_check(rig.top, {odd}, odd).ok);
+}
+
+// No camera is moved to a folder its index can't be in.
+void test_r_storage_ops::test_a_folder_with_nts_in_its_name_is_refused()
+{
+    ops_rig rig(_root.string());
+    const auto newest = _record(_from / "Garage.nts", AN_HOUR_AGO);
+    const auto garage = _entry("garage", "assigned", (_from / "Garage.nts").string());
+    rig.devices.save_camera(garage);
+    const auto dir = _root / "disk.nts1";
+    fs::create_directories(dir);
+    r_storage_op op;
+    storage_move(rig.top, *rig.sk, rig.devices, garage, dir.string(), op);
+    RTF_ASSERT(op.error && op.get_status().find("in its name doesn't work") != string::npos);
+    RTF_ASSERT_EQUAL(_newest(_from / "Garage.nts"), newest);
+    RTF_ASSERT(fs::is_empty(dir));
+
+    // One that is in such a folder already, with motion detection or without: its files couldn't be made again, or their
+    // indexes would be beside the folder, where another file is. So nothing is deleted, and no smaller stream begun.
+    _write(_root / "disk.db", "before");
+    _make_files(dir, "Yard");
+    for(const string motion : {(dir / "Yard.mdb").string(), string()})
+    {
+        const auto yard = _with_smaller_stream(_entry("yard", "assigned", (dir / "Yard.nts").string(), motion));
+        rig.devices.save_camera(yard);
+        r_storage_op fresh, days;
+        storage_reset(rig.top, *rig.sk, rig.devices, yard, string(), fresh);
+        storage_change_retention(rig.top, *rig.sk, rig.devices, yard, 5, 65536, 1.0, days);
+        for(auto* o : {&fresh, &days})
+            RTF_ASSERT(o->error && o->get_status().find("in its name doesn't work") != string::npos);
+        RTF_ASSERT_EQUAL(_files_left(dir, "Yard"), CAMERA_FILE_ENDS.size());
+        const auto answer = substream_file_check(rig.top, {garage, yard}, yard);
+        RTF_ASSERT(!answer.ok && answer.note.find("\".nts\" inside the name of the folder") != string::npos);
+    }
+    RTF_ASSERT_THROWS(ensure_substream_ring((dir / "Gate_sub.nts").string()), std::exception);
+    RTF_ASSERT_THROWS(r_storage::r_thumb_storage_file::allocate((dir / "Gate.pics").string(), 2), std::exception);
+    RTF_ASSERT(!fs::exists(dir / "Gate_sub.nts") && !fs::exists(dir / "Gate.pics"));
+    RTF_ASSERT_EQUAL(_read(_root / "disk.db"), string("before"));
 }
 
 void test_r_storage_ops::test_another_cameras_video_is_not_played_as_the_smaller_stream()
@@ -960,4 +1511,454 @@ void test_r_storage_ops::test_another_cameras_video_is_not_played_as_the_smaller
     r_storage::r_storage_file::allocate(ring, 65536, 4);
     rig.devices.save_camera(_entry("sub", "assigned", ring));
     RTF_ASSERT(!played());
+}
+
+namespace
+{
+const string WAITING = "Waiting for this camera's recording to finish. The change then goes on by itself. This camera isn't recording until then.";
+
+// A camera's recording that is closing, for as long as `held` says, and an operation that waits for it as storage_move and
+// the others do: with the queue the stream keeper closes recordings on.
+struct closing_recording
+{
+    shared_ptr<atomic<bool>> held = make_shared<atomic<bool>>(true);
+    r_teardown_queue closing;
+    r_storage_op op;
+    std::chrono::milliseconds asked_to_wait {0};
+
+    closing_recording()
+    {
+        op.running = true;   // as whoever starts one sets it
+        auto h = held;
+        closing.push("cam", "Cam", shared_ptr<void>(new int(0), [h](void* p) {
+            while(*h)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            delete static_cast<int*>(p);
+        }));
+    }
+    ~closing_recording() { *held = false; }
+
+    std::function<bool(std::chrono::milliseconds, const std::function<bool()>&)> suspend()
+    {
+        return [this](std::chrono::milliseconds wait, const std::function<bool()>& give_up) {
+            asked_to_wait = wait;
+            return closing.wait_gone("cam", wait, give_up);
+        };
+    }
+    // Once the wait has begun, on another thread.
+    template<typename F> std::thread then(F f)
+    {
+        return std::thread([this, f]() {
+            while(!op.waiting)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            f();
+        });
+    }
+};
+}
+
+void test_r_storage_ops::test_an_operation_waits_for_the_recording_to_end()
+{
+    closing_recording rec;
+    string said;
+    auto t = rec.then([&]() { said = rec.op.get_status(); *rec.held = false; });
+    RTF_ASSERT(wait_for_recording_to_end(rec.op, rec.suspend()));
+    t.join();
+    RTF_ASSERT(!rec.closing.pending("cam"));
+    RTF_ASSERT_EQUAL(said, WAITING);
+    RTF_ASSERT(rec.asked_to_wait == std::chrono::minutes(5));
+    // The operation goes on: still running, and no longer said to wait.
+    RTF_ASSERT(!rec.op.waiting && rec.op.running && !rec.op.done && !rec.op.error);
+    RTF_ASSERT_EQUAL(rec.op.get_status(), string());
+}
+
+void test_r_storage_ops::test_cancel_ends_the_wait_with_nothing_changed()
+{
+    closing_recording rec;
+    auto t = rec.then([&]() { rec.op.cancel_requested = true; });
+    const auto began = std::chrono::steady_clock::now();
+    RTF_ASSERT(!wait_for_recording_to_end(rec.op, rec.suspend()));
+    RTF_ASSERT(std::chrono::steady_clock::now() - began < std::chrono::seconds(3));
+    t.join();
+    RTF_ASSERT(rec.closing.pending("cam"));   // the recording closes on, by itself
+    // Ended, and not as an error. Whoever starts the next one isn't cancelled by this.
+    RTF_ASSERT(!rec.op.waiting && !rec.op.running && rec.op.done && !rec.op.error && !rec.op.cancel_requested);
+    RTF_ASSERT_EQUAL(rec.op.get_status(), string("Cancelled. Recording will resume."));
+
+    // Asked for in the moment the recording ended: still cancelled, as the operation would delete recordings next.
+    r_storage_op op;
+    op.running = true;
+    RTF_ASSERT(!wait_for_recording_to_end(op, [&](std::chrono::milliseconds, const std::function<bool()>& give_up) {
+        op.cancel_requested = true;
+        return give_up();   // closed all the same
+    }));
+    RTF_ASSERT(op.done && !op.error);
+}
+
+void test_r_storage_ops::test_a_recording_that_never_ends_is_an_error()
+{
+    closing_recording rec;
+    string why;
+    try { wait_for_recording_to_end(rec.op, rec.suspend(), std::chrono::milliseconds(200)); }
+    catch(const std::exception& e) { why = e.what(); }
+    RTF_ASSERT_EQUAL(why, string("This camera's recording didn't finish, so its files weren't changed. Restart Revere, then try again."));
+    RTF_ASSERT(!rec.op.waiting);
+
+    // Nor is it said to wait when asking for it failed.
+    r_storage_op op;
+    try { wait_for_recording_to_end(op, [](std::chrono::milliseconds, const std::function<bool()>&) -> bool { throw std::runtime_error("no"); }); }
+    catch(const std::exception&) {}
+    RTF_ASSERT(!op.waiting);
+}
+
+// As r_ws::stop() ends the web UI's: cancelled, then joined. It mustn't take the minutes the wait may.
+void test_r_storage_ops::test_quitting_ends_the_wait()
+{
+    closing_recording rec;
+    std::thread op([&]() { wait_for_recording_to_end(rec.op, rec.suspend()); });
+    while(!rec.op.waiting)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto began = std::chrono::steady_clock::now();
+    rec.op.cancel_requested = true;
+    op.join();
+    RTF_ASSERT(std::chrono::steady_clock::now() - began < std::chrono::seconds(3));
+
+    // In that order, in the web UI's server.
+    std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_ws.cpp");
+    RTF_ASSERT(in.good());
+    const string src((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());
+    const auto stopping = src.find("void r_ws::stop()");
+    RTF_ASSERT(stopping != string::npos);
+    const auto cancelled = src.find("_storage_op.cancel_requested = true;", stopping);
+    const auto joined = src.find("_storage_th.join();", stopping);
+    RTF_ASSERT(cancelled != string::npos && joined != string::npos && cancelled < joined);
+}
+
+namespace
+{
+// With a keeper that runs, so that suspend() and resume() are answered. Its cameras are stopped ones: it connects to none.
+struct running_rig : ops_rig
+{
+    explicit running_rig(const string& t) : ops_rig(t) { sk->start(); }
+    ~running_rig() { sk->stop(); }
+    // An added camera is saved as stopped, so the keeper never has its files open: these tests delete some, and Windows
+    // refuses that for an open file. Only an added one can be stopped, and suspended, it isn't started in between.
+    void save(const r_disco::r_camera& camera)
+    {
+        if(!sk->suspend(camera.id, std::chrono::seconds(10), []() { return false; }))
+            throw std::runtime_error("the camera's files aren't closed");
+        devices.save_camera(camera);
+        devices.set_camera_stopped(camera.id, true, "person");
+        sk->resume(camera.id);
+        if(camera.state == "assigned" && !devices.get_camera_by_id(camera.id).value().stopped)
+            throw std::runtime_error("the camera isn't stopped");
+    }
+};
+}
+
+// Each operation is given the camera as it was when it was started. What the database says once the wait is over counts.
+void test_r_storage_ops::test_a_camera_removed_during_the_wait_is_left_alone()
+{
+    running_rig rig(_root.string());
+    const auto nts = (_from / "Garage.nts").string(), mdb = (_from / "Garage.mdb").string();
+    const auto camera = _entry("garage", "assigned", nts, mdb);
+    _make_files(_from, "Garage");
+    rig.save(_entry("garage", "discovered", nts, mdb));
+    auto left_alone = [&](const std::function<void(r_storage_op&)>& run) {
+        r_storage_op op;
+        op.running = true;
+        run(op);
+        const auto now = rig.devices.get_camera_by_id("garage");
+        return op.done && !op.error && !op.running && _files_left(_from, "Garage") == CAMERA_FILE_ENDS.size() && fs::is_empty(_to) &&
+               !now.is_null() && now.value().state == "discovered" && now.value().record_file_path.value() == nts;
+    };
+    RTF_ASSERT(left_alone([&](r_storage_op& op) { storage_move(rig.top, *rig.sk, rig.devices, camera, _to.string(), op); }));
+    RTF_ASSERT(left_alone([&](r_storage_op& op) { storage_reset(rig.top, *rig.sk, rig.devices, camera, _to.string(), op); }));
+    RTF_ASSERT(left_alone([&](r_storage_op& op) { storage_change_retention(rig.top, *rig.sk, rig.devices, camera, 5, 65536, 1.0, op); }));
+    RTF_ASSERT(left_alone([&](r_storage_op& op) { storage_locate(rig.top, *rig.sk, rig.devices, camera, nts, op); }));
+}
+
+void test_r_storage_ops::test_what_is_in_the_way_after_the_wait_stops_it()
+{
+    running_rig rig(_root.string());
+    const auto nts = (_from / "Garage.nts").string();
+    // As it was when the operation was started: nothing is in the way of that one.
+    const auto before = _entry("garage", "assigned", (_from / "Old.nts").string());
+    rig.save(_entry("garage", "assigned", nts));
+    _make_files(_from, "Garage");
+    auto refused = [&](const string& why, const std::function<void(r_storage_op&)>& run) {
+        r_storage_op op;
+        op.running = true;
+        run(op);
+        return op.error && !op.running && op.get_status().find(why) != string::npos && _files_left(_from, "Garage") == CAMERA_FILE_ENDS.size();
+    };
+
+    _write(_to / "Garage.nts", "another camera's");
+    RTF_ASSERT(refused("already exists", [&](r_storage_op& op) { storage_move(rig.top, *rig.sk, rig.devices, before, _to.string(), op); }));
+    RTF_ASSERT(refused("already exists", [&](r_storage_op& op) { storage_reset(rig.top, *rig.sk, rig.devices, before, _to.string(), op); }));
+    RTF_ASSERT_EQUAL(_read(_to / "Garage.nts"), string("another camera's"));
+
+    rig.save(_entry("twin", "assigned", nts));
+    RTF_ASSERT(refused("uses the same files", [&](r_storage_op& op) { storage_change_retention(rig.top, *rig.sk, rig.devices, before, 5, 65536, 1.0, op); }));
+    rig.save(_entry("twin", "discovered", nts));
+
+    // Nothing in the way any more: the files it has by now are moved, and what was changed in it meanwhile stays.
+    for(const auto& f : fs::directory_iterator(_from))
+        fs::remove(f.path());
+    fs::remove(_to / "Garage.nts");
+    r_storage::r_storage_file::allocate(nts, 65536, 4);
+    auto changed = _entry("garage", "assigned", nts);
+    changed.friendly_name.set_value("Workshop");
+    rig.save(changed);
+    r_storage_op op;
+    op.running = true;
+    storage_move(rig.top, *rig.sk, rig.devices, before, _to.string(), op);
+    RTF_ASSERT_EQUAL(op.get_status(), string("Move complete. Recording will resume."));
+    RTF_ASSERT(op.done && !op.error && !op.running);
+    RTF_ASSERT(!fs::exists(nts) && fs::exists(_to / "Garage.nts"));
+    const auto now = rig.devices.get_camera_by_id("garage").value();
+    RTF_ASSERT_EQUAL(now.record_file_path.value(), (_to / "Garage.nts").string());
+    RTF_ASSERT_EQUAL(now.friendly_name.value(), string("Workshop"));
+}
+
+namespace r_vss
+{
+// A camera of the keeper's whose files take until release() to close.
+struct r_stream_keeper_closing
+{
+    shared_ptr<atomic<bool>> held = make_shared<atomic<bool>>(true);
+
+    r_stream_keeper_closing(r_stream_keeper& sk, const string& camera_id)
+    {
+        auto h = held;
+        sk._teardowns.push(camera_id, camera_id, shared_ptr<void>(new int(0), [h](void* p) {
+            while(*h)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            delete static_cast<int*>(p);
+        }));
+    }
+    ~r_stream_keeper_closing() { release(); }
+    void release() { *held = false; }
+};
+}
+
+namespace
+{
+const string ANOTHER = "Error: Another storage operation is still running.";
+
+// An operation on a thread of its own, as both UIs run theirs. It's over when this is gone, whatever a check said.
+struct started_op
+{
+    r_storage_op op;
+    std::thread th;
+
+    explicit started_op(const std::function<void(r_storage_op&)>& run)
+    {
+        op.running = true;
+        th = std::thread([this, run]() { run(op); });
+    }
+    ~started_op()
+    {
+        op.cancel_requested = true;
+        join();
+    }
+    void join()
+    {
+        if(th.joinable())
+            th.join();
+    }
+    bool waits()
+    {
+        for(int i = 0; i < 2000 && !op.waiting && op.running; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return op.waiting;
+    }
+};
+
+// Two cameras with their files, and every storage change of one.
+struct two_cameras : running_rig
+{
+    string to, nts;
+    r_disco::r_camera garage, yard;
+
+    two_cameras(const string& t, const fs::path& from, const fs::path& to_dir) :
+        running_rig(t), to(to_dir.string()), nts((from / "Garage.nts").string()),
+        garage(_entry("garage", "assigned", nts)), yard(_entry("yard", "assigned", (from / "Yard.nts").string()))
+    {
+        for(const auto* c : {&garage, &yard})
+        {
+            r_storage::r_storage_file::allocate(c->record_file_path.value(), 65536, 4);
+            save(*c);
+        }
+    }
+    void move(r_storage_op& op) { storage_move(top, *sk, devices, garage, to, op); }
+    void resize(const r_disco::r_camera& camera, r_storage_op& op) { storage_change_retention(top, *sk, devices, camera, 5, 65536, 1.0, op); }
+    bool resized(const r_disco::r_camera& camera)
+    {
+        r_storage_op op;
+        op.running = true;
+        resize(camera, op);
+        return op.done && !op.error && !op.running && op.get_status() == "Retention updated. Recording will resume.";
+    }
+    // One for the garage that goes well, says that, and leaves the camera free for the next one.
+    bool goes_well(const string& said, const std::function<void(r_storage_op&)>& run)
+    {
+        r_storage_op op;
+        op.running = true;
+        run(op);
+        return op.done && !op.error && !op.running && op.get_status() == said && resized(garage);
+    }
+    // Every one of them for the garage, with that answer; and its files and its entry are as they were.
+    bool all_refused()
+    {
+        const auto file = _read(nts);
+        const std::vector<std::function<void(r_storage_op&)>> all {
+            [&](r_storage_op& op) { move(op); },
+            [&](r_storage_op& op) { storage_reset(top, *sk, devices, garage, to, op); },
+            [&](r_storage_op& op) { resize(garage, op); },
+            [&](r_storage_op& op) { storage_locate(top, *sk, devices, garage, nts, op); }};
+        for(const auto& run : all)
+        {
+            r_storage_op op;
+            op.running = true;
+            run(op);
+            if(!op.error || op.running || op.get_status() != ANOTHER)
+                return false;
+        }
+        const auto now = devices.get_camera_by_id("garage").value();
+        return _read(nts) == file && now.record_file_path.value() == nts && now.n_record_file_blocks.is_null() == garage.n_record_file_blocks.is_null();
+    }
+};
+}
+
+void test_r_storage_ops::test_a_second_change_is_refused_while_the_first_waits()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    r_vss::r_stream_keeper_closing closing(*rig.sk, "garage");
+    started_op first([&](r_storage_op& op) { rig.move(op); });
+    RTF_ASSERT(first.waits());
+    RTF_ASSERT(rig.all_refused());
+    RTF_ASSERT(first.op.waiting && !first.op.error);
+    RTF_ASSERT(rig.resized(rig.yard));   // another camera's isn't held up
+
+    // Cancelled while it still waits: the next one is accepted, and waits as well. Now that one has the camera.
+    first.op.cancel_requested = true;
+    first.join();
+    RTF_ASSERT(first.op.done && !first.op.error && fs::exists(rig.nts) && fs::is_empty(_to));
+    started_op second([&](r_storage_op& op) { rig.move(op); });
+    RTF_ASSERT(second.waits());
+    RTF_ASSERT(rig.all_refused());
+    closing.release();
+    second.join();
+    RTF_ASSERT_EQUAL(second.op.get_status(), string("Move complete. Recording will resume."));
+    RTF_ASSERT(!fs::exists(rig.nts) && fs::exists(_to / "Garage.nts"));
+}
+
+void test_r_storage_ops::test_a_second_change_is_refused_while_the_files_are_changed()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    // What an operation has from the end of its wait until it's done.
+    RTF_ASSERT(rig.sk->suspend("garage", std::chrono::seconds(5), nullptr));
+    // The file it's copying is there already. Nobody may be told to remove that one.
+    _write(_to / "Garage.nts", "half of it");
+    RTF_ASSERT(rig.all_refused());
+    // One that asked a moment earlier only hears it from suspend() itself. Neither takes the camera away from the first one.
+    RTF_ASSERT_THROWS(rig.sk->suspend("garage", std::chrono::seconds(5), nullptr), std::exception);
+    RTF_ASSERT(rig.all_refused());
+    RTF_ASSERT_EQUAL(_read(_to / "Garage.nts"), string("half of it"));
+    RTF_ASSERT(rig.resized(rig.yard));
+
+    rig.sk->resume("garage");
+    RTF_ASSERT(rig.resized(rig.garage));
+}
+
+void test_r_storage_ops::test_the_next_change_is_accepted_after_an_end_a_cancel_and_an_error()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    RTF_ASSERT(rig.resized(rig.garage));
+    RTF_ASSERT(rig.resized(rig.garage));
+
+    r_storage_op cancelled;
+    cancelled.running = true;
+    cancelled.cancel_requested = true;
+    rig.move(cancelled);
+    RTF_ASSERT(cancelled.done && !cancelled.error && fs::exists(rig.nts));
+    RTF_ASSERT(rig.resized(rig.garage));
+
+    // Refused by what is in the way after the wait: the camera was its own by then.
+    _write(_to / "Garage.nts", "another camera's");
+    const auto before = _entry("garage", "assigned", (_from / "Old.nts").string());
+    r_storage_op failed;
+    failed.running = true;
+    storage_move(rig.top, *rig.sk, rig.devices, before, _to.string(), failed);
+    RTF_ASSERT(failed.error && failed.get_status().find("already exists") != string::npos);
+    RTF_ASSERT(rig.resized(rig.garage));
+
+    // The recording never closed its files.
+    r_vss::r_stream_keeper_closing closing(*rig.sk, "garage");
+    RTF_ASSERT(!rig.sk->suspend("garage", std::chrono::milliseconds(100), nullptr));
+    RTF_ASSERT(!rig.sk->suspend("garage", std::chrono::milliseconds(100), nullptr));   // not refused
+    closing.release();
+    RTF_ASSERT(rig.resized(rig.garage));
+}
+
+// A camera that isn't given back records nothing until Revere is restarted, and every further change of it is refused.
+void test_r_storage_ops::test_the_next_change_is_accepted_after_each_that_went_well()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    RTF_ASSERT(rig.goes_well("Move complete. Recording will resume.", [&](r_storage_op& op) { rig.move(op); }));
+    RTF_ASSERT(fs::exists(_to / "Garage.nts"));
+    RTF_ASSERT(rig.goes_well("Reset complete. Recording will resume.", [&](r_storage_op& op) { storage_reset(rig.top, *rig.sk, rig.devices, rig.garage, _from.string(), op); }));
+    RTF_ASSERT(fs::exists(rig.nts));
+    const auto chosen = (_from / "Chosen.nts").string();
+    r_storage::r_storage_file::allocate(chosen, 65536, 4);
+    RTF_ASSERT(rig.goes_well("Recording file attached. Recording will resume.", [&](r_storage_op& op) { storage_locate(rig.top, *rig.sk, rig.devices, rig.garage, chosen, op); }));
+    RTF_ASSERT_EQUAL(rig.devices.get_camera_by_id("garage").value().record_file_path.value(), chosen);
+    // Nothing there to move is an end of its own.
+    for(const auto& f : std::vector<fs::directory_entry>(fs::directory_iterator(_from), fs::directory_iterator()))
+        if(f.path().stem().string().rfind("Chosen", 0) == 0)
+            fs::remove(f.path());
+    RTF_ASSERT(rig.goes_well("No storage files found.", [&](r_storage_op& op) { rig.move(op); }));
+}
+
+// Two cameras would record to one file. The answer is an error after the wait, so the camera is given back there too.
+void test_r_storage_ops::test_a_chosen_file_that_another_camera_takes_during_the_wait_is_refused()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    const auto chosen = (_from / "Chosen.nts").string();
+    r_storage::r_storage_file::allocate(chosen, 65536, 4);
+    r_vss::r_stream_keeper_closing closing(*rig.sk, "garage");
+    started_op attach([&](r_storage_op& op) { storage_locate(rig.top, *rig.sk, rig.devices, rig.garage, chosen, op); });
+    RTF_ASSERT(attach.waits());
+    rig.save(_entry("shed", "assigned", chosen));
+    closing.release();
+    attach.join();
+    RTF_ASSERT(attach.op.error && attach.op.get_status().find("records to that file") != string::npos);
+    RTF_ASSERT_EQUAL(rig.devices.get_camera_by_id("garage").value().record_file_path.value(), rig.nts);
+    RTF_ASSERT(rig.resized(rig.garage));
+}
+
+void test_r_storage_ops::test_of_two_changes_at_the_same_moment_one_gets_the_camera()
+{
+    two_cameras rig(_root.string(), _from, _to);
+    for(int round = 0; round < 25; ++round)
+    {
+        std::atomic<bool> go {false};
+        std::atomic<int> got {0}, refused {0};
+        std::vector<std::thread> all;
+        for(int i = 0; i < 6; ++i)
+            all.emplace_back([&]() {
+                while(!go)
+                    std::this_thread::yield();
+                try { got += rig.sk->suspend("garage", std::chrono::seconds(5), nullptr) ? 1 : 0; }
+                catch(const std::exception& e) { refused += ("Error: " + string(e.what()) == ANOTHER) ? 1 : 0; }
+            });
+        go = true;
+        for(auto& th : all)
+            th.join();
+        RTF_ASSERT_EQUAL(got.load(), 1);
+        RTF_ASSERT_EQUAL(refused.load(), 5);
+        rig.sk->resume("garage");
+    }
 }

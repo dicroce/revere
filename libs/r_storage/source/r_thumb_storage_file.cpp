@@ -396,6 +396,9 @@ void r_thumb_storage_file::allocate(const string& thumb_path, uint32_t blocks)
 {
     if(r_fs::file_exists(thumb_path))
         return;
+    // nanots names the catalog after the first ".nts" in the path: with one it would replace another file's.
+    if(thumb_path.find(".nts") != string::npos)
+        R_THROW(("Revere can't keep pictures at %s: \".nts\" may not be in its path.", thumb_path.c_str()));
     nanots_writer::allocate(thumb_path, THUMB_BLOCK_SIZE, blocks < 2 ? 2 : blocks);
 }
 

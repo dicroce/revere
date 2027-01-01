@@ -164,7 +164,8 @@ void r_ring::allocate(const string& path, size_t element_size, size_t n_elements
     {
         auto f = r_file::open(path, "w+");
 
-        if(r_fs::fallocate(f, size) < 0)
+        // Linux's gives the error itself, a positive number.
+        if(r_fs::fallocate(f, size) != 0)
             R_THROW(("unable to allocate file."));
     }
 

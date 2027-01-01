@@ -13,7 +13,9 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <vector>
@@ -227,6 +229,15 @@ void test_r_client_errors::test_two_cameras_never_share_a_recording_file()
     RTF_ASSERT(!r_disco::same_record_file("Garage.nts", "Garage_1.nts"));
     RTF_ASSERT(!r_disco::same_record_file("", ""));
 
+    // Two names of one file, or one name for the files beside it.
+    for(const char* same : {"/srv/video/Garage", "/srv/video/Garage.mp4", "/srv/video/Garage.nts", "Garage", "Garage.nts"})
+        RTF_ASSERT(r_disco::same_recording("/srv/video/Garage.nts", same));
+    RTF_ASSERT(r_disco::same_recording("/home/x/.local/video/Front", "/home/x/.local/video/Back"));       // both /home/x/.nts
+    RTF_ASSERT(r_disco::same_recording("/home/x/.local/video/Front", "/home/x/.local/video/Front.nts"));  // both Front.mdb
+    for(const char* other : {"/srv/video/Garage_1", "/srv/other/Garage", "/srv/video/Garage.old.nts", ""})
+        RTF_ASSERT(!r_disco::same_recording("/srv/video/Garage.nts", other));
+    RTF_ASSERT(!r_disco::same_recording("", ""));
+
     devices_fixture fx;
 
     // The recording Garage, and a stale entry for it (found, never assigned) naming the same file.
@@ -269,18 +280,22 @@ void test_r_client_errors::test_two_cameras_never_share_a_recording_file()
     running.insert("a");
     RTF_ASSERT(r_disco::record_file_blocked_by(pair, pair[1], is_running) == nullptr);
 
-    // Assigning the stale entry is refused, and it stays unassigned.
-    bool refused = false;
-    try
+    // Assigning the stale entry is refused, by that name or another of the same file, and it stays unassigned.
+    for(const char* path : {"D:/revere/video/Garage.nts", "D:/revere/video/Garage", "D:/revere/video/Garage.mp4"})
     {
-        fx.devices->assign_camera(stale);
+        stale.record_file_path.set_value(path);
+        bool refused = false;
+        try
+        {
+            fx.devices->assign_camera(stale);
+        }
+        catch(const r_invalid_argument_exception&)
+        {
+            refused = true;
+        }
+        RTF_ASSERT(refused);
+        RTF_ASSERT_EQUAL(fx.devices->get_camera_by_id("cam-stale").value().state, string("discovered"));
     }
-    catch(const r_invalid_argument_exception&)
-    {
-        refused = true;
-    }
-    RTF_ASSERT(refused);
-    RTF_ASSERT_EQUAL(fx.devices->get_camera_by_id("cam-stale").value().state, string("discovered"));
 
     // With its own file it is assigned.
     stale.record_file_path.set_value("D:/revere/video/Garage_1.nts");
@@ -319,6 +334,38 @@ void test_r_client_errors::test_a_new_camera_named_like_another_gets_its_own_fil
     auto path3 = configure("cam-third", "Front Door");
     RTF_ASSERT(!r_disco::same_record_file(path3, first));
     RTF_ASSERT(!r_disco::same_record_file(path3, second));
+
+    // Files that can't be made are said to the person, not "failed to configure".
+    r_disco::r_camera fourth;
+    fourth.id = "cam-fourth";
+    fourth.state = "discovered";
+    fourth.rtsp_url.set_value("rtsp://10.0.0.9/stream1");
+    fx.devices->save_camera(fourth);
+    const auto no_good = std::filesystem::path(TOP) / "a.nts.b";
+    std::filesystem::create_directories(no_good / "video");
+    int status = 0;
+    string said;
+    try { query_configure_camera(no_good.string(), *fx.devices, "cam-fourth", r_nullable<string>(), r_nullable<string>(), "Gate", true, 1.0, 1000); }
+    catch(const r_http::r_http_exception& e) { status = e.get_status(); said = e.what(); }
+    RTF_ASSERT_EQUAL(status, 507);
+    RTF_ASSERT(said.find("in its name doesn't work") != string::npos);
+    RTF_ASSERT_EQUAL(fx.devices->get_camera_by_id("cam-fourth").value().state, string("discovered"));
+    RTF_ASSERT(std::filesystem::is_empty(no_good / "video"));
+
+    // The same when motion detection is turned on, with nothing saved: the index of analytics that aren't there is in the way.
+    auto index = std::filesystem::path(second).replace_extension(".mdnts.db");
+    std::ofstream(index) << "before";
+    status = 0;
+    try
+    {
+        query_update_camera_properties(TOP, *fx.devices, "cam-other", true, false, 24, r_nullable<string>(), r_nullable<string>(), r_nullable<string>(), r_nullable<string>());
+    }
+    catch(const r_http::r_http_exception& e) { status = e.get_status(); said = e.what(); }
+    RTF_ASSERT_EQUAL(status, 507);
+    RTF_ASSERT(said.find(index.filename().string()) != string::npos && said.find("Nothing was saved") != string::npos);
+    RTF_ASSERT(!fx.devices->get_camera_by_id("cam-other").value().do_motion_detection.value());
+    std::ifstream left(index);
+    RTF_ASSERT_EQUAL(string(std::istreambuf_iterator<char>(left), std::istreambuf_iterator<char>()), string("before"));
 }
 
 void test_r_client_errors::test_server_answers_client_errors_with_json()

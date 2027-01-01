@@ -1,8 +1,10 @@
 
 #include "r_vss/r_storage_ops.h"
 #include "r_vss/r_recording_access.h"
+#include "r_vss/r_storage_folder.h"
 #include "r_storage/r_thumb_storage_file.h"
 #include "r_vss/r_substream_recorder.h"
+#include "r_vss/r_thumb_maker.h"
 #include "r_vss/r_stream_keeper.h"
 #include "r_vss/r_motion_engine.h"
 #include "r_disco/r_devices.h"
@@ -16,7 +18,10 @@
 #include "r_utils/r_logger.h"
 #include "r_utils/r_exception.h"
 #include "r_utils/r_string_utils.h"
+#include "r_utils/r_recording_file.h"
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +29,12 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#ifdef IS_WINDOWS
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace r_utils;
 using namespace r_disco;
@@ -40,16 +51,9 @@ string r_vss::storage_path(const string& top_dir, const string& file_path)
     return top_dir + PATH_SLASH + "video" + PATH_SLASH + file_path;
 }
 
-void r_vss::create_motion_files(const string& motion_path)
-{
-    if(r_fs::file_exists(motion_path))
-        return;
-    // One motion flag (RING_MOTION_FLAG_SIZE, a byte) per second, 11 x 30 days of them: about 330 days, 28.5 MB.
-    // The 11 dates from the first version and the file has always held this many one-byte flags (the ring counts them
-    // from the file's size); spelled out, not changed, so motion history stays as long as recordings can be kept.
-    r_ring::allocate(motion_path, RING_MOTION_FLAG_SIZE, 11 * 2592000);
-    r_md_storage_file::allocate(motion_path, 524288, 30); // 512KB blocks x 30
-}
+// The motion ring (.mdb) and the analytics metadata store (.mdnts/.mdnts.db and its WAL/SHM journals). The .db of the
+// same name is the recording's index, not theirs (recording_index_files).
+static const char* MOTION_EXTS[] = {".mdb", ".mdnts", ".mdnts.db", ".mdnts.db-shm", ".mdnts.db-wal"};
 
 // Each removal is independent: a missing or locked file is logged and skipped,
 // never fatal.
@@ -68,9 +72,58 @@ static void _remove_if_exists(const string& path)
     }
 }
 
-// The motion ring (.mdb) and the analytics metadata store (.mdnts/.mdnts.db and its WAL/SHM journals). The .db of the
-// same name is the recording's index, not theirs (recording_index_files).
-static const char* MOTION_EXTS[] = {".mdb", ".mdnts", ".mdnts.db", ".mdnts.db-shm", ".mdnts.db-wal"};
+// The files a camera's motion history is in, those of them that aren't there: what create_motion_files may make.
+static vector<string> _motion_files_not_there(const string& motion_path)
+{
+    vector<string> files;
+    for(auto ext : MOTION_EXTS)
+    {
+        auto f = motion_path.substr(0, motion_path.find_last_of('.')) + ext;
+        if(!r_fs::file_exists(f))
+            files.push_back(f);
+    }
+    return files;
+}
+
+void r_vss::create_motion_files(const string& motion_path)
+{
+    if(r_fs::file_exists(motion_path))
+        return;
+    const auto folder = std::filesystem::path(motion_path).parent_path().string();
+    if(const auto problem = folder_name_problem(folder); !problem.empty())
+        throw std::runtime_error(problem);
+    // Analytics that are there without the ring stay as they are.
+    const auto analytics = motion_path.substr(0, motion_path.find_last_of('.')) + ".mdnts";
+    const bool has_analytics = r_fs::file_exists(analytics);
+    if(!has_analytics && r_fs::file_exists(analytics + ".db"))
+        throw std::runtime_error("Some of this camera's old motion files are missing, so Revere can't make new ones here. In " + folder + " there is " + std::filesystem::path(analytics).filename().string() + ".db, but not the file it belongs to, " +
+                                 std::filesystem::path(analytics).filename().string() + ". Revere doesn't write over it: bring that file back, or move " +
+                                 std::filesystem::path(analytics).filename().string() + ".db to another folder.");
+    const auto made = _motion_files_not_there(motion_path);
+    try
+    {
+        // One motion flag (RING_MOTION_FLAG_SIZE, a byte) per second, 11 x 30 days of them: about 330 days, 28.5 MB.
+        // The 11 dates from the first version and the file has always held this many one-byte flags (the ring counts them
+        // from the file's size); spelled out, not changed, so motion history stays as long as recordings can be kept.
+        r_ring::allocate(motion_path, RING_MOTION_FLAG_SIZE, 11 * 2592000);
+        if(!has_analytics)
+            r_md_storage_file::allocate(motion_path, 524288, 30); // 512KB blocks x 30
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_ERROR("Couldn't make motion files, %s: %s", motion_path.c_str(), e.what());
+        // The next try takes a ring that is there for both being there. What was there before stays.
+        for(const auto& f : made)
+            _remove_if_exists(f);
+        throw std::runtime_error("Revere couldn't make this camera's motion files in " + folder + ". The disk may be full, or Revere may not write there.");
+    }
+}
+
+// In a file name these lead to another folder, or to a part of another file, or aren't allowed on Windows.
+static bool _not_in_a_file_name(char c)
+{
+    return (unsigned char)c < 32 || strchr("/\\:*?\"<>|", c) != nullptr;
+}
 
 // A recording and what can't be without it: its index.
 static vector<string> _with_index(const string& nts_path)
@@ -78,6 +131,95 @@ static vector<string> _with_index(const string& nts_path)
     auto files = r_storage::recording_index_files(nts_path);
     files.insert(files.begin(), nts_path);
     return files;
+}
+
+// Every file a camera recording to nts_path has, or will once its smaller stream, its pictures and motion detection are on:
+// by the functions their makers name them with. With the strip that is being made again (r_thumb_maker).
+static vector<string> _camera_files(const string& nts_path)
+{
+    auto files = _with_index(nts_path);
+    for(const auto& more : {r_storage::camera_picture_files(nts_path), _with_index(substream_ring_path(nts_path)),
+                            r_storage::thumb_file_siblings(r_thumb_maker::making_path(r_storage::thumb_file_path(nts_path)))})
+        files.insert(files.end(), more.begin(), more.end());
+    for(auto ext : MOTION_EXTS)
+        files.push_back(nts_path.substr(0, nts_path.find_last_of('.')) + ext);
+    return files;
+}
+
+// Where the ending begins that makes a new recording's name, without its .nts, that of another file of a camera's, or npos.
+// "Gate.pics.nts" has its index at Gate.pics.db, and so have the pictures of a camera at "Gate.nts", as soon as it has any.
+// Whatever the case of the letters: "Gate.PICS" is the same file on Windows and macOS.
+static size_t _reserved_ending(const string& stem)
+{
+    const auto name = r_string_utils::to_lower(stem);
+    for(auto dot = name.find('.'); dot != string::npos; dot = name.find('.', dot + 1))
+    {
+        const auto files = _camera_files(name.substr(0, dot) + ".nts");
+        if(std::find(files.begin(), files.end(), name) != files.end())
+            return dot;
+    }
+    return string::npos;
+}
+
+string r_vss::typed_recording_name(const string& typed)
+{
+    if(std::any_of(typed.begin(), typed.end(), _not_in_a_file_name))
+        throw std::runtime_error("A file name can't have any of these in it: / \\ : * ? \" < > |. Choose another name.");
+    auto stem = typed;
+    if(stem.size() > 4 && r_string_utils::to_lower(stem.substr(stem.size() - 4)) == ".nts")
+        stem.resize(stem.size() - 4);
+    if(r_string_utils::to_lower(stem).find(".nts") != string::npos)
+        throw std::runtime_error("\".nts\" can only be at the end of the file's name. Choose another name.");
+    if(const auto at = _reserved_ending(stem); at != string::npos)
+        throw std::runtime_error("A file name can't end in " + stem.substr(at) + ", because Revere uses that ending for a camera's other files. Choose another name.");
+    return stem + ".nts";
+}
+
+// The first file that is there of those a camera recording to nts_path has: a name is a new camera's only when none is. Also
+// one whose recording is gone may be another's, and a new camera would go on with it, or replace it.
+static string _file_in_the_way(const string& nts_path)
+{
+    for(const auto& f : _camera_files(nts_path))
+        if(r_fs::file_exists(f))
+            return f;
+    return string();
+}
+
+void r_vss::create_camera_files(const string& nts_path, int64_t block_size, int64_t blocks, double days, const string& motion_path)
+{
+    const auto folder = std::filesystem::path(nts_path).parent_path().string();
+    if(recording_file(nts_path) != nts_path)
+        throw std::runtime_error("The name of a recording's file has to end in .nts. Choose another name.");
+    typed_recording_name(std::filesystem::path(nts_path).filename().string());   // for a caller that didn't ask it
+    if(const auto problem = folder_name_problem(folder); !problem.empty())
+        throw std::runtime_error(problem);
+    if(const auto there = _file_in_the_way(nts_path); !there.empty())
+        throw std::runtime_error("There is a file named " + std::filesystem::path(there).filename().string() + " in " + folder + " already. Choose another name.");
+
+    // The recording first: it is only made where there is none, so of two cameras added at once with one name the second
+    // stops here, before it touches anything of the first's.
+    try
+    {
+        r_storage_file::allocate(nts_path, block_size, blocks);
+    }
+    catch(const std::exception& e)
+    {
+        R_LOG_ERROR("Couldn't make the recording file of a new camera, %s: %s", nts_path.c_str(), e.what());
+        throw std::runtime_error("Revere couldn't make this camera's recording file (" + human_readable_file_size((double)block_size * (double)blocks) + ") in " +
+                                 folder + ". Revere may not write there, or the disk can't hold a file that large. Another folder, fewer days or a simpler file name may help.");
+    }
+    try
+    {
+        if(!motion_path.empty())
+            create_motion_files(motion_path);
+    }
+    catch(...)
+    {
+        for(const auto& f : _with_index(nts_path))
+            _remove_if_exists(f);
+        throw;
+    }
+    allocate_camera_pictures(nts_path, days, !motion_path.empty());
 }
 
 static string _motion_base(const string& top_dir, const r_camera& camera)
@@ -122,6 +264,7 @@ namespace
 struct key_files
 {
     string recording;
+    string index;
     string ring;
     string motion;
 };
@@ -132,12 +275,41 @@ static key_files _key_files(const string& top_dir, const r_camera& camera)
     key_files k;
     if(!camera.record_file_path.is_null() && !camera.record_file_path.value().empty())
     {
-        k.recording = storage_path(top_dir, camera.record_file_path.value());
-        k.ring = substream_ring_path(k.recording);
+        // The files these are really in, which a camera with an odd name shares with another without its path showing it.
+        const auto path = storage_path(top_dir, camera.record_file_path.value());
+        k.recording = recording_file(path);
+        // By its path's name, as its picture files are and as deleting goes by: "Garage" and "Garage.nts" have one.
+        k.index = r_storage::recording_index_files(path).front();
+        k.ring = recording_file(substream_ring_path(path));
     }
     if(!camera.motion_detection_file_path.is_null() && !camera.motion_detection_file_path.value().empty())
         k.motion = storage_path(top_dir, camera.motion_detection_file_path.value());
     return k;
+}
+
+// Whether the index of a recording that is really in this file (r_utils::recording_file) is, or would be, somewhere else than
+// beside it: nanots names it after the first ".nts" in the path. Revere used to take folders and names with one inside.
+static bool _index_elsewhere(const string& real)
+{
+    return !real.empty() && real.find(".nts") != real.size() - 4;
+}
+
+// Whether a recording isn't where its path says, or its index isn't: Revere used to take names without .nts at the end, too.
+static bool _kept_elsewhere(const string& nts_path)
+{
+    const auto real = recording_file(nts_path);
+    return !_same_file(real, nts_path) || _index_elsewhere(real);
+}
+
+string r_vss::recording_stays_note(const string& top_dir, const r_camera& camera)
+{
+    if(camera.record_file_path.is_null() || camera.record_file_path.value().empty())
+        return string();
+    const auto path = storage_path(top_dir, camera.record_file_path.value());
+    const auto real = recording_file(path);
+    if(_same_file(real, path) || !r_fs::file_exists(real))
+        return string();
+    return "The recording so far stays on the disk, in " + real + ", because the camera was added with a name that didn't end in .nts. Delete that file yourself if you don't need it.";
 }
 
 storage_sharing r_vss::files_shared_with(const string& top_dir, const vector<r_camera>& all, const r_camera& camera)
@@ -153,7 +325,7 @@ storage_sharing r_vss::files_shared_with(const string& top_dir, const vector<r_c
         if(!found.is_null())
             continue;
         const auto theirs = _key_files(top_dir, c);
-        if(_same_file(mine.recording, theirs.recording) || _same_file(mine.motion, theirs.motion))
+        if(_same_file(mine.recording, theirs.recording) || _same_file(mine.index, theirs.index) || _same_file(mine.motion, theirs.motion))
             found.set_value(c);
     }
     return shared;
@@ -215,11 +387,17 @@ static bool _has_entry(const vector<r_camera>& all, const string& id)
     return false;
 }
 
-string r_vss::free_recording_name(const string& dir, const string& stem, const vector<r_camera>& assigned, const string& camera_id)
+string r_vss::free_recording_name(const string& dir, const string& wanted, const vector<r_camera>& assigned, const string& camera_id)
 {
+    auto stem = wanted.empty() ? string("camera") : wanted;
+    std::replace_if(stem.begin(), stem.end(), _not_in_a_file_name, '_');
+    for(auto at = r_string_utils::to_lower(stem).find(".nts"); at != string::npos; at = r_string_utils::to_lower(stem).find(".nts"))
+        stem[at] = '_';
+    for(auto at = _reserved_ending(stem); at != string::npos; at = _reserved_ending(stem))
+        stem[at] = '_';
     auto taken = [&](const string& name) {
         const auto path = _join(dir, name);
-        return r_fs::file_exists(path) || r_fs::file_exists(substream_ring_path(path)) || r_disco::new_record_file_clash(assigned, path, camera_id) != nullptr;
+        return !_file_in_the_way(path).empty() || r_disco::new_record_file_clash(assigned, path, camera_id) != nullptr;
     };
     auto name = stem + ".nts";
     for(int n = 1; taken(name); ++n)
@@ -243,7 +421,23 @@ substream_file_answer r_vss::substream_file_check(const string& top_dir, const v
 {
     if(!_has_entry(all, camera.id))
         return {false, string()};
-    const auto ring = _key_files(top_dir, camera).ring;
+    const auto mine = _key_files(top_dir, camera);
+    const auto& ring = mine.ring;
+    if(_same_file(ring, mine.recording))
+    {
+        string note = "This camera's smaller stream isn't recorded: because of its recording file's name, both would be kept in one file.";
+        // Revere used to make that file anew for the smaller stream each time it started, and as small.
+        uint32_t block_size = 0, blocks = 0;
+        const bool small = recording_file_geometry(mine.recording, block_size, blocks) && !holds_other_recordings(mine.recording);
+        const double set = camera.record_file_block_size.is_null() || camera.n_record_file_blocks.is_null() ? 0 :
+            (double)camera.record_file_block_size.value() * (double)camera.n_record_file_blocks.value();
+        if(small && set > 2.0 * block_size * blocks && !files_shared_with(top_dir, all, camera).any())
+            note += " The recording file is much smaller than set, so it only keeps the last few minutes. To give it its full size again, choose Start fresh. "
+                    "That deletes what this camera has recorded so far.";
+        return {false, note};
+    }
+    if(_index_elsewhere(ring))
+        return {false, "This camera's smaller stream isn't recorded: it doesn't work with \".nts\" inside the name of the folder or of the recording's file."};
     const auto name = std::filesystem::path(ring).filename().string();
     const auto owner = _ring_is_recording_of(top_dir, all, camera);
     if(!owner.is_null())
@@ -255,6 +449,10 @@ substream_file_answer r_vss::substream_file_check(const string& top_dir, const v
     if(holds_other_recordings(ring))
         return {false, "This camera's smaller stream isn't recorded: the file it needs, " + name +
                        ", has other recordings in it. Move that file somewhere else, or move this camera's recordings to another folder."};
+    if(ring_index_is_anothers(ring))
+        return {false, "This camera's smaller stream isn't recorded: beside the file it needs, " + name + ", there is another recording's " +
+                       std::filesystem::path(recording_index_files(ring).front()).filename().string() +
+                       ". Move that file somewhere else, or move this camera's recordings to another folder."};
     return {true, string()};
 }
 
@@ -293,7 +491,10 @@ string r_vss::delete_camera_files(const string& top_dir, const vector<r_camera>&
         return kept;
     }
     _delete_files(top_dir, camera, !_ring_is_a_recording(top_dir, all, camera));
-    return string();
+    const auto stays = recording_stays_note(top_dir, camera);
+    if(!stays.empty())
+        R_LOG_WARNING("Camera %s: %s", camera.id.c_str(), stays.c_str());
+    return stays;
 }
 
 // Every entry, for an operation on the camera's files that no other added camera may be using: throws when one is, or
@@ -308,6 +509,21 @@ static vector<r_camera> _entries_unless_shared(const string& top_dir, r_devices&
     if(!shared.live.is_null())
         throw std::runtime_error(files_deleted_note(shared));
     return all;
+}
+
+// Asked before anything is deleted or moved: the files couldn't be made in dir, or their indexes would replace other files.
+static void _refuse_folder_name(const string& dir)
+{
+    if(const auto problem = folder_name_problem(dir); !problem.empty())
+        throw std::runtime_error(problem);
+}
+
+// The same for the recording's own name: r_storage_file::allocate wouldn't make it, or in place would replace another's index.
+static void _refuse_file_name(const string& real)
+{
+    if(_index_elsewhere(real))
+        throw std::runtime_error("This camera's recording can't be started over, because of its file's name. Nothing was changed, and recording goes on as before. "
+                                 "To give it a new file, remove the camera and add it again.");
 }
 
 // What storage_reset makes for the camera, where it is now: its recording and motion files and what's named after them.
@@ -334,7 +550,8 @@ static void _refuse_anothers_ring(const string& top_dir, const r_camera& camera,
         return;
     auto nts = storage_path(top_dir, camera.record_file_path.value());
     auto ring = substream_ring_path(_join(dir, std::filesystem::path(nts).filename().string()));
-    if(r_fs::file_exists(ring) && !_same_file(ring, substream_ring_path(nts)))
+    ring = recording_file(ring);
+    if(r_fs::file_exists(ring) && !_same_file(ring, recording_file(substream_ring_path(nts))))
         throw std::runtime_error("Destination file already exists: " + ring + "\nRemove it first or choose a different directory.");
 }
 
@@ -387,7 +604,35 @@ static bool _sqlite_sidecar(const string& path)
     return false;
 }
 
-// Copy src to dst in chunks. progress_cb returns false to cancel.
+// Waits until what was written to path is on its disk: a write the disk refuses can come out only here, and without it a
+// power cut can take a copy whose original is already deleted. A filesystem that has no way to say is taken at its word.
+static void _sync_to_disk(const string& path)
+{
+    auto f = r_file::open(path, "rb+");
+#ifdef IS_WINDOWS
+    if(_commit(_fileno(f)) == 0)
+        return;
+    // errno is the same whatever the reason; the system's own code tells a disk that has no flush from one that failed.
+    unsigned long why = 0;
+    _get_doserrno(&why);
+    constexpr unsigned long no_such_function = 1, not_supported = 50;
+    if(why == no_such_function || why == not_supported)
+        return;
+#else
+    auto cant_say = []() { return errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOTTY; };
+#ifdef IS_MACOS
+    // fsync on macOS doesn't reach the platter; F_FULLFSYNC does, where the filesystem has it.
+    if(fcntl(::fileno(f), F_FULLFSYNC) != 0 && !cant_say())
+        R_THROW(("Write error on %s", path.c_str()));
+#endif
+    if(fsync(::fileno(f)) == 0 || cant_say())
+        return;
+#endif
+    R_THROW(("Write error on %s", path.c_str()));
+}
+
+// Copy src to dst in chunks, all of it and onto the disk, or throw: the caller deletes src once the camera is saved.
+// progress_cb returns false to cancel.
 static void _copy_file_chunked(const string& src, const string& dst, std::function<bool(uint64_t, uint64_t)> progress_cb)
 {
     constexpr size_t CHUNK = 4 * 1024 * 1024; // 4 MB
@@ -416,6 +661,14 @@ static void _copy_file_chunked(const string& src, const string& dst, std::functi
             return; // cancelled
         }
     }
+
+    // A read that failed ends the loop as the end of the file does. Windows doesn't set bad() for it, so the length says it too.
+    if(in.bad() || copied < file_size)
+        throw std::runtime_error("Revere could read only part of " + src + " (" + to_string(copied) + " of " + to_string(file_size) +
+                                 " bytes), so nothing was moved. The disk it's on may be failing.");
+    out.close();
+    if(!out) R_THROW(("Write error on %s", dst.c_str()));
+    _sync_to_disk(dst);
 }
 
 void r_vss::move_storage_files(
@@ -503,8 +756,10 @@ void r_vss::move_storage_files(
                     if(src != dst) std::filesystem::remove(dst, rec);
                     throw;
                 }
-                if(op.cancel_requested) R_THROW(("Cancelled"));
+                // First, so that a cancel that came after the last chunk takes the copy away again (a cancel before that
+                // already has).
                 done.push_back({src, dst, true});
+                if(op.cancel_requested) R_THROW(("Cancelled"));
             }
 
             bytes_done += file_size;
@@ -580,31 +835,101 @@ bool r_vss::move_camera_files(const string& top_dir, r_camera camera, const stri
     return true;
 }
 
+void r_vss::save_moved_camera(r_devices& devices, const r_camera& before, const r_camera& moved)
+{
+    if(!devices.set_camera_files(before, moved))
+        throw std::runtime_error("The camera was removed or its recording was changed during the move, so everything was put back.");
+}
+
+// Ended before anything was changed. Not an error: the dialogs just close.
+static void _ended_unchanged(r_storage_op& op)
+{
+    op.set_status("Cancelled. Recording will resume.");
+    op.cancel_requested = false;
+    op.done = true;
+    op.running = false;
+}
+
+bool r_vss::wait_for_recording_to_end(r_storage_op& op, const function<bool(chrono::milliseconds, const function<bool()>&)>& suspend, chrono::milliseconds wait)
+{
+    op.set_status("Waiting for this camera's recording to finish. The change then goes on by itself. This camera isn't recording until then.");
+    bool ended = false;
+    {
+        struct waiting
+        {
+            r_storage_op& op;
+            explicit waiting(r_storage_op& o) : op(o) { op.waiting = true; }
+            ~waiting() { op.waiting = false; }
+        } now(op);
+        ended = suspend(wait, [&op]() { return op.cancel_requested.load(); });
+    }
+    // Looked at once it no longer waits: a cancel asked for while it did counts, also in the moment the recording ended.
+    if(op.cancel_requested)
+    {
+        _ended_unchanged(op);
+        return false;
+    }
+    if(!ended)
+        throw std::runtime_error("This camera's recording didn't finish, so its files weren't changed. Restart Revere, then try again.");
+    op.set_status("");
+    return true;
+}
+
+// wait_for_recording_to_end() with this keeper: true with the camera suspended. `suspended` says so from that moment on:
+// whoever catches an error then resumes it, or no other operation could have the camera. The wait can take minutes, so this one
+// goes on with the camera as it's saved by then: what was changed meanwhile isn't undone when it saves the camera. What it
+// asked before the wait, it asks again after it: a file or another camera may be in the way by then.
+static bool _suspend(r_stream_keeper& stream_keeper, r_devices& devices, r_camera& camera, r_storage_op& op, bool& suspended)
+{
+    bool go_on = wait_for_recording_to_end(op, [&](chrono::milliseconds wait, const function<bool()>& give_up) {
+        return suspended = stream_keeper.suspend(camera.id, wait, give_up);
+    });
+    if(go_on)
+    {
+        auto now = devices.get_camera_by_id(camera.id);
+        // Removed meanwhile: saving it would bring it back, with new files.
+        go_on = !now.is_null() && now.value().state == camera.state;
+        if(go_on)
+            camera = now.value();
+        else _ended_unchanged(op);
+    }
+    if(!go_on && suspended)
+        stream_keeper.resume(camera.id);
+    return go_on;
+}
+
 void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, r_devices& devices, r_camera camera, const string& new_dir, r_storage_op& op)
 {
     bool suspended = false;
     try
     {
-        const bool with_ring = !_ring_is_a_recording(top_dir, _entries_unless_shared(top_dir, devices, camera), camera);
-        auto files = _storage_file_pairs(top_dir, camera, with_ring);
-
-        // Check for conflicts before touching anything
-        for(auto& [src, fn] : files)
-        {
-            auto dst = _join(new_dir, fn);
-            if(std::filesystem::exists(dst) && src != dst)
-                R_THROW(("Destination file already exists: %s\nRemove it first or choose a different directory.", dst.c_str()));
-        }
-        // Its smaller stream may have no file yet to be in that list.
-        _refuse_anothers_ring(top_dir, camera, new_dir);
+        // Conflicts, before anything is touched.
+        bool with_ring = false;
+        auto check = [&]() {
+            if(!camera.record_file_path.is_null() && _kept_elsewhere(storage_path(top_dir, camera.record_file_path.value())))
+                throw std::runtime_error("This camera's recordings can't be moved, because of the name of their file or folder. Nothing was changed, and recording goes on as before.");
+            _refuse_folder_name(new_dir);
+            with_ring = !_ring_is_a_recording(top_dir, _entries_unless_shared(top_dir, devices, camera), camera);
+            for(auto& [src, fn] : _storage_file_pairs(top_dir, camera, with_ring))
+            {
+                auto dst = _join(new_dir, fn);
+                if(std::filesystem::exists(dst) && src != dst)
+                    R_THROW(("Destination file already exists: %s\nRemove it first or choose a different directory.", dst.c_str()));
+            }
+            // Its smaller stream may have no file yet to be in that list.
+            _refuse_anothers_ring(top_dir, camera, new_dir);
+        };
+        stream_keeper.refuse_suspended(camera.id);   // first: what the other one has moved so far would be in the way
+        check();
 
         // Before the first file is there; and again once they all are, for what a person is told about the folder.
         stream_keeper.keep_folder_private(new_dir);
 
-        stream_keeper.suspend(camera.id);
-        suspended = true;
+        if(!_suspend(stream_keeper, devices, camera, op, suspended))
+            return;
+        check();
 
-        if(!move_camera_files(top_dir, camera, new_dir, with_ring, op, [&](const r_camera& moved) { devices.save_camera(moved); }))
+        if(!move_camera_files(top_dir, camera, new_dir, with_ring, op, [&](const r_camera& moved) { save_moved_camera(devices, camera, moved); }))
         {
             op.set_status("No storage files found.");
             op.progress = 1.f;
@@ -761,6 +1086,23 @@ bool _bring_back_index(const string& nts_path, const vector<string>& folders)
 }
 }
 
+bool r_vss::ring_index_is_anothers(const string& ring_path)
+{
+    const auto ring = recording_file(ring_path);
+    const auto index = r_storage::recording_index_files(ring).front();
+    try
+    {
+        if(r_fs::file_exists(ring) || !_has_tables(index))
+            return false;
+        // nanots lists every block of the recording it belongs to.
+        r_db::r_sqlite_conn db(index, true, false);
+        const auto n = r_db::to_scalar(db.exec("SELECT COUNT(*) AS n FROM blocks;"));
+        return n.is_null() || r_string_utils::s_to_int64(n.value()) != (int64_t)SUBSTREAM_RING_BLOCKS;
+    }
+    catch(const std::exception& e) { R_LOG_WARNING("Couldn't read %s: %s", index.c_str(), e.what()); }
+    return true;
+}
+
 int64_t r_vss::recorded_blocks(const string& nts_path)
 {
     try
@@ -829,30 +1171,49 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
     bool suspended = false;
     try
     {
-        const auto all = _entries_unless_shared(top_dir, devices, camera);
+        vector<r_camera> all;
+        string target_dir;
+        bool same_place = false;
+        auto check = [&]() {
+            all = _entries_unless_shared(top_dir, devices, camera);
 
-        // Compute target directory
-        string target_dir = new_dir;
-        if(target_dir.empty() && !camera.record_file_path.is_null())
-            target_dir = std::filesystem::path(storage_path(top_dir, camera.record_file_path.value())).parent_path().string();
-        if(target_dir.empty())
-        {
-            target_dir = top_dir + PATH_SLASH + "video";
-            r_fs::mkdir_p(target_dir);
-        }
+            // Compute target directory
+            target_dir = new_dir;
+            if(target_dir.empty() && !camera.record_file_path.is_null())
+                target_dir = std::filesystem::path(storage_path(top_dir, camera.record_file_path.value())).parent_path().string();
+            if(target_dir.empty())
+            {
+                target_dir = top_dir + PATH_SLASH + "video";
+                r_fs::mkdir_p(target_dir);
+            }
 
-        // Making a recording file empties one that is there, so a name in the new folder that isn't this camera's own
-        // stops it before anything is deleted.
-        for(const auto& f : _file_names(top_dir, camera))
-        {
-            auto dst = _join(target_dir, std::filesystem::path(f).filename().string());
-            if(r_fs::file_exists(dst) && !_same_file(dst, f))
-                throw std::runtime_error("Destination file already exists: " + dst + "\nRemove it first or choose a different directory.");
-        }
-        _refuse_anothers_ring(top_dir, camera, target_dir);
+            // Making a recording file empties one that is there, so a name in the new folder that isn't this camera's own
+            // stops it before anything is deleted.
+            for(const auto& f : _file_names(top_dir, camera))
+            {
+                auto dst = _join(target_dir, std::filesystem::path(f).filename().string());
+                if(r_fs::file_exists(dst) && !_same_file(dst, f))
+                    throw std::runtime_error("Destination file already exists: " + dst + "\nRemove it first or choose a different directory.");
+            }
+            // The file the recording will really be in, when its name doesn't end in .nts.
+            const auto own_recording = _key_files(top_dir, camera).recording;
+            const auto new_recording = own_recording.empty() ? string() :
+                recording_file(_join(target_dir, std::filesystem::path(storage_path(top_dir, camera.record_file_path.value())).filename().string()));
+            same_place = _same_file(new_recording, own_recording);
+            _refuse_folder_name(target_dir);
+            _refuse_file_name(new_recording);
+            if(!new_recording.empty() && !same_place)
+                for(const auto& f : _with_index(new_recording))
+                    if(r_fs::file_exists(f))
+                        throw std::runtime_error("Destination file already exists: " + f + "\nRemove it first or choose a different directory.");
+            _refuse_anothers_ring(top_dir, camera, target_dir);
+        };
+        stream_keeper.refuse_suspended(camera.id);
+        check();
 
-        stream_keeper.suspend(camera.id);
-        suspended = true;
+        if(!_suspend(stream_keeper, devices, camera, op, suspended))
+            return;
+        check();
 
         // The strip and the event pictures it has are made again at the same sizes, as the recording is.
         uint32_t strip_blocks = 0;
@@ -865,6 +1226,7 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
 
         op.set_status("Deleting old storage files...");
         _delete_files(top_dir, camera, !_ring_is_a_recording(top_dir, all, camera));
+        const auto stays = same_place ? string() : recording_stays_note(top_dir, camera);
         op.progress = 0.3f;
 
         string new_nts_path;
@@ -879,7 +1241,7 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
 
         if(!new_nts_path.empty() && !camera.n_record_file_blocks.is_null() && !camera.record_file_block_size.is_null())
         {
-            r_storage_file::allocate(new_nts_path, camera.record_file_block_size.value(), camera.n_record_file_blocks.value());
+            r_storage_file::allocate(new_nts_path, camera.record_file_block_size.value(), camera.n_record_file_blocks.value(), same_place);
             if(strip_blocks > 0)
                 allocate_camera_strip(new_nts_path, strip_blocks);
             if(event_blocks > 0)
@@ -900,7 +1262,7 @@ void r_vss::storage_reset(const string& top_dir, r_stream_keeper& stream_keeper,
 
         stream_keeper.keep_folder_private(target_dir);
 
-        op.set_status("Reset complete. Recording will resume.");
+        op.set_status(stays.empty() ? "Reset complete. Recording will resume." : "Reset complete. Recording will resume. " + stays);
         op.progress = 1.f;
         op.done = true;
         op.running = false;
@@ -926,19 +1288,24 @@ void r_vss::storage_locate(const string& top_dir, r_stream_keeper& stream_keeper
     bool suspended = false;
     try
     {
-        for(const auto& c : devices.get_assigned_cameras())
-        {
-            if(c.id == camera.id)
-                continue;
-            const auto theirs = _key_files(top_dir, c);
-            if(_same_file(nts_path, theirs.recording))
-                throw std::runtime_error("The camera " + _entry_label(c) + " records to that file. Choose this camera's own.");
-            if(substream_on(c) && _same_file(nts_path, theirs.ring))
-                throw std::runtime_error("The camera " + _entry_label(c) + " keeps its smaller stream in that file. Choose this camera's own.");
-        }
+        auto check = [&]() {
+            for(const auto& c : devices.get_assigned_cameras())
+            {
+                if(c.id == camera.id)
+                    continue;
+                const auto theirs = _key_files(top_dir, c);
+                if(_same_file(recording_file(nts_path), theirs.recording))
+                    throw std::runtime_error("The camera " + _entry_label(c) + " records to that file. Choose this camera's own.");
+                if(substream_on(c) && _same_file(recording_file(nts_path), theirs.ring))
+                    throw std::runtime_error("The camera " + _entry_label(c) + " keeps its smaller stream in that file. Choose this camera's own.");
+            }
+        };
+        stream_keeper.refuse_suspended(camera.id);
+        check();
 
-        stream_keeper.suspend(camera.id);
-        suspended = true;
+        if(!_suspend(stream_keeper, devices, camera, op, suspended))
+            return;
+        check();
 
         op.set_status("Checking recording file...");
         {
@@ -996,10 +1363,21 @@ void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& str
         if(new_num_blocks <= 0 || new_block_size <= 0)
             R_THROW(("Invalid retention size."));
 
-        const auto all = _entries_unless_shared(top_dir, devices, camera);
+        vector<r_camera> all;
+        auto check = [&]() {
+            all = _entries_unless_shared(top_dir, devices, camera);
+            for(const auto& path : {camera.record_file_path, camera.motion_detection_file_path})
+                if(!path.is_null())
+                    _refuse_folder_name(std::filesystem::path(storage_path(top_dir, path.value())).parent_path().string());
+            if(!camera.record_file_path.is_null())
+                _refuse_file_name(recording_file(storage_path(top_dir, camera.record_file_path.value())));
+        };
+        stream_keeper.refuse_suspended(camera.id);
+        check();
 
-        stream_keeper.suspend(camera.id);
-        suspended = true;
+        if(!_suspend(stream_keeper, devices, camera, op, suspended))
+            return;
+        check();
 
         op.set_status("Deleting old recordings...");
         _delete_files(top_dir, camera, !_ring_is_a_recording(top_dir, all, camera));
@@ -1015,7 +1393,7 @@ void r_vss::storage_change_retention(const string& top_dir, r_stream_keeper& str
         op.set_status("Allocating new storage file...");
         if(!nts_path.empty())
         {
-            r_storage_file::allocate(nts_path, new_block_size, new_num_blocks);
+            r_storage_file::allocate(nts_path, new_block_size, new_num_blocks, true);   // the camera's own, no other's: asked above
             // Its picture files for the same days: the size the dialog showed was all of them together.
             allocate_camera_pictures(nts_path, retention_days, !camera.do_motion_detection.is_null() && camera.do_motion_detection.value());
         }

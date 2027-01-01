@@ -78,8 +78,8 @@ inline constexpr const char* remove_confirm_no = "Keep password";
 
 namespace remote_access_text
 {
-inline constexpr const char* name = "Remote access";
-inline constexpr const char* menu_item = "Remote access...";
+inline constexpr const char* name = "Local network access";
+inline constexpr const char* menu_item = "Local network access...";
 inline constexpr const char* description = "Let Vision and web browsers on other computers on your network connect to this Revere. The connection is encrypted, and signing in needs the local web password.";
 inline constexpr const char* toggle_label = "Allow connections from other computers";
 inline constexpr const char* toggle_description = "Revere listens for encrypted connections on port 8443.";
@@ -212,12 +212,12 @@ uint16_t main_menu(EXIT_CB exit_cb, MINIMIZE_CB minimize_cb, ADD_RTSP_SOURCE_CAM
 }
 
 // "Measure Revere's load" (Settings): revere's own pressure (r_vss/r_pressure.h), which plugins that can wait read so
-// they give way to recording and detection. Off by default; while off nothing samples the CPU. Appended to the
+// they give way to recording and detection. On by default; while off nothing samples the CPU. Appended to the
 // Settings menu main_menu() draws: ImGui adds to a menu submitted again in the same frame.
 namespace pressure_text
 {
 inline constexpr const char* menu_item = "Measure Revere's load";
-inline constexpr const char* menu_tooltip = "Revere checks how busy this computer is every few seconds, so plugins that can wait hold off while recording and detection need the room.";
+inline constexpr const char* menu_tooltip = "Revere checks how busy this computer is every few seconds, so that plugins can hold off while recording and detection need the room.";
 }
 
 template<typename GET_CB, typename SET_CB>

@@ -67,7 +67,7 @@ static string _snapshot_safe_stem(const string& name)
     return out;
 }
 
-string vision::save_snapshot_png(const string& camera_label, const uint8_t* data, bool nv12, uint16_t w, uint16_t h, uint16_t original_h)
+string vision::save_snapshot_png(const string& camera_label, const system_clock::time_point& taken_at, const uint8_t* data, bool nv12, uint16_t w, uint16_t h, uint16_t original_h)
 {
     if(!data || w == 0 || h == 0)
         R_THROW(("No frame to snapshot."));
@@ -125,13 +125,17 @@ string vision::save_snapshot_png(const string& camera_label, const uint8_t* data
         R_THROW(("PNG encoder produced no output."));
     auto pi = encoder.get();
 
-    auto t = system_clock::to_time_t(system_clock::now());
+    auto t = system_clock::to_time_t(taken_at);
     auto bdt = r_utils::r_time_utils::to_local_tm(t);
     char ts[32];
     strftime(ts, sizeof(ts), "%Y-%m-%d_%H-%M-%S", &bdt);
 
     // sub_dir() creates the folder and returns it with a trailing slash.
-    auto path = sub_dir("snapshots") + _snapshot_safe_stem(camera_label) + "_" + ts + ".png";
+    auto stem = sub_dir("snapshots") + _snapshot_safe_stem(camera_label) + "_" + ts;
+    auto path = stem + ".png";
+    // Another picture from the same second doesn't replace the first one.
+    for(int i = 2; r_fs::file_exists(path); ++i)
+        path = stem + "_" + to_string(i) + ".png";
     r_fs::write_file(pi.data, pi.size, path);
     return path;
 }

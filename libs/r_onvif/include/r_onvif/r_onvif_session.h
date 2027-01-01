@@ -466,10 +466,12 @@ private:
 class r_onvif_cam
 {
 public:
+    // Asks the camera for its clock at once: `interrupt` cuts that short too, and every later request (set_interrupt).
     R_API r_onvif_cam(const std::string& host, int port, const std::string& protocol, const std::string& uri,
                       const r_utils::r_nullable<std::string>& username, const r_utils::r_nullable<std::string>& password,
                       soap_version soap_hint = soap_version::unknown,
-                      auth_mode auth_hint = auth_mode::unknown);
+                      auth_mode auth_hint = auth_mode::unknown,
+                      std::shared_ptr<r_onvif_interrupt> interrupt = nullptr);
 
     R_API time_t get_camera_system_date_and_time(
         r_utils::r_nullable<std::string> username,

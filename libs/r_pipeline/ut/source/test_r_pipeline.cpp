@@ -2,10 +2,12 @@
 #include "test_r_pipeline.h"
 #include "utils.h"
 #include "bad_guy.h"
+#include "stream_probe_clips.h"
 #include "r_pipeline/r_gst_source.h"
 #include "r_pipeline/r_arg.h"
 #include "r_pipeline/r_stream_info.h"
 #include "r_fakey/r_fake_camera.h"
+#include "r_utils/r_file.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_work_q.h"
 #include "r_utils/r_std_utils.h"
@@ -483,6 +485,51 @@ void test_r_pipeline::test_rtsp_probe_retry_over_udp()
     RTF_ASSERT(!rtsp_probe_retry_over_udp(true, true));
     // No answer: unreachable or wrong URL, UDP won't help
     RTF_ASSERT(!rtsp_probe_retry_over_udp(false, false));
+}
+
+void test_r_pipeline::test_gst_source_describes_what_it_plays_now()
+{
+    // One source, as in View: live, then a recording from the camera's other stream. The description of the first
+    // stream used to stay for good, so whoever asked for the codec of the second was told the first one's.
+    std::atomic<int> described {-1};
+
+    r_gst_source src;
+    src.set_video_sample_cb(
+        [&](const sample_context& ctx, const r_gst_buffer&, bool, int64_t){
+            auto media = ctx.sdp_media(VIDEO_MEDIA);
+            described = media.rtpmaps.at(media.formats.front()).encoding;
+        }
+    );
+
+    // Plays a clip of two seconds from a camera of its own and says what its frames were described as; -1 when none
+    // came within 10 s.
+    auto described_as = [&](const string& codec, const unsigned char* clip, size_t size) {
+        const string file = "describes_what_it_plays." + codec;
+        r_fs::write_file(clip, size, file);
+        auto fc = make_shared<r_fake_camera>("/clip",
+            "( filesrc location=" + file + " ! " + codec + "parse ! rtp" + codec + "pay name=pay0 pt=96 config-interval=-1 )", 0);
+        thread([fc]() { fc->start(); }).detach();
+
+        described = -1;
+        vector<r_arg> arguments;
+        add_argument(arguments, "url", r_string_utils::format("rtsp://127.0.0.1:%d/clip", fc->bound_port()));
+        src.set_args(arguments);
+        src.play();
+        for(int i = 0; i < 100 && described == -1; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        src.stop();
+        fc->quit();
+        r_fs::remove_file(file);
+        return described.load();
+    };
+
+    auto first = described_as("h265", sp_h265_b0_h265, sp_h265_b0_h265_len);
+    auto second = described_as("h264", sp_h264_cb_h264, sp_h264_cb_h264_len);
+    auto third = described_as("h265", sp_h265_b0_h265, sp_h265_b0_h265_len);
+
+    RTF_ASSERT_EQUAL(first, (int)H265_ENCODING);
+    RTF_ASSERT_EQUAL(second, (int)H264_ENCODING);
+    RTF_ASSERT_EQUAL(third, (int)H265_ENCODING);
 }
 
 #if 0
