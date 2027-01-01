@@ -594,6 +594,9 @@ void test_r_system_plugin_frames::test_a_plugin_talks_through_the_host()
         auto l = _lines(_top + "/frames.txt");
         vector<string> want = {"api version=7 size_ok=1", "talkcap 0", "talkcap -1", "talkopen err=" + to_string(R_TALK_UNSUPPORTED),
                                "talkopen ok", "talkpush 0"};
+        // The talk connects on its own thread, and the refused connection can end it before the first push.
+        if(!l.empty() && l.back() == "talkpush " + to_string(R_TALK_ENDED_CAMERA_UNREACHABLE))
+            want.back() = l.back();
         RTF_ASSERT(l == want);
 
         // Its audio can't reach the doorbell: the talk is over, and talk_push says why.

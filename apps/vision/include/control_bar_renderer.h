@@ -94,7 +94,7 @@ public:
 
     // The playhead's time in the space between the row's left and right
     // groups: the longest form that fits, or nothing.
-    void render_playhead_time(const control_bar_state& cbs, const control_bar_calculated_layout& calc, float left_x, float right_x, bool live);
+    void render_playhead_time(const std::chrono::system_clock::time_point& tp, const control_bar_calculated_layout& calc, float left_x, float right_x, bool live);
 
     template<typename EXPORT_CB>
     void render_export_controls(const control_bar_layout& layout, control_bar_state& cbs, const control_bar_calculated_layout& calc, const std::string& stream_name, EXPORT_CB export_cb, float& right_x);
@@ -177,10 +177,8 @@ template<typename CONTROL_BAR_BUTTON_CB, typename UPDATE_DATA_CB>
 void control_bar_renderer::render_play_live_button(const control_bar_layout& layout, control_bar_state& cbs, const control_bar_calculated_layout& calc,
                                                    const std::string& stream_name, CONTROL_BAR_BUTTON_CB control_bar_button_cb, UPDATE_DATA_CB update_data_cb, bool playing, float& right_x)
 {
-    bool is_at_live = (cbs.playhead_pos >= timeline_constants::PLAYHEAD_MAX_POSITION);
-
     // When at live position, show no buttons
-    if(is_at_live)
+    if(cbs.at_live())
         return;
 
     const float gap = timeline_constants::ROW_BUTTON_GAP;

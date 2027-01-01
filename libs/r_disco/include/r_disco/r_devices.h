@@ -38,7 +38,8 @@ enum r_devices_cmd_type
     GET_CREDENTIALS_BY_ID = 9,
     GET_TALK_CAPABILITIES = 10,
     SET_TALK_CAPABILITY = 11,
-    SET_CAMERA_STOPPED = 12
+    SET_CAMERA_STOPPED = 12,
+    SET_CAMERA_FILES = 13
 };
 
 struct r_devices_cmd
@@ -113,12 +114,19 @@ public:
     // and doesn't start it again until it is started.
     R_API bool set_camera_stopped(const std::string& camera_id, bool stopped, const std::string& by);
 
+    // Points a camera at the files its recording and motion files were moved to, and leaves everything else in its entry
+    // as it is stored: a move can take hours, and the camera may be changed meanwhile. `from` is the camera as it was when
+    // the move began, `to` the same with the new paths. False, with nothing stored, when the camera has been added or
+    // removed since, or records to another file. Throws when it couldn't be stored.
+    R_API bool set_camera_files(const r_camera& from, const r_camera& to);
+
     // In-memory per-camera alerts. Used by r_agent to flag a camera that needs
     // user attention (e.g. the camera was reconfigured in a way that the
     // background re-interrogation can't safely auto-apply). Not persisted —
-    // the alert clears on restart, and is cleared automatically when a
-    // successful save_camera() lands for the camera. r_stream_keeper reads
-    // these and surfaces them in the per-camera UI card.
+    // the alert clears on restart, and when the camera is added, taken out of
+    // the added cameras, or removed: a camera added again has the same id.
+    // r_stream_keeper reads these, doesn't record the camera while it has one,
+    // and surfaces them in the per-camera UI card.
     R_API void set_camera_alert(const std::string& camera_id, const std::string& message);
     R_API void clear_camera_alert(const std::string& camera_id);
     R_API r_utils::r_nullable<std::string> get_camera_alert(const std::string& camera_id) const;
@@ -137,6 +145,13 @@ public:
     R_API void set_address_check(const std::string& camera_id, const r_address_check& check);
     R_API void clear_address_check(const std::string& camera_id);
     R_API r_utils::r_nullable<r_address_check> get_address_check(const std::string& camera_id) const;
+    // The same as get_camera_by_id and get_assigned_cameras, without the held cameras: for anything that contacts a
+    // camera.
+    R_API r_utils::r_nullable<r_camera> get_camera_to_contact(const std::string& id);
+    R_API std::vector<r_camera> get_assigned_cameras_to_contact();
+    // Whether the camera may still be contacted at an address it had: not while it's held, nor once its address is
+    // another one. A camera that was removed may.
+    R_API bool may_contact_at(const std::string& id, const std::string& ipv4);
 
 private:
     void _entry_point();
@@ -168,6 +183,7 @@ private:
     r_devices_cmd_result _get_credentials(const r_db::r_sqlite_conn& conn, const std::string& id);
     r_devices_cmd_result _get_talk_capabilities(const r_db::r_sqlite_conn& conn) const;
     r_devices_cmd_result _set_camera_stopped(const r_db::r_sqlite_conn& conn, const std::string& id, bool stopped, const std::string& by) const;
+    r_devices_cmd_result _set_camera_files(const r_db::r_sqlite_conn& conn, const r_camera& from, const r_camera& to) const;
     r_devices_cmd_result _set_talk_capability(const r_db::r_sqlite_conn& conn, const std::string& id, const r_camera_talk& talk) const;
 
     // Credential encryption helpers

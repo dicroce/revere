@@ -2,6 +2,7 @@
 #ifndef __revere_configure_state_h
 #define __revere_configure_state_h
 
+#include <chrono>
 #include <string>
 #include <map>
 #include <mutex>
@@ -82,7 +83,7 @@ struct window_placement
 
 struct configure_state final
 {
-    configure_state(const std::string& top_dir);
+    configure_state(const std::string& top_dir, std::chrono::milliseconds save_retry = std::chrono::seconds(30));
     ~configure_state() = default;
 
     // Never throws on a bad file: see load_problem().
@@ -90,8 +91,12 @@ struct configure_state final
     // Set when load() found the file unreadable: what happened and where the
     // file went, to show the user. Empty otherwise.
     std::string load_problem() const;
+    // Whether to call save() now: there is something to save, and the last save didn't fail within save_retry.
     bool need_save() const;
-    void save();
+    // Writes what has changed, if anything. Never throws: what's kept here isn't worth ending the recorder for, and a full
+    // disk or another program with the file open would. False when it couldn't, logged once; it all stays to be saved.
+    // exiting: there's no other try after this one, and if it fails the log says what that means.
+    bool save(bool exiting = false);
 
     bool has_camera_answers(const std::string& camera_id) const;
     std::optional<std::string> get_camera_answer(const std::string& camera_id, int question_num) const;
@@ -107,11 +112,16 @@ struct configure_state final
     void set_section_open(const std::string& key, bool open);
 
 private:
+    void _write() const;
+
     std::string _top_dir;
     std::map<std::string, std::map<int, std::string>> _camera_answers;
     std::optional<window_placement> _window_placement;
     r_ui_utils::sections_open _sections_open;
     mutable bool _need_save {false};
+    std::chrono::milliseconds _save_retry;
+    std::chrono::steady_clock::time_point _next_save;   // no sooner, after a save that failed
+    bool _save_failing {false};
     // Set when the file couldn't be read or moved aside: saving would replace it.
     bool _save_blocked {false};
     std::string _load_problem;

@@ -197,6 +197,14 @@ bool r_devices::set_camera_stopped(const string& camera_id, bool stopped, const 
     }
 }
 
+bool r_devices::set_camera_files(const r_camera& from, const r_camera& to)
+{
+    r_devices_cmd cmd;
+    cmd.type = SET_CAMERA_FILES;
+    cmd.cameras = {from, to};
+    return !_db_work_q.post(cmd).get().cameras.empty();
+}
+
 void r_devices::remove_camera(const r_camera& camera)
 {
     try
@@ -205,6 +213,7 @@ void r_devices::remove_camera(const r_camera& camera)
         cmd.type = REMOVE_CAMERA;
         cmd.cameras.push_back(camera);
         _db_work_q.post(cmd).wait();
+        clear_camera_alert(camera.id);
     }
     catch(const std::exception& e)
     {
@@ -231,12 +240,14 @@ void r_devices::assign_camera(r_camera& camera)
 
     camera.state = "assigned";
     save_camera(camera);
+    clear_camera_alert(camera.id);
 }
 
 void r_devices::unassign_camera(r_camera& camera)
 {
     camera.state = "discovered";
     save_camera(camera);
+    clear_camera_alert(camera.id);
 }
 
 pair<r_nullable<string>, r_nullable<string>> r_devices::get_credentials(const std::string& id)
@@ -283,6 +294,26 @@ r_nullable<r_address_check> r_devices::get_address_check(const std::string& came
     if(it != _address_checks.end())
         result.set_value(it->second);
     return result;
+}
+
+r_nullable<r_camera> r_devices::get_camera_to_contact(const std::string& id)
+{
+    return get_address_check(id).is_null() ? get_camera_by_id(id) : r_nullable<r_camera>();
+}
+
+vector<r_camera> r_devices::get_assigned_cameras_to_contact()
+{
+    auto cameras = get_assigned_cameras();
+    cameras.erase(remove_if(cameras.begin(), cameras.end(), [this](const r_camera& c){ return !get_address_check(c.id).is_null(); }), cameras.end());
+    return cameras;
+}
+
+bool r_devices::may_contact_at(const std::string& id, const std::string& ipv4)
+{
+    if(!get_address_check(id).is_null())
+        return false;
+    auto camera = get_camera_by_id(id);
+    return camera.is_null() || camera.value().ipv4.is_null() || camera.value().ipv4.value() == ipv4;
 }
 
 void r_devices::set_camera_move(const std::string& camera_id, const r_camera_move& move)
@@ -521,6 +552,15 @@ void r_devices::_entry_point()
                 {
                     auto& conn = _held_db(held);
                     auto written = _set_camera_stopped(conn, cmd.first.id, cmd.first.stopped, cmd.first.stopped_by);
+                    _checkpoint(conn, "PASSIVE");
+                    cmd.second.set_value(written);
+                }
+                else if(cmd.first.type == SET_CAMERA_FILES)
+                {
+                    auto& conn = _held_db(held);
+                    if(cmd.first.cameras.size() != 2)
+                        R_THROW(("SET_CAMERA_FILES takes a camera before and after."));
+                    auto written = _set_camera_files(conn, cmd.first.cameras.front(), cmd.first.cameras.back());
                     _checkpoint(conn, "PASSIVE");
                     cmd.second.set_value(written);
                 }
@@ -1023,6 +1063,7 @@ void r_devices::_insert_or_update_device(const r_db::r_sqlite_conn& conn, const 
         }
     }
     cols.add("rtsp_url", rtsp_url);
+    cols.add("onvif_profile_token", stream_config.onvif_profile_token);
     cols.add("video_codec", stream_config.video_codec);
     cols.add("video_codec_parameters", stream_config.video_codec_parameters);
     cols.add("video_timebase", stream_config.video_timebase);
@@ -1442,6 +1483,31 @@ r_devices_cmd_result r_devices::_set_camera_stopped(const r_sqlite_conn& conn, c
         auto rows = select.exec();
         if(!rows.empty())
             result.cameras.push_back(_create_camera(rows.front()));
+    });
+    return result;
+}
+
+r_devices_cmd_result r_devices::_set_camera_files(const r_sqlite_conn& conn, const r_camera& from, const r_camera& to) const
+{
+    r_devices_cmd_result result;
+    r_sqlite_transaction(conn, true, [&](const r_sqlite_conn& conn){
+        auto select = conn.prepare("SELECT state, record_file_path, motion_detection_file_path FROM cameras WHERE id = ?;");
+        select.bind(1, from.id);
+        const auto rows = select.exec();
+        if(rows.empty())
+            return;
+        const auto& stored = rows.front();
+        if(stored.at("state") != from.state || stored.at("record_file_path") != from.record_file_path)
+            return;
+        // Motion detection turned on since then has made its files beside the old recording, and keeps them.
+        const auto& stored_motion = stored.at("motion_detection_file_path");
+        const auto motion = stored_motion == from.motion_detection_file_path ? to.motion_detection_file_path : stored_motion;
+        auto stmt = conn.prepare("UPDATE cameras SET record_file_path = ?, motion_detection_file_path = ? WHERE id = ?;");
+        if(to.record_file_path.is_null()) stmt.bind_null(1); else stmt.bind(1, to.record_file_path.value());
+        if(motion.is_null()) stmt.bind_null(2); else stmt.bind(2, motion.value());
+        stmt.bind(3, from.id);
+        stmt.exec_no_result();
+        result.cameras.push_back(to);
     });
     return result;
 }

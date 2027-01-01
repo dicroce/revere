@@ -4,6 +4,7 @@
 
 #include "r_vss/r_fmp4_window.h"
 #include "r_http/r_web_server.h"
+#include "r_vss/r_transcode_session.h"
 #include "r_http/r_http_exception.h"
 #include "r_utils/r_socket.h"
 #include "r_utils/r_ssl_server_socket.h"
@@ -44,49 +45,6 @@ class r_stream_keeper;
 
 class r_ws final
 {
-    struct r_transcode_session
-    {
-        uint16_t output_width;
-        uint16_t output_height;
-        uint32_t bitrate;
-        uint32_t framerate_num;
-        uint32_t framerate_den;
-
-        std::string output_codec_name;
-
-        std::unique_ptr<r_av::r_video_decoder> decoder;
-        std::unique_ptr<r_av::r_video_encoder> encoder;
-        bool codec_initialized = false;
-        std::string output_video_codec_params;
-
-        // Audio transcoding state
-        std::unique_ptr<r_av::r_audio_decoder> audio_decoder;
-        std::unique_ptr<r_av::r_audio_encoder> audio_encoder;
-        std::vector<std::vector<float>> audio_channel_buffers; // per-channel sample accumulation
-        bool audio_initialized = false;
-        int audio_channels = 0;
-        int audio_sample_rate = 0;
-        int64_t audio_pts = 0;
-        int64_t audio_first_ts = -1;  // abs ms timestamp of first audio input packet
-        std::string output_audio_codec_params;
-
-        // Target output audio params (0 = use source values)
-        int target_audio_sample_rate = 0;
-        int target_audio_channels = 0;
-
-        // Guarded by _sessions_mutex (eviction reads it), not by mtx.
-        std::chrono::steady_clock::time_point last_used;
-
-        // Framerate resampling state (persists across chunked transcode calls)
-        int64_t next_pts = -1;        // current position in encoder timebase units
-        int64_t first_ts = -1;        // ms timestamp of first video frame (for relative PTS)
-        std::shared_ptr<std::vector<uint8_t>> last_decoded_frame; // last YUV frame for duplication
-
-        // Held for a whole /transcode of this session, so its decoder and encoder
-        // see one window at a time. Other sessions don't wait on it.
-        std::mutex mtx;
-    };
-
     static constexpr size_t MAX_TRANSCODE_SESSIONS = 5;
 
     enum class export_type { standard, transcode };

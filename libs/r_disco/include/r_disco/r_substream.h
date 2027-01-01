@@ -100,6 +100,16 @@ R_API bool substream_follow(r_camera& camera, const std::string& url, const std:
 // as interrogate_camera picks it. 0 when there are no profiles.
 R_API size_t main_profile_index(const std::vector<r_onvif::onvif_profile_info>& profiles, const r_utils::r_nullable<std::string>& token);
 
+// The profile a camera is recorded from, for one whose profile isn't stored (onvif_profile_token): its only profile, else
+// the one whose stream's address is the stored rtsp_url but for the host, port and login, else, of those with the stored
+// video codec, the only one with the recording's picture size. Null when none clearly is, never a guess. stream_uri gives
+// a profile's address; it may throw for one that has none.
+R_API r_utils::r_nullable<std::string> recorded_profile(
+    const r_camera& camera,
+    const std::vector<r_onvif::onvif_profile_info>& profiles,
+    const std::function<std::string(const r_onvif::onvif_profile_token&)>& stream_uri
+);
+
 // A stream as the camera's settings name it, e.g. "H.264", a middle dot, then "640 x 480". The codec is the SDP's name
 // ("H264", "H265"; others in capitals); a size of 0 is left out, and so is an empty codec.
 R_API std::string stream_title(const std::string& codec, int width, int height);

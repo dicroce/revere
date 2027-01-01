@@ -8,7 +8,7 @@ include(FetchContent)
 FetchContent_Declare(
   nanots
   GIT_REPOSITORY https://github.com/dicroce/nanots.git
-  GIT_TAG 0b518e503cee32ac7f8d6dfb56811c99253e4c60
+  GIT_TAG b13159f0a03d45bb3fbb97c3a5ae7e27327b7285
 )
 FetchContent_MakeAvailable(nanots)
 

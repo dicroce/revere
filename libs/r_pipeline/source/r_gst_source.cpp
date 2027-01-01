@@ -78,7 +78,8 @@ void r_pipeline::gstreamer_deinit()
 map<string, r_sdp_media> r_pipeline::fetch_sdp_media(
     const string& rtsp_url,
     const r_nullable<string>& username,
-    const r_nullable<string>& password
+    const r_nullable<string>& password,
+    const std::function<bool()>& should_continue
 )
 {
     vector<r_arg> arguments;
@@ -106,7 +107,14 @@ map<string, r_sdp_media> r_pipeline::fetch_sdp_media(
 
     src.play();
 
-    auto res = q.poll(seconds(10));
+    if(!should_continue)
+        q.poll(seconds(10));
+    else
+    {
+        const auto until = steady_clock::now() + seconds(10);
+        while(should_continue() && steady_clock::now() < until && q.poll(milliseconds(200)).is_null())
+            ;
+    }
 
     src.stop();
 
@@ -1586,6 +1594,10 @@ void r_gst_source::_on_sdp_callback(GstElement* src, GstSDPMessage* sdp)
 
     g_free(sdp_txt);
 
+    // Only this stream's: a source can play one stream after another (View plays live and recordings with the same one),
+    // and the next may have another codec.
+    map<string, r_sdp_media> medias;
+
     for(unsigned int i = 0; i < sdp->medias->len; ++i)
     {
         auto m = &g_array_index(sdp->medias, GstSDPMedia, i);
@@ -1694,11 +1706,17 @@ void r_gst_source::_on_sdp_callback(GstElement* src, GstSDPMessage* sdp)
             else media.attributes.insert(make_pair(r_string_utils::strip(attr_key), r_string_utils::strip(attr_val)));
         }
 
-        _sample_context._sdp_medias.insert(make_pair(string(m->media), media));
+        medias.insert(make_pair(string(m->media), media));
+    }
+
+    {
+        // A stop() that gave up waiting can leave a sample callback of the last stream still reading the old ones.
+        lock_guard<mutex> g(_sample_cb_lock);
+        _sample_context._sdp_medias = medias;
     }
 
     if(!_sdp_media_cb.is_null())
-        _sdp_media_cb.value()(_sample_context._sdp_medias);
+        _sdp_media_cb.value()(medias);
 }
 
 uint32_t r_gst_source::_parse_h264(GstH264NalParser* parser, const uint8_t* p, size_t size)

@@ -58,6 +58,8 @@
 #include "r_vss/r_disk_benchmark.h"
 #include "r_vss/r_build_info.h"
 #include "r_vss/r_storage_ops.h"
+#include "r_vss/r_storage_folder.h"
+#include "r_utils/r_recording_file.h"
 #include "r_utils/r_nullable.h"
 #include "r_utils/r_file.h"
 #include "r_storage/r_md_storage_file.h"
@@ -65,6 +67,7 @@
 #include "r_pipeline/r_stream_info.h"
 #include "r_pipeline/r_gst_source.h"
 #include "r_av/r_video_decoder.h"
+#include "r_ui_utils/context.h"
 #include "r_ui_utils/stb_image.h"
 #include "r_ui_utils/font_catalog.h"
 #include "r_ui_utils/theme.h"
@@ -268,6 +271,8 @@ struct revere_ui_state
     std::string camera_to_remove_name;
     // Why its files would be kept, when another camera entry uses them; "" when they can be deleted.
     std::string camera_to_remove_kept_note;
+    // What stays on the disk when they are deleted (r_vss::recording_stays_note), or "".
+    std::string camera_to_remove_stays_note;
     // camera stop dialog: the camera, and what the dialog calls it
     std::string camera_to_stop_id;
     std::string camera_to_stop_name;
@@ -575,7 +580,7 @@ void _update_list_ui(revere_ui_state& ui_state, r_disco::r_devices& devices, r_v
                 // stream keeper can't recover from that on its own, so offer a
                 // one-click re-create instead of making the user remove + re-add.
                 const auto& cam = c.second;
-                if(!cam.record_file_path.is_null() && !r_fs::file_exists(_get_storage_path(cam.record_file_path.value())))
+                if(!cam.record_file_path.is_null() && !r_fs::file_exists(r_utils::recording_file(_get_storage_path(cam.record_file_path.value()))))
                 {
                     item.retention = "recording file missing";
                     item.action_label = "Repair";
@@ -624,21 +629,6 @@ void _update_list_ui(revere_ui_state& ui_state, r_disco::r_devices& devices, r_v
     // Invalidate cached text size calculations since lists changed
     ui_state.recording_largest_label = -1.0f;
     ui_state.discovered_largest_label = -1.0f;
-}
-
-void _create_motion_files(const string& motion_path)
-{
-    if(r_fs::file_exists(motion_path))
-        return;
-
-    // One motion flag (RING_MOTION_FLAG_SIZE, a byte) per second, 11 x 30 days of them: about 330 days, 28.5 MB.
-    // The 11 dates from the first version and the file has always held this many one-byte flags (the ring counts them
-    // from the file's size); spelled out, not changed, so motion history stays as long as recordings can be kept.
-    r_storage::r_ring::allocate(motion_path, r_vss::RING_MOTION_FLAG_SIZE, 11 * 2592000);
-
-    // Also allocate metadata storage for analytics (person detection, etc.)
-    // Use 512KB blocks, 30 blocks total
-    r_storage::r_md_storage_file::allocate(motion_path, 524288, 30);
 }
 
 // Notices the user said not to show again (a toast's "Don't show again"),
@@ -819,6 +809,18 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
 
     auto c = as.camera.value();
 
+    // The name the file will really have, before anything is asked about it: "Garage" is kept in Garage.nts.
+    try
+    {
+        as.file_name = r_vss::typed_recording_name(as.file_name);
+    }
+    catch(const std::exception& e)
+    {
+        as.error_message = _user_friendly_error(e);
+        camera_setup_wizard.next("error_modal");
+        return;
+    }
+
     auto storage_path = revere::join_path(video_path, as.file_name);
 
     if(r_fs::file_exists(storage_path))
@@ -845,36 +847,43 @@ void _on_new_file(revere::assignment_state& as, r_ui_utils::wizard& camera_setup
         return;
     }
 
-    uint64_t fs_size = 0;
-    uint64_t fs_free = 0;
-    r_fs::get_fs_usage(video_path, fs_size, fs_free);
-
-    // The recording file and the camera's picture files, made together below: what the dialog said it needs.
-    const uint64_t strip_bytes = r_storage::camera_pictures_bytes_for_days(as.continuous_retention_days, as.do_motion_detection);
-    if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()) + strip_bytes)
+    // This runs in the window's own loop: an error that leaves it ends Revere, and every camera's recording with it.
+    try
     {
-        as.error_message = "Not enough free space on storage device.";
+        uint64_t fs_size = 0;
+        uint64_t fs_free = 0;
+        r_fs::get_fs_usage(video_path, fs_size, fs_free);
+
+        // The recording file and the camera's picture files, made together below: what the dialog said it needs.
+        const uint64_t strip_bytes = r_storage::camera_pictures_bytes_for_days(as.continuous_retention_days, as.do_motion_detection);
+        if(fs_free < (uint64_t)(as.storage_file_block_size.value() * as.num_storage_file_blocks.value()) + strip_bytes)
+        {
+            as.error_message = "Not enough free space on storage device.";
+            camera_setup_wizard.next("error_modal");
+            return;
+        }
+
+        string motion_path;
+        if(as.do_motion_detection)
+        {
+            auto dot_pos = as.file_name.find_last_of('.');
+            auto motion_file_name = (dot_pos == string::npos)?as.file_name+".mdb":as.file_name.substr(0, dot_pos)+".mdb";
+            motion_path = revere::join_path(video_path, motion_file_name);
+        }
+        r_vss::create_camera_files(storage_path, as.storage_file_block_size.value(), as.num_storage_file_blocks.value(), as.continuous_retention_days, motion_path);
+
+        // Store motion file as full path
+        if(!motion_path.empty())
+            as.motion_detection_file_path = motion_path;
+    }
+    catch(const std::exception& e)
+    {
+        as.error_message = _user_friendly_error(e);
         camera_setup_wizard.next("error_modal");
         return;
     }
 
-    if(as.do_motion_detection)
-    {
-        auto dot_pos = as.file_name.find_last_of('.');
-        auto motion_file_name = (dot_pos == string::npos)?as.file_name+".mdb":as.file_name.substr(0, dot_pos)+".mdb";
-
-        auto motion_path = revere::join_path(video_path, motion_file_name);
-
-        _create_motion_files(motion_path);
-
-        // Store motion file as full path
-        as.motion_detection_file_path = motion_path;
-    }
-    
     camera_setup_wizard.cancel();
-
-    r_storage::r_storage_file::allocate(storage_path, as.storage_file_block_size.value(), as.num_storage_file_blocks.value());
-    r_vss::allocate_camera_pictures(storage_path, as.continuous_retention_days, as.do_motion_detection);
 
     // Store full path in file_name so it gets saved to database
     as.file_name = storage_path;
@@ -1516,7 +1525,11 @@ void configure_camera_setup_wizard(
                 if(ImGuiFileDialog::Instance()->IsOk())
                 {
                     as.storage_dir = ImGuiFileDialog::Instance()->GetCurrentPath();
-                    camera_setup_wizard.next("retention");
+                    // The answer the web page gives for a folder it can't use.
+                    const auto problem = r_vss::storage_folder_problem(r_vss::picked_folder(as.storage_dir), r_vss::how_revere_sees_homes());
+                    if(!problem.empty())
+                        as.error_message = problem;
+                    camera_setup_wizard.next(problem.empty() ? "retention" : "error_modal");
                 }
                 else
                 {
@@ -1854,6 +1867,7 @@ void configure_camera_setup_wizard(
                 s_storage_op.delete_confirmed,
                 s_storage_op.progress.load(),
                 s_storage_op.running.load(),
+                s_storage_op.waiting.load(),
                 s_storage_op.done.load(),
                 s_storage_op.error.load(),
                 status_copy,
@@ -1928,6 +1942,7 @@ void configure_camera_setup_wizard(
                 s_storage_op.locate_path,
                 s_storage_op.progress.load(),
                 s_storage_op.running.load(),
+                s_storage_op.waiting.load(),
                 s_storage_op.done.load(),
                 s_storage_op.error.load(),
                 status_copy,
@@ -1972,6 +1987,9 @@ void configure_camera_setup_wizard(
                         s_storage_op.status.clear();
                     }
                     camera_setup_wizard.cancel();
+                },
+                [&](){
+                    s_storage_op.cancel_requested = true;
                 }
             );
         }
@@ -2001,6 +2019,7 @@ void configure_camera_setup_wizard(
                 s_storage_op.new_block_size,
                 s_storage_op.progress.load(),
                 s_storage_op.running.load(),
+                s_storage_op.waiting.load(),
                 s_storage_op.done.load(),
                 s_storage_op.error.load(),
                 status_copy,
@@ -2080,6 +2099,7 @@ void configure_camera_setup_wizard(
                 "Remove camera",
                 ui_state.camera_to_remove_name,
                 ui_state.camera_to_remove_kept_note,
+                ui_state.camera_to_remove_stays_note,
                 ui_state.delete_camera_files,
                 [&](){
                     // Delete files callback
@@ -2098,8 +2118,8 @@ void configure_camera_setup_wizard(
                             // Wait until the stream keeper has actually torn down the
                             // recording context: is_recording() is answered on its thread
                             // after it reconciles assignments, so false means the writers
-                            // are destroyed. Deleting files (notably the .mdnts.db) under a
-                            // live writer crashes its destructor.
+                            // are destroyed. Windows refuses to delete a file that one
+                            // still has open.
                             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
                             bool stopped = false;
                             while(std::chrono::steady_clock::now() < deadline)
@@ -3130,7 +3150,7 @@ int main(int argc, char** argv)
 
     // Setup Dear ImGui context early so we can pass it to stream keeper
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    r_ui_utils::create_context();
 
     r_disco::r_agent agent(r_fs::platform_path(top_dir));
     // Whether a camera that moves to an address that can't be checked (no MAC on file or readable there) is followed
@@ -3699,6 +3719,7 @@ int main(int argc, char** argv)
             auto c = maybe_c.value();
             // Store camera name for display in the dialog
             ui_state.camera_to_remove_kept_note = r_vss::files_kept_note(_files_shared_with(devices, c));
+            ui_state.camera_to_remove_stays_note = r_vss::recording_stays_note(_storage_top_dir(), c);
             ui_state.camera_to_remove_name = c.friendly_name.is_null() ?
                 c.camera_name.value() : c.friendly_name.value();
             // Reset the delete files checkbox to false (unchecked by default)
@@ -3808,7 +3829,7 @@ int main(int argc, char** argv)
 
         string record_path;
         string record_folder_note;
-        bool can_sync_time = false;
+        string no_sync_time = "Only a camera Revere found on the network (ONVIF) can have its clock set.";
         {
             auto camera_opt = devices.get_camera_by_id(camera_id.value());
             if(!camera_opt.is_null())
@@ -3817,7 +3838,10 @@ int main(int argc, char** argv)
                 if(!c.record_file_path.is_null())
                     record_path = _get_storage_path(c.record_file_path.value());
                 record_folder_note = streamKeeper.recording_folder_note(c);
-                can_sync_time = !c.ipv4.is_null() && !c.xaddrs.is_null();
+                if(!devices.get_address_check(c.id).is_null())
+                    no_sync_time = "Not while a different device answers at this camera's address.";
+                else if(!c.ipv4.is_null() && !c.xaddrs.is_null())
+                    no_sync_time.clear();
             }
         }
 
@@ -3957,11 +3981,11 @@ int main(int argc, char** argv)
         };
 
         auto sync_time = [&](){
-            // Sync Camera Time button
+            // Sync Camera Time button. Nothing is sent while another device has the camera's address.
             auto cid = ui_state.selected_camera_id();
             if(cid.is_null())
                 return;
-            auto maybe_camera = devices.get_camera_by_id(cid.value());
+            auto maybe_camera = devices.get_camera_to_contact(cid.value());
             if(maybe_camera.is_null() || maybe_camera.value().ipv4.is_null() || maybe_camera.value().xaddrs.is_null())
                 return;
             auto camera = maybe_camera.value();
@@ -4031,7 +4055,7 @@ int main(int argc, char** argv)
             record_path,
             record_folder_note,
             streams,
-            can_sync_time,
+            no_sync_time,
             streams_click,
             sync_time,
             move_storage,
@@ -4055,9 +4079,11 @@ int main(int argc, char** argv)
         {
             auto camera_id = ui_state.selected_camera_id();
             // Auto-reboot is saved apart from the camera: it doesn't restart its stream, so it alone closes the pane here.
-            if(properties_session.reboot_dirty())
-                reboot_request(revere::auto_reboot_body(camera_id.value(), properties_session.auto_reboot_now, properties_session.reboot_after,
-                                                        properties_session.reboot_after_text));
+            auto save_reboot = [&]() {
+                if(properties_session.reboot_dirty())
+                    reboot_request(revere::auto_reboot_body(camera_id.value(), properties_session.auto_reboot_now, properties_session.reboot_after,
+                                                            properties_session.reboot_after_text));
+            };
             {
                 bool streams_changed_now;
                 {
@@ -4067,6 +4093,7 @@ int main(int argc, char** argv)
                 if(!properties_session.dirty(ui_state.is_doorbell, ui_state.do_motion_detection, ui_state.do_motion_pruning && ui_state.do_motion_detection,
                                              ui_state.motion_tier, ui_state.rtsp_transport, ui_state.record_from, streams_changed_now, ui_state.press_source))
                 {
+                    save_reboot();
                     close_properties();
                     return;
                 }
@@ -4079,7 +4106,9 @@ int main(int argc, char** argv)
 
             string motion_file_name = initial_md_file_name;
             auto existing_path = _get_storage_path(motion_file_name);
-            if(motion_file_name.empty() || !r_fs::file_exists(existing_path))
+            // Only for motion detection, as in the web page's settings: without it, files that can't be made keep nothing from
+            // being saved.
+            if(ui_state.do_motion_detection && (motion_file_name.empty() || !r_fs::file_exists(existing_path)))
             {
                 motion_file_name = camera.record_file_path.value();
 
@@ -4089,11 +4118,24 @@ int main(int argc, char** argv)
 
                 auto motion_path = _get_storage_path(motion_file_name);
 
-                _create_motion_files(motion_path);
+                try
+                {
+                    r_vss::create_motion_files(motion_path);
+                }
+                catch(const std::exception& e)
+                {
+                    // Nothing is saved: the settings stay open, to be saved without motion detection or tried again.
+                    R_LOG_ERROR("Couldn't make motion files for camera %s: %s", camera.id.c_str(), e.what());
+                    main_window_state.show_toast(_user_friendly_error(e) + " Nothing was saved. Without motion detection the settings can be saved.", std::string(), 30.0);
+                    return;
+                }
             }
 
+            save_reboot();
+
             camera.do_motion_detection.set_value(ui_state.do_motion_detection);
-            camera.motion_detection_file_path.set_value(motion_file_name);
+            if(!motion_file_name.empty())
+                camera.motion_detection_file_path.set_value(motion_file_name);
             camera.do_motion_pruning.set_value(ui_state.do_motion_pruning);
             camera.min_continuous_recording_hours.set_value(r_string_utils::s_to_int(ui_state.min_continuous_recording_hours));
             camera.motion_tier.set_value(ui_state.motion_tier);
@@ -4921,11 +4963,17 @@ int main(int argc, char** argv)
 
     // Where the window is as Revere exits (unless it's in the tray: then where it was last shown).
     _record_window_placement(window, cfg_state);
-    if(cfg_state.need_save())
-        cfg_state.save();
+    cfg_state.save(true);
 
     if(tray)
         tray->exit();
+
+    // A storage operation waiting for a camera's recording to finish gives up here, while the stream keeper it asks is there.
+    // (The web UI's own is ended by r_ws.)
+    if(s_storage_op.waiting)
+        s_storage_op.cancel_requested = true;
+    for(int i = 0; i < 100 && s_storage_op.waiting; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     // Cleanup — order matters:
     // 1. Stop background workers first so they stop touching SDL textures

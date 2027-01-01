@@ -42,6 +42,12 @@ void r_camera_events_base::request_stop()
     _stop_requested();
 }
 
+void r_camera_events_base::request_stop_silently()
+{
+    _silent = true;
+    request_stop();
+}
+
 void r_camera_events_base::_join()
 {
     request_stop();

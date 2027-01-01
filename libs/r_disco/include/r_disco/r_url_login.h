@@ -24,6 +24,11 @@ struct r_url_login
 // ':' in it, the whole login is the user name.
 R_API r_url_login split_url_login(const std::string& url);
 
+// The host a URL names, without its login and port ("rtsp://user:pass@host:port/path" is "host"); empty when it has none.
+R_API std::string url_host(const std::string& url);
+// The URL with that host in place of its own; everything else stays as it was. Unchanged when it names no host.
+R_API std::string url_with_host(const std::string& url, const std::string& host);
+
 // Takes the login out of the camera's URLs (rtsp_url and sub_rtsp_url) and keeps it in the camera's credentials
 // instead, when the camera has none, or when it has others and no ONVIF address: such a camera has only ever
 // streamed with its URL's. An ONVIF camera keeps its own, which its ONVIF calls use. The main URL's login is used

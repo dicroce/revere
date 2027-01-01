@@ -85,6 +85,8 @@ add_executable(
     source/test_r_key_frame_reply.cpp
     include/test_r_failure_reason.h
     source/test_r_failure_reason.cpp
+    include/test_r_transcode_session.h
+    source/test_r_transcode_session.cpp
     include/test_r_transcode_check.h
     source/test_r_transcode_check.cpp
     include/test_r_export_jobs.h
@@ -162,6 +164,10 @@ add_executable(
     source/test_r_camera_reboots.cpp
     include/test_r_teardown_queue.h
     source/test_r_teardown_queue.cpp
+    include/test_r_reconnect_gap.h
+    source/test_r_reconnect_gap.cpp
+    include/test_r_settings_change.h
+    source/test_r_settings_change.cpp
     include/test_r_restream_opus.h
     source/test_r_restream_opus.cpp
     include/test_r_restream_mount.h

@@ -5,6 +5,7 @@
 #include "r_utils/r_macro.h"
 #include "r_utils/r_nullable.h"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -31,7 +32,8 @@ struct r_storage_op
     std::atomic<bool> running {false};
     std::atomic<bool> done {false};
     std::atomic<bool> error {false};
-    std::atomic<bool> cancel_requested {false};   // honored by the copy in storage_move
+    std::atomic<bool> cancel_requested {false};   // honored while waiting, and by the copy in storage_move
+    std::atomic<bool> waiting {false};            // for the camera's recording to end; nothing is changed yet
     std::mutex mtx;                               // guards status
     std::string status;
 
@@ -39,14 +41,27 @@ struct r_storage_op
     std::string get_status() { std::lock_guard<std::mutex> g(mtx); return status; }
 };
 
+// Stops a camera's recording for `op` and waits up to `wait` until its files are closed: true. It takes a moment; a disk that
+// can't keep up can need a minute, and one that has gone away never ends. `suspend` is r_stream_keeper::suspend for the camera.
+// The camera records nothing meanwhile, which op's status says. False when op was cancelled first: it has ended then, with
+// nothing changed. Throws what to tell the person when the files aren't closed by then.
+R_API bool wait_for_recording_to_end(r_storage_op& op, const std::function<bool(std::chrono::milliseconds wait, const std::function<bool()>& give_up)>& suspend,
+                                     std::chrono::milliseconds wait = std::chrono::minutes(5));
+
 // A camera's storage path: record_file_path and motion_detection_file_path
 // hold either a full path or, from older versions, a file name in
 // <top_dir>/video.
 R_API std::string storage_path(const std::string& top_dir, const std::string& file_path);
 
 // The motion ring and analytics metadata files next to a recording; does
-// nothing when motion_path exists.
+// nothing when motion_path exists. Makes what isn't there and leaves what is. When one can't be made, throws with what to
+// tell the person, and takes away what it made.
 R_API void create_motion_files(const std::string& motion_path);
+
+// The files of a camera being added: its recording, its motion files (none when motion_path is ""), and its pictures for
+// `days` of video, which it records without if they can't be made. All or none: when one can't be made, throws with what to
+// tell the person adding it. So it does, before it makes any, when a file such a camera has is there already, whosever it is.
+R_API void create_camera_files(const std::string& nts_path, int64_t block_size, int64_t blocks, double days, const std::string& motion_path);
 
 // Another camera entry that uses a camera's recording or motion files. Removing a camera keeps its entry, with the paths
 // of its files; set up again on its existing recording file, the camera then has a second entry with the same paths.
@@ -57,7 +72,7 @@ struct storage_sharing
     bool any() const { return !live.is_null() || !old.is_null(); }
 };
 
-// Who else, in `all` (every entry, added or not), uses the recording file or the motion file of `camera`.
+// Who else, in `all` (every entry, added or not), uses the recording file, its index or the motion file of `camera`.
 // Paths are compared as the files they name: a bare name, other slashes, a link and, on Windows and macOS, other case.
 R_API storage_sharing files_shared_with(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
 
@@ -67,6 +82,10 @@ R_API std::string files_kept_note(const storage_sharing& shared);
 // Starting fresh or a new retention: the old entry points at the recordings this deletes; with a live one, why it can't.
 R_API std::string files_deleted_note(const storage_sharing& shared);
 
+// What a person is told when deleting the camera's files leaves its recording: added with a name that doesn't end in .nts, it
+// is in another file than its path names (r_utils::recording_file), which deleting doesn't know. "" for any other camera.
+R_API std::string recording_stays_note(const std::string& top_dir, const r_disco::r_camera& camera);
+
 // Whether a camera's smaller stream may be recorded to its ring's path (<name>_sub.nts, substream_ring_path), and when
 // not, what a person is told ("" when it couldn't be found out).
 struct substream_file_answer
@@ -75,22 +94,34 @@ struct substream_file_answer
     std::string note;
 };
 
-// Not when that file is another entry's recording ("Front door" and a camera "Front door sub"), or a recording no entry has any
-// more. Nothing is moved or renamed for it: the note says what a person can do.
+// Not when that file is another entry's recording ("Front door" and a camera "Front door sub"), a recording no entry has any
+// more, or the camera's own recording because of its name. Nothing is moved or renamed for it: the note says what a person can do.
 R_API substream_file_answer substream_file_check(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
 
-// A name for a new camera's recording in dir: "<stem>.nts", or with _1, _2 ... until it is free. Not free is a file that
-// is there already, by that name or where the camera's smaller stream would be kept, and a name that clashes with an
-// added camera's recording or smaller stream (r_disco::new_record_file_clash).
-R_API std::string free_recording_name(const std::string& dir, const std::string& stem, const std::vector<r_disco::r_camera>& assigned, const std::string& camera_id);
+// Whether the file at the ring's path is gone, but there is an index of its name that isn't a ring's: another recording's,
+// which making the ring would replace. Told by the blocks it lists: a ring has SUBSTREAM_RING_BLOCKS, so the index of a
+// recording of just as many, 136 MB, would be taken for a ring's.
+R_API bool ring_index_is_anothers(const std::string& ring_path);
+
+// The file name a person typed for a new camera's recording, as it will be: with .nts at its end, which is where the
+// recording is kept whatever the name (r_utils::recording_file). Throws with what to tell them for a name that can't be one,
+// such as "Gate.pics": that is the pictures' file of a camera "Gate".
+R_API std::string typed_recording_name(const std::string& typed);
+
+// A name for a new camera's recording in dir: "<wanted>.nts", or with _1, _2 ... until it is free. What can't be in a file's
+// name is replaced. Not free is one of which any file is there already (a recording, its index, its smaller stream, its
+// pictures or motion files), and a name that clashes with an added camera's recording or smaller stream
+// (r_disco::new_record_file_clash).
+R_API std::string free_recording_name(const std::string& dir, const std::string& wanted, const std::vector<r_disco::r_camera>& assigned, const std::string& camera_id);
 
 // The size and number of blocks a recording file was made with, from its header. False when it can't be read.
 R_API bool recording_file_geometry(const std::string& path, uint32_t& block_size, uint32_t& blocks);
 
 // The one place a camera's files are deleted: its recording, its smaller stream's ring, its pictures and its motion
 // files. None of them are while another entry uses them; its ring is kept alone when it is another entry's recording.
-// Returns why they were kept, "" when they were deleted. `all` is every entry, `camera` with them: without it the list
-// wasn't read (r_devices::get_all_cameras gives an empty one then), and nothing is deleted.
+// Returns why they were kept, recording_stays_note() when all but the recording were deleted, "" when all were. `all` is
+// every entry, `camera` with them: without it the list wasn't read (r_devices::get_all_cameras gives an empty one then),
+// and nothing is deleted.
 R_API std::string delete_camera_files(const std::string& top_dir, const std::vector<r_disco::r_camera>& all, const r_disco::r_camera& camera);
 
 // Moves the camera's files to new_dir (rename, or a chunked copy across
@@ -108,6 +139,10 @@ R_API bool move_camera_files(const std::string& top_dir, r_disco::r_camera camer
                              const std::function<void(const r_disco::r_camera&)>& save,
                              const std::function<bool(const std::string&, const std::string&)>& try_rename = {});
 
+// The save storage_move gives it: the camera's entry points at the moved files, and what else was changed in it since
+// `before` was read stays. Throws when that couldn't be stored, or the camera was added or removed meanwhile.
+R_API void save_moved_camera(r_disco::r_devices& devices, const r_disco::r_camera& before, const r_disco::r_camera& moved);
+
 // How many blocks a recording has in its index, or -1 when it can't be recorded to where it is: opened as the recorder
 // opens it, with no camera needed.
 R_API int64_t recorded_blocks(const std::string& nts_path);
@@ -123,7 +158,7 @@ R_API size_t bring_back_indexes(const std::string& top_dir, const std::vector<r_
 // Each (src, dst) pair is renamed, or, when rename fails (another filesystem),
 // copied in chunks with the source kept. Then commit() runs (storage_move saves
 // the camera there). Only once it returns are the copied sources deleted.
-// A cancel, a failed copy or a commit that throws undoes every move made so far
+// A cancel, a failed copy (a source that couldn't be read whole is one) or a commit that throws undoes every move made so far
 // (renames renamed back, copies deleted) and rethrows; the originals are never
 // removed before the commit. try_rename defaults to std::filesystem::rename.
 R_API void move_storage_files(
