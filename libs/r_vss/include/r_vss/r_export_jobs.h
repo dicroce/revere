@@ -16,9 +16,9 @@ namespace r_vss
 // The exports clients asked for, by id: how far each one is, and the file it leaves for a client to download.
 //
 // A download can break off, so its file isn't removed with it. When a download begins, the file moves to a folder that is
-// only for this ("downloaded", in the exports folder). It goes from there once its time is up, sooner when the disk is
-// short of room, and at the latest when Revere stops or, if it couldn't then, starts again. A file nobody downloaded stays
-// in the exports folder.
+// only for this (".revere-downloaded", in the exports folder), where its name is the export's id. It goes from there once its
+// time is up, sooner when the disk is short of room, and at the latest when Revere stops or, if it couldn't then, starts
+// again. Everything else stays: a file nobody downloaded, and whatever somebody put into these folders.
 class r_export_jobs final
 {
 public:
@@ -54,7 +54,8 @@ public:
 
     R_API std::optional<state> find(const std::string& id) const;
 
-    // The file to send, nothing when it's gone. download_ended() follows, with `whole` when all of it was sent.
+    // The file to send, nothing when it's gone or the export failed. download_ended() follows, with `whole` when all of it
+    // was sent.
     R_API std::optional<std::string> download_began(const std::string& id);
     R_API void download_ended(const std::string& id, bool whole, time_point now);
 
@@ -74,6 +75,7 @@ private:
     };
     using jobs = std::map<std::string, job>;
     void _forget_old(time_point now);
+    void _remove_left_behind();
     uint64_t _forget(jobs::iterator it);
 
     const std::string _exports_path;

@@ -5,15 +5,31 @@
 #include <filesystem>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 using namespace r_vss;
 using namespace r_utils;
 using namespace std;
 namespace fs = std::filesystem;
 
+// Whether r_uuid::generate() makes such names: in capitals on macOS.
+static bool _is_id(const string& name)
+{
+    if(name.size() != 36)
+        return false;
+    for(size_t i = 0; i < name.size(); ++i)
+    {
+        const char c = name[i];
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if(dash ? c != '-' : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return true;
+}
+
 r_export_jobs::r_export_jobs(const string& exports_path, function<uint64_t()> free_bytes) :
     _exports_path(exports_path),
-    _downloaded_path(exports_path + PATH_SLASH + "downloaded"),
+    _downloaded_path(exports_path + PATH_SLASH + ".revere-downloaded"),
     _free_bytes(std::move(free_bytes))
 {
     // Left there when Revere was killed, or the computer went off.
@@ -74,7 +90,8 @@ optional<string> r_export_jobs::download_began(const string& id)
 {
     lock_guard<mutex> lock(_mutex);
     auto it = _jobs.find(id);
-    if(it == _jobs.end())
+    // One that failed left no file: what has its name is an earlier export's.
+    if(it == _jobs.end() || it->second.failed)
         return nullopt;
     auto& j = it->second;
 
@@ -121,10 +138,27 @@ void r_export_jobs::forget_all_downloaded()
         if(j->second.keep_until)
             _forget(j);
     }
+    _remove_left_behind();
+}
+
+// Called with _mutex held. Only what download_began() put there, and then the folder if that leaves it empty.
+void r_export_jobs::_remove_left_behind()
+{
+    const auto folder = fs::u8path(_downloaded_path);
     error_code ec;
-    fs::remove_all(fs::u8path(_downloaded_path), ec);
-    if(ec)
-        R_LOG_WARNING("Couldn't remove the downloaded exports in %s: %s", _downloaded_path.c_str(), ec.message().c_str());
+    if(!fs::is_directory(fs::symlink_status(folder, ec)))
+        return;
+    vector<fs::path> left;
+    for(fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+    {
+        error_code unknown;
+        if(fs::is_regular_file(it->symlink_status(unknown)) && _is_id(it->path().filename().u8string()))
+            left.push_back(it->path());
+    }
+    for(auto& path : left)
+        if(!fs::remove(path, ec) && ec)
+            R_LOG_WARNING("Couldn't remove a downloaded export, %s: %s", path.u8string().c_str(), ec.message().c_str());
+    fs::remove(folder, ec);   // refused when something else is in it
 }
 
 // Called with _mutex held.

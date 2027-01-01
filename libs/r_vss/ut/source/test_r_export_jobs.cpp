@@ -1,10 +1,12 @@
 #include "test_r_export_jobs.h"
 #include "r_vss/r_export_jobs.h"
+#include "r_utils/r_uuid.h"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <string>
+#include <vector>
 
 using namespace r_vss;
 using namespace std;
@@ -70,10 +72,63 @@ void test_r_export_jobs::test_a_download_can_be_asked_for_again()
     RTF_ASSERT(!jobs.find("a") && !fs::exists(file));
     RTF_ASSERT(!jobs.download_began("a"));
 
-    // An export that failed has no file.
-    RTF_ASSERT(jobs.admit("b", "b.mp4", 9));
-    jobs.finished("b", true, t);
-    RTF_ASSERT(!jobs.download_began("b"));
+    // An export that failed has no file, also where an earlier one left one of the same name.
+    const auto earlier = _exported(jobs, "b", "b.mp4", t);
+    for(auto id : {"c", "d"})
+    {
+        const string name = string(id) == "c" ? "b.mp4" : "d.mp4";
+        RTF_ASSERT(jobs.admit(id, name, 9));
+        jobs.finished(id, true, t);
+        RTF_ASSERT(!jobs.download_began(id));
+    }
+    RTF_ASSERT(fs::exists(earlier));
+}
+
+// An export that ends later doesn't take away one whose download broke off.
+void test_r_export_jobs::test_a_broken_off_download_outlives_the_next_export()
+{
+    r_export_jobs jobs(_dir.string(), []() { return PLENTY; });
+    const auto t = steady_clock::now();
+    _exported(jobs, "a", "a.mp4", t);
+    const auto file = _downloaded(jobs, "a", false, t);
+    _exported(jobs, "b", "b.mp4", t + minutes(30));
+    RTF_ASSERT(jobs.find("a"));
+    RTF_ASSERT(_downloaded(jobs, "a", true, t + minutes(31)) == file);
+    jobs.forget_old(t + minutes(36));
+    RTF_ASSERT(!jobs.find("a") && !fs::exists(file));
+}
+
+// Only files named as this recorder names them are ever removed, whatever else is in the folder.
+void test_r_export_jobs::test_somebodys_own_files_stay()
+{
+    const auto t = steady_clock::now();
+    const auto id = r_utils::r_uuid::generate();
+    const string almost = id.substr(0, 35);
+    auto write = [](const fs::path& p) { fs::create_directories(p.parent_path()); ofstream(p, ios::binary) << "mine"; };
+    vector<fs::path> own;
+    fs::path folder;
+    {
+        r_export_jobs jobs(_dir.string(), []() { return PLENTY; });
+        _exported(jobs, id, "a.mp4", t);
+        folder = _downloaded(jobs, id, false, t).parent_path();
+        RTF_ASSERT(folder.parent_path() == _dir);
+        for(auto& f : {folder / "party.mp4", folder / (id + ".mp4"), folder / almost, folder / (almost + "g"),
+                       folder / "june" / r_utils::r_uuid::generate(), _dir / "downloaded" / "party.mp4", _dir / r_utils::r_uuid::generate()})
+        {
+            write(f);
+            own.push_back(f);
+        }
+        fs::create_directories(folder / r_utils::r_uuid::generate());
+        jobs.forget_all_downloaded();   // it stops
+        RTF_ASSERT(!fs::exists(folder / id));
+        for(auto& f : own)
+            RTF_ASSERT(fs::file_size(f) == 4);
+    }
+    write(folder / id);   // left behind, and it starts
+    r_export_jobs again(_dir.string(), []() { return PLENTY; });
+    RTF_ASSERT(!fs::exists(folder / id));
+    for(auto& f : own)
+        RTF_ASSERT(fs::file_size(f) == 4);
 }
 
 // It may be wanted where it is. Its job is forgotten once another export ends after five minutes.
@@ -114,18 +169,19 @@ void test_r_export_jobs::test_a_file_of_the_same_name_later()
 void test_r_export_jobs::test_nothing_is_left_after_a_restart()
 {
     const auto t = steady_clock::now();
+    const auto a = r_utils::r_uuid::generate(), b = r_utils::r_uuid::generate();
     fs::path broken_off, under_way;
     {
         r_export_jobs jobs(_dir.string(), []() { return PLENTY; });
-        _exported(jobs, "a", "a.mp4", t);
-        _exported(jobs, "b", "b.mp4", t);
-        broken_off = _downloaded(jobs, "a", false, t);
-        under_way = *jobs.download_began("b");
+        _exported(jobs, a, "a.mp4", t);
+        _exported(jobs, b, "b.mp4", t);
+        broken_off = _downloaded(jobs, a, false, t);
+        under_way = *jobs.download_began(b);
     }   // killed: nothing is tidied up
     RTF_ASSERT(fs::exists(broken_off) && fs::exists(under_way));
     {
         r_export_jobs jobs(_dir.string(), []() { return PLENTY; });
-        RTF_ASSERT(!fs::exists(broken_off) && !fs::exists(under_way));
+        RTF_ASSERT(!fs::exists(broken_off) && !fs::exists(under_way) && !fs::exists(broken_off.parent_path()));
 
         // And when it stops as it should.
         _exported(jobs, "c", "c.mp4", t);
