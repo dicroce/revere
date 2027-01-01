@@ -101,10 +101,13 @@ Crucially, **modifying a binary invalidates its signature** — and bundling dep
 dylib, plugin, and app bundle we touch must be **re-signed afterward**, or macOS
 refuses to launch it ("app is damaged and can't be opened").
 
-We currently use **ad-hoc signing** (`codesign --sign -`), which makes the app
-*runnable* but not Gatekeeper-clean: users still clear quarantine /
-right-click→Open on first launch. Proper Developer ID signing + notarization is
-feasible in CI but requires a paid Apple Developer account and is deferred.
+The build uses **ad-hoc signing** (`codesign --sign -`), which makes the app
+*runnable* but not Gatekeeper-clean: users allow each app once in System
+Settings. With the repository variable `MACOS_SIGNING` on, a protected job then
+signs a release's images and plugins with the Developer ID certificate and has
+Apple notarize them (`apple-sign` in `build-macos.yml`,
+`scripts/macos/apple_sign.sh`). That changes the plugins' bytes once more, so
+their signed manifests are written after it, not before.
 
 ## 6. Two apps + a version-locked, separately-built cloud plugin
 
