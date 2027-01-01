@@ -1425,14 +1425,12 @@ static void _log_export_audio(const string& job_id, const string& codec_name, co
 }
 
 // The export's sound track; null when the recording has no sound anywhere in it.
-static unique_ptr<r_export_audio> _open_export_audio(const export_job& job, const r_clip_sound& sound, r_muxer& muxer)
+static unique_ptr<r_export_audio> _open_export_audio(const string& job_id, const string& file_name, const r_recorded_codec& sound, r_muxer& muxer)
 {
-    if(sound.codec.name.empty())
+    if(sound.name.empty())
         return nullptr;
-    auto audio = make_unique<r_export_audio>(sound.codec.name, sound.codec.parameters, job.file_name);
-    _log_export_audio(job.id, sound.codec.name, *audio);
-    if(sound.later)
-        audio->begins_later();
+    auto audio = make_unique<r_export_audio>(sound.name, sound.parameters, file_name);
+    _log_export_audio(job_id, sound.name, *audio);
     audio->add_stream(muxer);
     return audio;
 }
@@ -1671,7 +1669,7 @@ bool r_ws::_copy_export(export_job& job, r_copied_format& format)
                     muxer.set_video_extradata(r_pipeline::make_h265_extradata(maybe_vps, maybe_sps, maybe_pps));
                 }
 
-                audio = _open_export_audio(job, sound, muxer);
+                audio = _open_export_audio(job.id, job.file_name, sound, muxer);
 
                 muxer.open();
                 output.opened();
@@ -3332,7 +3330,7 @@ void r_ws::_transcode_export(export_job& job)
                 muxer.add_video_stream(framerate, out_codec_id, output_width, output_height, profile, level);
                 muxer.set_video_extradata(enc_extradata);
 
-                audio = _open_export_audio(job, r_sound_of_clip(bt), muxer);
+                audio = _open_export_audio(job.id, job.file_name, r_sound_of_clip(bt), muxer);
 
                 muxer.open();
                 output.opened();

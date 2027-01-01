@@ -499,14 +499,13 @@ bool r_storage::r_next_codec(r_blob_tree& node, r_storage_media_type media_type,
     return true;
 }
 
-r_clip_sound r_storage::r_sound_of_clip(r_blob_tree& answer)
+r_recorded_codec r_storage::r_sound_of_clip(r_blob_tree& answer)
 {
-    r_clip_sound sound;
+    r_recorded_codec sound;
     if (answer.has_key("has_audio") && answer["has_audio"].get_string() == "true") {
-        r_next_codec(answer, R_STORAGE_MEDIA_TYPE_AUDIO, sound.codec);
+        r_next_codec(answer, R_STORAGE_MEDIA_TYPE_AUDIO, sound);
     } else if (answer.has_key("later_audio_codec_name") && answer.has_key("later_audio_codec_parameters")) {
-        sound.codec = {answer["later_audio_codec_name"].get_string(), answer["later_audio_codec_parameters"].get_string()};
-        sound.later = !sound.codec.name.empty();
+        sound = {answer["later_audio_codec_name"].get_string(), answer["later_audio_codec_parameters"].get_string()};
     }
     return sound;
 }

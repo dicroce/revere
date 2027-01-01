@@ -286,10 +286,12 @@ void test_r_export_audio::test_a_pause_in_a_mov_is_silence()
         }
     }
 
-    // Off at the start: the file says when the sound begins, nothing is filled in.
+    // Off at the start: silence from the file's start on.
     auto late = _copy("PCMU", 1, "late.mov", {{3000, 4000}});
-    RTF_ASSERT(late.out == late.in);
-    RTF_ASSERT_EQUAL(late.first_ms, (int64_t)3000);
+    RTF_ASSERT_EQUAL(late.first_ms, (int64_t)0);
+    RTF_ASSERT_EQUAL(late.out.size(), (size_t)(4000 * 8));
+    RTF_ASSERT(all_of(late.out.begin(), late.out.begin() + 3000 * 8, [](uint8_t b) { return b == 0xFF; }));
+    RTF_ASSERT(equal(late.out.begin() + 3000 * 8, late.out.end(), late.in.begin()));
 
     // The other two files an export can be don't hold G.711: there it is AAC, which keeps its times.
     for(auto name : {"clip.mp4", "clip.mkv"})
@@ -396,8 +398,8 @@ void test_r_export_audio::test_silence_goes_with_the_picture()
             RTF_ASSERT(end <= picture);
         }
 
-        // Before there was any sound, nothing is filled in.
-        RTF_ASSERT(written(name, 3000).front().first >= 2500 - 128);
+        // Before there was any sound too: silence from the file's start on.
+        RTF_ASSERT(written(name, 3000).front().first <= 0);
 
         // The sound that comes back was stored a little before a picture that was read first: the short rest of the pause is
         // filled as well, and the sound is where it was recorded.
@@ -461,7 +463,6 @@ void test_r_export_audio::test_sound_that_begins_later()
         {
             r_export_audio a("PCMU", "sc_audio_rate=8000", name);
             r_av::r_muxer m(_path(name));
-            a.begins_later();
             a.add_stream(m);
             m.open();
             _write_beside_a_picture(a, m, pieces, picture_end_ms);
@@ -494,15 +495,17 @@ void test_r_export_audio::test_sound_that_begins_later()
             RTF_ASSERT_EQUAL((int)r.bytes[begins * 8 + i], (int)((begins + (int64_t)i * 37) & 0xFF));
     }
 
-    // As AAC: from the start on without a gap, and as long as the recording.
+    // As AAC: from the start on without a gap, and as long as the recording. So too when a moment of sound comes in between,
+    // as when the recorder connects to the camera again.
     for(string name : {"later.mp4", "later.mkv"})
-    {
-        auto r = make(name, {{30000, 32000}}, 32100);
-        RTF_ASSERT(r.pts_ms.front() <= 0 && r.pts_ms.front() >= -128);
-        for(size_t i = 1; i < r.pts_ms.size(); ++i)
-            RTF_ASSERT(r.pts_ms[i] - r.pts_ms[i - 1] <= 130);
-        RTF_ASSERT(r.pts_ms.back() + 128 >= 31800 && r.pts_ms.back() + 128 <= 32200);
-    }
+        for(const auto& pieces : {vector<pair<int64_t, int64_t>>{{30000, 32000}}, vector<pair<int64_t, int64_t>>{{18000, 18100}, {30000, 32000}}})
+        {
+            auto r = make(name, pieces, 32100);
+            RTF_ASSERT(r.pts_ms.front() <= 0 && r.pts_ms.front() >= -128);
+            for(size_t i = 1; i < r.pts_ms.size(); ++i)
+                RTF_ASSERT(r.pts_ms[i] - r.pts_ms[i - 1] <= 130);
+            RTF_ASSERT(r.pts_ms.back() + 128 >= 31800 && r.pts_ms.back() + 128 <= 32200);
+        }
 
     // The sound that was announced never came, or couldn't be read: silence as far as the picture goes, and the file is whole.
     for(string name : {"never.mov", "never.mp4", "never.mkv"})

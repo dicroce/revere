@@ -50,12 +50,7 @@ R_API bool r_next_codec(r_utils::r_blob_tree& node, r_storage_media_type media_t
 
 // The sound a clip that begins with this answer of query() has: the answer's own, or what comes later in the clip (see
 // sound_until_ts). Its name is empty when there is none.
-struct r_clip_sound
-{
-    r_recorded_codec codec;
-    bool later {false};
-};
-R_API r_clip_sound r_sound_of_clip(r_utils::r_blob_tree& answer);
+R_API r_recorded_codec r_sound_of_clip(r_utils::r_blob_tree& answer);
 
 class r_storage_file_reader final
 {

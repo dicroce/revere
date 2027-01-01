@@ -984,7 +984,8 @@ void test_r_transcode_session::test_sound_that_begins_in_a_later_piece()
             }
             made r;
             r_demuxer d(DIR + "/clip.mp4");
-            const auto v = d.get_video_stream_index(), a = d.get_audio_stream_index();
+            // Without a sound track, there is nothing but the picture's (and asking for the sound's would throw).
+            const auto v = d.get_video_stream_index(), a = d.get_stream_count() > 1 ? d.get_audio_stream_index() : -1;
             r.track = a >= 0;
             vector<frame> sound;
             while(d.read_frame())

@@ -123,13 +123,6 @@ void r_export_audio::add_stream(r_av::r_muxer& muxer)
     }
 }
 
-void r_export_audio::begins_later()
-{
-    // As after a pause that began with the export.
-    if(_mode == mode::aac || _fills_pauses)
-        _anchored = _in_pause = true;
-}
-
 void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t size, int64_t ts_ms)
 {
     if(_mode == mode::copy)
@@ -137,13 +130,10 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
         if(_fills_pauses)
         {
             const auto at = ts_ms * _rate / 1000;
-            if(!_anchored)
-                _next_sample = at;
             // Short breaks before this packet may have left the sound in the file behind the packets' times: it counts
             // from there, and the silence makes up for them too.
-            else if(_in_pause || (at - _next_sample) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
+            if(_in_pause || (at - _next_sample) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
                 _silence_to(muxer, at);
-            _anchored = true;
             _in_pause = false;
             const auto samples = (int64_t)(size / (size_t)_channels);
             _next_sample += samples;
@@ -157,23 +147,15 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
 
     auto at_sample = ts_ms * _rate / 1000;
     int64_t ahead = 0;   // how far the sound has got past this packet's time
-    if(!_anchored)
-    {
-        _next_sample = at_sample;
-        _anchored = true;
-    }
+    const auto pause = at_sample - _sound_end();
+    if(pause > 0 && (_in_pause || pause * 1000 / _rate > EXPORT_AUDIO_GAP_MS))
+        _silence_to(muxer, at_sample);
     else
-    {
-        const auto pause = at_sample - _sound_end();
-        if(pause > 0 && (_in_pause || pause * 1000 / _rate > EXPORT_AUDIO_GAP_MS))
-            _silence_to(muxer, at_sample);
-        else
-            ahead = -pause;
-        // Where a camera's sound clock went back, more was recorded than the time it was recorded in. What is too much is
-        // left out, or all that follows would play as much too late.
-        if(ahead * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
-            _too_much = true;
-    }
+        ahead = -pause;
+    // Where a camera's sound clock went back, more was recorded than the time it was recorded in. What is too much is
+    // left out, or all that follows would play as much too late.
+    if(ahead * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
+        _too_much = true;
     _in_pause = false;
 
     _decoder->attach_buffer(data, size);
@@ -200,7 +182,7 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
 void r_export_audio::picture_at(r_av::r_muxer& muxer, int64_t ts_ms)
 {
     const auto at = ts_ms * _rate / 1000;
-    if(!_anchored || (at - _sound_end()) * 1000 / _rate <= 2 * EXPORT_AUDIO_GAP_MS)
+    if((_mode != mode::aac && !_fills_pauses) || (at - _sound_end()) * 1000 / _rate <= 2 * EXPORT_AUDIO_GAP_MS)
         return;
     // Not up to the picture: a packet stored a little before it may still come, and the file's times only go up. The next
     // packet fills what is left, however short.

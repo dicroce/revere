@@ -206,11 +206,11 @@ r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms
 
         // Initialize audio transcoding if the recording has sound here, or later in the clip.
         auto sound = r_sound_of_clip(in_bt);
-        if(!sound.codec.name.empty())
+        if(!sound.name.empty())
         {
             try
             {
-                audio_codec = sound.codec;
+                audio_codec = sound;
                 open_audio_decoder();
 
                 // Always transcode to AAC; bitrate scales with channel count.
