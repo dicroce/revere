@@ -1781,7 +1781,7 @@ bool r_stream_keeper::recording_now(const string& id)
     return recording;
 }
 
-std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_nullable<r_pipeline::r_encoding> video_encoding, r_nullable<r_pipeline::r_encoding> audio_encoding)
+std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pipeline::r_sdp_media>& sdp_medias, const r_disco::r_camera& camera, r_recording_context* rc, r_nullable<r_pipeline::r_encoding> video_encoding, r_nullable<r_pipeline::r_encoding> audio_encoding, bool sound_quiet)
 {
     auto factory = gst_rtsp_media_factory_new();
     if(!factory)
@@ -1799,7 +1799,7 @@ std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pi
     // fetch audio encoding (it's not mandatory)
     r_nullable<r_pipeline::r_sdp_media> sdp_audio;
 
-    if(sdp_medias.find("audio") != sdp_medias.end())
+    if(!sound_quiet && sdp_medias.find("audio") != sdp_medias.end())
     {
         sdp_audio.set_value(sdp_medias.at("audio"));
 
@@ -1807,7 +1807,8 @@ std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pi
             R_THROW(("No audio formats found in SDP!"));
     }
 
-    auto launch_str = create_restream_launch_string(video_encoding.value(), sdp_video.formats.front(), audio_encoding, (audio_encoding.is_null())?0:sdp_audio.value().formats.front());
+    const auto offered_audio = sound_quiet ? r_nullable<r_pipeline::r_encoding>() : audio_encoding;
+    auto launch_str = create_restream_launch_string(video_encoding.value(), sdp_video.formats.front(), offered_audio, (offered_audio.is_null())?0:sdp_audio.value().formats.front());
 
     gst_rtsp_media_factory_set_launch(factory, launch_str.c_str());
 
@@ -1824,11 +1825,13 @@ std::string r_stream_keeper::add_restream_mount(const std::map<std::string, r_pi
 
     // Also at /camera/<id> (restream_id_mount_path), which a rename leaves where it is.
     const auto id_path = restream_id_mount_path(camera.id);
-    add_factory_at_both(_mounts, factory, mount_path, id_path);
-
     // The same with its audio as Opus, at <mount>/opus, when the audio can be.
     auto opus_str = create_restream_opus_launch_string(video_encoding.value(), sdp_video.formats.front(), audio_encoding);
-    if(!opus_str.empty())
+    if(!opus_str.empty() && sound_quiet)
+        add_factory_at_both(_mounts, (GstRTSPMediaFactory*)g_object_ref(factory), mount_path + "/opus", id_path + "/opus");
+    add_factory_at_both(_mounts, factory, mount_path, id_path);
+
+    if(!opus_str.empty() && !sound_quiet)
     {
         auto opus_factory = gst_rtsp_media_factory_new();
         if(opus_factory)

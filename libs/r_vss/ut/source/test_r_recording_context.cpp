@@ -298,3 +298,53 @@ void test_r_recording_context::test_a_viewers_sound_starts_with_its_picture()
     RTF_ASSERT(fanout.find(sent, from) == std::string::npos && fanout.find(v_pts, from) == std::string::npos && fanout.find(v_dts, from) == std::string::npos);
     RTF_ASSERT((std::is_same<decltype(live_restreaming_state::live_restream_key_sent), std::atomic<bool>>::value));
 }
+
+void test_r_recording_context::test_the_live_address_isnt_made_again_after_its_end()
+{
+    // The wiring, read from the source (see above why): the destructor closes the address before it takes it away, and
+    // while the source still runs. A picture or a sound that comes in between would make it again, for a context that is
+    // about to be gone. All three places that make it ask first, under the same lock.
+    std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_recording_context.cpp");
+    RTF_ASSERT(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto src = ss.str();
+    auto end = src.find("r_recording_context::~r_recording_context() noexcept");
+    RTF_ASSERT(end != std::string::npos);
+    auto lock = src.find("std::lock_guard<std::mutex> g(_restream_mount_lock);", end);
+    auto closed = src.find("_restream_closed = true;", end);
+    auto removed = src.find("_sk->remove_restream_mount(_restream_mount_path);", end);
+    auto stopped = src.find("_source.stop();", end);
+    for(auto at : {lock, closed, removed, stopped})
+        RTF_ASSERT(at != std::string::npos);
+    RTF_ASSERT(lock < closed && closed < removed && removed < stopped);
+
+    // The first picture of a camera without sound makes it there and then.
+    auto without = src.find("if(!this->_has_audio)", src.find("_source.set_video_sample_cb("));
+    auto locked_there = src.find("std::lock_guard<std::mutex> g(_restream_mount_lock);", without);
+    auto asked_there = src.find("if(!_restream_closed)", without);
+    auto made_there = src.find("this->_sk->add_restream_mount(", without);
+    RTF_ASSERT(without != std::string::npos && made_there != std::string::npos);
+    RTF_ASSERT(locked_there < asked_there && asked_there < made_there && made_there < src.find("_ts_discipline.video_frame(", without));
+
+    // Each picture of a camera that announces sound asks, and each sound packet that isn't left out (route_audio_sample).
+    auto sound_cb = src.find("_source.set_audio_sample_cb([this](");
+    auto picture_cb = src.find("_source.set_video_sample_cb(", sound_cb);
+    auto prepare = src.find("sinks.prepare = [&]() {", sound_cb);
+    auto by_sound = src.find("this->_offer_restream_for_sound(sc);", prepare);
+    auto by_picture = src.find("            if(_has_audio)\n                _offer_restream_for_picture(sc, steady_ms);", picture_cb);
+    for(auto at : {sound_cb, picture_cb, prepare, by_sound, by_picture})
+        RTF_ASSERT(at != std::string::npos);
+    RTF_ASSERT(by_sound < src.find("sinks.store = [&]", prepare));
+    RTF_ASSERT(by_picture < src.find("_source.set_sdp_media_cb(", picture_cb));
+
+    for(auto maker : {"void r_recording_context::_offer_restream_for_picture(", "void r_recording_context::_offer_restream_for_sound("})
+    {
+        auto at = src.find(maker);
+        RTF_ASSERT(at != std::string::npos);
+        auto locked = src.find("std::lock_guard<std::mutex> g(_restream_mount_lock);", at);
+        auto asked = src.find("|| _restream_closed)", at);
+        auto made = src.find("_sk->add_restream_mount(", at);
+        RTF_ASSERT(locked < asked && asked < made && made < src.find("\n}\n", at));
+    }
+}
