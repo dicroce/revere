@@ -25,6 +25,7 @@ public:
       TEST(test_r_storage::test_r_storage_file_async_write_during_stop);
       TEST(test_r_storage::test_r_storage_file_sync_after_async_stop);
       TEST(test_r_storage::test_r_storage_file_query_all_has_audio);
+      TEST(test_r_storage::test_r_storage_file_query_codec_changes);
       TEST(test_r_storage::test_r_storage_file_query_loses_no_sound);
       TEST(test_r_storage::test_r_storage_file_first_ts_is_videos);
       TEST(test_r_storage::test_r_storage_read_stream_or_warn);
@@ -86,6 +87,7 @@ public:
     void test_r_storage_file_async_write_during_stop();
     void test_r_storage_file_sync_after_async_stop();
     void test_r_storage_file_query_all_has_audio();
+    void test_r_storage_file_query_codec_changes();
     void test_r_storage_file_query_loses_no_sound();
     void test_r_storage_file_first_ts_is_videos();
     void test_r_storage_read_stream_or_warn();

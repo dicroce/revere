@@ -11,6 +11,7 @@ public:
       TEST(test_r_recap::test_recap_decoding_every_frame);
       TEST(test_r_recap::test_recap_across_a_gap);
       TEST(test_r_recap::test_frames_decoded_show_their_times);
+      TEST(test_r_recap::test_a_camera_that_goes_on_with_another_stream);
       TEST(test_r_recap::test_key_frames_show_their_times);
       TEST(test_r_recap::test_no_recording);
     RTF_FIXTURE_END();
@@ -27,6 +28,7 @@ public:
     void test_recap_decoding_every_frame();
     void test_recap_across_a_gap();
     void test_frames_decoded_show_their_times();
+    void test_a_camera_that_goes_on_with_another_stream();
     void test_key_frames_show_their_times();
     void test_no_recording();
 };

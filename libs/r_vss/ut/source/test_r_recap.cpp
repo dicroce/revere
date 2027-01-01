@@ -1,4 +1,5 @@
 #include "test_r_recap.h"
+#include "r_pipeline/r_stream_info.h"
 #include "r_vss/r_recap.h"
 #include "r_vss/r_query.h"
 #include "r_disco/r_devices.h"
@@ -359,52 +360,56 @@ namespace
 {
 
 // A recording made here: frame i of n, at fps, flat grey at luma(i), 160x90, a key frame every gop frames, for
-// camera "cam-grey". What each recap frame shows says which frame it came from.
+// camera "cam-grey". What each recap frame shows says which frame it came from. With changes_at, the camera goes on from
+// that frame (a key frame) with another stream: 320x180, its parameter sets only with the recording, not in its frames.
 struct grey_recording
 {
     int64_t base {0};
     unique_ptr<r_disco::r_devices> devices;
 
-    grey_recording(int n, int fps, int gop, const std::function<int(int)>& luma)
+    grey_recording(int n, int fps, int gop, const std::function<int(int)>& luma, int changes_at = 0)
     {
         using namespace r_utils;
         base = r_time_utils::tp_to_epoch_millis(std::chrono::system_clock::now()) - 400000;
         r_storage::r_storage_file::allocate(RECAP_NTS, 2 * 1024 * 1024, 4);
         {
             r_storage::r_storage_file sf(RECAP_NTS);
-            r_nullable<string> vp;
-            vp.set_value(string(""));
-            auto wc = sf.create_write_context("h264", vp, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO);
-
-            const uint16_t W = 160, H = 90;
-            r_av::r_video_encoder enc(AV_CODEC_ID_H264, 1000000, W, H, {fps, 1}, AV_PIX_FMT_YUV420P, 0, (uint16_t)gop, AV_PROFILE_H264_MAIN, 30, "veryfast");
-            // The parameter sets go in front of each key frame, as a camera sends them.
-            const auto sps_pps = enc.get_extradata();
             int written = 0;
-            auto drain = [&](r_av::r_codec_state st, const std::function<r_av::r_codec_state()>& again) {
-                while(st == r_av::R_CODEC_STATE_HAS_OUTPUT)
+            auto stream = [&](int from, int to, uint16_t W, uint16_t H, bool sets_in_frames) {
+                r_av::r_video_encoder enc(AV_CODEC_ID_H264, 1000000, W, H, {fps, 1}, AV_PIX_FMT_YUV420P, 0, (uint16_t)gop, AV_PROFILE_H264_MAIN, 30, "veryfast");
+                // The parameter sets go in front of each key frame, as a camera sends them.
+                const auto sps_pps = enc.get_extradata();
+                r_nullable<string> vp;
+                vp.set_value(sets_in_frames ? string("") : r_pipeline::build_video_codec_params("h264", sps_pps, (float)fps));
+                auto wc = sf.create_write_context("h264", vp, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO);
+                auto drain = [&](r_av::r_codec_state st, const std::function<r_av::r_codec_state()>& again) {
+                    while(st == r_av::R_CODEC_STATE_HAS_OUTPUT)
+                    {
+                        auto pi = enc.get();
+                        vector<uint8_t> au;
+                        if(pi.key && sets_in_frames)
+                            au = sps_pps;
+                        au.insert(au.end(), pi.data, pi.data + pi.size);
+                        const int64_t ms = (int64_t)written * 1000 / fps;
+                        sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, au.data(), au.size(), pi.key, base + ms, ms);
+                        ++written;
+                        st = again();
+                    }
+                };
+                vector<uint8_t> yuv((size_t)W * H * 3 / 2);
+                for(int i = from; i < to; ++i)
                 {
-                    auto pi = enc.get();
-                    vector<uint8_t> au;
-                    if(pi.key)
-                        au = sps_pps;
-                    au.insert(au.end(), pi.data, pi.data + pi.size);
-                    const int64_t ms = (int64_t)written * 1000 / fps;
-                    sf.write_frame(wc, r_storage::R_STORAGE_MEDIA_TYPE_VIDEO, au.data(), au.size(), pi.key, base + ms, ms);
-                    ++written;
-                    st = again();
+                    memset(yuv.data(), luma(i), (size_t)W * H);
+                    memset(yuv.data() + (size_t)W * H, 128, (size_t)W * H / 2);
+                    enc.attach_buffer(yuv.data(), yuv.size(), i - from);
+                    drain(enc.encode(), [&]() { return enc.encode(); });
                 }
+                drain(enc.flush(), [&]() { return enc.flush(); });
+                RTF_ASSERT(written == to);
             };
-            vector<uint8_t> yuv((size_t)W * H * 3 / 2);
-            for(int i = 0; i < n; ++i)
-            {
-                memset(yuv.data(), luma(i), (size_t)W * H);
-                memset(yuv.data() + (size_t)W * H, 128, (size_t)W * H / 2);
-                enc.attach_buffer(yuv.data(), yuv.size(), i);
-                drain(enc.encode(), [&]() { return enc.encode(); });
-            }
-            drain(enc.flush(), [&]() { return enc.flush(); });
-            RTF_ASSERT(written == n);
+            stream(0, changes_at ? changes_at : n, 160, 90, true);
+            if(changes_at)
+                stream(changes_at, n, 320, 180, false);
         }
 
         r_fs::mkdir(RECAP_TOP);
@@ -475,6 +480,18 @@ void test_r_recap::test_frames_decoded_show_their_times()
         const int i = (40 * k + 23) / 24;
         RTF_ASSERT(within_two(lumas[k], 16 + 5 * i));
     }
+}
+
+void test_r_recap::test_a_camera_that_goes_on_with_another_stream()
+{
+    // As above, with another stream from the middle on: the frames after it are there too.
+    grey_recording rec(40, 10, 20, [](int i) { return 16 + 5 * i; }, 20);
+    auto r = rec.recap(0, 4000);
+    RTF_ASSERT(r.decode_all);
+    auto lumas = middle_lumas(r.mp4);
+    RTF_ASSERT(r.frames == 24 && lumas.size() == 24);
+    for(int k = 0; k < 24; ++k)
+        RTF_ASSERT(within_two(lumas[k], 16 + 5 * ((40 * k + 23) / 24)));
 }
 
 void test_r_recap::test_key_frames_show_their_times()

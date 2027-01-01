@@ -75,10 +75,9 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
     vector<frame_data> video_frames;
     vector<frame_data> audio_frames;
     
-    string video_codec_name, video_codec_parameters;
-    string audio_codec_name, audio_codec_parameters;
-    bool has_video_metadata = false;
-    bool has_audio_metadata = false;
+    // What each stream's first frame has, and the frame being read.
+    r_recorded_codec first_video_codec, first_audio_codec, video_codec, audio_codec;
+    string video_metadata, audio_metadata;
     
     auto nanots_file_name = recording_file(_file_name);
     
@@ -160,17 +159,11 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
                 frame.data.resize(data_size);
                 memcpy(frame.data.data(), video_iterator->data, data_size);
 
-                video_frames.push_back(frame);
+                _follow_codec(video_iterator.current_metadata(), R_STORAGE_MEDIA_TYPE_VIDEO, video_metadata, video_codec, frame);
+                if (first_video_codec.name.empty())
+                    first_video_codec = video_codec;
 
-                // Extract codec info from metadata on first frame
-                if (!has_video_metadata) {
-                    auto metadata = video_iterator.current_metadata();
-                    if (!metadata.empty()) {
-                        _extract_codec_info(metadata, video_codec_name, video_codec_parameters,
-                                          audio_codec_name, audio_codec_parameters);
-                        has_video_metadata = true;
-                    }
-                }
+                video_frames.push_back(std::move(frame));
 
                 ++video_iterator;
             }
@@ -204,17 +197,11 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
                 frame.data.resize(data_size);
                 memcpy(frame.data.data(), audio_iterator->data, data_size);
                 
-                audio_frames.push_back(frame);
-                
-                // Extract codec info from metadata on first frame
-                if (!has_audio_metadata) {
-                    auto metadata = audio_iterator.current_metadata();
-                    if (!metadata.empty()) {
-                        _extract_codec_info(metadata, video_codec_name, video_codec_parameters,
-                                          audio_codec_name, audio_codec_parameters);
-                        has_audio_metadata = true;
-                    }
-                }
+                _follow_codec(audio_iterator.current_metadata(), R_STORAGE_MEDIA_TYPE_AUDIO, audio_metadata, audio_codec, frame);
+                if (first_audio_codec.name.empty())
+                    first_audio_codec = audio_codec;
+
+                audio_frames.push_back(std::move(frame));
                 
                 ++audio_iterator;
             }
@@ -234,13 +221,17 @@ vector<uint8_t> r_storage_file_reader::query(r_storage_media_type media_type, in
         bt["frames"][fi]["ts"] = r_string_utils::int64_to_s(frame.ts);
         bt["frames"][fi]["key"] = (frame.flags > 0) ? string("true") : string("false");
         bt["frames"][fi]["stream_id"] = r_string_utils::uint8_to_s(frame.stream_id);
+        if (!frame.codec_name.empty()) {
+            bt["frames"][fi]["codec_name"] = frame.codec_name;
+            bt["frames"][fi]["codec_parameters"] = frame.codec_parameters;
+        }
         ++fi;
     }
     
-    bt["video_codec_name"] = video_codec_name;
-    bt["video_codec_parameters"] = video_codec_parameters;
-    bt["audio_codec_name"] = audio_codec_name;
-    bt["audio_codec_parameters"] = audio_codec_parameters;
+    bt["video_codec_name"] = first_video_codec.name;
+    bt["video_codec_parameters"] = first_video_codec.parameters;
+    bt["audio_codec_name"] = first_audio_codec.name;
+    bt["audio_codec_parameters"] = first_audio_codec.parameters;
     bt["has_audio"] = (!audio_frames.empty()) ? string("true") : string("false");
     
     return r_blob_tree::serialize(bt, 1);
@@ -503,6 +494,42 @@ int64_t r_storage_file_reader::_find_closest_key_frame(r_storage_media_type medi
     }
     
     return ts;  // Return the original timestamp as fallback
+}
+
+bool r_storage::r_next_codec(r_blob_tree& node, r_storage_media_type media_type, r_recorded_codec& now)
+{
+    // An answer names both streams' codecs, a frame its own.
+    const bool frame = node.has_key("stream_id");
+    if (frame && node["stream_id"].get_value<int>() != (int)media_type)
+        return false;
+    const string prefix = frame ? "" : (media_type == R_STORAGE_MEDIA_TYPE_VIDEO) ? "video_" : "audio_";
+    if (!node.has_key(prefix + "codec_name") || !node.has_key(prefix + "codec_parameters"))
+        return false;
+
+    r_recorded_codec next {node[prefix + "codec_name"].get_string(), node[prefix + "codec_parameters"].get_string()};
+    if (next.name.empty() || (next.name == now.name && next.parameters == now.parameters))
+        return false;
+    now = next;
+    return true;
+}
+
+void r_storage_file_reader::_follow_codec(const string& metadata, r_storage_media_type media_type, string& last_metadata,
+                                          r_recorded_codec& now, frame_data& frame)
+{
+    if (metadata.empty() || metadata == last_metadata)
+        return;
+    last_metadata = metadata;
+
+    r_recorded_codec video, audio;
+    _extract_codec_info(metadata, video.name, video.parameters, audio.name, audio.parameters);
+    const auto& next = (media_type == R_STORAGE_MEDIA_TYPE_VIDEO) ? video : audio;
+    if (next.name.empty() || (next.name == now.name && next.parameters == now.parameters))
+        return;
+    if (!now.name.empty()) {
+        frame.codec_name = next.name;
+        frame.codec_parameters = next.parameters;
+    }
+    now = next;
 }
 
 void r_storage_file_reader::_extract_codec_info(const string& metadata,

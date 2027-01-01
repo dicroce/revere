@@ -481,3 +481,28 @@ void test_r_export_audio::test_silence_goes_with_the_picture()
         RTF_ASSERT(a_little_before(true) == a_little_before(false));
     }
 }
+
+void test_r_export_audio::test_audio_after_the_cameras_clock_went_back()
+{
+    // After 2 s the clock of the camera's sound goes back by 4 s: the 200 packets until it is there again are stored 1 ms
+    // apart. The export ends with its last packet all the same, not 4 s later.
+    auto path = _path("back.mp4");
+    {
+        r_export_audio a("PCMU", "sc_audio_rate=8000", "back.mp4");
+        r_av::r_muxer m(path);
+        a.add_stream(m);
+        m.open();
+        _write_g711(a, m, 0, 2000);
+        const vector<uint8_t> packet(160, 0x55);
+        for(int64_t i = 0; i < 200; ++i)
+            a.write(m, packet.data(), packet.size(), 1981 + i);
+        _write_g711(a, m, 2200, 6000);
+        a.flush(m);
+        m.finalize();
+    }
+    auto r = _read_audio(path);
+    // As long as 6 s recorded without that: 47 packets of 128 ms, and what the encoder holds back.
+    auto plain = _export("PCMU", "plain.mp4", 0, 6000);
+    RTF_ASSERT_EQUAL(r.packets, plain.packets);
+    RTF_ASSERT(r.pts_ms == plain.pts_ms);
+}

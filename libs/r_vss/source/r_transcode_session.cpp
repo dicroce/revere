@@ -85,14 +85,25 @@ unique_ptr<r_video_encoder> r_transcode_session::open_encoder() const
     );
 }
 
+void r_transcode_session::open_video_decoder()
+{
+    decoder.reset();
+    auto codec_id = r_av::encoding_to_av_codec_id(video_codec.name);
+    auto extradata = r_pipeline::get_video_codec_extradata(video_codec.name, video_codec.parameters);
+    auto next = make_unique<r_video_decoder>(codec_id, r_av::r_find_best_hw_accel(codec_id));
+    if(!extradata.empty())
+        next->set_extradata(extradata);
+    decoder = std::move(next);
+}
+
 void r_transcode_session::open_audio_decoder()
 {
     audio_decoder.reset();
-    auto codec_id = r_av::encoding_to_av_codec_id(audio_codec_name);
+    auto codec_id = r_av::encoding_to_av_codec_id(audio_codec.name);
 
     // Parse sample rate and channel count from stored codec parameters.
     r_nullable<int> source_rate, source_channels;
-    for(auto& part : r_string_utils::split(audio_codec_params, ","))
+    for(auto& part : r_string_utils::split(audio_codec.parameters, ","))
     {
         auto kv = r_string_utils::split(part, "=");
         if(kv.size() != 2) continue;
@@ -116,7 +127,7 @@ void r_transcode_session::open_audio_decoder()
     }
 
     auto next = make_unique<r_audio_decoder>(codec_id);
-    auto input_asc = r_pipeline::get_audio_codec_extradata(audio_codec_params);
+    auto input_asc = r_pipeline::get_audio_codec_extradata(audio_codec.parameters);
     if(!input_asc.empty())
         next->set_extradata(input_asc);
     // PCM codecs have no extradata; sample_rate and channels must be set explicitly.
@@ -129,10 +140,40 @@ void r_transcode_session::leave_sound_out(const exception& why)
 {
     audio_decoder.reset();
     sound_left_out = true;
-    R_LOG_WARNING("[TRANSCODE] Without the recording's sound (%s) from here on: %s", audio_codec_name.c_str(), why.what());
+    R_LOG_WARNING("[TRANSCODE] Without the recording's sound (%s) from here on: %s", audio_codec.name.c_str(), why.what());
+}
+
+void r_transcode_session::change_sound()
+{
+    try { open_audio_decoder(); }
+    catch(const exception& ex) { leave_sound_out(ex); }
 }
 
 r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms, const function<void()>& check)
+{
+    if(as_recorded && partway)
+    {
+        // This window's own key frame is where decoding can begin again.
+        decoder.reset();
+        newest_in = -1;
+    }
+    partway = true;
+    auto out = _transcode(in_bt, start_ms, check, !as_recorded);
+    partway = false;
+    return out;
+}
+
+r_blob_tree r_transcode_session::finish()
+{
+    r_blob_tree nothing;   // an answer without frames
+    nothing["has_audio"] = string("false");
+    if(!codec_initialized)
+        return nothing;
+    return _transcode(nothing, begins_ms, []() {}, true);
+}
+
+// last: nothing comes after this window that these decoders and this encoder have to go on with.
+r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms, const function<void()>& check, bool last)
 {
     bool has_audio = in_bt.has_key("has_audio") && (in_bt["has_audio"].get_string() == "true");
 
@@ -144,16 +185,8 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         if(!in_bt.has_key("video_codec_parameters"))
             R_THROW(("Blob tree missing video_codec_parameters."));
 
-        auto video_codec_name   = in_bt["video_codec_name"].get_string();
-        auto video_codec_params = in_bt["video_codec_parameters"].get_string();
-
-        auto codec_id = r_av::encoding_to_av_codec_id(video_codec_name);
-
-        auto extradata = r_pipeline::get_video_codec_extradata(video_codec_name, video_codec_params);
-
-        decoder = make_unique<r_video_decoder>(codec_id, r_av::r_find_best_hw_accel(codec_id));
-        if(!extradata.empty())
-            decoder->set_extradata(extradata);
+        r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_VIDEO, video_codec);
+        open_video_decoder();
 
         encoder = open_encoder();
         encoder_header = encoder->get_extradata();
@@ -176,8 +209,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         {
             try
             {
-                audio_codec_name   = in_bt["audio_codec_name"].get_string();
-                audio_codec_params = in_bt["audio_codec_parameters"].get_string();
+                r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_AUDIO, audio_codec);
                 open_audio_decoder();
 
                 // Always transcode to AAC; bitrate scales with channel count.
@@ -199,7 +231,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
 
                 audio_initialized = true;
                 R_LOG_INFO("[TRANSCODE] Audio initialized: %s -> aac, rate=%d, channels=%d, frame_size=%d",
-                           audio_codec_name.c_str(), audio_sample_rate,
+                           audio_codec.name.c_str(), audio_sample_rate,
                            audio_channels, audio_encoder->get_frame_size());
             }
             catch(const exception& ex) { leave_sound_out(ex); }
@@ -214,10 +246,9 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     out_bt["video_codec_parameters"] = output_video_codec_params;
 
     size_t n_frames     = in_bt.has_key("frames") ? in_bt["frames"].size() : 0;
-    size_t video_in = 0, video_decoded = 0;  // transcode_mostly_failed
 
-    struct out_frame { r_storage_media_type type; int64_t ts; bool key; vector<uint8_t> data; };
-    vector<out_frame> out_frames;
+    if(!as_recorded)
+        out_frames.clear();
     auto add_frame = [&](r_storage_media_type type, int64_t ts, bool key, const r_packet_info& pi)
     {
         out_frames.push_back({type, ts, key, vector<uint8_t>(pi.data, pi.data + pi.size)});
@@ -267,6 +298,16 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         encode_sound();
     };
 
+    // The rest of it.
+    auto finish_sound = [&]()
+    {
+        if(audio_channel_buffers[0].empty() && audio_pts == 0)
+            return;
+        fill_up_sound();
+        while(audio_encoder->flush() == R_CODEC_STATE_HAS_OUTPUT)
+            add_sound();
+    };
+
     // The time of a picture in the encoder's timebase units.
     auto picture_ts = [&](int64_t pts) { return first_ts + pts * 1000LL * (int64_t)framerate_den / (int64_t)framerate_num; };
 
@@ -276,7 +317,10 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     {
         ++encoder_packets;
         auto pi = encoder->get();
-        add_frame(R_STORAGE_MEDIA_TYPE_VIDEO, picture_ts(pi.pts), pi.key, pi);
+        auto recorded = recorded_ts.find(pi.pts);
+        add_frame(R_STORAGE_MEDIA_TYPE_VIDEO, recorded != recorded_ts.end() ? recorded->second : picture_ts(pi.pts), pi.key, pi);
+        if(recorded != recorded_ts.end())
+            recorded_ts.erase(recorded);
     };
 
     // Every packet is added, since those after it are built on it.
@@ -289,9 +333,16 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     };
 
     // Pictures come out of the decoder in the order they are shown, each with the time it was recorded at. With B-frames
-    // those times are out of order, so a few pictures wait here and the times are given out in order.
-    deque<shared_ptr<vector<uint8_t>>> waiting;
-    multiset<int64_t> waiting_times;
+    // those times are out of order, so a few pictures wait and the times are given out in order.
+    if(!as_recorded)
+    {
+        waiting.clear();
+        waiting_times.clear();
+        video_in = video_decoded = 0;
+    }
+    else if(begins_ms == -1)
+        begins_ms = start_ms;
+    const auto wanted_from = as_recorded ? begins_ms : start_ms;
 
     auto encode_next = [&]()
     {
@@ -303,6 +354,17 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         // Record the first frame's timestamp so we can compute relative positions.
         if(first_ts == -1)
             first_ts = ts;
+
+        if(as_recorded)
+        {
+            if(ts <= newest_ts)   // decoded again after a window that failed
+                return;
+            newest_ts = ts;
+            next_pts = (max)(next_pts, (int64_t)0);
+            recorded_ts[next_pts] = ts;
+            encode_picture(*decoded, next_pts++);
+            return;
+        }
 
         // Convert relative ms timestamp to encoder timebase units (e.g. 1/30 s for 30fps),
         // using midpoint rounding: pts = (rel_ms * fps_num + 500 * fps_den) / (1000 * fps_den)
@@ -339,12 +401,12 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
 
         // From the key frame at or before the window to its start, only the decoder needs the frames. They are never
         // encoded: the encoder's first picture is its key frame, and it has to be one the clip keeps.
-        const auto recorded_ts = decoder->output_pts();
-        if(recorded_ts < start_ms)
+        const auto picture_recorded_at = decoder->output_pts();
+        if(picture_recorded_at < wanted_from)
             return;
 
         waiting.push_back(decoder->get(AV_PIX_FMT_YUV420P, output_width, output_height, 1));
-        waiting_times.insert(recorded_ts);
+        waiting_times.insert(picture_recorded_at);
         if(waiting.size() > MAX_REORDERED)
             encode_next();
     };
@@ -354,8 +416,24 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     // window begins just after it, the sound from in between hasn't been in either.
     const int64_t sound_from = (audio_last_ts == -1) ? start_ms : start_ms - 500LL * framerate_den / framerate_num - 1;
 
-    // The last window left the decoder emptied, or partway if it failed. This one begins at a key frame of its own.
-    decoder->restart();
+    // The last window left the decoder emptied, or partway if it failed. This one begins at a key frame of its own, which
+    // can be from before a change of codec that the last window went past.
+    const bool other = r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_VIDEO, video_codec);
+    if(as_recorded && other && decoder)
+        while(has_picture(decoder->flush()))
+            take_picture();
+    if(other)
+        decoder.reset();
+    // What waits is from before this decoder's pictures, some of which may have been decoded before.
+    if(as_recorded && !decoder)
+        while(!waiting.empty())
+            encode_next();
+    if(!decoder && n_frames > 0)   // finish() has none to decode
+        open_video_decoder();
+    else if(decoder && !as_recorded)
+        decoder->restart();
+    if(audio_initialized && r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_AUDIO, audio_codec))
+        change_sound();
 
     for(size_t fi = 0; fi < n_frames; ++fi)
     {
@@ -367,8 +445,22 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         auto ts  = in_bt["frames"][fi]["ts"].get_value<int64_t>();
         auto& frame_data = in_bt["frames"][fi]["data"].get_blob();
 
+        // From here on the recording has another codec. The pictures from before come out first.
+        if(sid == R_STORAGE_MEDIA_TYPE_VIDEO && r_next_codec(in_bt["frames"][fi], R_STORAGE_MEDIA_TYPE_VIDEO, video_codec))
+        {
+            while(has_picture(decoder->flush()))
+                take_picture();
+            R_LOG_INFO("[TRANSCODE] The recording goes on as %s", video_codec.name.c_str());
+            open_video_decoder();
+        }
+        else if(sid == R_STORAGE_MEDIA_TYPE_AUDIO && audio_initialized && r_next_codec(in_bt["frames"][fi], R_STORAGE_MEDIA_TYPE_AUDIO, audio_codec))
+            change_sound();
+
         if(sid == R_STORAGE_MEDIA_TYPE_VIDEO)
         {
+            if(as_recorded && ts <= newest_in)   // from the key frame before this window: the decoder has had it
+                continue;
+            newest_in = ts;
             ++video_in;
             decoder->attach_buffer(frame_data.data(), frame_data.size(), ts);
             while(has_picture(decoder->decode()))
@@ -391,6 +483,10 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
             const int64_t due = (ts - audio_first_ts) * audio_sample_rate / 1000;
             const int64_t counted = audio_pts + (int64_t)audio_channel_buffers[0].size();
             const bool gap = due - counted > audio_sample_rate * AUDIO_GAP_MS / 1000;
+            // And the other way round: where a camera's sound clock went back, more of it was recorded than the time it was
+            // recorded in. What is too much is left out, or all that follows would play as much too late.
+            if(counted - due > audio_sample_rate * AUDIO_GAP_MS / 1000)
+                audio_too_much = true;
             if(gap)
             {
                 // The last samples from before it stay there.
@@ -418,10 +514,16 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
             {
                 int nb_samples = (int)(decoded->size() / (audio_channels * sizeof(float)));
                 const float* src = reinterpret_cast<const float*>(decoded->data());
+                int skip = 0;
+                if(audio_too_much)
+                {
+                    skip = (int)(max)((int64_t)0, (min)((int64_t)nb_samples, counted - due));
+                    audio_too_much = skip == nb_samples;
+                }
                 for(int ch = 0; ch < audio_channels; ++ch)
                 {
                     auto& chbuf = audio_channel_buffers[ch];
-                    chbuf.insert(chbuf.end(), src + ch * nb_samples, src + ch * nb_samples + nb_samples);
+                    chbuf.insert(chbuf.end(), src + ch * nb_samples + skip, src + (ch + 1) * nb_samples);
                 }
 
                 encode_sound();
@@ -430,17 +532,28 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     }
 
     // What the decoder still holds.
-    while(has_picture(decoder->flush()))
-        take_picture();
-    while(!waiting.empty())
-        encode_next();
+    if(last)
+    {
+        while(decoder && has_picture(decoder->flush()))
+            take_picture();
+        while(!waiting.empty())
+            encode_next();
+    }
 
     // What the encoder still holds. (Graphics cards hold a picture or two.) No window is known to be the clip's last, so
     // each gets all of its own. An encoder takes no more once it's emptied (libx264 refuses, though FFmpeg says it goes
     // on), so a new one does. It is opened first: a clip has one header, so it has to make the same stream, and one that
     // finds no room on the card is libx264. Without one, the pictures come with the next window.
     auto ed = encoder->get_extradata();   // of the one that made these pictures
-    if(encoder_pictures > encoder_packets)
+    if(as_recorded && last)
+    {
+        while(encoder->flush() == R_CODEC_STATE_HAS_OUTPUT)
+            add_picture();
+        ed = encoder->get_extradata();
+        if(audio_initialized)
+            finish_sound();
+    }
+    else if(!as_recorded && encoder_pictures > encoder_packets)
     {
         auto next = open_encoder();
         if(string(next->name()) == encoder->name() && next->get_extradata() == encoder_header)
@@ -457,7 +570,7 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     }
 
     // A chunk that mostly didn't decode would go out as the last good picture repeated (see Fill above).
-    if(transcode_mostly_failed(video_in, video_decoded))
+    if(!as_recorded && transcode_mostly_failed(video_in, video_decoded))
         R_THROW(("Transcode failed: %zu of %zu video frames decoded.", video_decoded, video_in));
 
     // A decoder can refuse its parameters as late as at its first packet. A clip that never gets any sound doesn't promise it.
@@ -468,6 +581,11 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         out_bt["audio_codec_name"]       = string("aac");
         out_bt["audio_codec_parameters"] = output_audio_codec_params;
     }
+
+    picture_given = picture_given || any_of(out_frames.begin(), out_frames.end(),
+                                            [](const out_frame& f) { return f.type == R_STORAGE_MEDIA_TYPE_VIDEO; });
+    if(as_recorded && !last && !picture_given)
+        return out_bt;
 
     // In the order of their times: pictures wait for others, and sound gets ahead of them. A reader may take the first
     // frame's time as the clip's beginning.
@@ -547,5 +665,6 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
         }
     }
 
+    out_frames.clear();
     return out_bt;
 }

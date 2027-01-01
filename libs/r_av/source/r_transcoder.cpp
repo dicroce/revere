@@ -121,7 +121,7 @@ void r_transcoder::stop()
         _worker.join();
 }
 
-void r_transcoder::write_frame(const uint8_t* data, size_t size, int64_t pts)
+void r_transcoder::_queue_frame(queued_frame&& frame)
 {
     std::unique_lock<std::mutex> lock(_queue_mutex);
 
@@ -133,13 +133,25 @@ void r_transcoder::write_frame(const uint8_t* data, size_t size, int64_t pts)
     if (!_running || _worker_done)
         return;
 
-    queued_frame frame;
-    frame.data.resize(size);
-    memcpy(frame.data.data(), data, size);
-    frame.pts = pts;
-
     _input_queue.push_back(std::move(frame));
     _queue_cv.notify_one();
+}
+
+void r_transcoder::write_frame(const uint8_t* data, size_t size, int64_t pts)
+{
+    queued_frame frame;
+    frame.data.assign(data, data + size);
+    frame.pts = pts;
+    _queue_frame(std::move(frame));
+}
+
+void r_transcoder::set_input(AVCodecID input_codec, const std::vector<uint8_t>& input_extradata)
+{
+    queued_frame change;
+    change.data = input_extradata;
+    change.pts = 0;
+    change.input_codec = input_codec;
+    _queue_frame(std::move(change));
 }
 
 void r_transcoder::write_audio_frame(const uint8_t* data, size_t size, int64_t pts)
@@ -147,22 +159,71 @@ void r_transcoder::write_audio_frame(const uint8_t* data, size_t size, int64_t p
     if (!_has_audio || size == 0)
         return;
 
-    std::unique_lock<std::mutex> lock(_queue_mutex);
-
-    _queue_cv.wait(lock, [this] {
-        return _input_queue.size() < _max_queue_size || !_running || _worker_done;
-    });
-
-    if (!_running || _worker_done)
-        return;
-
     queued_frame frame;
     frame.data.assign(data, data + size);
     frame.pts = pts;
     frame.audio = true;
+    _queue_frame(std::move(frame));
+}
 
-    _input_queue.push_back(std::move(frame));
-    _queue_cv.notify_one();
+void r_transcoder::_write_decoded(int64_t encoder_pts)
+{
+    auto write_encoded = [this] {
+        while (_encoder.encode() == R_CODEC_STATE_HAS_OUTPUT)
+        {
+            auto pi = _encoder.get();
+            _muxer.write_video_frame(pi.data, pi.size, pi.pts, pi.dts, pi.time_base, pi.key);
+            _bytes_encoded_this_window += pi.size;
+        }
+    };
+
+    // Fit the frame to the output rate, BEFORE it is downloaded and
+    // scaled: at a 30 fps camera and 15 fps output, half the frames
+    // are dropped, and scaling those first cost more than the decode.
+    auto plan = _selector.next(encoder_pts);
+    if (!plan.keep)
+        return;
+
+    // Fill a gap in the input by repeating the previous frame
+    for (int64_t pts = plan.pts - plan.repeats; pts < plan.pts; ++pts)
+    {
+        if (_last_decoded_frame)
+        {
+            _encoder.attach_buffer(_last_decoded_frame->data(), _last_decoded_frame->size(), pts);
+            write_encoded();
+        }
+    }
+
+    // Get decoded frame (with scaling)
+    auto decoded = _decoder.get(
+        AV_PIX_FMT_YUV420P,
+        _output_width,
+        _output_height,
+        1
+    );
+
+    // Encode current frame
+    _encoder.attach_buffer(decoded->data(), decoded->size(), plan.pts);
+    write_encoded();
+
+    // Check bitrate adjustment
+    if (_enable_dynamic_bitrate)
+    {
+        auto now = std::chrono::steady_clock::now();
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - _last_bitrate_check
+        ).count();
+
+        if (elapsed_ms >= 5000)
+        {
+            // The window is checked on a frame, so it runs a little over 5 s: the rate is over what elapsed.
+            _adjust_bitrate(static_cast<uint32_t>(elapsed_ms));
+            _last_bitrate_check = now;
+            _bytes_encoded_this_window = 0;
+        }
+    }
+
+    _last_decoded_frame = decoded;
 }
 
 void r_transcoder::_worker_thread()
@@ -172,6 +233,7 @@ void r_transcoder::_worker_thread()
         AVRational encoder_tb;
         encoder_tb.num = _framerate.den;
         encoder_tb.den = _framerate.num;
+        int64_t last_tick = 0;   // of the newest picture decoded, in the encoder's units
 
         while (_running)
         {
@@ -215,7 +277,19 @@ void r_transcoder::_worker_thread()
                 continue;
             }
 
-            // 2. Decode
+            // 2. Another input from here on: what the old decoder still holds, on the ticks after its last frame, then a
+            // decoder for the new one.
+            if (frame.input_codec != AV_CODEC_ID_NONE)
+            {
+                for (auto s = _decoder.flush(); s == R_CODEC_STATE_HAS_OUTPUT || s == R_CODEC_STATE_AGAIN_HAS_OUTPUT; s = _decoder.flush())
+                    _write_decoded(++last_tick);
+                _decoder = r_video_decoder(frame.input_codec, r_find_best_hw_accel(frame.input_codec));
+                if (!frame.data.empty())
+                    _decoder.set_extradata(frame.data);
+                continue;
+            }
+
+            // 3. Decode
             _decoder.attach_buffer(frame.data.data(), frame.data.size());
             auto decode_state = _decoder.decode();
 
@@ -223,75 +297,9 @@ void r_transcoder::_worker_thread()
                 decode_state != R_CODEC_STATE_AGAIN_HAS_OUTPUT)
                 continue;
 
-            // 3. Fit the frame to the output rate, BEFORE it is downloaded and
-            // scaled: at a 30 fps camera and 15 fps output, half the frames
-            // are dropped, and scaling those first cost more than the decode.
-            auto plan = _selector.next(av_rescale_q(frame.pts, _input_timebase, encoder_tb));
-            if (!plan.keep)
-                continue;
-
-            // 4. Fill a gap in the input by repeating the previous frame
-            for (int64_t pts = plan.pts - plan.repeats; pts < plan.pts; ++pts)
-            {
-                if (_last_decoded_frame)
-                {
-                    _encoder.attach_buffer(_last_decoded_frame->data(), _last_decoded_frame->size(), pts);
-                    while(true)
-                    {
-                        auto encode_state = _encoder.encode();
-                        if (encode_state == R_CODEC_STATE_HAS_OUTPUT)
-                        {
-                            auto pi = _encoder.get();
-                            _muxer.write_video_frame(pi.data, pi.size, pi.pts, pi.dts, pi.time_base, pi.key);
-                            _bytes_encoded_this_window += pi.size;
-                        }
-                        else break;
-                    }
-                }
-            }
-
-            // 5. Get decoded frame (with scaling)
-            auto decoded = _decoder.get(
-                AV_PIX_FMT_YUV420P,
-                _output_width,
-                _output_height,
-                1
-            );
-
-            // Encode current frame
-            _encoder.attach_buffer(decoded->data(), decoded->size(), plan.pts);
-            
-            while(true)
-            {
-                auto encode_state = _encoder.encode();
-
-                if (encode_state == R_CODEC_STATE_HAS_OUTPUT)
-                {
-                    auto pi = _encoder.get();
-                    _muxer.write_video_frame(pi.data, pi.size, pi.pts, pi.dts, pi.time_base, pi.key);
-                    _bytes_encoded_this_window += pi.size;
-                }
-                else break;
-            }
-
-                // Check bitrate adjustment
-                if (_enable_dynamic_bitrate)
-                {
-                    auto now = std::chrono::steady_clock::now();
-                    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        now - _last_bitrate_check
-                    ).count();
-
-                    if (elapsed_ms >= 5000)
-                    {
-                        // The window is checked on a frame, so it runs a little over 5 s: the rate is over what elapsed.
-                        _adjust_bitrate(static_cast<uint32_t>(elapsed_ms));
-                        _last_bitrate_check = now;
-                        _bytes_encoded_this_window = 0;
-                    }
-                }
-
-            _last_decoded_frame = decoded;
+            // 4. Encode and write
+            last_tick = av_rescale_q(frame.pts, _input_timebase, encoder_tb);
+            _write_decoded(last_tick);
         }
 
         // Flush encoder

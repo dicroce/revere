@@ -156,13 +156,24 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
         return;
 
     auto at_sample = ts_ms * _rate / 1000;
+    int64_t ahead = 0;   // how far the sound has got past this packet's time
     if(!_anchored)
     {
         _next_sample = at_sample;
         _anchored = true;
     }
-    else if(_in_pause || (at_sample - _sound_end()) * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
-        _silence_to(muxer, at_sample);
+    else
+    {
+        const auto pause = at_sample - _sound_end();
+        if(pause > 0 && (_in_pause || pause * 1000 / _rate > EXPORT_AUDIO_GAP_MS))
+            _silence_to(muxer, at_sample);
+        else
+            ahead = -pause;
+        // Where a camera's sound clock went back, more was recorded than the time it was recorded in. What is too much is
+        // left out, or all that follows would play as much too late.
+        if(ahead * 1000 / _rate > EXPORT_AUDIO_GAP_MS)
+            _too_much = true;
+    }
     _in_pause = false;
 
     _decoder->attach_buffer(data, size);
@@ -174,8 +185,14 @@ void r_export_audio::write(r_av::r_muxer& muxer, const uint8_t* data, size_t siz
     auto decoded = _decoder->get(AV_SAMPLE_FMT_FLTP, _rate, _channels);
     auto n = decoded->size() / (_channels * sizeof(float));
     auto src = reinterpret_cast<const float*>(decoded->data());
+    size_t skip = 0;
+    if(_too_much)
+    {
+        skip = (size_t)(max)((int64_t)0, (min)((int64_t)n, ahead));
+        _too_much = skip == n;
+    }
     for(int ch = 0; ch < _channels; ++ch)
-        _pending[ch].insert(_pending[ch].end(), src + ch * n, src + (ch + 1) * n);
+        _pending[ch].insert(_pending[ch].end(), src + ch * n + skip, src + (ch + 1) * n);
 
     _encode_pending(muxer, false);
 }

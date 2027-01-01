@@ -70,6 +70,7 @@ private:
     bool _anchored {false};
     bool _in_pause {false};                     // picture_at() has written silence since the last packet
     int64_t _next_sample {0};                   // the next pending sample's time, in samples from the export's start
+    bool _too_much {false};                     // sound is being left out until the export is back in time
     int64_t _packet_end {0};                    // where the last copied packet ends by its own time, in samples
 };
 

@@ -1721,13 +1721,17 @@ recap_result r_vss::query_get_recap(const string& top_dir, r_devices& devices, c
         const size_t n = bt.has_key("frames") ? bt["frames"].size() : 0;
         if(n > 0)
         {
-            auto codec_name = bt["video_codec_name"].get_string();
-            auto codec_params = bt["video_codec_parameters"].get_string();
+            r_recorded_codec codec;
+            r_next_codec(bt, R_STORAGE_MEDIA_TYPE_VIDEO, codec);
             // Each stored frame is one whole access unit, so no parser: with one, a frame comes out only when
             // the next goes in, a frame behind, and the last never does.
-            r_video_decoder decoder(r_av::encoding_to_av_codec_id(codec_name), r_av::r_hw_accel::none, false);
-            // Each frame out as it's decoded, so it's kept against its own time.
-            decoder.set_low_latency();
+            const auto new_decoder = [&]() {
+                r_video_decoder d(r_av::encoding_to_av_codec_id(codec.name), r_av::r_hw_accel::none, false);
+                // Each frame out as it's decoded, so it's kept against its own time.
+                d.set_low_latency();
+                return d;
+            };
+            auto decoder = new_decoder();
             bool extradata_checked = false;
             size_t next = 0;
             // A decoded frame, at the time of the stored frame that made it: kept if it reaches the next planned time.
@@ -1744,15 +1748,31 @@ recap_result r_vss::query_get_recap(const string& top_dir, r_devices& devices, c
             };
             const auto has_output = [](r_codec_state ds) { return ds == R_CODEC_STATE_HAS_OUTPUT || ds == R_CODEC_STATE_AGAIN_HAS_OUTPUT; };
             int64_t last_ts = 0;
+            // What the decoder still holds, at the last frame's time.
+            const auto empty_decoder = [&]() {
+                for(int calls = 0; calls < RECAP_DECODE_CALLS && next < plan.times.size(); ++calls)
+                {
+                    if(!has_output(decoder.flush()))
+                        break;
+                    consider(last_ts);
+                }
+            };
             for(size_t fi = 0; fi < n && next < plan.times.size(); ++fi)
             {
+                // The camera went on with its other stream, say: from this key frame on, another codec or picture size.
+                if(r_next_codec(bt["frames"][fi], R_STORAGE_MEDIA_TYPE_VIDEO, codec))
+                {
+                    empty_decoder();
+                    decoder = new_decoder();
+                    extradata_checked = false;
+                }
                 auto data = bt["frames"][fi]["data"].get_blob();
                 auto ts = r_string_utils::s_to_int64(bt["frames"][fi]["ts"].get_string());
                 last_ts = ts;
                 if(!extradata_checked)
                 {
                     if(!_has_inline_sps(data))
-                        decoder.set_extradata(r_pipeline::get_video_codec_extradata(codec_name, codec_params));
+                        decoder.set_extradata(r_pipeline::get_video_codec_extradata(codec.name, codec.parameters));
                     extradata_checked = true;
                 }
                 decoder.attach_buffer(data.data(), data.size());
@@ -1764,14 +1784,7 @@ recap_result r_vss::query_get_recap(const string& top_dir, r_devices& devices, c
                     consider(ts);
                 }
             }
-            // What the decoder still holds, at the last frame's time.
-            for(int calls = 0; calls < RECAP_DECODE_CALLS && next < plan.times.size(); ++calls)
-            {
-                auto ds = decoder.flush();
-                if(!has_output(ds))
-                    break;
-                consider(last_ts);
-            }
+            empty_decoder();
         }
     }
 

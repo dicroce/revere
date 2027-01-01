@@ -105,6 +105,13 @@ public:
     R_API void write_frame(const uint8_t* data, size_t size, int64_t pts);
 
     /**
+     * The frames written from here on are of another codec, or of other pictures: a recording that goes on with a
+     * camera's other stream. The next write_frame is a key frame. The output goes on as it was, at its size; those written
+     * before come out first.
+     */
+    R_API void set_input(AVCodecID input_codec, const std::vector<uint8_t>& input_extradata);
+
+    /**
      * One encoded audio frame at its pts (the input timebase, as write_frame's), written to the output's audio stream
      * as it is. Ignored when the transcoder was made without audio. Queued with the video, so the output is written
      * from one thread.
@@ -138,6 +145,9 @@ public:
 
 private:
     void _worker_thread();
+    // Encodes and writes the picture the decoder just gave, at its time in the encoder's units, if the output rate has
+    // room for it.
+    void _write_decoded(int64_t encoder_pts);
     void _adjust_bitrate(uint32_t window_ms);
 
     // Threading
@@ -152,7 +162,10 @@ private:
         std::vector<uint8_t> data;
         int64_t pts;
         bool audio{false};
+        // Not a frame, but a change of input (set_input): data is its extradata.
+        AVCodecID input_codec{AV_CODEC_ID_NONE};
     };
+    void _queue_frame(queued_frame&& frame);
     std::deque<queued_frame> _input_queue;
     std::mutex _queue_mutex;
     std::condition_variable _queue_cv;
