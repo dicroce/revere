@@ -152,7 +152,6 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
     _maybe_video_storage_write_context(),
     _maybe_audio_storage_write_context(),
     _last_v_time(system_clock::now()),
-    _last_a_time(system_clock::now()),
     _last_v_write_time(system_clock::now()),
     _has_audio(false),
     _stream_start_ts(),
@@ -207,14 +206,31 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
     if(!_records_audio)
         R_LOG_INFO("Camera %s: audio is off, so its audio isn't recorded or restreamed", camera.id.c_str());
 
-    _source.set_audio_sample_cb([this](const sample_context& sc, const r_gst_buffer& buffer, bool key, int64_t pts){
+    _source.set_audio_sample_cb([this](const sample_context& sc, const r_gst_buffer& buffer, bool key, int64_t camera_pts){
 
         try
         {
             auto mi = buffer.map(r_gst_buffer::MT_READ);
             // With the video's wall-clock correction (r_ts_discipline), so sound
-            // and picture stay as far apart as the camera sent them.
-            const r_audio_sample sample {mi.data(), mi.size(), key, (sc.stream_start_ts() + pts) + _ts_discipline.correction_ms(), pts};
+            // and picture stay as far apart as the camera sent them. Moved to the
+            // picture's time where the sound's own can't be right (r_sound_place),
+            // its pts with it: the restream times sound by that.
+            const auto camera_ts = (sc.stream_start_ts() + camera_pts) + _ts_discipline.correction_ms();
+            const auto now_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+            const auto steady_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+            const auto moved = _records_audio ? _sound_place.sound(camera_ts, now_ms, steady_ms) : 0;
+            const auto pts = camera_pts + moved;
+            // Said once a minute at most: a camera whose sound has no usable clock at all is placed again and again.
+            if(_records_audio && _sound_place.placed() && now_ms - _sound_placed_said_ms >= 60000)
+            {
+                _sound_placed_said_ms = now_ms;
+                R_LOG_WARNING("recording time[%s]: the sound's own time can't be right; it is stored with the picture (moved by %lld ms)",
+                              (_camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value()).c_str(), (long long)moved);
+            }
+            if(const auto away_ms = _records_audio ? _sound_watch.sound(steady_ms) : 0)
+                R_LOG_INFO("Camera %s: sound again, after %lld minutes without any",
+                           (_camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value()).c_str(), (long long)(away_ms / 60000));
+            const r_audio_sample sample {mi.data(), mi.size(), key, camera_ts + moved, pts};
             r_audio_sinks sinks;
 
             // The first kept sample's setup, and the session's counts.
@@ -274,7 +290,6 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                 if(!this->_got_first_audio_sample)
                     this->_got_first_audio_sample = true;
 
-                _last_a_time = system_clock::now();
                 _a_bytes_received += sample.size;
                 _record_byte_sample();
 
@@ -346,12 +361,11 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                         if(!lrs.first_restream_a_times_set)
                         {
                             lrs.first_restream_a_times_set = true;
-                            // Fold any skew that accumulated before the first audio
-                            // frame into the base, so the first outgoing audio pts
-                            // is 0 (not 0 - skew, which would wrap unsigned).
+                            // From the picture's start, with the skew so far: a camera that
+                            // was quiet until now is heard where it is, not at the start.
                             auto skew_at_set = lrs.catchup_skew_ns.load(std::memory_order_relaxed);
-                            lrs.first_restream_a_pts = pts * 1000000 - skew_at_set;
-                            lrs.first_restream_a_dts = pts * 1000000 - skew_at_set;
+                            lrs.first_restream_a_pts = restream_sound_base(pts * 1000000, skew_at_set, lrs.first_restream_v_pts);
+                            lrs.first_restream_a_dts = restream_sound_base(pts * 1000000, skew_at_set, lrs.first_restream_v_dts);
                         }
 
                         // Apply the video-driven catch-up skew (see the video post
@@ -361,8 +375,8 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
                         // audio frame interval, so audio pts stay monotonic.
                         auto skew = lrs.catchup_skew_ns.load(std::memory_order_relaxed);
                         _frame_context fc;
-                        fc.gst_pts = (pts * 1000000) - lrs.first_restream_a_pts - skew;
-                        fc.gst_dts = (pts * 1000000) - lrs.first_restream_a_dts - skew;
+                        fc.gst_pts = restream_sound_time(pts * 1000000, lrs.first_restream_a_pts, skew);
+                        fc.gst_dts = restream_sound_time(pts * 1000000, lrs.first_restream_a_dts, skew);
 
                         fc.key = key;
                         if(lrs.pcm_decoder)
@@ -438,9 +452,22 @@ r_recording_context::r_recording_context(r_stream_keeper* sk, const r_camera& ca
             const auto raw_ts = (sc.stream_start_ts() + pts);
             // While frames reach us behind live, their lateness is ours, not
             // the camera's clock, so it mustn't pull the timeline later.
-            const auto ts = raw_ts + _ts_discipline.video_frame(
-                raw_ts, duration_cast<milliseconds>(_last_v_time.time_since_epoch()).count(),
-                ingest_lag_ms > r_lag_watchdog::LAG_MS);
+            const auto arrived = duration_cast<milliseconds>(_last_v_time.time_since_epoch()).count();
+            const auto ts = raw_ts + _ts_discipline.video_frame(raw_ts, arrived, ingest_lag_ms > r_lag_watchdog::LAG_MS);
+            const auto steady_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+            _sound_place.picture(ts, steady_ms);
+            if(_has_audio && _records_audio && _sound_watch.picture(steady_ms))
+            {
+                const auto name = _camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value();
+                const int minutes = (int)(r_sound_watch::AWAY_MS / 60000);
+                if(_sound_watch.broke_off())
+                {
+                    // Once: the next connection starts with a watch of its own.
+                    R_LOG_WARNING("Camera %s: its sound ran all the time and stopped %d minutes ago; reconnecting once", name.c_str(), minutes);
+                    drop();
+                }
+                else R_LOG_INFO("Camera %s announces sound but has sent none for %d minutes; its picture goes on, so it stays connected", name.c_str(), minutes);
+            }
             if(_ts_discipline.jumped())
             {
                 auto name = _camera.friendly_name.is_null() ? _camera.id : _camera.friendly_name.value();
@@ -706,15 +733,14 @@ int64_t r_recording_context::storage_timeline_lag_ms() const
     return (lag > 0) ? lag : 0;
 }
 
+bool r_vss::recording_stream_dead(bool ended, system_clock::duration since_video)
+{
+    return ended || since_video > STREAM_DEAD_AFTER;
+}
+
 bool r_recording_context::dead() const
 {
-    auto now = system_clock::now();
-    auto video_dead = ((now - _last_v_time) > seconds(20));
-    bool is_dead = (_has_audio)?((now - _last_a_time) > seconds(20))||video_dead:video_dead;
-    if(_die)
-        is_dead = true;
-
-    return is_dead;
+    return recording_stream_dead(_die, system_clock::now() - _last_v_time);
 }
 
 r_camera r_recording_context::camera() const
@@ -863,14 +889,14 @@ void r_live_video_fanout::post(int64_t pts, bool key, const r_pipeline::r_gst_bu
 
         if(lrs.live_restream_key_sent || key)
         {
-            lrs.live_restream_key_sent = true;
-
             if(!lrs.first_restream_v_times_set)
             {
                 lrs.first_restream_v_times_set = true;
                 lrs.first_restream_v_pts = pts * 1000000;
                 lrs.first_restream_v_dts = pts * 1000000;
             }
+            // Only now: the sound's thread counts from those times once it sees this.
+            lrs.live_restream_key_sent = true;
 
             // Live-edge catch-up: while this viewer's standing queue is
             // deep, grow the skew by CATCHUP_RATE of each source frame

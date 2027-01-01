@@ -162,6 +162,20 @@ R_API void stamp_newest_gop_frame(std::deque<_gop_cache_entry>& cache, int64_t s
 // which must outlive the result. A frame never stamped is marked not stored.
 R_API std::vector<r_gop_frame> gop_for_feeds(const std::deque<_gop_cache_entry>& cache, std::vector<r_pipeline::r_gst_buffer::r_map_info>& maps);
 
+// What a viewer's sound is counted from (taken off its pts), asked with the first sound it gets: the viewer's picture, so
+// that sound which begins later is as far behind the picture as it was sent, not at its start. Sound from before the
+// picture began, or less than the skew after it, starts at 0 as it comes: the times are unsigned.
+inline uint64_t restream_sound_base(uint64_t pts_ns, uint64_t skew_ns, uint64_t picture_base_ns)
+{
+    return pts_ns >= picture_base_ns + skew_ns ? picture_base_ns : pts_ns - skew_ns;
+}
+// The time a viewer gets for its sound at pts_ns. Never below 0: sound from before the picture's start, or moved back
+// (r_sound_place) in a viewer's first seconds.
+inline uint64_t restream_sound_time(uint64_t pts_ns, uint64_t base_ns, uint64_t skew_ns)
+{
+    return pts_ns > base_ns + skew_ns ? pts_ns - base_ns - skew_ns : 0;
+}
+
 struct live_restreaming_state
 {
     r_recording_context* rc {nullptr};
@@ -183,7 +197,9 @@ struct live_restreaming_state
     r_restream_track_gate audio_gate;
     bool audio_unread {false}; // source thread only: audio is being left out
     std::chrono::steady_clock::time_point created_at {std::chrono::steady_clock::now()};
-    bool live_restream_key_sent {false};
+    // The viewer has its first picture, and the times it is counted from (first_restream_v_*) are set. The sound's thread
+    // reads them once this is true, hence atomic and set after them.
+    std::atomic<bool> live_restream_key_sent {false};
     // Set true at LRS creation; the source thread drains the recording
     // context's GOP cache into this LRS on the next video frame, then clears
     // the flag. This lets a new viewer get frames immediately instead of
@@ -243,6 +259,15 @@ private:
 // names the session in logs.
 R_API void live_restream_configure_video_only(r_live_restream_host* sk, GstRTSPMedia* media, const std::string& key, const std::string& name, const r_pipeline::r_gst_caps& caps);
 
+// How long a camera's picture may stay away before its stream counts as dead.
+constexpr std::chrono::seconds STREAM_DEAD_AFTER {20};
+
+// Whether a recording's stream is dead, so the stream keeper starts it again: it `ended` (the camera closed it, or it
+// failed), or no picture has come for longer than STREAM_DEAD_AFTER. Sound that stays away says nothing: some cameras
+// announce sound and send it only while there is some, or never, and starting those again every 20 s left holes in a
+// recording whose picture was fine.
+R_API bool recording_stream_dead(bool ended, std::chrono::system_clock::duration since_video);
+
 class r_recording_context
 {
 public:
@@ -256,7 +281,8 @@ public:
     R_API r_recording_context& operator=(const r_recording_context&) = delete;
     R_API r_recording_context& operator=(r_recording_context&&) noexcept = delete;
 
-    // 20 s without video (or audio, when it has some), the camera ended the stream or it failed, or drop().
+    // 20 s without video, the camera ended the stream or it failed, or drop() (recording_stream_dead). Never because of
+    // sound that is quiet; sound that ran for an hour and broke off is worth one drop() (r_sound_watch).
     R_API bool dead() const;
     // Marks this stream dead now, so the stream keeper ends it (a TEARDOWN, the sockets closed) and starts it again,
     // without waiting for it to go quiet: the network it was on changed.
@@ -357,7 +383,6 @@ private:
     r_utils::r_nullable<r_storage::r_storage_write_context> _maybe_video_storage_write_context;
     r_utils::r_nullable<r_storage::r_storage_write_context> _maybe_audio_storage_write_context;
     std::chrono::system_clock::time_point _last_v_time;
-    std::chrono::system_clock::time_point _last_a_time;
     std::chrono::system_clock::time_point _last_v_write_time; // creation: storage_write_lag_ms() before the first write
     bool _has_audio;
     bool _records_audio {true};
@@ -388,6 +413,11 @@ private:
     // Keeps the recorded timeline on the wall clock. Fed from the video sample
     // callback; the audio callback reads its correction.
     r_ts_discipline _ts_discipline;
+    // Where sound belongs whose own time can't be right: told of each picture, asked for each sound packet.
+    r_sound_place _sound_place;
+    int64_t _sound_placed_said_ms {0};   // the sound callback's
+    // Tells the log of announced sound that stays away for long, and of its return.
+    r_sound_watch _sound_watch;
     mutable std::deque<std::pair<std::chrono::system_clock::time_point, uint64_t>> _byte_rate_samples;
 
     void _record_byte_sample();
