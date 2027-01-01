@@ -92,6 +92,12 @@ struct r_transcode_session
     // Pictures the decoder gave, and the times they were recorded at: see transcode().
     std::deque<std::shared_ptr<std::vector<uint8_t>>> waiting;
     std::multiset<int64_t> waiting_times;
+
+    // Converted and not given out yet. as_recorded: also from a window that failed partway, since the pictures after it are
+    // built on those, and the first sound until the first picture is there, since what comes first may be the picture.
+    struct out_frame { r_storage::r_storage_media_type type; int64_t ts; bool key; std::vector<uint8_t> data; };
+    std::vector<out_frame> out_frames;
+    bool picture_given = false;
     std::shared_ptr<std::vector<uint8_t>> last_decoded_frame; // last YUV frame for duplication
 
     // Held for a whole /transcode of this session, so its decoder and encoder
@@ -101,7 +107,8 @@ struct r_transcode_session
     // Transcodes one window: in_bt is r_storage_file_reader::query()'s answer for it, which begins at the key frame at
     // or before start_ms. Returns the same kind of blob tree. check is called before each frame, and may throw to stop.
     // Every picture of the window is in it, with the sound, in the order of their times. The last sound, less than 0.1 s,
-    // can come with the next window.
+    // can come with the next window. as_recorded: so can the last few pictures, and after a window that failed what had
+    // been converted of it.
     R_API r_utils::r_blob_tree transcode(r_utils::r_blob_tree& in_bt, int64_t start_ms, const std::function<void()>& check);
 
     // as_recorded: the pictures and the sound still held after the last window.

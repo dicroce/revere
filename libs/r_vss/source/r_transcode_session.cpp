@@ -155,8 +155,6 @@ r_blob_tree r_transcode_session::transcode(r_blob_tree& in_bt, int64_t start_ms,
     {
         // This window's own key frame is where decoding can begin again.
         decoder.reset();
-        waiting.clear();
-        waiting_times.clear();
         newest_in = -1;
     }
     partway = true;
@@ -249,8 +247,8 @@ r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms
 
     size_t n_frames     = in_bt.has_key("frames") ? in_bt["frames"].size() : 0;
 
-    struct out_frame { r_storage_media_type type; int64_t ts; bool key; vector<uint8_t> data; };
-    vector<out_frame> out_frames;
+    if(!as_recorded)
+        out_frames.clear();
     auto add_frame = [&](r_storage_media_type type, int64_t ts, bool key, const r_packet_info& pi)
     {
         out_frames.push_back({type, ts, key, vector<uint8_t>(pi.data, pi.data + pi.size)});
@@ -424,9 +422,15 @@ r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms
     if(as_recorded && other && decoder)
         while(has_picture(decoder->flush()))
             take_picture();
-    if(other || !decoder)
+    if(other)
+        decoder.reset();
+    // What waits is from before this decoder's pictures, some of which may have been decoded before.
+    if(as_recorded && !decoder)
+        while(!waiting.empty())
+            encode_next();
+    if(!decoder && n_frames > 0)   // finish() has none to decode
         open_video_decoder();
-    else if(!as_recorded)
+    else if(decoder && !as_recorded)
         decoder->restart();
     if(audio_initialized && r_next_codec(in_bt, R_STORAGE_MEDIA_TYPE_AUDIO, audio_codec))
         change_sound();
@@ -578,6 +582,11 @@ r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms
         out_bt["audio_codec_parameters"] = output_audio_codec_params;
     }
 
+    picture_given = picture_given || any_of(out_frames.begin(), out_frames.end(),
+                                            [](const out_frame& f) { return f.type == R_STORAGE_MEDIA_TYPE_VIDEO; });
+    if(as_recorded && !last && !picture_given)
+        return out_bt;
+
     // In the order of their times: pictures wait for others, and sound gets ahead of them. A reader may take the first
     // frame's time as the clip's beginning.
     stable_sort(out_frames.begin(), out_frames.end(), [](const out_frame& a, const out_frame& b) { return a.ts < b.ts; });
@@ -656,5 +665,6 @@ r_blob_tree r_transcode_session::_transcode(r_blob_tree& in_bt, int64_t start_ms
         }
     }
 
+    out_frames.clear();
     return out_bt;
 }

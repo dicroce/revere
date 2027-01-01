@@ -402,6 +402,67 @@ bool encodes_h265()
     catch(const exception&) { return false; }
 }
 
+// A converted export of the recording's first `end` ms, asked for in pieces like the recorder's. Returns how many of them
+// couldn't be converted.
+size_t export_in_pieces(int64_t end, int64_t piece)
+{
+    size_t failed = 0;
+    r_converted_export e(DIR, "clip.mp4", W, H, 2000000, 20, 1, "h264");
+    r_storage_file_reader reader(REC);
+    for(int64_t from = 0; from < end; from += piece)
+    {
+        auto answer = reader.query(R_STORAGE_MEDIA_TYPE_ALL, T0 + from, T0 + from + piece);
+        uint32_t version = 0;
+        auto bt = r_blob_tree::deserialize(answer.data(), answer.size(), version);
+        if(!bt.has_key("frames"))
+            continue;
+        try { e.add(bt, T0 + from, []() {}); }
+        catch(const exception&) { ++failed; }
+    }
+    e.finish();
+    return failed;
+}
+
+// The file holds each of these pictures once, as it was recorded, at the time it was recorded at, counted from `begins`.
+void check_export(const vector<pair<int64_t, bytes>>& recorded, int64_t begins, bool with_sound)
+{
+    r_demuxer d(DIR + "/clip.mp4");
+    const auto v = d.get_video_stream_index();
+    const auto tb = d.get_stream_info(v).time_base;
+    vector<frame> out;
+    size_t sounds = 0;
+    while(d.read_frame())
+    {
+        auto f = d.get_frame_info();
+        if(f.index == v)
+            out.push_back({(int64_t)llround((double)f.pts * 1000.0 * tb.num / tb.den), f.key, bytes(f.data, f.data + f.size)});
+        else
+            ++sounds;
+    }
+    RTF_ASSERT_EQUAL(out.size(), recorded.size());
+    RTF_ASSERT(out[0].key && (with_sound ? sounds > 100 : sounds == 0));
+    const auto ed = d.get_extradata(v);
+    r_video_decoder dec(AV_CODEC_ID_H264);
+    dec.set_extradata(ed);
+    size_t n = 0;
+    auto take = [&](r_codec_state s) {
+        if(s != R_CODEC_STATE_HAS_OUTPUT && s != R_CODEC_STATE_AGAIN_HAS_OUTPUT)
+            return false;
+        RTF_ASSERT(n < recorded.size());
+        RTF_ASSERT(difference(*dec.get(AV_PIX_FMT_YUV420P, W, H, 1), recorded[n].second) < 6.0);
+        RTF_ASSERT(llabs(out[n].ts - (recorded[n].first - begins)) <= 1);
+        ++n;
+        return true;
+    };
+    for(auto& f : out)
+    {
+        dec.attach_buffer(f.data.data(), f.data.size());
+        while(take(dec.decode()));
+    }
+    while(take(dec.flush()));
+    RTF_ASSERT_EQUAL(n, recorded.size());
+}
+
 struct cleanup { ~cleanup() { error_code ec; filesystem::remove_all(DIR, ec); } };
 
 }
@@ -888,54 +949,8 @@ void test_r_transcode_session::test_a_converted_export_keeps_every_picture_at_it
         for(auto& r : pieces)
             for(auto& p : pictures(r.video_name, r.video_params, r.video))
                 recorded.push_back(p);
-        {
-            r_converted_export e(DIR, "clip.mp4", W, H, 2000000, 20, 1, "h264");
-            r_storage_file_reader reader(REC);
-            for(int64_t from = 0; from < 6000; from += piece)
-            {
-                auto answer = reader.query(R_STORAGE_MEDIA_TYPE_ALL, T0 + from, T0 + from + piece);
-                uint32_t version = 0;
-                auto bt = r_blob_tree::deserialize(answer.data(), answer.size(), version);
-                if(bt.has_key("frames"))
-                    e.add(bt, T0 + from, []() {});
-            }
-            e.finish();
-        }
-        r_demuxer d(DIR + "/clip.mp4");
-        const auto v = d.get_video_stream_index();
-        const auto tb = d.get_stream_info(v).time_base;
-        vector<frame> out;
-        size_t sounds = 0;
-        while(d.read_frame())
-        {
-            auto f = d.get_frame_info();
-            if(f.index == v)
-                out.push_back({(int64_t)llround((double)f.pts * 1000.0 * tb.num / tb.den), f.key, bytes(f.data, f.data + f.size)});
-            else
-                ++sounds;
-        }
-        RTF_ASSERT_EQUAL(out.size(), recorded.size());
-        RTF_ASSERT(out[0].key && sounds > 100);
-        const auto ed = d.get_extradata(v);
-        r_video_decoder dec(AV_CODEC_ID_H264);
-        dec.set_extradata(ed);
-        size_t n = 0;
-        auto take = [&](r_codec_state s) {
-            if(s != R_CODEC_STATE_HAS_OUTPUT && s != R_CODEC_STATE_AGAIN_HAS_OUTPUT)
-                return false;
-            RTF_ASSERT(n < recorded.size());
-            RTF_ASSERT(difference(*dec.get(AV_PIX_FMT_YUV420P, W, H, 1), recorded[n].second) < 6.0);
-            RTF_ASSERT(llabs(out[n].ts - out[0].ts - (recorded[n].first - T0)) <= 1);
-            ++n;
-            return true;
-        };
-        for(auto& f : out)
-        {
-            dec.attach_buffer(f.data.data(), f.data.size());
-            while(take(dec.decode()));
-        }
-        while(take(dec.flush()));
-        RTF_ASSERT_EQUAL(n, recorded.size());
+        RTF_ASSERT_EQUAL(export_in_pieces(6000, piece), (size_t)0);
+        check_export(recorded, T0, true);
     }
 
     // Nothing recorded: no file, and it says so.
@@ -947,4 +962,46 @@ void test_r_transcode_session::test_a_converted_export_keeps_every_picture_at_it
     }
     catch(const exception&) { threw = true; }
     RTF_ASSERT(threw && !filesystem::exists(DIR + "/none.mp4"));
+}
+
+void test_r_transcode_session::test_an_export_keeps_what_was_converted_around_a_piece_that_failed()
+{
+    cleanup after;
+    recording good;
+    add_h264(good, 30, 15);
+    auto strange = [&](int64_t ms) { auto r = later(good, ms); r.video_name = "strange"; return r; };   // no decoder for it
+    auto check = [&](const vector<recording>& pieces, int64_t end, int64_t piece, size_t failed) {
+        store(pieces);
+        vector<pair<int64_t, bytes>> recorded;
+        for(auto& r : pieces)
+            if(r.video_name != "strange")
+                for(auto& p : pictures(r.video_name, r.video_params, r.video))
+                    recorded.push_back(p);
+        RTF_ASSERT_EQUAL(export_in_pieces(end, piece), failed);
+        check_export(recorded, T0, false);
+    };
+    check({good, strange(3000)}, 6000, 3000, 1);                       // the last piece
+    check({good, strange(3000), later(good, 6000)}, 9000, 3000, 1);    // one in the middle
+    // Partway: the change is inside a piece, and the next begins in what can't be decoded.
+    check({good, later(good, 2500), strange(4500), later(good, 7000)}, 10000, 2500, 2);
+    check({good, strange(2000), later(good, 4500)}, 7500, 2500, 2);    // the first piece
+}
+
+void test_r_transcode_session::test_an_export_begins_with_its_first_picture()
+{
+    // The recording begins just before a piece ends, and its sound a little later: the pictures are still waiting for
+    // others when the first sound is ready.
+    cleanup after;
+    recording r;
+    add_h264(r, 60, 15);
+    add_audio(r, 4000, {1000});
+    for(auto& f : r.audio)
+        f.ts += 80;
+    for(int64_t begins : {2750, 2800, 2850})
+    {
+        const auto shifted = later(r, begins);
+        store(shifted);
+        RTF_ASSERT_EQUAL(export_in_pieces(9000, 3000), (size_t)0);
+        check_export(pictures(shifted.video_name, shifted.video_params, shifted.video), T0 + begins, true);
+    }
 }
