@@ -1077,3 +1077,34 @@ void test_r_transcode_session::test_an_export_begins_with_its_first_picture()
         check_export(pictures(shifted.video_name, shifted.video_params, shifted.video), T0 + begins, true);
     }
 }
+
+void test_r_transcode_session::test_an_export_goes_on_where_a_piece_failed_in_a_group_of_pictures()
+{
+    // The second piece fails once, and the third begins at the same key frame: what was waiting for its turn is decoded
+    // again there.
+    cleanup after;
+    recording r;
+    add_h264(r, 60, 60);
+    store(r);
+    const auto recorded = pictures(r.video_name, r.video_params, r.video);
+    for(int fails_at : {5, 18, 24, 30})
+    {
+        {
+            r_converted_export e(DIR, "clip.mp4", W, H, 2000000, 20, 1, "h264");
+            r_storage_file_reader reader(REC);
+            for(int64_t from = 0; from < 4000; from += 1000)
+            {
+                auto answer = reader.query(R_STORAGE_MEDIA_TYPE_ALL, T0 + from, T0 + from + 1000);
+                uint32_t version = 0;
+                auto bt = r_blob_tree::deserialize(answer.data(), answer.size(), version);
+                int seen = 0;
+                bool failed = false;
+                try { e.add(bt, T0 + from, [&]() { if(from == 1000 && ++seen == fails_at) throw runtime_error("once"); }); }
+                catch(const exception&) { failed = true; }
+                RTF_ASSERT(failed == (from == 1000));
+            }
+            e.finish();
+        }
+        check_export(recorded, T0, false);
+    }
+}
