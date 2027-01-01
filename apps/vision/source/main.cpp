@@ -1210,6 +1210,9 @@ int main(int argc, char** argv)
 
             uint16_t left_panel_width = 0;
 
+            // Before the panes: a picture of another size gets a new texture, and the panes must draw that one.
+            ph.load_video_textures();
+
             vision::main_layout(
                 client_top,
                 window_width,
@@ -1469,8 +1472,6 @@ int main(int argc, char** argv)
                 status_text,
                 fullscreen
             );
-
-            ph.load_video_textures();
 
             // Snapshot (Snap button or S): save the selected tile's last presented
             // frame as PNG under <data>/snapshots and say where it went.
