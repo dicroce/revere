@@ -37,6 +37,10 @@ public:
       TEST(test_r_storage_ops::test_a_move_that_couldnt_be_saved_is_undone);
       TEST(test_r_storage_ops::test_deleting_a_camera_takes_the_index);
       TEST(test_r_storage_ops::test_the_start_leaves_an_index_in_use_alone);
+      TEST(test_r_storage_ops::test_a_moves_check_leaves_an_index_in_use_alone);
+      TEST(test_r_storage_ops::test_a_moves_leftovers_go);
+      TEST(test_r_storage_ops::test_a_move_on_the_same_disk_copies_the_index);
+      TEST(test_r_storage_ops::test_a_move_that_loses_a_recording_is_put_back);
       TEST(test_r_storage_ops::test_an_index_still_in_its_wal_is_not_replaced);
       TEST(test_r_storage_ops::test_an_index_left_behind_comes_back);
       TEST(test_r_storage_ops::test_an_index_in_use_is_never_replaced);
@@ -97,6 +101,10 @@ public:
     void test_a_move_that_couldnt_be_saved_is_undone();
     void test_deleting_a_camera_takes_the_index();
     void test_the_start_leaves_an_index_in_use_alone();
+    void test_a_moves_check_leaves_an_index_in_use_alone();
+    void test_a_moves_leftovers_go();
+    void test_a_move_on_the_same_disk_copies_the_index();
+    void test_a_move_that_loses_a_recording_is_put_back();
     void test_an_index_still_in_its_wal_is_not_replaced();
     void test_an_index_left_behind_comes_back();
     void test_an_index_in_use_is_never_replaced();

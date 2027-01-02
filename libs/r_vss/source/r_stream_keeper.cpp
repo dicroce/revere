@@ -2258,7 +2258,8 @@ bool r_stream_keeper::suspend(const std::string& camera_id, std::chrono::millise
 
     // Whatever recorded it closes its files on a thread of _teardowns. Waited for here, on the caller's thread, so a camera
     // that takes long holds up no other.
-    if(_teardowns.wait_gone(camera_id, wait, give_up))
+    // And nothing of it may be pruned either, or the files would change while they're moved.
+    if(_teardowns.wait_gone(camera_id, wait, give_up) && _prune.hold(camera_id, wait, give_up))
         return true;
 
     // The caller never got its suspend, so it won't resume.
@@ -2281,6 +2282,7 @@ void r_stream_keeper::resume(const std::string& camera_id)
     cmd.id = camera_id;
 
     _cmd_q.post(cmd).get();
+    _prune.release(camera_id);   // after it: this waits for what is being pruned now, perhaps another camera's
 }
 
 // The decoder for each audio encoding the Opus restream takes; false for one it

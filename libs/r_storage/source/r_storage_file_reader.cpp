@@ -359,6 +359,15 @@ vector<pair<int64_t, int64_t>> r_storage_file_reader::query_segments(int64_t sta
     return segments;
 }
 
+vector<r_storage_stretch> r_storage_file_reader::all_stretches()
+{
+    vector<r_storage_stretch> all;
+    for(const char* stream : {"video", "audio"})
+        for(const auto& s : _reader->query_contiguous_segments(stream, 0, NANOTS_SEC_KEY_UNSET, LLONG_MAX, INT64_MAX))
+            all.push_back({stream, s.segment_id, s.start_timestamp, s.end_timestamp});
+    return all;
+}
+
 vector<pair<int64_t, int64_t>> r_storage_file_reader::query_blocks(int64_t start_ts, int64_t end_ts)
 {
     return query_segments(start_ts, end_ts);

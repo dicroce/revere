@@ -2,6 +2,7 @@
 #define __r_vss_r_storage_ops_h
 
 #include "r_disco/r_camera.h"
+#include "r_storage/r_storage_file_reader.h"
 #include "r_utils/r_macro.h"
 #include "r_utils/r_nullable.h"
 #include <atomic>
@@ -129,7 +130,7 @@ R_API std::string delete_camera_files(const std::string& top_dir, const std::vec
 // All or nothing: the camera is saved only once every file is in place, a
 // copied file's source is deleted only after that save, and a cancel or a
 // failure before it puts every file back where it was (move_storage_files).
-// Before the save, what could be recorded to in the old folder has to be, with all its blocks, in the new one.
+// Before the save, what could be recorded to in the old folder has to be, with everything in its index, in the new one.
 // Refused, as storage_reset and storage_change_retention are, while another added camera uses the files.
 R_API void storage_move(const std::string& top_dir, r_stream_keeper& stream_keeper, r_disco::r_devices& devices, r_disco::r_camera camera, const std::string& new_dir, r_storage_op& op);
 
@@ -143,9 +144,9 @@ R_API bool move_camera_files(const std::string& top_dir, r_disco::r_camera camer
 // `before` was read stays. Throws when that couldn't be stored, or the camera was added or removed meanwhile.
 R_API void save_moved_camera(r_disco::r_devices& devices, const r_disco::r_camera& before, const r_disco::r_camera& moved);
 
-// How many blocks a recording has in its index, or -1 when it can't be recorded to where it is: opened as the recorder
-// opens it, with no camera needed.
-R_API int64_t recorded_blocks(const std::string& nts_path);
+// What a recording has in its index, or null when it can't be recorded to where it is: opened as the recorder opens it, with no
+// camera needed. Others may be reading the recording meanwhile.
+R_API r_utils::r_nullable<std::vector<r_storage::r_storage_stretch>> recorded_stretches(const std::string& nts_path);
 
 // Up to 0.0.58 a move left the index of a recording behind (recording_index_files): a camera's own when it had no motion
 // file, and its smaller stream's always. For each camera whose recording has none, this looks in the folders the other

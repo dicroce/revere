@@ -12,7 +12,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
+#include <set>
 #include <chrono>
 
 namespace r_vss
@@ -34,6 +36,11 @@ public:
     R_API void start();
     R_API void stop();
 
+    // Nothing of this camera is deleted from when hold() returns true until release(): its files are being moved or made anew.
+    // It waits for what is being deleted now; false when that took longer than `wait`, or give_up() said so.
+    R_API bool hold(const std::string& camera_id, std::chrono::milliseconds wait, const std::function<bool()>& give_up = {});
+    R_API void release(const std::string& camera_id);
+
 private:
     void _entry_point();
     void _update_cameras();
@@ -45,6 +52,9 @@ private:
     std::thread _prune_th;
     std::mutex _stop_mutex;
     std::condition_variable _stop_cv;
+    // Held while the thread works on a camera, never while it waits.
+    std::timed_mutex _work_mutex;
+    std::multiset<std::string> _held;   // one operation may hold a camera before the last one has released it
     std::string _top_dir;
     r_disco::r_devices& _devices;
 

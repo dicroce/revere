@@ -35,6 +35,17 @@ public:
     explicit r_storage_busy_exception(const std::string& msg) : std::runtime_error(msg) {}
 };
 
+// A run of blocks without a gap. end is 0 while it's being recorded.
+struct r_storage_stretch
+{
+    std::string stream;
+    int64_t segment {0};
+    int64_t start {0};
+    int64_t end {0};
+
+    bool operator==(const r_storage_stretch& o) const { return stream == o.stream && segment == o.segment && start == o.start && end == o.end; }
+};
+
 class r_storage_file_reader final
 {
 public:
@@ -96,6 +107,10 @@ public:
     R_API std::vector<uint8_t> query_key(r_storage_media_type media_type, int64_t ts);
 
     R_API std::vector<std::pair<int64_t, int64_t>> query_segments(int64_t start_ts = 0, int64_t end_ts = LLONG_MAX);
+
+    // Every stretch in the index, of video and of audio, as it's written there: to tell whether two indexes have the same.
+    // Throws when the index can't be read.
+    R_API std::vector<r_storage_stretch> all_stretches();
 
     R_API std::vector<std::pair<int64_t, int64_t>> query_blocks(int64_t start_ts = 0, int64_t end_ts = LLONG_MAX);
 
