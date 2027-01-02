@@ -129,6 +129,20 @@ def test_a_windows_build_may_come_from_its_run(monkeypatch, tmp_path):
     assert versions.get("windows", "123456", tmp_path).name == "revere-v1.0.1-windows-app-setup.exe"
     assert ran[0][:4] == ["gh", "run", "download", "123456"]
     ran.clear()
-    with pytest.raises(ValueError, match="only the Windows builds"):
-        versions.get("deb", "123456", tmp_path)
-    assert ran == []
+    for kind, artifact in (("deb", "linux-assets"), ("appimage", "linux-assets"), ("deb_arm", "linux-arm64-assets"), ("mac", "macos-assets-arm64"), ("mac_intel", "macos-assets-x86_64")):
+        folder = tmp_path / kind
+        folder.mkdir()
+        # Both Linux packages come in one folder, and the run's own version has more than three numbers.
+        for other in versions.KINDS.values():
+            if other.artifact == artifact:
+                (folder / f"revere-v1.0.0-113-gffc986f5{other.ending}").write_bytes(b"new")
+        assert versions.get(kind, "123456", folder).name == f"revere-v1.0.0-113-gffc986f5{versions.KINDS[kind].ending}"
+        assert ran[-1][4:6] == ["--name", artifact]
+
+
+def test_every_package_can_come_from_a_build_run():
+    here = pathlib.Path(versions.__file__).parents[4] / ".github" / "workflows"
+    builds = "".join((here / f"build-{name}.yml").read_text() for name in ("windows", "linux", "linux-arm64", "macos")).replace("${{ matrix.arch }}", "ARCH")
+    for kind in versions.KINDS.values():
+        named = kind.artifact.replace("arm64", "ARCH").replace("x86_64", "ARCH") if kind.system == "mac" else kind.artifact
+        assert f"name: {named}\n" in builds, kind

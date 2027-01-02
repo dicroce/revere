@@ -30,19 +30,20 @@ class Kind:
     more: tuple[str, ...]       # and further ones, for the releases with test = "full"
     parts: tuple[str, ...]      # what "all" runs
     more_parts: tuple[str, ...] = ()
+    artifact: str = ""          # what a build run that publishes nothing calls the package's folder
 
 
 _HERE = ("view", "update")
 KINDS = {
     # windows-2025 is Windows Server on x64. windows-11-arm is Windows 11, where our x64 programs are translated: it shows the
     # installer, the windows and the files, not the speed. It has one session at a time, and one account is enough to see there.
-    "windows": Kind("windows", "-windows-app-setup.exe", "windows-2025", ("windows-11-arm",), (*_HERE, "settings", "account", "signin", "uninstall", "reconnect", "switch"), (*_HERE, "uninstall")),
-    "deb": Kind("linux", "-linux-amd64.deb", "ubuntu-24.04", (), _HERE),
+    "windows": Kind("windows", "-windows-app-setup.exe", "windows-2025", ("windows-11-arm",), (*_HERE, "settings", "account", "signin", "uninstall", "reconnect", "switch"), (*_HERE, "uninstall"), artifact="windows-installers"),
+    "deb": Kind("linux", "-linux-amd64.deb", "ubuntu-24.04", (), _HERE, artifact="linux-assets"),
     # Built for the Raspberry Pi's Debian 12.
-    "deb_arm": Kind("linux", "-linux-arm64.deb", "ubuntu-24.04-arm", (), _HERE),
-    "appimage": Kind("linux", "-linux-app.AppImage", "ubuntu-24.04", (), _HERE),
-    "mac": Kind("mac", "-macos-app.dmg", "macos-15", ("macos-26",), (*_HERE, "denied"), (*_HERE, "denied")),
-    "mac_intel": Kind("mac", "-macos-intel-app.dmg", "macos-15-intel", (), (*_HERE, "denied")),
+    "deb_arm": Kind("linux", "-linux-arm64.deb", "ubuntu-24.04-arm", (), _HERE, artifact="linux-arm64-assets"),
+    "appimage": Kind("linux", "-linux-app.AppImage", "ubuntu-24.04", (), _HERE, artifact="linux-assets"),
+    "mac": Kind("mac", "-macos-app.dmg", "macos-15", ("macos-26",), (*_HERE, "denied"), (*_HERE, "denied"), artifact="macos-assets-arm64"),
+    "mac_intel": Kind("mac", "-macos-intel-app.dmg", "macos-15-intel", (), (*_HERE, "denied"), artifact="macos-assets-x86_64"),
 }
 
 
@@ -112,15 +113,13 @@ def check(file: pathlib.Path, kind: str, version: str) -> str:
 
 
 def get(kind: str, version: str, folder: pathlib.Path) -> pathlib.Path:
-    """Download a release's package, or for a number the one a "Build & Release Windows" run made."""
+    """Download a release's package, or for a number the one that run of its "Build & Release" workflow made."""
     ending = KINDS[kind].ending
     if version.isdigit():
-        if kind != "windows":
-            raise ValueError("only the Windows builds are taken from a run; give a release (v1.2.3)")
-        subprocess.run(["gh", "run", "download", version, "--name", "windows-installers", "--dir", str(folder)], check=True, stdout=sys.stderr)
+        subprocess.run(["gh", "run", "download", version, "--name", KINDS[kind].artifact, "--dir", str(folder)], check=True, stdout=sys.stderr)
         found = sorted(folder.glob(f"revere-v*{ending}"))
         if len(found) != 1:
-            raise ValueError(f"expected one installer from the run, found {len(found)}")
+            raise ValueError(f"expected one package from the run, found {len(found)}")
         # Nothing is published yet, so there's nothing to compare with.
         file, digest = found[0], hashlib.sha256(found[0].read_bytes()).hexdigest()
     else:
