@@ -67,6 +67,9 @@ public:
       TEST(test_r_utils::test_tm_conversions);
       TEST(test_r_utils::test_set_env);
       TEST(test_r_utils::test_current_pid);
+      TEST(test_r_utils::test_process_detached_without_cleanup);
+      TEST(test_r_utils::test_process_program_missing);
+      TEST(test_r_utils::test_process_arguments_and_session);
       TEST(test_r_utils::test_app_instance_one_holder);
       TEST(test_r_utils::test_app_instance_quit_when_not_running);
       TEST(test_r_utils::test_direct_file_write);
@@ -273,6 +276,9 @@ public:
     void test_tm_conversions();
     void test_set_env();
     void test_current_pid();
+    void test_process_detached_without_cleanup();
+    void test_process_program_missing();
+    void test_process_arguments_and_session();
     void test_app_instance_one_holder();
     void test_app_instance_quit_when_not_running();
     void test_direct_file_write();

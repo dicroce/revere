@@ -4439,6 +4439,150 @@ void test_r_utils::test_current_pid()
     RTF_ASSERT_EQUAL(none.id(), (int64_t)0);
 }
 
+#ifndef IS_WINDOWS
+// What a library with a thread of its own does at exit: it waits for the thread
+// to end. In a forked copy of this process that thread doesn't exist. A real
+// library waits forever there; this one gives up, so a failing test leaves
+// nothing behind.
+static const auto CLEANUP_GIVES_UP = chrono::seconds(8);
+static atomic<bool> _cleanup_waits {false};
+static atomic<bool> _helper_ended {false};
+
+static void _library_cleanup()
+{
+    auto until = chrono::steady_clock::now() + CLEANUP_GIVES_UP;
+    while(_cleanup_waits && !_helper_ended && chrono::steady_clock::now() < until)
+        this_thread::sleep_for(chrono::milliseconds(10));
+}
+
+static string _when_written(const string& path, chrono::seconds timeout = chrono::seconds(5))
+{
+    auto until = chrono::steady_clock::now() + timeout;
+    while(chrono::steady_clock::now() < until)
+    {
+        if(r_fs::file_exists(path) && r_fs::file_size(path) > 0)
+        {
+            auto bytes = r_fs::read_file(path);
+            if(bytes.back() == '\n')
+                return string(bytes.begin(), bytes.end() - 1);
+        }
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    return "";
+}
+#endif
+
+// Starting a detached program must not run the cleanup of this process's
+// libraries in a copy of it, and wait for that.
+void test_r_utils::test_process_detached_without_cleanup()
+{
+#ifndef IS_WINDOWS
+    const string path = "process_detached.txt";
+    if(r_fs::file_exists(path))
+        r_fs::remove_file(path);
+
+    static bool registered = (atexit(_library_cleanup) == 0);
+    RTF_ASSERT(registered);
+    atomic<bool> stop {false};
+    _helper_ended = false;
+    _cleanup_waits = true;
+    thread helper([&](){
+        while(!stop)
+            this_thread::sleep_for(chrono::milliseconds(5));
+        _helper_ended = true;
+    });
+
+    auto before = chrono::steady_clock::now();
+    bool threw = false;
+    try
+    {
+        r_process p("/bin/sh -c \"echo $$ > " + path + "\"", true);
+        p.start();
+    }
+    catch(const exception&) { threw = true; }
+    auto took = chrono::steady_clock::now() - before;
+
+    auto pid = atoll(_when_written(path).c_str());
+    _cleanup_waits = false;
+    stop = true;
+    helper.join();
+
+    RTF_ASSERT(!threw);
+    RTF_ASSERT(took < CLEANUP_GIVES_UP / 2);
+    RTF_ASSERT(pid > 0);
+
+    // Once ended, it's gone from the process list too, though nobody asked.
+    auto until = chrono::steady_clock::now() + chrono::seconds(5);
+    while(::kill((pid_t)pid, 0) == 0 && chrono::steady_clock::now() < until)
+        this_thread::sleep_for(chrono::milliseconds(10));
+    RTF_ASSERT(::kill((pid_t)pid, 0) != 0);
+    r_fs::remove_file(path);
+#endif
+}
+
+// A program that isn't there: the caller is told, and no copy of this process
+// carries on in its place.
+void test_r_utils::test_process_program_missing()
+{
+#ifndef IS_WINDOWS
+    const string path = "process_copy.txt";
+    if(r_fs::file_exists(path))
+        r_fs::remove_file(path);
+
+    const auto self = getpid();
+    for(bool detached : {true, false})
+    {
+        string why;
+        try
+        {
+            r_process p("/nonexistent/program --flag", detached);
+            p.start();
+        }
+        catch(const exception& e) { why = e.what(); }
+        if(getpid() != self)
+        {
+            string text = "a copy\n";
+            r_fs::write_file((const uint8_t*)text.c_str(), text.size(), path);
+            _exit(0);
+        }
+        RTF_ASSERT(_when_written(path, chrono::seconds(1)).empty());
+        RTF_ASSERT(why.find("/nonexistent/program") != string::npos);
+        RTF_ASSERT(why.find(strerror(ENOENT)) != string::npos);
+    }
+    RTF_ASSERT_THROWS(r_process("", true).start(), exception);
+#endif
+}
+
+// Arguments arrive as they were given, quoted ones in one piece, and only a
+// detached program has a session of its own, which a closing terminal doesn't
+// reach.
+void test_r_utils::test_process_arguments_and_session()
+{
+#ifndef IS_WINDOWS
+    const string path = "process_args.txt";
+    for(bool detached : {true, false})
+    {
+        if(r_fs::file_exists(path))
+            r_fs::remove_file(path);
+        r_process p("/bin/sh -c \"echo $$ $# $0 $1 $2 > " + path + "; sleep 1\" --camera \"front door\" last", detached);
+        p.start();
+        RTF_ASSERT(p.get_pid().valid() == !detached);
+        auto text = _when_written(path);
+        auto pid = (pid_t)atoll(text.c_str());
+        RTF_ASSERT(pid > 0);
+        RTF_ASSERT(text == to_string(pid) + " 2 --camera front door last");
+        RTF_ASSERT((getsid(pid) == pid) == detached);
+        if(!detached)
+        {
+            RTF_ASSERT(p.get_pid().pid == pid);
+            int code = 0;
+            RTF_ASSERT(p.wait(code) == R_PROCESS_EXITED);
+        }
+    }
+    r_fs::remove_file(path);
+#endif
+}
+
 void test_r_utils::test_app_instance_one_holder()
 {
     // A name and lock no installed build uses.

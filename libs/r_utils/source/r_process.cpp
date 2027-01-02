@@ -2,11 +2,132 @@
 #include "r_utils/r_process.h"
 #include "r_utils/r_file.h"
 #include <string.h>
+#include <system_error>
+#include <thread>
 #include <vector>
+#if defined(IS_LINUX) || defined(IS_MACOS)
+#include <errno.h>
+#include <spawn.h>
+#endif
+#ifdef IS_MACOS
+#include <crt_externs.h>
+#endif
 
 using namespace r_utils;
 using namespace std;
 using namespace std::chrono;
+
+#if defined(IS_LINUX) || defined(IS_MACOS)
+static vector<string> _split_command(const string& cmd)
+{
+    vector<string> parts;
+
+    // work left to right
+    // if you see whitespace, make command part
+    // if you see quote, find terminating quote and make command part
+
+    size_t ps=0, pe=0, cmdLen = cmd.length();
+    while(ps < cmdLen)
+    {
+        bool inQuote = false;
+
+        while(cmd[ps] == ' ' && ps < cmdLen)
+        {
+            ++ps;
+            pe=ps;
+        }
+
+        if(cmd[ps] == '"')
+            inQuote = true;
+
+        while((inQuote || cmd[pe] != ' ') && pe < cmdLen)
+        {
+            ++pe;
+            if(cmd[pe] == '"')
+            {
+                if(inQuote)
+                {
+                    // push command ps+1 -> pe
+                    parts.push_back(string(&cmd[ps+1],pe-(ps+1)));
+                    inQuote = false;
+                    ps = pe+1;
+                    break;
+                }
+                else
+                {
+                    inQuote = true;
+                }
+            }
+            else if((!inQuote && cmd[pe] == ' ') || pe == cmdLen)
+            {
+                // push command ps -> pe
+                parts.push_back(string(&cmd[ps],pe-ps));
+                ps = pe;
+                break;
+            }
+        }
+    }
+
+    return parts;
+}
+
+// Starts the program and returns its pid; throws if it can't be started.
+// posix_spawn and not fork: a forked copy of a program with threads has only
+// the thread that forked, but the libraries' memory as it was. Whatever it
+// runs of theirs can wait forever for the threads it doesn't have (Mesa's
+// cleanup in exit() does), and if the program can't be started, the copy must
+// not carry on as a second instance of this one. Here none of our code and none
+// of the libraries' runs in the child.
+static pid_t _spawn(const vector<string>& parts, bool own_session)
+{
+    if(parts.empty())
+        R_THROW(("No program to start."));
+
+    vector<char*> argv;
+    for(auto& p : parts)
+        argv.push_back(const_cast<char*>(p.c_str()));
+    argv.push_back(nullptr);
+
+#ifdef IS_MACOS
+    char** env = *_NSGetEnviron();
+#else
+    char** env = environ;
+#endif
+
+    posix_spawnattr_t attr;
+    int res = posix_spawnattr_init(&attr);
+    if(res != 0)
+        R_THROW(("Unable to start %s: %s", parts[0].c_str(), strerror(res)));
+
+    pid_t pid = -1;
+    if(own_session)
+        res = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    if(res == 0)
+        res = posix_spawn(&pid, argv[0], nullptr, &attr, argv.data(), env);
+    posix_spawnattr_destroy(&attr);
+
+    if(res != 0)
+        R_THROW(("Unable to start %s: %s", parts[0].c_str(), strerror(res)));
+    return pid;
+}
+
+// Nobody waits for a detached program, so a thread does: once the program has
+// ended, it would stay in the process list until this process ends.
+static void _reap_when_done(pid_t pid)
+{
+    try
+    {
+        thread([pid](){
+            int status;
+            while(waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }).detach();
+    }
+    catch(const system_error&)
+    {
+        // No thread to be had. The program runs all the same.
+    }
+}
+#endif
 
 r_process::r_process(const string& cmd, bool detached) :
     _pid(),
@@ -34,180 +155,26 @@ r_process::~r_process() noexcept
 void r_process::start()
 {
 #if defined(IS_LINUX) || defined(IS_MACOS)
-    if (_detached)
-    {
 #ifdef IS_MACOS
-        // On macOS, if using 'open' command, just use system() - it handles detachment perfectly
-        if(_cmd.find("open ") == 0) {
-            // Append & to run in background and redirect output to /dev/null to fully detach
-            string cmd = _cmd + " > /dev/null 2>&1 &";
-            system(cmd.c_str());
-            _pid.clear(); // Can't track this process
-            return;
-        }
-#endif
-        // Use double-fork technique to avoid zombies
-        _pid.pid = fork();
-        if(_pid.pid < 0)
-            R_THROW(("Unable to fork()."));
-
-        if(_pid.pid == 0) // First child
-        {
-            if(fork() == 0) // Second child (grandchild)
-            {
-                setsid(); // Create new session
-                // Execute the command in grandchild
-                vector<string> parts;
-
-                // work left to right
-                // if you see whitespace, make command part
-                // if you see quote, find terminating quote and make command part
-
-                size_t ps=0, pe=0, cmdLen = _cmd.length();
-                while(ps < cmdLen)
-                {
-                    bool inQuote = false;
-
-                    while(_cmd[ps] == ' ' && ps < cmdLen)
-                    {
-                        ++ps;
-                        pe=ps;
-                    }
-
-                    if(_cmd[ps] == '"')
-                        inQuote = true;
-
-                    while((inQuote || _cmd[pe] != ' ') && pe < cmdLen)
-                    {
-                        ++pe;
-                        if(_cmd[pe] == '"')
-                        {
-                            if(inQuote)
-                            {
-                                // push command ps+1 -> pe
-                                parts.push_back(string(&_cmd[ps+1],pe-(ps+1)));
-                                inQuote = false;
-                                ps = pe+1;
-                                break;
-                            }
-                            else
-                            {
-                                inQuote = true;
-                            }
-                        }
-                        else if((!inQuote && _cmd[pe] == ' ') || pe == cmdLen)
-                        {
-                            // push command ps -> pe
-                            parts.push_back(string(&_cmd[ps],pe-ps));
-                            ps = pe;
-                            break;
-                        }
-                    }
-                }
-
-                vector<const char*> partPtrs;
-                for( auto& p : parts )
-                    partPtrs.push_back(p.c_str());
-                partPtrs.push_back(NULL);
-#ifdef IS_MACOS
-                // On macOS, if the command starts with "open", use sh -c to execute it
-                if(parts.size() > 0 && parts[0] == "open") {
-                    execl("/bin/sh", "sh", "-c", _cmd.c_str(), NULL);
-                } else {
-                    execv(parts[0].c_str(), (char* const*)&partPtrs[0]);
-                }
-#else
-                execv(parts[0].c_str(), (char* const*)&partPtrs[0]);
-#endif
-                R_THROW(("Failed to execve()."));
-            }
-            else
-            {
-                exit(0); // First child exits immediately
-            }
-        }
-        else
-        {
-            // Parent waits for first child only
-            int status;
-            waitpid(_pid.pid, &status, 0);
-            _pid.clear(); // Clear since we won't track the grandchild
-        }
+    // On macOS, if using 'open' command, just use system() - it handles detachment perfectly
+    if(_detached && _cmd.find("open ") == 0) {
+        // Append & to run in background and redirect output to /dev/null to fully detach
+        string cmd = _cmd + " > /dev/null 2>&1 &";
+        system(cmd.c_str());
+        _pid.clear(); // Can't track this process
+        return;
     }
-    else
-    {
-        // Regular single fork for non-detached processes
-        _pid.pid = fork();
-        if(_pid.pid < 0)
-            R_THROW(("Unable to fork()."));
-
-        if(_pid.pid == 0) // 0 is returned in child...
-        {
-            vector<string> parts;
-
-            // work left to right
-            // if you see whitespace, make command part
-            // if you see quote, find terminating quote and make command part
-
-            size_t ps=0, pe=0, cmdLen = _cmd.length();
-            while(ps < cmdLen)
-            {
-                bool inQuote = false;
-
-                while(_cmd[ps] == ' ' && ps < cmdLen)
-                {
-                    ++ps;
-                    pe=ps;
-                }
-
-                if(_cmd[ps] == '"')
-                    inQuote = true;
-
-                while((inQuote || _cmd[pe] != ' ') && pe < cmdLen)
-                {
-                    ++pe;
-                    if(_cmd[pe] == '"')
-                    {
-                        if(inQuote)
-                        {
-                            // push command ps+1 -> pe
-                            parts.push_back(string(&_cmd[ps+1],pe-(ps+1)));
-                            inQuote = false;
-                            ps = pe+1;
-                            break;
-                        }
-                        else
-                        {
-                            inQuote = true;
-                        }
-                    }
-                    else if((!inQuote && _cmd[pe] == ' ') || pe == cmdLen)
-                    {
-                        // push command ps -> pe
-                        parts.push_back(string(&_cmd[ps],pe-ps));
-                        ps = pe;
-                        break;
-                    }
-                }
-            }
-
-            vector<const char*> partPtrs;
-            for( auto& p : parts )
-                partPtrs.push_back(p.c_str());
-            partPtrs.push_back(NULL);
-#ifdef IS_MACOS
-            // On macOS, if the command starts with "open", use sh -c to execute it
-            if(parts.size() > 0 && parts[0] == "open") {
-                execl("/bin/sh", "sh", "-c", _cmd.c_str(), NULL);
-            } else {
-                execv(parts[0].c_str(), (char* const*)&partPtrs[0]);
-            }
-#else
-            execv(parts[0].c_str(), (char* const*)&partPtrs[0]);
 #endif
-            R_THROW(("Failed to execve()."));
-        }
-    }
+    auto parts = _split_command(_cmd);
+#ifdef IS_MACOS
+    // On macOS, if the command starts with "open", use sh -c to execute it
+    if(!parts.empty() && parts[0] == "open")
+        parts = {"/bin/sh", "-c", _cmd};
+#endif
+    pid_t pid = _spawn(parts, _detached);
+    if(_detached)
+        _reap_when_done(pid);
+    else _pid.pid = pid;
 #endif
 #ifdef IS_WINDOWS
     STARTUPINFO si;
