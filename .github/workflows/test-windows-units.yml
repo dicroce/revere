@@ -1,5 +1,8 @@
 name: Test on Windows
 
+# ON THIS BRANCH ONLY: runs one test on Windows, a recording past 4 GiB that is opened again while it's written. First with
+# the nanots this Revere names, then with the one before it, where the same test program has to fail at the known place.
+#
 # Builds unit test programs on Windows and runs the ones asked for: by hand for any branch, and on pull requests that
 # change files whose Windows code differs. A test only: it uses no secrets, and uploads and publishes nothing.
 on:
@@ -8,17 +11,6 @@ on:
       ref:
         description: 'Branch or commit to test (empty: the branch picked above)'
         default: ''
-      tests:
-        description: 'Tests to run, separated by spaces: <program>, or <program>:<fixture>'
-        default: ''
-  pull_request:
-    paths:
-      - 'libs/r_utils/**/r_file*'
-      - 'libs/r_utils/ut/source/test_r_utils.cpp'
-      - 'libs/r_vss/**/*r_storage_ops*'
-      - 'libs/r_vss/**/*r_storage_folder*'
-      - 'libs/r_vss/**/*r_recording_access*'
-      - '.github/workflows/test-windows-units.yml'
 
 permissions:
   contents: read
@@ -30,7 +22,6 @@ env:
   DEPS_REPO: dicroce/revere-deps
   # As in build-windows.yml.
   DEPS_VERSION: windows-deps-v2
-  TESTS: ${{ inputs.tests || 'ut:test_r_utils r_vss_ut:test_r_storage_ops r_vss_ut:test_r_storage_folder r_vss_ut:test_r_recording_access' }}
 
 jobs:
   test-windows:
@@ -89,28 +80,76 @@ jobs:
         with:
           arch: x64
 
-      - name: Build the test programs
+      - name: Build the test program
         shell: pwsh
         run: |
           cmake -S revere -B build
           if ($LASTEXITCODE) { exit 1 }
-          $programs = -split $env:TESTS | ForEach-Object { ($_ -split ':')[0] } | Select-Object -Unique
-          cmake --build build --config Release --parallel --target $programs
+          cmake --build build --config Release --parallel --target r_storage_ut
           exit $LASTEXITCODE
 
-      - name: Run the tests
+      # Windows writes the 4 GiB out, so the test needs about 4.1 GB at a time. It works in a folder it makes where it's started.
+      - name: Check the free disk space
         shell: pwsh
         run: |
-          $failed = @()
-          foreach ($t in -split $env:TESTS) {
-            $program, $fixture = $t -split ':', 2
-            Write-Host "::group::$t"
-            Push-Location build\bin\Release
-            if ($fixture) { & ".\$program.exe" $fixture } else { & ".\$program.exe" }
-            $code = $LASTEXITCODE
-            Pop-Location
-            Write-Host "::endgroup::"
-            Write-Host "$t : exit code $code"
-            if ($code -ne 0) { $failed += $t }
-          }
-          if ($failed) { Write-Host "::error::Failed: $($failed -join ', ')"; exit 1 }
+          $drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 } | Sort-Object Free -Descending
+          $drives | ForEach-Object { Write-Host ("{0}: {1:N1} GB free" -f $_.Name, ($_.Free / 1GB)) }
+          if ($drives[0].Free -lt 12GB) { Write-Host "::error::Less than 12 GB free on every drive"; exit 1 }
+          $dir = Join-Path $drives[0].Root 'large-recording'
+          New-Item -ItemType Directory $dir | Out-Null
+          Add-Content $env:GITHUB_ENV "TEST_DIR=$dir"
+
+      - name: With the nanots this Revere names
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $want = 'b13159f0a03d45bb3fbb97c3a5ae7e27327b7285'
+          $got = git -C build/_deps/nanots-src rev-parse HEAD
+          if ($got -ne $want) { Write-Host "::error::nanots is at $got"; exit 1 }
+          $bin = Join-Path $PWD 'build\bin\Release'
+          Get-FileHash $bin\r_storage_ut.exe, $bin\r_storage.dll, $bin\nanots.dll | ForEach-Object {
+            Write-Host "$($_.Hash) $(Split-Path $_.Path -Leaf)"; Add-Content before.txt "$($_.Hash) $(Split-Path $_.Path -Leaf)" }
+          Push-Location $env:TEST_DIR
+          $start = Get-Date
+          & $bin\r_storage_ut.exe test_r_storage::test_r_storage_file_past_4gb_opened_again 2>&1 | Tee-Object -Variable out | Out-Host
+          $code = $LASTEXITCODE
+          $seconds = ((Get-Date) - $start).TotalSeconds
+          Pop-Location
+          Write-Host ("nanots {0}: exit code {1}, {2:N0} s" -f $got, $code, $seconds)
+          $text = $out -join "`n"
+          if ($code -ne 0) { Write-Host "::error::The test failed"; exit 1 }
+          if ($text -notmatch '\[P\] test_r_storage::test_r_storage_file_past_4gb_opened_again') { Write-Host "::error::The test didn't run"; exit 1 }
+          if ([regex]::Matches($text, 'the first is number 4096').Count -ne 2) { Write-Host "::error::Not past 4 GiB, twice"; exit 1 }
+
+      # Only nanots.dll is built again: the same test program, with the nanots of Revere 1.0.0.
+      - name: With the nanots before it, the test has to fail
+        shell: pwsh
+        timeout-minutes: 40
+        run: |
+          $old = '0b518e503cee32ac7f8d6dfb56811c99253e4c60'
+          $file = 'revere/libs/r_storage/CMakeLists.txt'
+          $text = Get-Content $file -Raw
+          if ([regex]::Matches($text, 'b13159f0a03d45bb3fbb97c3a5ae7e27327b7285').Count -ne 1) { Write-Host "::error::nanots isn't named once"; exit 1 }
+          Set-Content $file $text.Replace('b13159f0a03d45bb3fbb97c3a5ae7e27327b7285', $old) -NoNewline
+          cmake -S revere -B build
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --config Release --parallel --target nanots
+          if ($LASTEXITCODE) { exit 1 }
+          $got = git -C build/_deps/nanots-src rev-parse HEAD
+          if ($got -ne $old) { Write-Host "::error::nanots is at $got"; exit 1 }
+          $bin = Join-Path $PWD 'build\bin\Release'
+          $before = Get-Content before.txt
+          $now = Get-FileHash $bin\r_storage_ut.exe, $bin\r_storage.dll, $bin\nanots.dll | ForEach-Object { "$($_.Hash) $(Split-Path $_.Path -Leaf)" }
+          $now | ForEach-Object { Write-Host $_ }
+          if ($now[0] -ne $before[0] -or $now[1] -ne $before[1]) { Write-Host "::error::More than nanots.dll changed"; exit 1 }
+          if ($now[2] -eq $before[2]) { Write-Host "::error::nanots.dll is still the same"; exit 1 }
+          Push-Location $env:TEST_DIR
+          & $bin\r_storage_ut.exe test_r_storage::test_r_storage_file_past_4gb_opened_again 2>&1 | Tee-Object -Variable out | Out-Host
+          $code = $LASTEXITCODE
+          Pop-Location
+          Write-Host "nanots ${got}: exit code $code"
+          $text = $out -join "`n"
+          if ($code -eq 0) { Write-Host "::error::The test passed, so it can't tell the two apart"; exit 1 }
+          if ($text -notmatch 'recovered_open_blocks\(\)\[0\]\.freed') { Write-Host "::error::It failed at another place"; exit 1 }
+          Write-Host "It failed where it has to: the open block was given free."
+          exit 0

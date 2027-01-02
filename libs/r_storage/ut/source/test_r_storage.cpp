@@ -2562,7 +2562,7 @@ void test_r_storage::test_r_storage_file_gap_segment_starts_at_a_key_frame()
 // again and again while another writer records.
 void test_r_storage::test_r_storage_file_past_4gb_opened_again()
 {
-#ifndef IS_WINDOWS   // Windows would write the 4 GiB out, not leave a hole.
+    // On Windows too on this branch: there it really writes the 4 GiB out, twice, one after the other.
     const string name = "past_4gb_test";
     auto clean = [&]() {
         for(auto ext : {".nts", ".db", ".db-shm", ".db-wal"})
@@ -2622,10 +2622,16 @@ void test_r_storage::test_r_storage_file_past_4gb_opened_again()
         RTF_ASSERT_EQUAL(segs[0].second, ts - 100);
         // By key frame: the start, and with the other writer one for every five frames after the first fifteen.
         auto keys = r_storage_file_reader(name + ".nts").key_frame_start_times(R_STORAGE_MEDIA_TYPE_VIDEO);
-        RTF_ASSERT_EQUAL((int)keys.size(), while_recording ? 21 : 1);
+        RTF_ASSERT_EQUAL((int)keys.size(), (while_recording ? 21 : 1));
+
+        // That it was past 4 GiB at all. Nanots has closed the file by now.
+        r_db::r_sqlite_conn db(name + ".db", true, false);
+        const auto lowest = db.exec("SELECT MIN(block_idx) AS lowest, COUNT(*) AS n FROM segment_blocks;")[0];
+        cout << (while_recording ? "with another writer: " : "a last block left open: ") << std::filesystem::file_size(name + ".nts")
+             << " bytes, " << lowest.at("n").value() << " blocks used, the first is number " << lowest.at("lowest").value() << endl;
+        RTF_ASSERT(r_string_utils::s_to_int64(lowest.at("lowest").value()) >= first_idx);
     }
     clean();
-#endif
 }
 
 
