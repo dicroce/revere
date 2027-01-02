@@ -750,16 +750,19 @@ int64_t r_recording_context::storage_write_lag_ms() const
     return duration_cast<milliseconds>(lag).count();
 }
 
+int64_t r_vss::recording_timeline_lag_ms(bool got_video, int64_t written_video_ts, int64_t now_ms)
+{
+    if(!got_video)
+        return 0;
+    if(written_video_ts < 0)
+        return -1;
+    return (std::max)(now_ms - written_video_ts, (int64_t)0);
+}
+
 int64_t r_recording_context::storage_timeline_lag_ms() const
 {
-    if(!_got_first_video_sample)
-        return 0;
-    auto last_written = _storage_file.written_video_ts();
-    if(last_written < 0)
-        return 0;
-    auto now_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    auto lag = now_ms - last_written;
-    return (lag > 0) ? lag : 0;
+    return recording_timeline_lag_ms(_got_first_video_sample, _storage_file.written_video_ts(),
+                                     duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
 }
 
 bool r_vss::recording_stream_dead(bool ended, system_clock::duration since_video)

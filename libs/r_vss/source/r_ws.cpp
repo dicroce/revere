@@ -1192,6 +1192,7 @@ r_http::r_server_response r_ws::_get_cameras(r_utils::r_socket_base&, const r_ht
                     {"record_file_path", (c.record_file_path.is_null())?"":c.record_file_path.value()},
                     {"receiving_video", receiving_video},
                     {"storage_write_lag_ms", storage_write_lag_ms},
+                    // -1: video arrives, but none of it has been written since the recording was opened.
                     {"storage_timeline_lag_ms", storage_timeline_lag_ms},
                     {"stream_failed", stream_failed},
                     {"manual", (c.xaddrs.is_null() && !c.rtsp_url.is_null())},

@@ -348,3 +348,24 @@ void test_r_recording_context::test_the_live_address_isnt_made_again_after_its_e
         RTF_ASSERT(locked < asked && asked < made && made < src.find("\n}\n", at));
     }
 }
+
+void test_r_recording_context::test_nothing_written_yet_isnt_up_to_now()
+{
+    const int64_t now = 1800000000000;
+    // Video arrives and none of it has been written since the recording was opened: not known, which isn't 0.
+    RTF_ASSERT_EQUAL(recording_timeline_lag_ms(true, -1, now), (int64_t)-1);
+    // From the first frame written on, how far the newest one trails the clock; one ahead of the clock doesn't trail it.
+    RTF_ASSERT_EQUAL(recording_timeline_lag_ms(true, now, now), (int64_t)0);
+    RTF_ASSERT_EQUAL(recording_timeline_lag_ms(true, now - 1500, now), (int64_t)1500);
+    RTF_ASSERT_EQUAL(recording_timeline_lag_ms(true, now - 3600000, now), (int64_t)3600000);
+    RTF_ASSERT_EQUAL(recording_timeline_lag_ms(true, now + 200, now), (int64_t)0);
+    // No video has arrived: nothing to be behind with.
+    RTF_ASSERT_EQUAL(recording_timeline_lag_ms(false, -1, now), (int64_t)0);
+
+    // The wiring, read from the source like the tests above: the recording asks that, with what its file has written.
+    std::ifstream in(std::string(R_VSS_SOURCE_DIR) + "/r_recording_context.cpp");
+    RTF_ASSERT(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    RTF_ASSERT(ss.str().find("return recording_timeline_lag_ms(_got_first_video_sample, _storage_file.written_video_ts(),") != std::string::npos);
+}

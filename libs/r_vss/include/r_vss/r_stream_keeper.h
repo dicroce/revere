@@ -142,7 +142,7 @@ struct r_stream_status
     // Its substream recorder wrote a frame within SUBSTREAM_FRESH_MS (r_substream_recorder::fresh).
     bool sub_fresh {false};
     int64_t storage_write_lag_ms {0}; // how far storage persistence trails reception
-    int64_t storage_timeline_lag_ms {0}; // how far the written timeline trails the wall clock
+    int64_t storage_timeline_lag_ms {0}; // how far the written timeline trails the wall clock; -1: video arrives, none written yet
     // The camera's clock against ours, which the recording is corrected for (r_ts_discipline): how far it has
     // drifted (ms, negative: fast), since when (ms since the epoch; 0 before the first frame), and its jumps.
     int64_t clock_drift_ms {0};

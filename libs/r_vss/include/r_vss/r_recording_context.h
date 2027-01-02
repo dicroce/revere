@@ -273,6 +273,10 @@ constexpr std::chrono::seconds STREAM_DEAD_AFTER {20};
 // recording whose picture was fine.
 R_API bool recording_stream_dead(bool ended, std::chrono::system_clock::duration since_video);
 
+// What storage_timeline_lag_ms() answers, from whether video has arrived, the newest video timestamp written (-1: none
+// since the recording was opened) and the time now, both in ms since the epoch.
+R_API int64_t recording_timeline_lag_ms(bool got_video, int64_t written_video_ts, int64_t now_ms);
+
 class r_recording_context
 {
 public:
@@ -336,7 +340,9 @@ public:
     // healthy. Grows when the recorded timeline detaches from real time (e.g.
     // a source timestamp discontinuity), a state in which writes succeed —
     // storage_write_lag_ms() stays 0 — but time-based queries find no recent
-    // video.
+    // video. -1 while video arrives but none of it has been written since the
+    // recording was opened: not known, rather than up to now. 0 before any
+    // video has arrived.
     R_API int64_t storage_timeline_lag_ms() const;
 
     // The camera's clock against ours (r_ts_discipline): how far it has drifted
