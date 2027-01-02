@@ -991,7 +991,20 @@ static bool _allocate_picture_file(const string& nts_path, const string& path, u
 
 namespace
 {
-// Whether the index has any tables: opening a recording whose index is gone makes an empty one.
+// Whether the index is more than the one page an empty one has, in the file or still in its -wal. Told by the sizes alone, so
+// for an index that may be in use: r_db has a SQLite of its own beside nanots's, and the two don't see each other's locks. On
+// Linux and macOS SQLite's locks are the process's, so the second to open a database takes itself for the first and empties the
+// shared memory (-shm) that the other one is reading, and deletes it and the -wal when it closes.
+bool _more_than_empty(const string& db_path) noexcept
+{
+    std::error_code no_db, no_wal;
+    const auto db = std::filesystem::file_size(db_path, no_db);
+    const auto wal = std::filesystem::file_size(db_path + "-wal", no_wal);
+    return !no_db && (db > 4096 || (!no_wal && wal > 0));
+}
+
+// Whether the index has any tables: opening a recording whose index is gone makes an empty one. Not for an index that anything
+// else may have open (_more_than_empty).
 bool _has_tables(const string& db_path)
 {
     if(!r_fs::file_exists(db_path))
@@ -1035,7 +1048,7 @@ bool _bring_back_index(const string& nts_path, const vector<string>& folders)
     namespace fs = std::filesystem;
     const auto files = r_storage::recording_index_files(nts_path);
     const auto& index = files.front();
-    if(!r_fs::file_exists(nts_path) || _has_tables(index))
+    if(!r_fs::file_exists(nts_path) || _more_than_empty(index) || _has_tables(index))
         return false;
 
     // Those left behind, the one written to last first. One with a recording beside it is that recording's.

@@ -28,6 +28,9 @@
 #include <csignal>
 #include <sys/resource.h>
 #endif
+#ifndef IS_WINDOWS
+#include <sys/stat.h>
+#endif
 
 using namespace r_vss;
 using namespace std;
@@ -912,6 +915,40 @@ void test_r_storage_ops::test_deleting_a_camera_takes_the_index()
     RTF_ASSERT_EQUAL(delete_camera_files(_root.string(), {other}, other), string());
     RTF_ASSERT(!fs::exists(_from / "Porch.mdb"));
     RTF_ASSERT(recorded_blocks((_from / "Porch.nts").string()) > 0);
+}
+
+// Apps and plugins ask for recordings while Revere starts. SQLite's shared memory of the index has to stay as it is for them:
+// emptied or deleted under a reader, it ends the whole program (SIGBUS), or the newest recording is lost from the index.
+void test_r_storage_ops::test_the_start_leaves_an_index_in_use_alone()
+{
+#ifndef IS_WINDOWS
+    _record(_from / "Garage.nts", AN_HOUR_AGO);
+    const auto garage = _entry("garage", "assigned", (_from / "Garage.nts").string());
+    r_storage::r_storage_file in_use((_from / "Garage.nts").string());
+    const auto shm = _from / "Garage.db-shm";
+    struct stat before {}, after {};
+    RTF_ASSERT(::stat(shm.c_str(), &before) == 0 && before.st_size >= 32768);
+    // A mark near the end of the shared memory, where so small an index has nothing: gone when the file is emptied.
+    { std::fstream f(shm, std::ios::in | std::ios::out | std::ios::binary); f.seekp(32760); f.write("in use!", 7); }
+
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage}), (size_t)0);
+    RTF_ASSERT(::stat(shm.c_str(), &after) == 0);
+    RTF_ASSERT(after.st_ino == before.st_ino && _read(shm).substr(32760, 7) == "in use!");
+#endif
+}
+
+// An index whose tables are still in its -wal, as a crash leaves one that was just made, isn't an empty one.
+void test_r_storage_ops::test_an_index_still_in_its_wal_is_not_replaced()
+{
+    _record(_from / "Garage.nts", AN_HOUR_AGO);
+    fs::rename(_from / "Garage.nts", _to / "Garage.nts");   // its index stays behind, and would be brought back
+    _write(_to / "Garage.db", string(4096, '\0'));
+    _write(_to / "Garage.db-wal", "tables");
+    const auto garage = _entry("garage", "assigned", (_to / "Garage.nts").string());
+    const auto porch = _entry("porch", "discovered", (_from / "Porch.nts").string());
+    RTF_ASSERT_EQUAL(bring_back_indexes(_root.string(), {garage, porch}), (size_t)0);
+    RTF_ASSERT_EQUAL(_read(_to / "Garage.db-wal"), string("tables"));
+    RTF_ASSERT(fs::exists(_from / "Garage.db"));
 }
 
 // What a move by an earlier version left: the recordings in the new folder, their indexes in the old one.
