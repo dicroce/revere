@@ -13,6 +13,7 @@ public:
       TEST(test_r_recording_context::test_sound_is_placed_for_storage_feeds_and_restream_alike);
       TEST(test_r_recording_context::test_a_viewers_sound_starts_with_its_picture);
       TEST(test_r_recording_context::test_the_live_address_isnt_made_again_after_its_end);
+      TEST(test_r_recording_context::test_nothing_written_yet_isnt_up_to_now);
     RTF_FIXTURE_END();
 
     virtual ~test_r_recording_context() throw() {}
@@ -29,4 +30,5 @@ public:
     void test_sound_is_placed_for_storage_feeds_and_restream_alike();
     void test_a_viewers_sound_starts_with_its_picture();
     void test_the_live_address_isnt_made_again_after_its_end();
+    void test_nothing_written_yet_isnt_up_to_now();
 };
