@@ -55,6 +55,25 @@ void r_prune::stop()
     _prune_th.join();
 }
 
+bool r_prune::hold(const std::string& camera_id, milliseconds wait, const std::function<bool()>& give_up)
+{
+    const auto until = steady_clock::now() + wait;
+    std::unique_lock<std::timed_mutex> working(_work_mutex, std::defer_lock);
+    while(!working.try_lock_for(milliseconds(100)))
+        if((give_up && give_up()) || steady_clock::now() >= until)
+            return false;
+    _held.insert(camera_id);
+    return true;
+}
+
+void r_prune::release(const std::string& camera_id)
+{
+    std::lock_guard<std::timed_mutex> working(_work_mutex);
+    const auto it = _held.find(camera_id);
+    if(it != _held.end())
+        _held.erase(it);
+}
+
 void r_prune::_entry_point()
 {
     while(_running)
@@ -67,6 +86,7 @@ void r_prune::_entry_point()
         if(!_running)
             break;
 
+        std::lock_guard<std::timed_mutex> working(_work_mutex);
         try
         {
             auto now = system_clock::now();
@@ -80,7 +100,12 @@ void r_prune::_entry_point()
 
             if(!_running) break;
 
-            if(!_cameras.empty())
+            if(!_cameras.empty() && _held.count(_cameras.front().id) > 0)
+            {
+                _ps.clear();
+                _rotate_cameras();
+            }
+            else if(!_cameras.empty())
             {
                 auto unreadable = _motion_unreadable.find(_cameras.front().id);
                 if(_ps.is_null() && unreadable != _motion_unreadable.end() && steady_clock::now() < unreadable->second)

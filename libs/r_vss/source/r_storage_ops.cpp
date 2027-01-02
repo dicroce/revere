@@ -604,6 +604,33 @@ static bool _sqlite_sidecar(const string& path)
     return false;
 }
 
+// Removes the sidecars of a database that isn't there (any more).
+static void _remove_sidecars(const string& db_path)
+{
+    if(db_path.size() < 3 || db_path.compare(db_path.size() - 3, 3, ".db") != 0)
+        return;
+    for(const char* end : {"-shm", "-wal", "-journal"})
+    {
+        std::error_code ec;
+        std::filesystem::remove(db_path + end, ec);
+        if(ec)
+            R_LOG_WARNING("Couldn't remove %s%s: %s", db_path.c_str(), end, ec.message().c_str());
+    }
+}
+
+// Whether a database's sidecar at path has no database beside it: left there by somebody who was reading as it was moved.
+static bool _stray_sidecar(const string& path)
+{
+    return _sqlite_sidecar(path) && !r_fs::file_exists(path.substr(0, path.find_last_of('-')));
+}
+
+static bool _has_all(const r_nullable<vector<r_storage_stretch>>& now, const vector<r_storage_stretch>& before)
+{
+    return !now.is_null() && std::all_of(before.begin(), before.end(), [&](const r_storage_stretch& s) {
+        return std::find(now.value().begin(), now.value().end(), s) != now.value().end();
+    });
+}
+
 // Waits until what was written to path is on its disk: a write the disk refuses can come out only here, and without it a
 // power cut can take a copy whose original is already deleted. A filesystem that has no way to say is taken at its word.
 static void _sync_to_disk(const string& path)
@@ -726,8 +753,13 @@ void r_vss::move_storage_files(
             uint64_t file_size = std::filesystem::file_size(src, ec);
             if(ec) file_size = 0;
 
+            // A renamed index is still the same file to whoever has it open: SQLite shares one -shm between them and the new
+            // path, while they look for the -wal in the old folder, and its newest entries can be lost. So it's copied.
+            const bool index = _sqlite_sidecar(src) || std::filesystem::path(src).extension() == ".db";
             bool renamed = false;
-            if(try_rename)
+            if(index && src != dst)
+                renamed = false;
+            else if(try_rename)
                 renamed = try_rename(src, dst);
             else
             {
@@ -739,7 +771,7 @@ void r_vss::move_storage_files(
                 done.push_back({src, dst, false});
             else
             {
-                // Another filesystem: copy in chunks so progress shows and a cancel
+                // An index, or another filesystem: copy in chunks so progress shows and a cancel
                 // stops it. The source stays until the camera has been saved.
                 uint64_t bytes_done_before = bytes_done;
                 try
@@ -791,13 +823,13 @@ bool r_vss::move_camera_files(const string& top_dir, r_camera camera, const stri
                               const std::function<void(const r_camera&)>& save, const std::function<bool(const string&, const string&)>& try_rename)
 {
     // What can be recorded to now has to be in the new place too.
-    vector<pair<string, int64_t>> recordings;
+    vector<pair<string, r_nullable<vector<r_storage_stretch>>>> recordings;
     if(!camera.record_file_path.is_null())
     {
         const auto nts = storage_path(top_dir, camera.record_file_path.value());
-        recordings.push_back({nts, recorded_blocks(nts)});
+        recordings.push_back({nts, recorded_stretches(nts)});
         if(with_ring)
-            recordings.push_back({substream_ring_path(nts), recorded_blocks(substream_ring_path(nts))});
+            recordings.push_back({substream_ring_path(nts), recorded_stretches(substream_ring_path(nts))});
     }
 
     // Listed now that the camera's files are closed: closing them removed SQLite's sidecars (-shm, -wal).
@@ -811,7 +843,13 @@ bool r_vss::move_camera_files(const string& top_dir, r_camera camera, const stri
     string new_mdb_path;
     for(auto& [src, fn] : files)
     {
+        // SQLite makes it anew, and it changes as long as somebody reads.
+        if(src.size() > 4 && src.compare(src.size() - 4, 4, "-shm") == 0)
+            continue;
         auto dst = _join(new_dir, fn);
+        // One without its database is of no use, and SQLite could take it for the moved one's.
+        if(src != dst && !r_fs::file_exists(dst))
+            _remove_sidecars(dst);
         moves.push_back({src, dst});
         if(!camera.record_file_path.is_null() && src == storage_path(top_dir, camera.record_file_path.value()))
             new_nts_path = dst;
@@ -819,11 +857,19 @@ bool r_vss::move_camera_files(const string& top_dir, r_camera camera, const stri
             new_mdb_path = dst;
     }
 
+    // The indexes first and the video last: these are copied and that is renamed, so if Revere ends before the video's
+    // turn, the camera still has all of its recording in the old folder.
+    auto turn = [](const pair<string, string>& m) {
+        const auto ext = std::filesystem::path(m.first).extension().string();
+        return ext == ".nts" ? 2 : ext == ".db" || _sqlite_sidecar(m.first) ? 0 : 1;
+    };
+    std::stable_sort(moves.begin(), moves.end(), [&](const auto& a, const auto& b) { return turn(a) < turn(b); });
+
     move_storage_files(moves, op, [&]() {
-        for(const auto& [nts, blocks] : recordings)
+        for(const auto& [nts, before] : recordings)
         {
             const auto moved = _join(new_dir, std::filesystem::path(nts).filename().string());
-            if(blocks >= 0 && recorded_blocks(moved) < blocks)
+            if(!before.is_null() && !_has_all(recorded_stretches(moved), before.value()))
                 throw std::runtime_error("The recording doesn't work in the new folder, so everything was put back: " + moved);
         }
         if(!new_nts_path.empty())
@@ -832,6 +878,11 @@ bool r_vss::move_camera_files(const string& top_dir, r_camera camera, const stri
             camera.motion_detection_file_path.set_value(new_mdb_path);
         save(camera);
     }, try_rename);
+
+    // Somebody who was reading while the files were moved has left SQLite's sidecars in the old folder.
+    for(const auto& m : moves)
+        if(m.first != m.second && !r_fs::file_exists(m.first))
+            _remove_sidecars(m.first);
     return true;
 }
 
@@ -913,7 +964,7 @@ void r_vss::storage_move(const string& top_dir, r_stream_keeper& stream_keeper, 
             for(auto& [src, fn] : _storage_file_pairs(top_dir, camera, with_ring))
             {
                 auto dst = _join(new_dir, fn);
-                if(std::filesystem::exists(dst) && src != dst)
+                if(std::filesystem::exists(dst) && src != dst && !_stray_sidecar(dst))
                     R_THROW(("Destination file already exists: %s\nRemove it first or choose a different directory.", dst.c_str()));
             }
             // Its smaller stream may have no file yet to be in that list.
@@ -991,7 +1042,20 @@ static bool _allocate_picture_file(const string& nts_path, const string& path, u
 
 namespace
 {
-// Whether the index has any tables: opening a recording whose index is gone makes an empty one.
+// Whether the index is more than the one page an empty one has, in the file or still in its -wal. Told by the sizes alone, so
+// for an index that may be in use: r_db has a SQLite of its own beside nanots's, and the two don't see each other's locks. On
+// Linux and macOS SQLite's locks are the process's, so the second to open a database takes itself for the first and empties the
+// shared memory (-shm) that the other one is reading, and deletes it and the -wal when it closes.
+bool _more_than_empty(const string& db_path) noexcept
+{
+    std::error_code no_db, no_wal;
+    const auto db = std::filesystem::file_size(db_path, no_db);
+    const auto wal = std::filesystem::file_size(db_path + "-wal", no_wal);
+    return !no_db && (db > 4096 || (!no_wal && wal > 0));
+}
+
+// Whether the index has any tables: opening a recording whose index is gone makes an empty one. Not for an index that anything
+// else may have open (_more_than_empty).
 bool _has_tables(const string& db_path)
 {
     if(!r_fs::file_exists(db_path))
@@ -1035,7 +1099,7 @@ bool _bring_back_index(const string& nts_path, const vector<string>& folders)
     namespace fs = std::filesystem;
     const auto files = r_storage::recording_index_files(nts_path);
     const auto& index = files.front();
-    if(!r_fs::file_exists(nts_path) || _has_tables(index))
+    if(!r_fs::file_exists(nts_path) || _more_than_empty(index) || _has_tables(index))
         return false;
 
     // Those left behind, the one written to last first. One with a recording beside it is that recording's.
@@ -1071,7 +1135,7 @@ bool _bring_back_index(const string& nts_path, const vector<string>& folders)
         }
         _remove_quietly(files);
         fs::rename(part, index, ec);
-        if(!ec && _index_fits(nts_path) && recorded_blocks(nts_path) >= 0)
+        if(!ec && _index_fits(nts_path) && !recorded_stretches(nts_path).is_null())
         {
             R_LOG_INFO("Brought back the index of %s from %s, where a move had left it.", nts_path.c_str(), old_index.c_str());
             _remove_quietly(old_files);
@@ -1103,21 +1167,21 @@ bool r_vss::ring_index_is_anothers(const string& ring_path)
     return true;
 }
 
-int64_t r_vss::recorded_blocks(const string& nts_path)
+r_nullable<vector<r_storage_stretch>> r_vss::recorded_stretches(const string& nts_path)
 {
     try
     {
-        const auto index = r_storage::recording_index_files(nts_path).front();
-        if(!r_fs::file_exists(nts_path) || !_has_tables(index))
-            return -1;
-        { r_storage_file opened(nts_path); }
-        return _index_number(index, "COUNT(*)");
+        // Read with nanots, as by everything else that may be reading this recording now (_more_than_empty).
+        if(!r_fs::file_exists(nts_path) || !_more_than_empty(r_storage::recording_index_files(nts_path).front()))
+            return r_nullable<vector<r_storage_stretch>>();
+        r_storage_file opened(nts_path);   // closed last, as a writer: a reader leaves SQLite's sidecars behind
+        return r_nullable<vector<r_storage_stretch>>(r_storage_file_reader(nts_path).all_stretches());
     }
     catch(const std::exception& e)
     {
         R_LOG_WARNING("%s can't be recorded to: %s", nts_path.c_str(), e.what());
     }
-    return -1;
+    return r_nullable<vector<r_storage_stretch>>();
 }
 
 size_t r_vss::bring_back_indexes(const string& top_dir, const vector<r_camera>& all) noexcept

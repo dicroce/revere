@@ -11,6 +11,7 @@ public:
       TEST(test_r_prune::test_video_from_before_the_motion_file_stays);
       TEST(test_r_prune::test_a_motion_file_that_doesnt_say_since_when);
       TEST(test_r_prune::test_nothing_goes_without_motion_detection);
+      TEST(test_r_prune::test_nothing_goes_while_a_camera_is_held);
       TEST(test_r_prune::test_known_motion);
     RTF_FIXTURE_END();
 
@@ -26,5 +27,6 @@ public:
     void test_video_from_before_the_motion_file_stays();
     void test_a_motion_file_that_doesnt_say_since_when();
     void test_nothing_goes_without_motion_detection();
+    void test_nothing_goes_while_a_camera_is_held();
     void test_known_motion();
 };

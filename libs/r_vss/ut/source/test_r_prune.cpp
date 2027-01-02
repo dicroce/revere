@@ -149,6 +149,19 @@ struct old_camera
 
 }
 
+// A camera whose files are being moved is left alone until that's done.
+void test_r_prune::test_nothing_goes_while_a_camera_is_held()
+{
+    old_camera camera("r_prune_held");
+    RTF_ASSERT(camera.prune->hold("cam-1", seconds(5)));
+    camera.prune->start();
+    this_thread::sleep_for(seconds(6));
+    RTF_ASSERT(camera.all_there());
+    camera.prune->release("cam-1");
+    RTF_ASSERT(camera.becomes({40, 50, 330}));
+    camera.prune->stop();
+}
+
 // Pruning starts at the oldest frame of either stream. A stream's blocks are freed only when a whole block lies in a
 // pruned span, so a start taken from the video would pass over audio blocks older than it, for good.
 void test_r_prune::test_frees_audio_older_than_the_oldest_video()
