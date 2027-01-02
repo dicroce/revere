@@ -1,5 +1,6 @@
 
 #include "r_utils/r_udp_receiver.h"
+#include "r_open_socket.h"
 #if defined(IS_LINUX) || defined(IS_MACOS)
 #include <unistd.h>
 #ifndef IS_WINDOWS
@@ -28,7 +29,7 @@ r_udp_receiver::r_udp_receiver( int destinationPort,
         _addr.set_address( _addr.is_ipv4() ? ip4_addr_any : ip6_addr_any );
 
     // First, create our datagram socket...
-    _sok = (sock_t)socket( _addr.address_family(), SOCK_DGRAM, IPPROTO_UDP );
+    _sok = open_socket( _addr.address_family(), SOCK_DGRAM, IPPROTO_UDP );
     if( _sok <= 0 )
         R_STHROW(r_internal_exception, ( "r_udp_receiver: Unable to create a datagram socket." ));
 

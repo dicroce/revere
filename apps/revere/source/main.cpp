@@ -134,8 +134,8 @@ using namespace revere;
 static const char* REVERE_INSTANCE_NAME = "Revere";
 
 #ifndef IS_MACOS
-// Fire-and-forget process launch for the per-camera "View" overlay windows.
-// macOS uses _launch_vision() below.
+// Fire-and-forget process launch for Vision: "Launch Vision" and the per-camera
+// "View" overlay windows. macOS uses _launch_vision() below.
 static void _launch_detached(const std::string& cmd)
 {
     try
@@ -3423,8 +3423,6 @@ int main(int argc, char** argv)
     }
 #else
     string vision_cmd = string("vision") + r_platform::exe_suffix();
-
-    r_process vision_process(vision_cmd, true); // Use detached process
 #endif
 
 #if !defined(IS_MACOS)
@@ -3466,8 +3464,7 @@ int main(int argc, char** argv)
 #ifdef IS_MACOS
             _launch_vision({});
 #else
-            if(!vision_process.running())
-                vision_process.start();
+            _launch_detached(vision_cmd);
 #endif
         }));
         tray->addEntry(Tray::Button("Open local web UI", [&]{
@@ -4706,8 +4703,7 @@ int main(int argc, char** argv)
                     camera_setup_wizard.next("error_modal");
                 }
 #else
-                if(!vision_process.running())
-                    vision_process.start();
+                _launch_detached(vision_cmd);
 #endif
             },
             [&](){

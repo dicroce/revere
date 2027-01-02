@@ -1,4 +1,5 @@
 #include "r_utils/r_udp_socket.h"
+#include "r_open_socket.h"
 #include <cerrno>
 
 using namespace r_utils;
@@ -28,7 +29,7 @@ static struct in_addr _ipv4(const string& ip)
 }
 
 r_udp_socket::r_udp_socket() :
-    _sok((sock_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP))
+    _sok(open_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP))
 {
     if(_sok == kInvalidSock)
         R_THROW(("Unable to create datagram socket."));
