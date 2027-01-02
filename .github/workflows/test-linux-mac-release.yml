@@ -6,10 +6,14 @@ name: Test a Linux and Mac release
 #
 # Everything a run shows and keeps can be read by everybody. The pictures are of the simulated cameras.
 on:
+  # TAKE OUT BEFORE THE MERGE: the updates to the two builds named below on every push to this one branch, because GitHub offers
+  # "Run workflow" only for a file that is on main.
+  push:
+    branches: [feat/release-test-linux-mac]
   workflow_dispatch:
     inputs:
       new:
-        description: 'The release to test (v1.2.3)'
+        description: 'The version to test: a release (v1.2.3), or the ID in the address of a "Build & Release" run of the one system chosen below'
         required: true
       first:
         description: 'The release it updates from, for "all"'
@@ -55,29 +59,41 @@ jobs:
         id: plan
         working-directory: tools/harness
         env:
-          # TAKE OUT BEFORE THE MERGE, with the line that uses ONLY (and make it "both" and "probe" without a choice): a push tries
-          # only the updates of the two .deb packages.
-          SYSTEM: ${{ inputs.system || 'linux' }}
-          WHAT: ${{ inputs.what || 'all' }}
-          ONLY: ${{ github.event_name == 'push' && 'update' || '' }}
+          SYSTEM: ${{ inputs.system || 'both' }}
+          WHAT: ${{ inputs.what || 'probe' }}
+          # TAKE OUT BEFORE THE MERGE, with the lines that use them: a push tries the update from 1.0.0 to these builds, for the
+          # AppImage, the .deb for Intel and AMD, and both kinds of Mac.
+          LINUX_BUILD: ${{ github.event_name == 'push' && '0' || '' }}
+          MAC_BUILD: ${{ github.event_name == 'push' && '53229825738' || '' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
         run: |
           set -euo pipefail
+          # Else a mistake inside $( ) goes unnoticed: a build that can't be planned would be left out.
+          shopt -s inherit_errexit
           if [ "$SYSTEM" = both ]; then systems=(--system linux --system mac); else systems=(--system "$SYSTEM"); fi
-          jobs="$(python3 -m revere_harness.release.versions jobs "${systems[@]}" --what "$WHAT" --new "$NEW" --first "$FIRST")"
-          if [ -n "$ONLY" ]; then jobs="$(jq -ce --arg part "$ONLY" 'map(select(.part == $part and .kind != "appimage")) | select(length > 0)' <<< "$jobs")"; fi
+          list() { python3 -m revere_harness.release.versions jobs "$@"; }
+          only() { list --system "$1" --what all --new "$2" --first v1.0.0 | jq -ce 'map(select(.part == "update" and .kind != "deb_arm" and .os != "macos-26")) | select(length == 2)'; }
+          if [ -n "$LINUX_BUILD$MAC_BUILD" ]; then
+            jobs="$({ only linux "$LINUX_BUILD"; only mac "$MAC_BUILD"; } | jq -sce 'add')"
+          else
+            jobs="$(list "${systems[@]}" --what "$WHAT" --new "$NEW" --first "$FIRST")"
+          fi
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   test:
     needs: plan
-    name: ${{ matrix.name }}, ${{ matrix.kind }} on ${{ matrix.os }}
+    name: ${{ matrix.name }}${{ matrix.new && format(' to {0}', matrix.new) }}, ${{ matrix.kind }} on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.jobs) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # To download the package of another run.
+      actions: read
 
     steps:
       - name: Checkout revere
