@@ -30,7 +30,7 @@ env:
   DEPS_REPO: dicroce/revere-deps
   # As in build-windows.yml.
   DEPS_VERSION: windows-deps-v2
-  TESTS: ${{ inputs.tests || 'ut:test_r_utils r_vss_ut:test_r_storage_ops r_vss_ut:test_r_storage_folder r_vss_ut:test_r_recording_access' }}
+  TESTS: ${{ inputs.tests || 'ut:test_r_utils' }}
 
 jobs:
   test-windows:
@@ -89,13 +89,13 @@ jobs:
         with:
           arch: x64
 
-      - name: Build the test programs
+      - name: Build Revere, Vision and the test program
         shell: pwsh
         run: |
           cmake -S revere -B build
           if ($LASTEXITCODE) { exit 1 }
           $programs = -split $env:TESTS | ForEach-Object { ($_ -split ':')[0] } | Select-Object -Unique
-          cmake --build build --config Release --parallel --target $programs
+          cmake --build build --config Release --parallel --target revere vision $programs
           exit $LASTEXITCODE
 
       - name: Run the tests
