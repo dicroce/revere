@@ -4553,6 +4553,62 @@ void test_r_utils::test_process_program_missing()
 #endif
 }
 
+// A program this process starts inherits none of its sockets. With a listening
+// one it would hold the port if this process crashed or was killed. Other open
+// files are passed on. An AppImage's runtime counts on that: it keeps
+// the AppImage open for as long as a program holds its pipe.
+void test_r_utils::test_process_passes_no_sockets_on()
+{
+#ifdef IS_LINUX
+    const string path = "process_sockets.txt";
+    if(r_fs::file_exists(path))
+        r_fs::remove_file(path);
+    int keeps_open[2];
+    RTF_ASSERT(pipe(keeps_open) == 0);
+    int port = RTF_NEXT_PORT();
+
+    r_process p("/bin/sh -c \"echo $$ > " + path + "; exec sleep 20\"", true);
+    {
+        r_socket listening, client;
+        listening.bind(port, "127.0.0.1");
+        listening.listen();
+        client.connect("127.0.0.1", port);
+        auto accepted = listening.accept();
+        r_udp_socket udp;
+        r_udp_receiver receiver;
+        p.start();
+    }
+    auto pid = (pid_t)atoll(_when_written(path).c_str());
+
+    int sockets = 0;
+    bool pipe_passed_on = false;
+    if(pid > 0)
+    {
+        for(int fd = 3; fd < 1024; ++fd)
+        {
+            char target[256] = {0};
+            auto link = "/proc/" + to_string(pid) + "/fd/" + to_string(fd);
+            if(readlink(link.c_str(), target, sizeof(target) - 1) <= 0)
+                continue;
+            if(strncmp(target, "socket:", 7) == 0)
+                ++sockets;
+            if(fd == keeps_open[1])
+                pipe_passed_on = (strncmp(target, "pipe:", 5) == 0);
+        }
+    }
+    bool still_runs = (pid > 0 && ::kill(pid, 0) == 0);
+    if(pid > 0)
+        ::kill(pid, SIGKILL);
+    close(keeps_open[0]);
+    close(keeps_open[1]);
+
+    RTF_ASSERT(still_runs);
+    RTF_ASSERT_EQUAL(sockets, 0);
+    RTF_ASSERT(pipe_passed_on);
+    r_fs::remove_file(path);
+#endif
+}
+
 // Arguments arrive as they were given, quoted ones in one piece, and only a
 // detached program has a session of its own, which a closing terminal doesn't
 // reach.

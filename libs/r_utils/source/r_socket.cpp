@@ -1,5 +1,6 @@
 
 #include "r_utils/r_socket.h"
+#include "r_open_socket.h"
 #include "r_utils/r_string_utils.h"
 #include "r_utils/r_md5.h"
 #include <cstring>
@@ -121,9 +122,31 @@ r_raw_socket& r_raw_socket::operator=(r_raw_socket&& obj) noexcept
     return *this;
 }
 
+#ifdef IS_MACOS
+static void _set_cloexec( int fd )
+{
+    if( fd >= 0 )
+        fcntl( fd, F_SETFD, FD_CLOEXEC );
+}
+#endif
+
+sock_t r_utils::open_socket( int af, int type, int protocol )
+{
+#ifdef IS_LINUX
+    return ::socket( af, type | SOCK_CLOEXEC, protocol );
+#else
+    // On Windows nothing is inherited: programs are started without it.
+    sock_t sok = (sock_t)::socket( af, type, protocol );
+#ifdef IS_MACOS
+    _set_cloexec( sok );
+#endif
+    return sok;
+#endif
+}
+
 void r_raw_socket::create( int af )
 {
-    _sok = (sock_t) ::socket( af, SOCK_STREAM, 0 );
+    _sok = open_socket( af, SOCK_STREAM, 0 );
     // A new socket has not been shut down, whatever the one before it went through.
     _shut.store(false, std::memory_order_release);
 
@@ -296,9 +319,19 @@ r_raw_socket r_raw_socket::accept()
     sock_t clientSok = kInvalidSock;
     socklen_t addrLength = _addr.sock_addr_size();
 
+#ifdef IS_LINUX
+    clientSok = ::accept4(_sok,
+                          _addr.get_sock_addr(),
+                          &addrLength,
+                          SOCK_CLOEXEC );
+#else
     clientSok = (sock_t)::accept(_sok,
                               _addr.get_sock_addr(),
                               &addrLength );
+#ifdef IS_MACOS
+    _set_cloexec( clientSok );
+#endif
+#endif
 
     // Since the socket can be closed by another thread while we were waiting in accept(),
     // we only throw here if _sok is still a valid fd.
