@@ -86,7 +86,7 @@ struct rtf_skip {
 
 #define RTF_ASSERT_EQUAL(a, b)                                               \
   do {                                                                       \
-    if (!(a == b)) {                                                         \
+    if (!((a) == (b))) {                                                     \
       throw std::runtime_error(rtf_format("%s != %s at Line:%d File:%s", #a, \
                                           #b, __LINE__, __FILE__));          \
     }                                                                        \
