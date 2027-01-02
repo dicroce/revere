@@ -63,7 +63,7 @@ jobs:
           WHAT: ${{ inputs.what || 'probe' }}
           # TAKE OUT BEFORE THE MERGE, with the lines that use them: a push tries the update from 1.0.0 to these builds, for the
           # AppImage, the .deb for Intel and AMD, and both kinds of Mac.
-          LINUX_BUILD: ${{ github.event_name == 'push' && '0' || '' }}
+          LINUX_BUILD: ${{ github.event_name == 'push' && '53333973407' || '' }}
           MAC_BUILD: ${{ github.event_name == 'push' && '53229825738' || '' }}
           NEW: ${{ inputs.new || 'v1.0.0' }}
           FIRST: ${{ inputs.first || 'v0.0.58' }}
