@@ -15,6 +15,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 TABLE = pathlib.Path(__file__).with_name("from_versions.toml")
@@ -116,12 +117,18 @@ def get(kind: str, version: str, folder: pathlib.Path) -> pathlib.Path:
     """Download a release's package, or for a number the one that run of its "Build & Release" workflow made."""
     ending = KINDS[kind].ending
     if version.isdigit():
-        subprocess.run(["gh", "run", "download", version, "--name", KINDS[kind].artifact, "--dir", str(folder)], check=True, stdout=sys.stderr)
-        found = sorted(folder.glob(f"revere-v*{ending}"))
-        if len(found) != 1:
-            raise ValueError(f"expected one package from the run, found {len(found)}")
+        # By itself: the package it updates from may already lie in the folder, under the same ending.
+        with tempfile.TemporaryDirectory(dir=folder) as alone:
+            subprocess.run(["gh", "run", "download", version, "--name", KINDS[kind].artifact, "--dir", alone], check=True, stdout=sys.stderr)
+            found = sorted(pathlib.Path(alone).glob(f"revere-v*{ending}"))
+            if len(found) != 1:
+                raise ValueError(f"expected one package from the run, found {len(found)}")
+            file = folder / found[0].name
+            if file.exists():
+                raise ValueError(f"{file.name} is there already")
+            found[0].rename(file)
         # Nothing is published yet, so there's nothing to compare with.
-        file, digest = found[0], hashlib.sha256(found[0].read_bytes()).hexdigest()
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
     else:
         version = release(version)
         file = folder / f"revere-v{version}{ending}"

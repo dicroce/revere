@@ -72,8 +72,8 @@ class Deb(_Linux):
     not_tested = ("a restart of the computer", "our apt repository: the package is a downloaded file here")
     FOLDER, DATA = pathlib.Path("/opt/revere"), "/var/lib/revere"
 
-    def _apt(self, package: pathlib.Path) -> None:
-        command("sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-o", "DPkg::Lock::Timeout=120", str(package))
+    def _apt(self, package: pathlib.Path, *more: str) -> None:
+        command("sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", *more, "-o", "DPkg::Lock::Timeout=120", str(package))
 
     def install(self, package: pathlib.Path) -> None:
         # A mirror that doesn't answer would hold this for as long as it may take.
@@ -85,8 +85,14 @@ class Deb(_Linux):
         command("sudo", "-n", str(self.FOLDER / "revere"), "--install-service")
         return recorder.wait_until_it_answers()
 
-    def update(self, package: pathlib.Path) -> None:
-        self._apt(package)
+    def update(self, package: pathlib.Path) -> list[str]:
+        # build_deb.sh numbers a build without a tag below every release. A release must do without this, or a wrong number in
+        # its package wouldn't be noticed.
+        if not suite.COMMIT.fullmatch(self.version_of(package)):
+            self._apt(package)
+            return []
+        self._apt(package, "--allow-downgrades")
+        return ["a build that isn't released: apt was allowed to go to a lower version number, so whether the package's own number is right wasn't tested"]
 
     def start_updated(self) -> dict:
         # The package restarts a service that is running. After quit() it's started here.

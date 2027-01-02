@@ -93,12 +93,24 @@ def test_the_service_is_updated_while_it_runs_and_started_only_after_a_stop(monk
     monkeypatch.setattr(recorder, "running", lambda: list(reveres))
     monkeypatch.setattr(recorder, "wait_until_it_answers", lambda *a: {"version": "1.0.0"})
     computer = linux.Deb(tmp_path, "ffmpeg")
-    computer.update(tmp_path / "new.deb")
+    computer.update(tmp_path / "revere-v1.0.1-linux-amd64.deb")
     computer.start_updated()
-    assert len(ran) == 1 and ran[0].endswith(f"{tmp_path}/new.deb") and "apt-get install -y" in ran[0]
+    assert len(ran) == 1 and ran[0].endswith(f"{tmp_path}/revere-v1.0.1-linux-amd64.deb") and "apt-get install -y" in ran[0]
     reveres.clear()
     computer.start_updated()
     assert ran[1:] == ["sudo -n systemctl start revere"]
+
+
+@pytest.mark.parametrize("kind, name, lower", [(linux.Deb, "revere-v1.0.1-linux-amd64.deb", False), (linux.Deb, "revere-vffc986f5-linux-amd64.deb", True),
+                                               (linux.DebArm, "revere-v1.0.1-linux-arm64.deb", False), (linux.DebArm, "revere-vffc986f5-linux-arm64.deb", True)])
+def test_only_a_build_without_a_release_may_have_a_lower_number(monkeypatch, tmp_path, kind, name, lower):
+    ran = []
+    monkeypatch.setattr(linux, "command", lambda *args, **k: ran.append(args) or "")
+    computer = kind(tmp_path, "ffmpeg")
+    said = computer.update(tmp_path / name)
+    assert ("--allow-downgrades" in ran[0]) == lower == bool(said)
+    computer.install(tmp_path / name)
+    assert "--allow-downgrades" not in ran[-1]
 
 
 def test_reveres_log_is_what_this_revere_wrote_to_the_systems(monkeypatch, tmp_path):
